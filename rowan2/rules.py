@@ -1,0 +1,170 @@
+"""Bug-class rule specs and the Opengrep taint rules generated from them.
+
+The specs in rules2/ are the single source of truth: sources.yaml and
+sanitizers.yaml are shared, and each rules2/classes/<class>.yaml names its
+sinks and fixtures. `generate` emits one Opengrep taint rule per
+(class, source kind) with id `<class-id>.<source_kind>`, so every result's
+source kind is known from the rule that produced it.
+"""
+
+from pathlib import Path
+from typing import Annotated, Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from rowan2.schema import Severity, SourceKind
+
+RULES_DIR = Path(__file__).resolve().parent / "specs"
+
+Text = Annotated[str, Field(min_length=1)]
+Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
+# One entry of an Opengrep pattern list, such as {"pattern": "..."} or
+# {"patterns": [...]}, copied into the generated rule verbatim.
+Pattern = Annotated[dict[str, Any], Field(min_length=1)]
+
+
+class _NoAliasDumper(yaml.SafeDumper):
+    """Write shared patterns out in full instead of as YAML &anchors."""
+
+    def ignore_aliases(self, data):
+        return True
+
+
+class _Spec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Source(_Spec):
+    id: Id
+    kind: SourceKind
+    language: Text
+    reason: Text
+    opengrep: Pattern
+
+
+class Sanitizer(_Spec):
+    id: Id
+    language: Text
+    clears: Annotated[list[Text], Field(min_length=1)]
+    reason: Text
+    opengrep: Pattern
+
+
+class Sink(_Spec):
+    id: Id
+    reason: Text
+    opengrep: Pattern
+
+
+class Pending(_Spec):
+    """A vulnerable fixture the engine is known to miss, and why."""
+
+    path: Text
+    reason: Text
+
+
+class Fixtures(_Spec):
+    vulnerable: Annotated[list[Text], Field(min_length=1)]
+    safe: Annotated[list[Text], Field(min_length=1)]
+    pending: list[Pending] = []
+
+    def paths(self) -> list[str]:
+        return [*self.vulnerable, *self.safe, *(p.path for p in self.pending)]
+
+
+class BugClass(_Spec):
+    id: Id
+    language: Text
+    cwe: Annotated[str, Field(pattern=r"^CWE-[0-9]+$")]
+    base_severity: Severity
+    sink_class: Id
+    message: Text
+    sinks: Annotated[list[Sink], Field(min_length=1)]
+    fixtures: Fixtures
+
+
+class RuleSet(_Spec):
+    sources: list[Source]
+    sanitizers: list[Sanitizer]
+    classes: list[BugClass]
+
+    def rules(self) -> dict[str, tuple[BugClass, SourceKind]]:
+        """Generated rule id -> (class, source kind), sorted by id."""
+        out = {}
+        for cls in self.classes:
+            for kind in sorted({s.kind for s in self.sources if s.language == cls.language}):
+                out[f"{cls.id}.{kind.value}"] = (cls, kind)
+        return dict(sorted(out.items()))
+
+
+def _read_yaml(path: Path) -> Any:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
+    """Load and validate the specs under `root`. Raises ValueError (pydantic's
+    ValidationError is one) on any problem. Fixtures are not shipped, so their
+    files are only checked when `fixtures` names the directory holding them."""
+    ruleset = RuleSet(
+        sources=_read_yaml(root / "sources.yaml")["sources"],
+        sanitizers=_read_yaml(root / "sanitizers.yaml")["sanitizers"],
+        classes=[_read_yaml(p) for p in sorted((root / "classes").glob("*.yaml"))],
+    )
+
+    ids = [s.id for s in ruleset.sources] + [s.id for s in ruleset.sanitizers]
+    ids += [c.id for c in ruleset.classes]
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        raise ValueError(f"duplicate spec ids: {dupes}")
+
+    sink_classes = {c.sink_class for c in ruleset.classes}
+    for san in ruleset.sanitizers:
+        unknown = sorted(set(san.clears) - sink_classes)
+        if unknown:
+            raise ValueError(f"sanitizer {san.id} clears unknown sink classes {unknown}")
+
+    for cls in ruleset.classes if fixtures else []:
+        missing = [p for p in cls.fixtures.paths() if not (fixtures / p).exists()]
+        if missing:
+            raise ValueError(f"class {cls.id} names missing fixtures {missing}")
+    return ruleset
+
+
+def generate(ruleset: RuleSet) -> str:
+    """Return the Opengrep taint rules as YAML. Same specs, same bytes."""
+    rules = []
+    for rule_id, (cls, kind) in ruleset.rules().items():
+        sources = sorted(
+            (s for s in ruleset.sources if s.language == cls.language and s.kind == kind),
+            key=lambda s: s.id,
+        )
+        sanitizers = sorted(
+            (
+                s
+                for s in ruleset.sanitizers
+                if s.language == cls.language and cls.sink_class in s.clears
+            ),
+            key=lambda s: s.id,
+        )
+        rule: dict[str, Any] = {
+            "id": rule_id,
+            "mode": "taint",
+            "languages": [cls.language],
+            "severity": "ERROR",
+            "message": cls.message.strip(),
+            "metadata": {
+                "cwe": cls.cwe,
+                "rowan_rule": rule_id,
+                "sources": [s.id for s in sources],
+                "sanitizers": [s.id for s in sanitizers],
+            },
+            "pattern-sources": [s.opengrep for s in sources],
+            "pattern-sinks": [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)],
+        }
+        if sanitizers:
+            rule["pattern-sanitizers"] = [s.opengrep for s in sanitizers]
+        rules.append(rule)
+    return yaml.dump(
+        {"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, allow_unicode=True, width=1000
+    )

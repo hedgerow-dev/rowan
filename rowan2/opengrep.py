@@ -1,0 +1,245 @@
+"""Run Opengrep with the generated taint rules and convert its results into
+rowan2.schema findings.
+
+Engine quirks this module works around, learned in v1 (rowan/taint/
+opengrep_adapter.py) and re-checked against Opengrep 1.31:
+
+* Without --dataflow-traces the JSON has no source or propagation steps.
+* `paths.scanned` also lists files Opengrep then skipped (too large, or a
+  parse failure); only --verbose adds `paths.skipped`, so it is always on.
+* Opengrep's Python parser recovers from many syntax errors without
+  reporting them, so a file can be partly analyzed and still not be listed
+  as failed. Only the errors it does report can be surfaced here.
+* Its default per-rule timeouts are wall-clock based and make results vary
+  with machine load, so they are turned off; the subprocess timeout is the
+  safety net.
+* Rule files are read in the locale's encoding, so the child gets C.UTF-8.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from rowan2 import __version__
+from rowan2.rules import BugClass, RuleSet, generate
+from rowan2.schema import (
+    EvidenceTier,
+    Finding,
+    FlowStep,
+    LanguageCoverage,
+    ScanResult,
+    SourceKind,
+    StepKind,
+    hash_inputs,
+)
+
+EXTENSIONS = {"python": (".py",)}
+SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
+MAX_TARGET_BYTES = 1_000_000
+MAX_MEMORY_MIB = 4096
+# Error types and skip reasons that mean a resource bound, not bad input.
+BOUND_ERRORS = frozenset({"Timeout", "OutOfMemory", "Out of memory"})
+BOUND_SKIPS = frozenset({"exceeded_size_limit"})
+
+_ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"})
+
+
+class OpengrepError(RuntimeError):
+    """Opengrep is missing, failed, or produced output that cannot be trusted."""
+
+
+def find_opengrep() -> str | None:
+    """The managed install first, then `rowan install-engine`'s default, then PATH."""
+    home = Path.home()
+    for path in (home / ".opengrep/cli/latest/opengrep", home / ".local/bin/opengrep"):
+        if path.is_file():
+            return str(path)
+    return shutil.which("opengrep")
+
+
+def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
+    """Return the scan root and the sorted repo-relative POSIX paths to scan.
+
+    Symlinks, dot-directories (.git, .venv) and vendored trees are skipped.
+    """
+    exts = tuple(ext for lang in sorted(languages) for ext in EXTENSIONS[lang])
+    if target.is_file():
+        return target.parent, [target.name]
+    files = []
+    for path in target.rglob("*"):
+        parts = path.relative_to(target).parts
+        if any(p.startswith(".") or p in SKIP_DIRS for p in parts):
+            continue
+        if path.is_file() and not path.is_symlink() and path.name.endswith(exts):
+            files.append(path.relative_to(target).as_posix())
+    return target, sorted(files)
+
+
+def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: int) -> dict:
+    args = [
+        binary,
+        "scan",
+        "--config",
+        str(rules_file),
+        "--json",
+        "--verbose",
+        "--dataflow-traces",
+        "--taint-intrafile",
+        "--no-git-ignore",
+        "--timeout",
+        "0",
+        "--timeout-threshold",
+        "0",
+        "--max-memory",
+        str(MAX_MEMORY_MIB),
+        "--max-target-bytes",
+        str(MAX_TARGET_BYTES),
+        "--",
+        *files,
+    ]
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOW}
+    env.update(LC_ALL="C.UTF-8", LANG="C.UTF-8")
+    # List-form argv, no shell; the binary comes from find_opengrep.
+    proc = subprocess.run(  # noqa: S603
+        args,
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    try:
+        out = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        out = None
+    # 0 is clean, 1 means findings, 2 can still carry a usable partial result.
+    if proc.returncode not in (0, 1, 2) or not isinstance(out, dict):
+        raise OpengrepError(f"opengrep exited {proc.returncode}: {proc.stderr.strip()[-500:]}")
+    rule_errors = [e for e in out.get("errors", []) if not e.get("path")]
+    if rule_errors:
+        raise OpengrepError(f"opengrep rejected the rules: {rule_errors[0].get('message')}")
+    return out
+
+
+def _version(binary: str) -> str:
+    proc = subprocess.run(  # noqa: S603
+        [binary, "--version"], capture_output=True, text=True, timeout=30
+    )
+    return proc.stdout.strip() or "unknown"
+
+
+def _step(loc: dict, content: str, kind: StepKind) -> FlowStep:
+    return FlowStep(
+        file=loc["path"],
+        line=loc["start"]["line"],
+        column=loc["start"].get("col"),
+        snippet=" ".join(content.split()),
+        kind=kind,
+    )
+
+
+def _source_steps(node: list) -> list[FlowStep]:
+    """A trace source is ["CliLoc", [loc, text]] or, when it comes out of a
+    called function, ["CliCall", [[call_loc, text], vars, inner]]."""
+    tag, data = node
+    if tag == "CliLoc":
+        return [_step(*data, StepKind.source)]
+    call, inner_vars, inner = data
+    steps = _source_steps(inner)
+    steps += [_step(v["location"], v["content"], StepKind.propagate) for v in inner_vars]
+    return [*steps, _step(*call, StepKind.propagate)]
+
+
+def _sink_steps(node: list) -> list[FlowStep]:
+    tag, data = node
+    if tag == "CliLoc":
+        return [_step(*data, StepKind.sink)]
+    call, inner_vars, inner = data
+    steps = [_step(*call, StepKind.propagate)]
+    steps += [_step(v["location"], v["content"], StepKind.propagate) for v in inner_vars]
+    return steps + _sink_steps(inner)
+
+
+def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind]]) -> Finding:
+    rule_id = result["extra"]["metadata"]["rowan_rule"]
+    cls, kind = rules[rule_id]
+    trace = result["extra"]["dataflow_trace"]
+    middle = [
+        _step(v["location"], v["content"], StepKind.propagate)
+        for v in trace.get("intermediate_vars", [])
+    ]
+    return Finding(
+        rule=rule_id,
+        cwe=cls.cwe,
+        base_severity=cls.base_severity,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=kind,
+        flow=[*_source_steps(trace["taint_source"]), *middle, *_sink_steps(trace["taint_sink"])],
+        message=" ".join(cls.message.split()),
+    )
+
+
+def scan(target: Path, ruleset: RuleSet, timeout: int = 600) -> ScanResult:
+    """Scan a file or directory. Paths in the result are relative to the
+    directory (or to the file's parent) and use POSIX separators."""
+    binary = find_opengrep()
+    if binary is None:
+        raise OpengrepError("opengrep not found; run `rowan install-engine`")
+    languages = {cls.language for cls in ruleset.classes}
+    unknown = sorted(languages - EXTENSIONS.keys())
+    if unknown:
+        raise OpengrepError(f"no file discovery for languages {unknown}")
+
+    root, files = discover(Path(target).resolve(), languages)
+    rules = ruleset.rules()
+    rules_yaml = generate(ruleset)
+    with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
+        rules_file = Path(tmp) / "rules.yaml"
+        rules_file.write_text(rules_yaml, encoding="utf-8")
+        try:
+            out = _run(binary, rules_file, root, files, timeout) if files else {}
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            out, timed_out = {}, True
+
+    # Every file handed to Opengrep is either parsed or listed as failed.
+    failed: dict[str, bool] = {}  # path -> failed because a bound was hit
+    for err in out.get("errors", []):
+        kind = err.get("type")
+        kind = kind[0] if isinstance(kind, list) else kind
+        failed[err["path"]] = failed.get(err["path"], False) or kind in BOUND_ERRORS
+    for skip in out.get("paths", {}).get("skipped", []):
+        if skip["path"] in files:
+            bound = skip.get("reason") in BOUND_SKIPS
+            failed[skip["path"]] = failed.get(skip["path"], False) or bound
+    scanned = set(out.get("paths", {}).get("scanned", []))
+    for path in files:
+        if path not in scanned:
+            failed.setdefault(path, timed_out)
+
+    coverage = {}
+    for lang in sorted(languages):
+        mine = [p for p in files if p.endswith(EXTENSIONS[lang])]
+        bad = sorted(p for p in mine if p in failed)
+        coverage[lang] = LanguageCoverage(
+            files_parsed=len(mine) - len(bad),
+            files_failed=len(bad),
+            calls_unresolved=0,
+            bounds_hit=sum(failed[p] for p in bad),
+            failed_files=bad,
+        )
+
+    return ScanResult(
+        engine_version=f"rowan2 {__version__}; opengrep {_version(binary)}",
+        rules_version="sha256:" + hashlib.sha256(rules_yaml.encode("utf-8")).hexdigest()[:16],
+        input_hash=hash_inputs((p, (root / p).read_bytes()) for p in files),
+        coverage=coverage,
+        findings=[_finding(r, rules) for r in out.get("results", [])],
+    )

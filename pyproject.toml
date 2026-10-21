@@ -64,6 +64,7 @@ include = ["rowan*", "rules*"]
 [tool.setuptools.package-data]
 rules = ["*.yaml", "converted/*.yaml", "converted/*.json"]
 rowan = ["config/*.yaml"]
+rowan2 = ["specs/*.yaml", "specs/classes/*.yaml"]
 
 [tool.setuptools.exclude-package-data]
 rules = ["_wip/*"]
@@ -72,7 +73,7 @@ rules = ["_wip/*"]
 target-version = "py310"
 line-length = 100
 # Intentionally-vulnerable fixtures used as scanner ground truth: do not lint/fix.
-extend-exclude = ["benchmark/ground_truth"]
+extend-exclude = ["benchmark/ground_truth", "tests/v2/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "S", "RUF"]

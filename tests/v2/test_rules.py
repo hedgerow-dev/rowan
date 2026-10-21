@@ -1,0 +1,284 @@
+"""Tests for the v2 rule specs (rules2/), the Opengrep rule generator
+(rowan2.rules) and the Opengrep runner (rowan2.opengrep)."""
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from rowan2 import opengrep
+from rowan2.rules import generate, load_rules
+from rowan2.schema import EvidenceTier, StepKind, to_canonical_json
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures" / "rules"
+
+EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
+
+
+def _write(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _minimal_rules(tmp_path: Path) -> Path:
+    """A valid one-source, one-sink, one-sanitizer rules tree in tmp_path."""
+    _write(
+        tmp_path,
+        "sources.yaml",
+        """
+sources:
+  - id: src
+    kind: http_input
+    language: python
+    reason: test
+    opengrep: {pattern: flask.request.args}
+""",
+    )
+    _write(
+        tmp_path,
+        "sanitizers.yaml",
+        """
+sanitizers:
+  - id: quote
+    language: python
+    clears: [command]
+    reason: test
+    opengrep: {pattern: shlex.quote(...)}
+""",
+    )
+    _write(
+        tmp_path,
+        "classes/cmd.yaml",
+        """
+id: cmd
+language: python
+cwe: CWE-78
+base_severity: critical
+sink_class: command
+message: test
+sinks:
+  - id: os-system
+    reason: test
+    opengrep: {pattern: os.system(...)}
+fixtures:
+  vulnerable: [v.py]
+  safe: [s.py]
+""",
+    )
+    _write(tmp_path, "fixtures/v.py", "")
+    _write(tmp_path, "fixtures/s.py", "")
+    return tmp_path
+
+
+def _edit(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+# ── Spec validation ──────────────────────────────────────────────────────
+
+
+def test_minimal_rules_load(tmp_path):
+    rules = load_rules(_minimal_rules(tmp_path))
+    assert [c.id for c in rules.classes] == ["cmd"]
+
+
+@pytest.mark.parametrize("missing", ["vulnerable: [v.py]", "safe: [s.py]"])
+def test_class_needs_vulnerable_and_safe_fixtures(tmp_path, missing):
+    root = _minimal_rules(tmp_path)
+    field = missing.split(":")[0]
+    _edit(root / "classes/cmd.yaml", missing, f"{field}: []")
+    with pytest.raises(ValidationError):
+        load_rules(root)
+
+
+def test_fixture_files_must_exist(tmp_path):
+    root = _minimal_rules(tmp_path)
+    (root / "fixtures/s.py").unlink()
+    with pytest.raises(ValueError, match=r"s\.py"):
+        load_rules(root, fixtures=root / "fixtures")
+
+
+def test_shipped_specs_name_existing_fixtures():
+    load_rules(fixtures=FIXTURES_DIR)
+
+
+def test_unknown_source_kind_rejected(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _edit(root / "sources.yaml", "kind: http_input", "kind: cookie_jar")
+    with pytest.raises(ValidationError):
+        load_rules(root)
+
+
+def test_unknown_sink_class_in_clears_rejected(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _edit(root / "sanitizers.yaml", "clears: [command]", "clears: [command, sql]")
+    with pytest.raises(ValueError, match="sql"):
+        load_rules(root)
+
+
+def test_reason_is_required(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _edit(root / "sources.yaml", "    reason: test\n", "")
+    with pytest.raises(ValidationError):
+        load_rules(root)
+
+
+def test_duplicate_ids_rejected(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _edit(root / "sanitizers.yaml", "id: quote", "id: src")
+    with pytest.raises(ValueError, match="src"):
+        load_rules(root)
+
+
+# ── Generator ────────────────────────────────────────────────────────────
+
+
+def test_generator_is_deterministic():
+    first = generate(load_rules()).encode("utf-8")
+    second = generate(load_rules()).encode("utf-8")
+    assert first == second
+
+
+def test_one_rule_per_class_and_source_kind():
+    rules = load_rules()
+    doc = yaml.safe_load(generate(rules))
+    ids = [r["id"] for r in doc["rules"]]
+    pairs = {(c.id, s.kind.value) for c in rules.classes for s in rules.sources}
+    expected = sorted(f"{cls}.{kind}" for cls, kind in pairs)
+    assert ids == expected
+    assert "py-command-injection.http_input" in ids
+    assert "py-command-injection.tool_param" in ids
+    assert "py-command-injection.llm_output" in ids
+
+
+def test_sanitizers_apply_only_to_the_sink_classes_they_clear(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _write(
+        root,
+        "classes/sql.yaml",
+        (root / "classes/cmd.yaml")
+        .read_text(encoding="utf-8")
+        .replace("id: cmd", "id: sql")
+        .replace("sink_class: command", "sink_class: sql"),
+    )
+    doc = yaml.safe_load(generate(load_rules(root)))
+    by_id = {r["id"]: r for r in doc["rules"]}
+    assert by_id["cmd.http_input"]["pattern-sanitizers"] == [{"pattern": "shlex.quote(...)"}]
+    assert "pattern-sanitizers" not in by_id["sql.http_input"]
+
+
+# ── End to end against Opengrep ──────────────────────────────────────────
+
+needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
+def _expected_sinks(rel: str) -> set[tuple[str, int, str]]:
+    """(file, line, source_kind) for every `# expect:` marker under a fixture."""
+    path = FIXTURES_DIR / rel
+    files = [path] if path.is_file() else sorted(path.rglob("*.py"))
+    marks = set()
+    for f in files:
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            m = EXPECT.search(line)
+            if m:
+                marks.add((f.relative_to(FIXTURES_DIR).as_posix(), n, m.group(1)))
+    return marks
+
+
+def _findings_in(result, rel: str):
+    return [f for f in result.findings if f.sink.file == rel or f.sink.file.startswith(rel + "/")]
+
+
+@pytest.fixture(scope="module")
+def fixture_scan():
+    rules = load_rules()
+    return rules, opengrep.scan(FIXTURES_DIR, rules)
+
+
+def _fixture_cases(kind: str):
+    cases = []
+    for cls in load_rules().classes:
+        for rel in getattr(cls.fixtures, kind):
+            path = rel if kind != "pending" else rel.path
+            cases.append(pytest.param(path, id=path))
+    return cases
+
+
+@needs_opengrep
+@pytest.mark.parametrize("rel", _fixture_cases("vulnerable"))
+def test_vulnerable_fixture_found(fixture_scan, rel):
+    _, result = fixture_scan
+    expected = _expected_sinks(rel)
+    assert expected, f"{rel} has no `# expect:` markers"
+    got = {(f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel)}
+    assert expected <= got, f"missed: {sorted(expected - got)}"
+    assert got <= expected, f"unexpected: {sorted(got - expected)}"
+
+
+@needs_opengrep
+@pytest.mark.parametrize("rel", _fixture_cases("safe"))
+def test_safe_fixture_clean(fixture_scan, rel):
+    _, result = fixture_scan
+    assert not _expected_sinks(rel), f"{rel} is safe but has `# expect:` markers"
+    assert [(f.sink.file, f.sink.line, f.rule) for f in _findings_in(result, rel)] == []
+
+
+@needs_opengrep
+@pytest.mark.parametrize("rel", _fixture_cases("pending"))
+def test_pending_fixture_still_missed(fixture_scan, rel):
+    """Known misses. When one starts passing, move it to `vulnerable`."""
+    _, result = fixture_scan
+    expected = _expected_sinks(rel)
+    assert expected, f"{rel} has no `# expect:` markers"
+    got = {(f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel)}
+    if expected <= got:
+        pytest.fail(f"{rel} is now found; move it from pending to vulnerable")
+
+
+@needs_opengrep
+def test_findings_carry_taint_evidence(fixture_scan):
+    _, result = fixture_scan
+    assert result.findings
+    for f in result.findings:
+        assert f.evidence_tier == EvidenceTier.taint_flow
+        assert f.rule == f"py-command-injection.{f.source_kind.value}"
+        assert f.cwe == "CWE-78"
+        assert f.flow[0].kind == StepKind.source
+        assert f.flow[-1].kind == StepKind.sink
+        assert all(s.kind == StepKind.propagate for s in f.flow[1:-1])
+        assert all(not s.file.startswith("/") for s in f.flow)
+
+
+@needs_opengrep
+def test_coverage_lists_failed_files_by_name(tmp_path):
+    _write(tmp_path, "ok.py", "import os\nos.system('uptime')\n")
+    # A merge-conflict marker is a syntax error Opengrep reports. (Many others,
+    # such as `def (:`, it silently recovers from; see rowan2/opengrep.py.)
+    # Opengrep only parses a file whose text can match a rule, so it needs both.
+    conflict = "import os\nfrom flask import request\n<<<<<<< HEAD\nos.system(request.args)\n"
+    _write(tmp_path, "conflict.py", conflict)
+    _write(tmp_path, "big.py", "import os\nos.system(x)\n" + "x = 1\n" * 200_000)
+    result = opengrep.scan(tmp_path, load_rules())
+    cov = result.coverage["python"]
+    assert cov.files_parsed == 1
+    assert cov.failed_files == ["big.py", "conflict.py"]
+    assert cov.files_failed == 2
+    assert cov.bounds_hit == 1
+
+
+@needs_opengrep
+def test_scan_result_is_byte_identical_across_runs(fixture_scan):
+    rules, first = fixture_scan
+    second = opengrep.scan(FIXTURES_DIR, rules)
+    assert to_canonical_json(first) == to_canonical_json(second)
+
+
+def test_scan_without_opengrep_raises(monkeypatch):
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    with pytest.raises(opengrep.OpengrepError):
+        opengrep.scan(FIXTURES_DIR, load_rules())

@@ -1,0 +1,19 @@
+# Sanitizers shared by every bug class. `clears` names the sink classes a
+# sanitizer neutralizes; it applies only to classes with one of those
+# sink_class values. A sanitizer that is safe for one sink is not safe for
+# another: shell quoting does nothing for SQL.
+#
+# Later: guard sanitizers (an allow-list check that returns or raises before
+# the sink). Opengrep's taint engine does not clear taint on a branch guard,
+# so they need their own mechanism.
+
+sanitizers:
+  - id: py-shlex-quote
+    language: python
+    clears: [command]
+    reason: >
+      shlex.quote wraps a value in single quotes so a POSIX shell reads it as
+      one literal word. Call form only: the quoted return value is clean, the
+      argument stays tainted.
+    opengrep:
+      pattern: shlex.quote(...)

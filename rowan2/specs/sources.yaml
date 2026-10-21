@@ -1,0 +1,188 @@
+# Taint sources shared by every bug class. Rowan generates one Opengrep rule
+# per (class, source kind), so each entry here lands in every class of the
+# same language. `opengrep` is one entry of an Opengrep `pattern-sources`
+# list, copied into the generated rules verbatim. `reason` says what real
+# code the pattern models and why its receiver is constrained.
+
+sources:
+  - id: py-flask-request
+    kind: http_input
+    language: python
+    reason: >
+      Flask's request proxy carries the query string, form body, JSON body and
+      headers of the current request. The import-qualified name means a local
+      variable that happens to be called `request` does not match.
+    opengrep:
+      pattern-either:
+        - pattern: flask.request.args
+        - pattern: flask.request.form
+        - pattern: flask.request.values
+        - pattern: flask.request.json
+        - pattern: flask.request.get_json(...)
+        - pattern: flask.request.data
+        - pattern: flask.request.headers
+        - pattern: flask.request.cookies
+
+  - id: py-fastapi-route-param
+    kind: http_input
+    language: python
+    reason: >
+      FastAPI (and Flask 2 shortcut routes) bind path and query parameters to
+      the handler's typed arguments. Only string-like annotations count, so
+      injected dependencies (Depends, Request, Session) are not sources.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                async def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(get|post|put|patch|delete|api_route)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(str|bytes|Optional\[str\]|str \| None|list\[str\]|List\[str\])$
+        - pattern: $PARAM
+
+  - id: py-starlette-request
+    kind: http_input
+    language: python
+    reason: >
+      A FastAPI or Starlette handler that takes `request: Request` reads the
+      raw body, query and headers from it. The receiver must be a parameter
+      annotated `Request`, not any object with a `.json()` method.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                def $HANDLER(..., $REQ: Request, ...):
+                  ...
+            - pattern-inside: |
+                async def $HANDLER(..., $REQ: Request, ...):
+                  ...
+        - pattern-either:
+            - pattern: $REQ.query_params
+            - pattern: $REQ.path_params
+            - pattern: $REQ.headers
+            - pattern: $REQ.cookies
+            - pattern: $REQ.json()
+            - pattern: $REQ.form()
+            - pattern: $REQ.body()
+
+  - id: py-django-request
+    kind: http_input
+    language: python
+    reason: >
+      Django views read query and form parameters from the uppercase GET and
+      POST QueryDicts of the HttpRequest, an attribute shape no other common
+      library uses.
+    opengrep:
+      pattern-either:
+        - pattern: $REQ.GET
+        - pattern: $REQ.POST
+
+  - id: py-langchain-tool-decorator
+    kind: tool_param
+    language: python
+    reason: >
+      Arguments of a LangChain @tool function are chosen by the model, so
+      anyone who can steer the prompt chooses them. The decorator must resolve
+      to LangChain's own `tool`; a CLI framework's `@tool` does not match (v1
+      once took Cobra CLI flags for tool arguments for lack of this).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$TOOL
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+        - metavariable-pattern:
+            metavariable: $TOOL
+            pattern-either:
+              - pattern: langchain_core.tools.tool
+              - pattern: langchain.tools.tool
+              - pattern: langchain.agents.tool
+        - pattern: $PARAM
+
+  - id: py-langchain-basetool-run
+    kind: tool_param
+    language: python
+    reason: >
+      A LangChain BaseTool subclass receives the model-chosen arguments in
+      `_run` and `_arun`. The base class must resolve to LangChain's BaseTool.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                class $CLS(..., $BASE, ...):
+                  ...
+                  def $RUN(self, ..., $PARAM, ...):
+                    ...
+            - pattern-inside: |
+                class $CLS(..., $BASE, ...):
+                  ...
+                  async def $RUN(self, ..., $PARAM, ...):
+                    ...
+        - metavariable-pattern:
+            metavariable: $BASE
+            pattern-either:
+              - pattern: langchain_core.tools.BaseTool
+              - pattern: langchain.tools.BaseTool
+        - metavariable-regex:
+            metavariable: $RUN
+            regex: ^_a?run$
+        - pattern: $PARAM
+
+  - id: py-openai-chat-completion
+    kind: llm_output
+    language: python
+    reason: >
+      The OpenAI SDK's chat.completions.create returns the model's reply; its
+      message content is text an attacker can steer through anything that
+      reached the prompt. Requiring `model=` keeps unrelated `.create` calls
+      out.
+    opengrep:
+      pattern: $CLIENT.chat.completions.create(..., model=$MODEL, ...)
+
+  - id: py-anthropic-messages
+    kind: llm_output
+    language: python
+    reason: >
+      The Anthropic SDK's messages.create returns the model's reply.
+      `max_tokens=` is required by that API and separates it from Twilio's
+      client.messages.create, which sends an SMS.
+    opengrep:
+      pattern: $CLIENT.messages.create(..., max_tokens=$MAX, ...)
+
+  - id: py-langchain-invoke
+    kind: llm_output
+    language: python
+    reason: >
+      LangChain chat models and chains return the model's reply from invoke
+      and ainvoke. The receiver name must look like a model or chain, because
+      boto3's Lambda client also has an `.invoke`.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $LLM.invoke(...)
+            - pattern: $LLM.ainvoke(...)
+        - metavariable-regex:
+            metavariable: $LLM
+            regex: (?i)(llm|model|chat|chain|agent|gpt|claude)
