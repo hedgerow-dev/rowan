@@ -4,6 +4,7 @@ call resolver can run, merged into one ScanResult."""
 from pathlib import Path
 
 from rowan2 import crossfile, opengrep
+from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, resolve_calls
 from rowan2.rules import RuleSet
 from rowan2.schema import LanguageCoverage, ScanResult
@@ -17,7 +18,7 @@ def scan(
     into, so it gets the in-file scan only."""
     target = Path(path).resolve()
     if target.is_file():
-        return opengrep.scan(path, ruleset, timeout)
+        return _without_guarded(opengrep.scan(path, ruleset, timeout), target.parent)
     try:
         edges = resolve_calls(target, python)
     except LangserverError:
@@ -32,7 +33,7 @@ def scan(
         result = opengrep.scan(path, ruleset, timeout, crossfile.opaque_sanitizers(opaque))
         new, stats = crossfile.analyze(target, ruleset, edges, result.findings, opaque, timeout)
     if "python" not in result.coverage:
-        return result
+        return _without_guarded(result, target)
     cov = result.coverage["python"].model_dump()
     cov["calls_unresolved"] += stats.calls_unresolved
     cov["bounds_hit"] += stats.bounds_hit
@@ -41,5 +42,12 @@ def scan(
         rules_version=result.rules_version,
         input_hash=result.input_hash,
         coverage={**result.coverage, "python": LanguageCoverage(**cov)},
-        findings=[*result.findings, *new],
+        findings=filter_guarded(target, [*result.findings, *new])[0],
     )
+
+
+def _without_guarded(result: ScanResult, root: Path) -> ScanResult:
+    """Drop findings an early-exit guard protects. Rebuilt, not copied, so finding
+    ids are renumbered if a guarded duplicate drops out."""
+    kept = filter_guarded(root, result.findings)[0]
+    return ScanResult(**{**dict(result), "findings": kept})

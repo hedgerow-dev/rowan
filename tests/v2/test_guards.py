@@ -14,6 +14,7 @@ import pytest
 from rowan2 import opengrep
 from rowan2.guards import filter_guarded
 from rowan2.rules import load_rules
+from rowan2.scan import scan
 from rowan2.schema import EvidenceTier, Finding, FlowStep, Severity, SourceKind, StepKind
 
 FIXTURES = Path(__file__).parent / "fixtures" / "guards"
@@ -119,3 +120,19 @@ def test_corpus_fixed_twins(tmp_path):
         "fastmcp_workbook_fixed.py",
         "fastmcp_workbook_vulnerable.py",
     ]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_applies_the_guard_check(tmp_path):
+    app = tmp_path / "app.py"
+    app.write_text(
+        "import os\nimport re\n\nfrom flask import abort, request\n\n\n"
+        "def run():\n"
+        '    name = request.args["name"]\n'
+        '    if not re.fullmatch(r"[a-z]+", name):\n'
+        "        abort(400)\n"
+        '    os.system("ls " + name)\n',
+        encoding="utf-8",
+    )
+    assert opengrep.scan(app, load_rules()).findings
+    assert scan(app, load_rules()).findings == []
