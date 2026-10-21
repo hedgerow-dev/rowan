@@ -1,0 +1,335 @@
+"""The frozen v2 finding and evidence schema.
+
+Every analyzer emits these models and every output format is a view of them.
+Two promises are enforced here rather than by convention:
+
+* Same input, same output, byte for byte. Findings and coverage are put in a
+  canonical order when a ScanResult is built, ids are content fingerprints,
+  and nothing time- or machine-dependent (timestamps, absolute paths) exists
+  in the model.
+* No High or Critical without computed proof. Severity is derived from the
+  evidence tier and the assumptions made; callers cannot set it.
+"""
+
+import hashlib
+import json
+from collections.abc import Iterable
+from enum import Enum
+from pathlib import PurePosixPath
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+
+class SourceKind(str, Enum):
+    http_input = "http_input"
+    tool_param = "tool_param"
+    llm_output = "llm_output"
+    file = "file"
+    config = "config"
+    store = "store"
+
+
+class EvidenceTier(str, Enum):
+    taint_flow = "taint-flow"
+    artifact_verified = "artifact-verified"
+    pattern_only = "pattern-only"
+
+
+class StepKind(str, Enum):
+    source = "source"
+    propagate = "propagate"
+    sanitizer = "sanitizer"
+    sink = "sink"
+
+
+class Severity(str, Enum):
+    """Ordered from least to most severe; comparisons follow that order, not
+    the alphabetical order of the values."""
+
+    info = "info"
+    low = "low"
+    medium = "medium"
+    high = "high"
+    critical = "critical"
+
+    @property
+    def rank(self) -> int:
+        return _SEVERITY_ORDER.index(self)
+
+    def __lt__(self, other):
+        return self.rank < Severity(other).rank
+
+    def __le__(self, other):
+        return self.rank <= Severity(other).rank
+
+    def __gt__(self, other):
+        return self.rank > Severity(other).rank
+
+    def __ge__(self, other):
+        return self.rank >= Severity(other).rank
+
+
+_SEVERITY_ORDER = list(Severity)
+
+
+def _check_repo_path(path: str) -> str:
+    """Accept only a repo-relative POSIX path that stays inside the repo."""
+    if not path or "\\" in path or path.startswith("/") or (len(path) > 1 and path[1] == ":"):
+        raise ValueError(f"path must be repo-relative POSIX, got {path!r}")
+    if ".." in PurePosixPath(path).parts:
+        raise ValueError(f"path must not leave the repo, got {path!r}")
+    return path
+
+
+RepoPath = Annotated[str, AfterValidator(_check_repo_path)]
+Line = Annotated[int, Field(ge=1)]
+Count = Annotated[int, Field(ge=0)]
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class FlowStep(_Frozen):
+    file: RepoPath
+    line: Line
+    column: Line | None = None
+    snippet: str
+    kind: StepKind
+    note: str | None = None
+
+
+class Assumption(_Frozen):
+    """Something the analyzer took on trust, e.g. kind "name-match-call"."""
+
+    kind: str
+    file: RepoPath
+    line: Line
+    detail: str
+
+
+def derive_severity(base: Severity, tier: EvidenceTier, n_assumptions: int) -> Severity:
+    """Return the severity a finding has earned from its evidence.
+
+    Each assumption lowers severity one level, with a floor of info. Pattern-only
+    evidence is then capped at medium, so high and critical need taint-flow or
+    artifact-verified evidence. The result never exceeds the rule's base.
+    """
+    if n_assumptions < 0:
+        raise ValueError("n_assumptions must be >= 0")
+    rank = max(Severity(base).rank - n_assumptions, 0)
+    if tier == EvidenceTier.pattern_only:
+        rank = min(rank, Severity.medium.rank)
+    return _SEVERITY_ORDER[rank]
+
+
+def fingerprint(
+    rule: str, sink_file: str, sink_snippet: str, source_kind: SourceKind | None
+) -> str:
+    """Return a 16 hex char sha256 identity for a finding.
+
+    Built from the rule, the sink file, the sink snippet with whitespace
+    collapsed, and the source kind. Line numbers are left out on purpose so the
+    id survives code moving up or down the file.
+    """
+    snippet = " ".join(sink_snippet.split())
+    kind = SourceKind(source_kind).value if source_kind is not None else ""
+    material = "\0".join([rule, sink_file, snippet, kind])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+class Finding(_Frozen):
+    """One result. `id` and `severity` are always computed; values passed in
+    for them are ignored, so a loaded document is re-derived, not trusted."""
+
+    id: str = ""
+    rule: Annotated[str, Field(min_length=1)]
+    cwe: Annotated[str, Field(pattern=r"^CWE-[0-9]+$")]
+    base_severity: Severity
+    severity: Severity = Severity.info
+    evidence_tier: EvidenceTier
+    source_kind: SourceKind | None = None
+    flow: Annotated[list[FlowStep], Field(min_length=1)]
+    assumptions: list[Assumption] = []
+    sanitizers_seen: list[str] = []
+    message: str
+
+    @property
+    def sink(self) -> FlowStep:
+        return self.flow[-1]
+
+    @model_validator(mode="after")
+    def _derive(self):
+        if self.sink.kind != StepKind.sink:
+            raise ValueError("the last flow step must be the sink")
+        if self.evidence_tier == EvidenceTier.taint_flow and self.source_kind is None:
+            raise ValueError("taint-flow findings need a source_kind")
+        derived = {
+            "id": fingerprint(self.rule, self.sink.file, self.sink.snippet, self.source_kind),
+            "severity": derive_severity(
+                self.base_severity, self.evidence_tier, len(self.assumptions)
+            ),
+            "assumptions": sorted(
+                self.assumptions, key=lambda a: (a.file, a.line, a.kind, a.detail)
+            ),
+            "sanitizers_seen": sorted(set(self.sanitizers_seen)),
+        }
+        # The model is frozen for callers; the validator is the one writer.
+        for name, value in derived.items():
+            object.__setattr__(self, name, value)
+        return self
+
+
+class LanguageCoverage(_Frozen):
+    """What one language's analysis could and could not see."""
+
+    files_parsed: Count
+    files_failed: Count
+    calls_unresolved: Count
+    bounds_hit: Count
+    failed_files: list[RepoPath] = []
+
+    @model_validator(mode="after")
+    def _sort(self):
+        object.__setattr__(self, "failed_files", sorted(self.failed_files))
+        return self
+
+
+def _sort_key(f: Finding) -> tuple:
+    return (f.sink.file, f.sink.line, f.rule, f.id)
+
+
+class ScanResult(_Frozen):
+    """A whole scan. Building one puts coverage and findings in canonical
+    order and makes finding ids unique with occurrence suffixes."""
+
+    engine_version: str
+    rules_version: str
+    input_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    coverage: dict[str, LanguageCoverage] = {}
+    findings: list[Finding] = []
+
+    @model_validator(mode="after")
+    def _canonicalize(self):
+        # Order duplicates by line (ties broken by full content), then give
+        # the first occurrence the bare fingerprint and later ones -1, -2...
+        ordered = sorted(
+            self.findings,
+            key=lambda f: (*_sort_key(f), json.dumps(f.model_dump(mode="json"), sort_keys=True)),
+        )
+        seen: dict[str, int] = {}
+        findings = []
+        for f in ordered:
+            base = f.id.split("-")[0]
+            n = seen.get(base, 0)
+            seen[base] = n + 1
+            findings.append(f.model_copy(update={"id": f"{base}-{n}" if n else base}))
+        object.__setattr__(self, "findings", sorted(findings, key=_sort_key))
+        object.__setattr__(self, "coverage", dict(sorted(self.coverage.items())))
+        return self
+
+
+def hash_inputs(paths_and_bytes: Iterable[tuple[str, bytes]]) -> str:
+    """Return the sha256 hex of the scanned inputs.
+
+    Hashes the sorted (repo-relative path, sha256 of content) pairs, so the
+    result depends on what was scanned, not on walk order or where the repo
+    sits on disk.
+    """
+    pairs = sorted(
+        (_check_repo_path(path), hashlib.sha256(data).hexdigest()) for path, data in paths_and_bytes
+    )
+    digest = hashlib.sha256()
+    for path, content_hash in pairs:
+        digest.update(f"{path}\0{content_hash}\n".encode())
+    return digest.hexdigest()
+
+
+def to_canonical_json(result: ScanResult) -> str:
+    """Serialize a scan as canonical JSON: sorted keys, 2-space indent,
+    non-ASCII kept as UTF-8 text, trailing newline. Findings and coverage are
+    already in canonical order because ScanResult enforces it."""
+    doc = result.model_dump(mode="json")
+    return json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+_SARIF_LEVEL = {
+    Severity.info: "note",
+    Severity.low: "note",
+    Severity.medium: "warning",
+    Severity.high: "error",
+    Severity.critical: "error",
+}
+
+
+def _sarif_location(step: FlowStep) -> dict:
+    region: dict = {"startLine": step.line, "snippet": {"text": step.snippet}}
+    if step.column is not None:
+        region["startColumn"] = step.column
+    return {"physicalLocation": {"artifactLocation": {"uri": step.file}, "region": region}}
+
+
+def to_sarif(result: ScanResult) -> dict:
+    """Return the scan as a SARIF 2.1.0 log.
+
+    The fingerprint goes in partialFingerprints["rowan/v2"]; evidence tier,
+    assumptions and the severity derivation go in result properties. Taint-flow
+    findings carry their flow as a codeFlow. Output order follows the
+    ScanResult's canonical order, so it is deterministic too.
+    """
+    rule_ids = sorted({f.rule for f in result.findings})
+    cwe_by_rule = {f.rule: f.cwe for f in result.findings}
+    results = []
+    for f in result.findings:
+        res: dict = {
+            "ruleId": f.rule,
+            "ruleIndex": rule_ids.index(f.rule),
+            "level": _SARIF_LEVEL[f.severity],
+            "message": {"text": f.message},
+            "locations": [_sarif_location(f.sink)],
+            "partialFingerprints": {"rowan/v2": f.id},
+            "properties": {
+                "severity": f.severity.value,
+                "base_severity": f.base_severity.value,
+                "evidence_tier": f.evidence_tier.value,
+                "source_kind": f.source_kind.value if f.source_kind else None,
+                "cwe": f.cwe,
+                "assumptions": [a.model_dump(mode="json") for a in f.assumptions],
+                "sanitizers_seen": f.sanitizers_seen,
+            },
+        }
+        if f.evidence_tier == EvidenceTier.taint_flow:
+            steps = []
+            for step in f.flow:
+                location = _sarif_location(step)
+                location["message"] = {"text": step.note or step.kind.value}
+                steps.append({"location": location, "kinds": [step.kind.value]})
+            res["codeFlows"] = [{"threadFlows": [{"locations": steps}]}]
+        results.append(res)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "rowan",
+                        "version": result.engine_version,
+                        "rules": [
+                            {"id": rid, "properties": {"tags": [cwe_by_rule[rid]]}}
+                            for rid in rule_ids
+                        ],
+                    }
+                },
+                "properties": {
+                    "rules_version": result.rules_version,
+                    "input_hash": result.input_hash,
+                    "coverage": {
+                        lang: cov.model_dump(mode="json") for lang, cov in result.coverage.items()
+                    },
+                },
+                "results": results,
+            }
+        ],
+    }

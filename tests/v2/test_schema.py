@@ -1,0 +1,376 @@
+"""Tests for the frozen v2 finding and evidence schema (rowan2.schema)."""
+
+import json
+import random
+import re
+
+import jsonschema
+import pytest
+from pydantic import ValidationError
+
+from rowan2 import export_schema
+from rowan2.schema import (
+    Assumption,
+    EvidenceTier,
+    Finding,
+    FlowStep,
+    LanguageCoverage,
+    ScanResult,
+    Severity,
+    SourceKind,
+    StepKind,
+    derive_severity,
+    fingerprint,
+    hash_inputs,
+    to_canonical_json,
+    to_sarif,
+)
+
+TAINT = EvidenceTier.taint_flow
+ARTIFACT = EvidenceTier.artifact_verified
+PATTERN = EvidenceTier.pattern_only
+S = Severity
+
+
+def make_finding(
+    *,
+    rule="py.cmd-injection",
+    file="app/tools.py",
+    line=42,
+    snippet="subprocess.run(cmd, shell=True)",
+    source_kind=SourceKind.tool_param,
+    tier=TAINT,
+    base=S.critical,
+    n_assumptions=0,
+    **extra,
+):
+    flow = [
+        FlowStep(file="app/server.py", line=10, snippet="def run(cmd):", kind=StepKind.source),
+        FlowStep(file=file, line=line, column=5, snippet=snippet, kind=StepKind.sink),
+    ]
+    assumptions = [
+        Assumption(kind="name-match-call", file="app/server.py", line=11 + i, detail=f"call {i}")
+        for i in range(n_assumptions)
+    ]
+    fields = {
+        "rule": rule,
+        "cwe": "CWE-78",
+        "base_severity": base,
+        "evidence_tier": tier,
+        "source_kind": source_kind,
+        "flow": flow,
+        "assumptions": assumptions,
+        "message": "Tool parameter reaches a shell command.",
+    }
+    return Finding(**{**fields, **extra})
+
+
+def make_result(findings, coverage=None):
+    if coverage is None:
+        coverage = {
+            "python": LanguageCoverage(
+                files_parsed=3,
+                files_failed=1,
+                calls_unresolved=2,
+                bounds_hit=0,
+                failed_files=["b/broken.py"],
+            ),
+            "javascript": LanguageCoverage(
+                files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=0
+            ),
+        }
+    return ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/tools.py", b"x")]),
+        coverage=coverage,
+        findings=findings,
+    )
+
+
+def mixed_findings():
+    return [
+        make_finding(),
+        make_finding(line=7, rule="py.ssrf", snippet="httpx.get(url)"),
+        make_finding(file="app/a.py", line=3, tier=PATTERN, source_kind=None),
+        make_finding(file="app/a.py", line=3, rule="py.eval", snippet="eval(x)", n_assumptions=1),
+        make_finding(line=90),  # duplicate fingerprint of the first, lower in the file
+        make_finding(
+            file="config/agent.yaml",
+            line=1,
+            tier=ARTIFACT,
+            source_kind=None,
+            snippet="allow_dangerous: true",
+            rule="cfg.dangerous",
+        ),
+    ]
+
+
+# --- severity ---------------------------------------------------------------
+
+
+def test_severity_is_ordered():
+    assert S.info < S.low < S.medium < S.high < S.critical
+    assert S.critical > S.high >= S.high
+    assert sorted([S.critical, S.info, S.high, S.low, S.medium]) == list(S)
+
+
+@pytest.mark.parametrize(
+    ("base", "tier", "n", "expected"),
+    [
+        (S.critical, TAINT, 0, S.critical),
+        (S.critical, TAINT, 1, S.high),
+        (S.critical, TAINT, 2, S.medium),
+        (S.high, TAINT, 0, S.high),
+        (S.high, TAINT, 1, S.medium),
+        (S.medium, TAINT, 0, S.medium),
+        (S.low, TAINT, 5, S.info),
+        (S.info, TAINT, 0, S.info),
+        (S.critical, ARTIFACT, 0, S.critical),
+        (S.high, ARTIFACT, 0, S.high),
+        (S.high, ARTIFACT, 1, S.medium),
+        (S.critical, PATTERN, 0, S.medium),
+        (S.high, PATTERN, 0, S.medium),
+        (S.critical, PATTERN, 1, S.medium),
+        (S.critical, PATTERN, 3, S.low),
+        (S.medium, PATTERN, 0, S.medium),
+        (S.medium, PATTERN, 1, S.low),
+        (S.low, PATTERN, 0, S.low),
+    ],
+)
+def test_severity_table(base, tier, n, expected):
+    assert derive_severity(base, tier, n) == expected
+
+
+def test_severity_invariants_hold_for_every_combination():
+    for base in S:
+        for tier in EvidenceTier:
+            for n in range(6):
+                sev = derive_severity(base, tier, n)
+                assert sev <= base
+                if tier == PATTERN:
+                    assert sev <= S.medium
+                if sev >= S.high:
+                    assert tier != PATTERN
+
+
+def test_severity_rejects_negative_assumptions():
+    with pytest.raises(ValueError):
+        derive_severity(S.high, TAINT, -1)
+
+
+def test_finding_severity_is_derived_and_caller_value_is_ignored():
+    f = make_finding(base=S.high, tier=PATTERN, severity=S.critical)
+    assert f.severity == S.medium
+    f = make_finding(base=S.critical, n_assumptions=1, severity="info")
+    assert f.severity == S.high
+
+
+def test_finding_is_immutable():
+    f = make_finding()
+    with pytest.raises(ValidationError):
+        f.severity = S.critical
+
+
+# --- fingerprint ------------------------------------------------------------
+
+
+def test_fingerprint_shape():
+    fp = fingerprint("r", "a.py", "x()", SourceKind.file)
+    assert re.fullmatch(r"[0-9a-f]{16}", fp)
+
+
+def test_fingerprint_survives_line_shift():
+    assert make_finding(line=42).id == make_finding(line=400).id
+
+
+def test_fingerprint_ignores_whitespace_changes_in_snippet():
+    a = make_finding(snippet="subprocess.run(cmd,  shell=True)")
+    b = make_finding(snippet="  subprocess.run(cmd,\n\tshell=True) ")
+    assert a.id == b.id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rule": "py.other"},
+        {"file": "app/other.py"},
+        {"snippet": "subprocess.run(other, shell=True)"},
+        {"source_kind": SourceKind.llm_output},
+        {"source_kind": None, "tier": ARTIFACT},
+    ],
+)
+def test_fingerprint_changes_with_identity_fields(change):
+    assert make_finding(**change).id != make_finding().id
+
+
+def test_caller_cannot_set_id():
+    assert make_finding(id="mine").id == make_finding().id
+
+
+def test_duplicate_fingerprints_get_stable_occurrence_suffixes():
+    low, high = make_finding(line=90), make_finding(line=12)
+    base = low.id
+    for order in ([low, high], [high, low]):
+        result = make_result(order)
+        ids = {f.flow[-1].line: f.id for f in result.findings}
+        assert ids == {12: base, 90: f"{base}-1"}
+    assert len({f.id for f in make_result(mixed_findings()).findings}) == len(mixed_findings())
+
+
+# --- path and shape validation ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc/passwd",
+        "C:/repo/a.py",
+        "C:\\repo\\a.py",
+        "\\\\srv\\share\\a.py",
+        "app\\a.py",
+        "../a.py",
+        "a/../../b.py",
+        "",
+    ],
+)
+def test_absolute_or_non_posix_paths_are_rejected(path):
+    with pytest.raises(ValidationError):
+        FlowStep(file=path, line=1, snippet="x", kind=StepKind.sink)
+    with pytest.raises(ValidationError):
+        Assumption(kind="k", file=path, line=1, detail="d")
+    with pytest.raises(ValidationError):
+        LanguageCoverage(
+            files_parsed=0, files_failed=1, calls_unresolved=0, bounds_hit=0, failed_files=[path]
+        )
+    with pytest.raises(ValueError):
+        hash_inputs([(path, b"")])
+
+
+def test_flow_must_end_at_sink():
+    with pytest.raises(ValidationError):
+        Finding(
+            rule="r",
+            cwe="CWE-78",
+            base_severity=S.high,
+            evidence_tier=TAINT,
+            source_kind=SourceKind.http_input,
+            flow=[FlowStep(file="a.py", line=1, snippet="x", kind=StepKind.source)],
+            message="m",
+        )
+
+
+def test_taint_flow_requires_source_kind():
+    with pytest.raises(ValidationError):
+        make_finding(source_kind=None)
+
+
+def test_cwe_format_is_enforced():
+    with pytest.raises(ValidationError):
+        make_finding(cwe="78")
+
+
+def test_scan_result_has_no_timestamp_or_path_fields():
+    assert set(ScanResult.model_fields) == {
+        "engine_version",
+        "rules_version",
+        "input_hash",
+        "coverage",
+        "findings",
+    }
+
+
+# --- determinism ------------------------------------------------------------
+
+
+def test_hash_inputs_is_order_independent_and_content_sensitive():
+    pairs = [("a.py", b"1"), ("b/c.py", b"2")]
+    h = hash_inputs(pairs)
+    assert re.fullmatch(r"[0-9a-f]{64}", h)
+    assert hash_inputs(list(reversed(pairs))) == h
+    assert hash_inputs([("a.py", b"1"), ("b/c.py", b"3")]) != h
+    assert hash_inputs([("a.py", b"1"), ("b/d.py", b"2")]) != h
+
+
+def test_canonical_json_and_sarif_are_byte_identical_under_shuffle():
+    findings = mixed_findings()
+    expected = make_result(findings)
+    expected_json = to_canonical_json(expected)
+    expected_sarif = json.dumps(to_sarif(expected), sort_keys=True)
+    rng = random.Random(7)
+    for _ in range(10):
+        shuffled = findings[:]
+        rng.shuffle(shuffled)
+        coverage = dict(reversed(list(expected.coverage.items())))
+        result = make_result(shuffled, coverage=coverage)
+        assert to_canonical_json(result) == expected_json
+        assert json.dumps(to_sarif(result), sort_keys=True) == expected_sarif
+    assert to_canonical_json(expected) == expected_json
+
+
+def test_canonical_json_format():
+    text = to_canonical_json(make_result(mixed_findings()))
+    assert text.endswith("}\n")
+    doc = json.loads(text)
+    assert text == json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+    keys = [
+        (f["flow"][-1]["file"], f["flow"][-1]["line"], f["rule"], f["id"]) for f in doc["findings"]
+    ]
+    assert keys == sorted(keys)
+
+
+def test_canonical_json_round_trips():
+    text = to_canonical_json(make_result(mixed_findings()))
+    assert to_canonical_json(ScanResult.model_validate_json(text)) == text
+
+
+def test_canonical_json_keeps_non_ascii_as_utf8():
+    text = to_canonical_json(make_result([make_finding(message="caf\u00e9")]))
+    assert "caf\u00e9" in text
+
+
+# --- JSON Schema export -----------------------------------------------------
+
+
+def test_exported_schema_validates_canonical_json():
+    schema = export_schema.build_schema()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    doc = json.loads(to_canonical_json(make_result(mixed_findings())))
+    jsonschema.Draft202012Validator(schema).validate(doc)
+    doc["findings"][0]["evidence_tier"] = "vibes"
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.Draft202012Validator(schema).validate(doc)
+
+
+def test_committed_schema_file_is_up_to_date():
+    assert export_schema.SCHEMA_PATH.read_text(encoding="utf-8") == export_schema.render()
+
+
+# --- SARIF ------------------------------------------------------------------
+
+
+def test_sarif_shape():
+    result = make_result(mixed_findings())
+    sarif = to_sarif(result)
+    assert sarif["version"] == "2.1.0"
+    run = sarif["runs"][0]
+    assert run["tool"]["driver"]["name"] == "rowan"
+    results = run["results"]
+    assert len(results) == len(result.findings)
+    rule_ids = [r["id"] for r in run["tool"]["driver"]["rules"]]
+    assert rule_ids == sorted(set(rule_ids))
+    for finding, res in zip(result.findings, results, strict=True):
+        assert res["ruleId"] == finding.rule
+        assert rule_ids[res["ruleIndex"]] == finding.rule
+        assert res["partialFingerprints"]["rowan/v2"] == finding.id
+        assert res["properties"]["evidence_tier"] == finding.evidence_tier.value
+        assert len(res["properties"]["assumptions"]) == len(finding.assumptions)
+        loc = res["locations"][0]["physicalLocation"]
+        assert loc["artifactLocation"]["uri"] == finding.flow[-1].file
+        assert loc["region"]["startLine"] == finding.flow[-1].line
+        if finding.evidence_tier == TAINT:
+            steps = res["codeFlows"][0]["threadFlows"][0]["locations"]
+            assert len(steps) == len(finding.flow)
+            assert steps[-1]["kinds"] == ["sink"]
+        else:
+            assert "codeFlows" not in res

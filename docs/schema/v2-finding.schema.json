@@ -1,0 +1,295 @@
+{
+  "$defs": {
+    "Assumption": {
+      "additionalProperties": false,
+      "description": "Something the analyzer took on trust, e.g. kind \"name-match-call\".",
+      "properties": {
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "file": {
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "line": {
+          "minimum": 1,
+          "title": "Line",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "file",
+        "line",
+        "detail"
+      ],
+      "title": "Assumption",
+      "type": "object"
+    },
+    "EvidenceTier": {
+      "enum": [
+        "taint-flow",
+        "artifact-verified",
+        "pattern-only"
+      ],
+      "title": "EvidenceTier",
+      "type": "string"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "description": "One result. `id` and `severity` are always computed; values passed in\nfor them are ignored, so a loaded document is re-derived, not trusted.",
+      "properties": {
+        "assumptions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Assumption"
+          },
+          "title": "Assumptions",
+          "type": "array"
+        },
+        "base_severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "cwe": {
+          "pattern": "^CWE-[0-9]+$",
+          "title": "Cwe",
+          "type": "string"
+        },
+        "evidence_tier": {
+          "$ref": "#/$defs/EvidenceTier"
+        },
+        "flow": {
+          "items": {
+            "$ref": "#/$defs/FlowStep"
+          },
+          "minItems": 1,
+          "title": "Flow",
+          "type": "array"
+        },
+        "id": {
+          "default": "",
+          "title": "Id",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "rule": {
+          "minLength": 1,
+          "title": "Rule",
+          "type": "string"
+        },
+        "sanitizers_seen": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Sanitizers Seen",
+          "type": "array"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity",
+          "default": "info"
+        },
+        "source_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "rule",
+        "cwe",
+        "base_severity",
+        "evidence_tier",
+        "flow",
+        "message"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "FlowStep": {
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Column"
+        },
+        "file": {
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/StepKind"
+        },
+        "line": {
+          "minimum": 1,
+          "title": "Line",
+          "type": "integer"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "snippet": {
+          "title": "Snippet",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "line",
+        "snippet",
+        "kind"
+      ],
+      "title": "FlowStep",
+      "type": "object"
+    },
+    "LanguageCoverage": {
+      "additionalProperties": false,
+      "description": "What one language's analysis could and could not see.",
+      "properties": {
+        "bounds_hit": {
+          "minimum": 0,
+          "title": "Bounds Hit",
+          "type": "integer"
+        },
+        "calls_unresolved": {
+          "minimum": 0,
+          "title": "Calls Unresolved",
+          "type": "integer"
+        },
+        "failed_files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Failed Files",
+          "type": "array"
+        },
+        "files_failed": {
+          "minimum": 0,
+          "title": "Files Failed",
+          "type": "integer"
+        },
+        "files_parsed": {
+          "minimum": 0,
+          "title": "Files Parsed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "files_parsed",
+        "files_failed",
+        "calls_unresolved",
+        "bounds_hit"
+      ],
+      "title": "LanguageCoverage",
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Ordered from least to most severe; comparisons follow that order, not\nthe alphabetical order of the values.",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "title": "Severity",
+      "type": "string"
+    },
+    "SourceKind": {
+      "enum": [
+        "http_input",
+        "tool_param",
+        "llm_output",
+        "file",
+        "config",
+        "store"
+      ],
+      "title": "SourceKind",
+      "type": "string"
+    },
+    "StepKind": {
+      "enum": [
+        "source",
+        "propagate",
+        "sanitizer",
+        "sink"
+      ],
+      "title": "StepKind",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A whole scan. Building one puts coverage and findings in canonical\norder and makes finding ids unique with occurrence suffixes.",
+  "properties": {
+    "coverage": {
+      "additionalProperties": {
+        "$ref": "#/$defs/LanguageCoverage"
+      },
+      "default": {},
+      "title": "Coverage",
+      "type": "object"
+    },
+    "engine_version": {
+      "title": "Engine Version",
+      "type": "string"
+    },
+    "findings": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "input_hash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Input Hash",
+      "type": "string"
+    },
+    "rules_version": {
+      "title": "Rules Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "engine_version",
+    "rules_version",
+    "input_hash"
+  ],
+  "title": "ScanResult",
+  "type": "object"
+}
