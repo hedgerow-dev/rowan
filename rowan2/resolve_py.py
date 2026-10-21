@@ -1,0 +1,664 @@
+"""Python call resolution: Pyright's language server first, repo-local name matching second.
+
+resolve_calls() asks basedpyright-langserver where every call inside a function or method
+goes. Pyright knows types, so `make().run()` or `self.holder.runner.run()` lands on the
+right method. Two answers need fixing up: a constructor call lands on the class (mapped to
+its `__init__`), and `fn = run_it; fn()` lands on the assignment (followed with another
+lookup).
+
+When Pyright has no answer, the usual cause is `try: from .x import A` / `except
+ImportError: from .y import A` with module x absent. If the caller's module imports the
+name from repo code, the imports are followed by name and the edge is marked
+how="name-match": a guess, never reported as type-resolved.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+SKIP_DIRS = {"node_modules", "site-packages", "__pycache__", "venv"}
+WINDOW = 256  # definition requests in flight at once
+ALIAS_HOPS = 3
+ANALYSIS = {
+    "typeCheckingMode": "off",
+    "diagnosticMode": "openFilesOnly",
+    "autoSearchPaths": True,
+    "useLibraryCodeForTypes": True,
+}
+
+
+@dataclass(frozen=True)
+class CallEdge:
+    caller: str  # module.qualname of the innermost enclosing function
+    file: str  # repo-relative POSIX path
+    line: int  # 1-based line of the callee name token
+    col: int  # 0-based character column of the callee name token
+    callee: str | None  # module.qualname; library targets keep their qualified name
+    callee_file: str | None  # repo-relative POSIX path; None outside the repo
+    callee_line: int | None
+    how: str  # "type-resolved" | "name-match" | "unresolved"
+
+
+class LangserverError(RuntimeError):
+    pass
+
+
+def find_langserver() -> Path:
+    env = os.environ.get("ROWAN2_PYRIGHT")
+    if env:
+        path = Path(env).expanduser().resolve()
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+        raise LangserverError(f"ROWAN2_PYRIGHT={env} is not an executable file")
+    found = shutil.which("basedpyright-langserver")
+    if found:
+        return Path(found)
+    raise LangserverError(
+        "basedpyright-langserver not found: install the basedpyright package "
+        "or set ROWAN2_PYRIGHT to the langserver's path"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Source indexing (pure ast)
+# ---------------------------------------------------------------------------
+
+
+def _lines(text: str) -> list[str]:
+    # ast and Pyright both end lines at \r\n, \r or \n (str.splitlines also splits on \f etc.)
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _cols(lines: list[str], line: int, col_bytes: int) -> tuple[int, int]:
+    """ast's UTF-8 byte column -> (character column, LSP UTF-16 column)."""
+    text = lines[line - 1] if line - 1 < len(lines) else ""
+    prefix = text.encode("utf-8")[:col_bytes].decode("utf-8", errors="replace")
+    return len(prefix), len(prefix.encode("utf-16-le")) // 2
+
+
+def _module_name(rel: Path) -> str:
+    parts = list(rel.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _external_module(path: Path) -> str | None:
+    """Dotted module of a library file: site-packages or a bundled typeshed stub."""
+    parts = list(path.with_suffix("").parts)
+    if "typeshed-fallback" in parts:  # check first: basedpyright itself is in site-packages
+        i = parts.index("typeshed-fallback")
+        if parts[i + 1 : i + 2] == ["stdlib"]:
+            parts = parts[i + 2 :]
+        elif parts[i + 1 : i + 2] == ["stubs"]:
+            parts = parts[i + 3 :]  # stubs/<distribution>/<package>/...
+        else:
+            return None
+    elif "site-packages" in parts:
+        parts = parts[len(parts) - parts[::-1].index("site-packages") :]
+    else:
+        return None
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    if parts:
+        parts[0] = parts[0].removesuffix("-stubs")
+    return ".".join(parts) or None
+
+
+class _Source:
+    """One parsed file: def/class/alias name tokens, and module-level name bindings."""
+
+    def __init__(self, path: Path, module: str, is_package: bool):
+        self.path, self.module, self.is_package = path, module, is_package
+        text = path.read_text(encoding="utf-8", errors="replace")
+        self.lines = _lines(text)
+        try:
+            self.tree: ast.Module | None = ast.parse(text)
+        except (SyntaxError, ValueError):
+            self.tree = None
+        # (line, utf16 col) of a name token -> ("def", qualname, line), or for `x = y`
+        # ("alias", line, col16, name) of y
+        self.tokens: dict[tuple[int, int], tuple] = {}
+        # module-level name -> bindings in source order:
+        # ("def", qualname, line) | ("import", module, attr) | ("module", module)
+        self.bindings: dict[str, list[tuple]] = {}
+        self.import_lines: set[int] = set()  # every line an import statement spans
+        self.renames: dict[str, set[str]] = {}  # `import a as b`, in any scope: b -> {a}
+        if self.tree is not None:
+            self._walk(self.tree.body, "")
+            for node in ast.walk(self.tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    end = node.end_lineno or node.lineno
+                    self.import_lines.update(range(node.lineno, end + 1))
+                    for a in node.names:
+                        if a.asname:
+                            self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
+
+    def _token(self, line: int, col_bytes: int) -> tuple[int, int]:
+        return line, _cols(self.lines, line, col_bytes)[1]
+
+    def _bind(self, prefix: str, name: str, entry: tuple) -> None:
+        if not prefix:
+            self.bindings.setdefault(name, []).append(entry)
+
+    def _walk(self, body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                q = prefix + node.name
+                entry = ("def", q, node.lineno)
+                if isinstance(node, ast.ClassDef):
+                    # a call on the class runs its own __init__, when it has one
+                    for s in node.body:
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            if s.name == "__init__":
+                                entry = ("def", q + ".__init__", s.lineno)
+                kw = {ast.ClassDef: "class ", ast.AsyncFunctionDef: "async def "}
+                col = node.col_offset + len(kw.get(type(node), "def "))
+                self.tokens[self._token(node.lineno, col)] = entry
+                self._bind(prefix, node.name, entry)
+                self._walk(node.body, q + ".")
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, (ast.Name, ast.Attribute))
+            ):
+                t, v = node.targets[0], node.value
+                vcol = v.col_offset if isinstance(v, ast.Name) else _attr_col(v)
+                rhs = self._token(v.end_lineno or v.lineno, vcol)
+                name = v.id if isinstance(v, ast.Name) else v.attr
+                self.tokens[self._token(t.lineno, t.col_offset)] = ("alias", *rhs, name)
+            elif isinstance(node, ast.ImportFrom):
+                base = self._import_base(node)
+                for a in node.names:
+                    if a.name != "*":
+                        self._bind(prefix, a.asname or a.name, ("import", base, a.name))
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        self._bind(prefix, a.asname, ("module", a.name))
+                    else:
+                        top = a.name.split(".")[0]
+                        self._bind(prefix, top, ("module", top))
+            else:  # compound statements: if/for/while/with/try/match bodies
+                inner: list[ast.stmt] = []
+                for fld in ("body", "orelse", "finalbody"):
+                    inner += [s for s in getattr(node, fld, []) if isinstance(s, ast.stmt)]
+                for sub in getattr(node, "handlers", []) + getattr(node, "cases", []):
+                    inner += sub.body
+                self._walk(inner, prefix)
+
+    def _import_base(self, node: ast.ImportFrom) -> str:
+        if not node.level:
+            return node.module or ""
+        parts = self.module.split(".") if self.module else []
+        if not self.is_package:
+            parts = parts[:-1]
+        parts = parts[: len(parts) - (node.level - 1)]
+        if node.module:
+            parts.append(node.module)
+        return ".".join(parts)
+
+
+def _attr_col(node: ast.Attribute) -> int:
+    """Byte column of the attribute name in `value.attr`."""
+    return (node.end_col_offset or 0) - len(node.attr.encode("utf-8"))
+
+
+@dataclass
+class _Site:
+    caller: str
+    src: _Source
+    line: int
+    col: int  # characters
+    col16: int  # UTF-16, for the LSP position
+    token: str | None  # the callee name: `f` in f(), `run` in a.b.run(); None for x[0]()
+    names: list[str] | None  # dotted callee for name matching: ["pkg", "impl", "run_it"]
+
+
+class _Sites(ast.NodeVisitor):
+    """Calls inside a function or method, each attributed to its innermost function."""
+
+    def __init__(self, src: _Source):
+        self.src = src
+        self.stack: list[tuple[str, bool]] = []  # (name, is_function)
+        self.out: list[_Site] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        # decorators, defaults and annotations run in the enclosing scope
+        for n in [*node.decorator_list, node.args, node.returns]:
+            if n is not None:
+                self.visit(n)
+        self._body(node.name, True, node.body)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self.visit_FunctionDef(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for n in [*node.decorator_list, *node.bases, *node.keywords]:
+            self.visit(n)
+        self._body(node.name, False, node.body)
+
+    def _body(self, name: str, is_function: bool, body: list[ast.stmt]) -> None:
+        self.stack.append((name, is_function))
+        for s in body:
+            self.visit(s)
+        self.stack.pop()
+
+    def visit_Call(self, node: ast.Call) -> None:
+        funcs = [i for i, (_, is_fn) in enumerate(self.stack) if is_fn]
+        if funcs:
+            caller = ".".join(n for n, _ in self.stack[: funcs[-1] + 1])
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                line, col_bytes = f.end_lineno or f.lineno, _attr_col(f)
+            else:
+                line, col_bytes = f.lineno, f.col_offset
+            col, col16 = _cols(self.src.lines, line, col_bytes)
+            caller = _qualify(self.src.module, caller)
+            token = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
+            self.out.append(_Site(caller, self.src, line, col, col16, token, _dotted(f)))
+        self.generic_visit(node)
+
+
+def _dotted(node: ast.expr) -> list[str] | None:
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return [node.id, *reversed(names)]
+
+
+def _py_files(root: Path) -> list[Path]:
+    out = []
+    for p in sorted(root.rglob("*.py")):
+        dirs = p.relative_to(root).parts[:-1]
+        if any(d in SKIP_DIRS or d.startswith(".") for d in dirs):
+            continue
+        if not p.resolve().is_relative_to(root):  # symlink out of the repo
+            continue
+        out.append(p)
+    return out
+
+
+class _Repo:
+    def __init__(self, root: Path):
+        self.root = root
+        self.files: dict[Path, _Source] = {}
+        self.modules: dict[str, _Source] = {}
+        for p in _py_files(root):
+            rel = p.relative_to(root)
+            src = _Source(p, _module_name(rel), p.name == "__init__.py")
+            self.files[p] = src
+            self.modules.setdefault(src.module, src)
+        self.external: dict[Path, _Source | None] = {}
+
+    def rel(self, src: _Source) -> str:
+        return src.path.relative_to(self.root).as_posix()
+
+    def source_at(self, path: Path) -> tuple[_Source | None, bool]:
+        """(parsed file, is repo code) for a definition location."""
+        if path in self.files:
+            return self.files[path], True
+        if path not in self.external:
+            module = _external_module(path)
+            ok = module is not None and path.is_file()
+            self.external[path] = _Source(path, module, False) if ok else None
+        return self.external[path], False
+
+    def name_match(
+        self, src: _Source, names: list[str], seen: set[str] | None = None
+    ) -> tuple[_Source, tuple] | None:
+        """Follow the caller module's bindings and repo imports by name, repo code only.
+        `seen` collects every name the target is imported under on the way."""
+        seen = set() if seen is None else seen
+        hit = self._lookup(src.module, names[0], seen, 0)
+        for attr in names[1:]:
+            if hit is None or hit[1][0] != "module":
+                return None
+            hit = self._lookup(hit[1][1], attr, seen, 0)
+        if hit is None or hit[1][0] != "def":
+            return None
+        return hit
+
+    def _lookup(
+        self, module: str, name: str, seen: set[str], depth: int
+    ) -> tuple[_Source, tuple] | None:
+        src = self.modules.get(module)
+        if src is None or depth > 8:
+            return None
+        for b in src.bindings.get(name, []):
+            if b[0] == "def":
+                return src, b
+            if b[0] == "module" and b[1] in self.modules:
+                return src, b
+            if b[0] == "import":
+                seen.add(b[2])
+                hit = self._lookup(b[1], b[2], seen, depth + 1)
+                if hit is None and f"{b[1]}.{b[2]}" in self.modules:
+                    hit = src, ("module", f"{b[1]}.{b[2]}")
+                if hit:
+                    return hit
+        return None
+
+    def known_as(self, src: _Source, token: str, names: list[str] | None) -> set[str]:
+        """Names a definition may carry when called as `token` from src: the token itself,
+        plus the originals of `import x as token` and of renaming re-exports in the repo."""
+        out = {token} | src.renames.get(token, set())
+        if names:
+            self.name_match(src, names, out)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Language server client, with pipelined requests
+# ---------------------------------------------------------------------------
+
+
+class _Lsp:
+    def __init__(self, exe: Path, root: Path, python: Path | None):
+        self.root, self.python = root, python
+        self.proc = subprocess.Popen(  # noqa: S603 (the langserver binary, no shell)
+            [str(exe), "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self.next_id = 0
+        self.replies: dict[int, dict] = {}
+        self.cv = threading.Condition()
+        self.window = threading.Semaphore(WINDOW)
+        self.write_lock = threading.Lock()
+        self.dead = False
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _send(self, msg: dict) -> None:
+        body = json.dumps(msg).encode()
+        with self.write_lock:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            self.proc.stdin.flush()
+
+    def _read(self) -> None:
+        out = self.proc.stdout
+        assert out is not None
+        try:
+            while True:
+                length = 0
+                while line := out.readline().strip():
+                    key, _, value = line.partition(b":")
+                    if key.lower() == b"content-length":
+                        length = int(value)
+                if not length:
+                    break
+                msg = json.loads(out.read(length))
+                if "method" in msg and "id" in msg:
+                    self._answer(msg)
+                elif "id" in msg:
+                    with self.cv:
+                        self.replies[msg["id"]] = msg
+                        self.cv.notify_all()
+                    self.window.release()
+        finally:
+            with self.cv:
+                self.dead = True
+                self.cv.notify_all()
+            for _ in range(WINDOW):  # unblock a sender waiting for a free slot
+                self.window.release()
+
+    def _answer(self, msg: dict) -> None:
+        """Reply to the server's own requests; only workspace/configuration matters."""
+        result = None
+        if msg["method"] == "workspace/configuration":
+            result = []
+            for item in msg["params"]["items"]:
+                section = item.get("section") or ""
+                if section == "python":
+                    result.append({"pythonPath": str(self.python)} if self.python else {})
+                elif section.endswith("analysis"):
+                    result.append(ANALYSIS)
+                else:
+                    result.append({})
+        self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def request(self, method: str, params: dict | None) -> int:
+        self.window.acquire()
+        if self.dead:
+            raise LangserverError("basedpyright-langserver exited unexpectedly")
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def wait(self, ids: list[int], timeout: float | None = None) -> list:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self.cv:
+            for i in ids:
+                while i not in self.replies:
+                    if self.dead:
+                        raise LangserverError("basedpyright-langserver exited unexpectedly")
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise LangserverError("basedpyright-langserver stopped answering")
+                    self.cv.wait(1)
+            return [self.replies.pop(i).get("result") for i in ids]
+
+    def notify(self, method: str, params: dict | None) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def start(self) -> None:
+        uri = self.root.as_uri()
+        rid = self.request(
+            "initialize",
+            {
+                "processId": os.getpid(),
+                "rootUri": uri,
+                "workspaceFolders": [{"uri": uri, "name": "root"}],
+                "capabilities": {
+                    "workspace": {"configuration": True},
+                    "textDocument": {"definition": {"linkSupport": False}},
+                },
+            },
+        )
+        self.wait([rid])
+        self.notify("initialized", {})
+
+    def definitions(self, queries: list[tuple[Path, int, int]]) -> list[list[dict]]:
+        """Pipelined textDocument/definition at each (file, 1-based line, UTF-16 col)."""
+        # Pyright answers only for open files, and a file closed before its answers come back
+        # gets none. So each file stays open until its last answer arrives; keeping every
+        # file open instead costs far more memory on a large repo.
+        by_file: dict[Path, list[int]] = {}
+        for i, (path, _, _) in enumerate(queries):
+            by_file.setdefault(path, []).append(i)
+        ids = [0] * len(queries)
+        still_open: list[tuple[Path, list[int]]] = []
+        for path, indexes in by_file.items():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            doc = {"uri": path.as_uri(), "languageId": "python", "version": 1, "text": text}
+            self.notify("textDocument/didOpen", {"textDocument": doc})
+            for i in indexes:
+                _, line, col16 = queries[i]
+                position = {"line": line - 1, "character": col16}
+                ids[i] = self.request(
+                    "textDocument/definition",
+                    {"textDocument": {"uri": path.as_uri()}, "position": position},
+                )
+            still_open.append((path, [ids[i] for i in indexes]))
+            with self.cv:
+                done = [f for f in still_open if all(i in self.replies for i in f[1])]
+            for f in done:
+                still_open.remove(f)
+                self._close(f[0])
+        results = self.wait(ids)
+        for f in still_open:
+            self._close(f[0])
+        out = []
+        for result in results:
+            locs = result if isinstance(result, list) else [result] if result else []
+            out.append(sorted(locs, key=lambda d: (d["uri"], _pos(d))))
+        return out
+
+    def _close(self, path: Path) -> None:
+        self.notify("textDocument/didClose", {"textDocument": {"uri": path.as_uri()}})
+
+    def stop(self) -> None:
+        try:
+            if not self.dead:
+                self.wait([self.request("shutdown", None)], timeout=30)
+                self.notify("exit", None)
+            self.proc.wait(timeout=10)
+        except (LangserverError, OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+            self.proc.wait()
+
+
+def _qualify(module: str, qualname: str) -> str:
+    return f"{module}.{qualname}" if module else qualname
+
+
+def _pos(loc: dict) -> tuple[int, int]:
+    start = loc["range"]["start"]
+    return start["line"] + 1, start["character"]
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_calls(root: Path, python: Path | None = None) -> list[CallEdge]:
+    """CallEdges for every call inside a function or method in root's .py files.
+
+    Usually one edge per call. A call on a union-typed receiver (`a: A | B; a.run()`)
+    gets one edge per repo method Pyright names, since any of them may run.
+    `python` is the project's interpreter, so Pyright can see installed dependencies.
+    """
+    root = Path(root).resolve()
+    exe = find_langserver()
+    repo = _Repo(root)
+    sites: list[_Site] = []
+    for src in repo.files.values():
+        if src.tree is not None:
+            visitor = _Sites(src)
+            visitor.visit(src.tree)
+            sites += visitor.out
+    asked = [i for i, s in enumerate(sites) if s.token]  # x[0]() has no name to look up
+    answers: list[list[dict]] = [[] for _ in sites]
+    lsp = _Lsp(exe, root, python)
+    try:
+        lsp.start()
+        got = lsp.definitions([(sites[i].src.path, sites[i].line, sites[i].col16) for i in asked])
+        for i, locs in zip(asked, got, strict=True):
+            site = sites[i]
+            answers[i] = _named(repo, locs, repo.known_as(site.src, site.token or "", site.names))
+        targets = _follow_aliases(lsp, repo, answers)
+    finally:
+        lsp.stop()
+
+    edges = []
+    for site, found, locs in zip(sites, targets, answers, strict=True):
+        file = repo.rel(site.src)
+        how = "type-resolved"
+        if not found and site.names and _gave_up(repo, locs):
+            hit = repo.name_match(site.src, site.names)
+            if hit is not None:
+                found, how = [(hit[0], True, hit[1])], "name-match"
+        at = (site.caller, file, site.line, site.col)
+        for src, in_repo, (_, qualname, line) in found:
+            callee_file, callee_line = (repo.rel(src), line) if in_repo else (None, None)
+            edges.append(
+                CallEdge(*at, _qualify(src.module, qualname), callee_file, callee_line, how)
+            )
+        if not found:
+            edges.append(CallEdge(*at, None, None, None, "unresolved"))
+    edges.sort(key=lambda e: (e.file, e.line, e.col, e.callee or "", e.how))
+    return edges
+
+
+def _gave_up(repo: _Repo, locs: list[dict]) -> bool:
+    """Pyright found nothing, or only an import statement it could not see through.
+
+    A location on a parameter or variable is a real answer (`cb()` on a parameter must not
+    be name-matched to some module-level `cb`), so those do not count.
+    """
+    for loc in locs:
+        src, _ = repo.source_at(_path(loc))
+        if src is None or _pos(loc)[0] not in src.import_lines:
+            return False
+    return True
+
+
+def _named(repo: _Repo, locs: list[dict], names: set[str]) -> list[dict]:
+    """Keep the locations whose declared name is one the call could mean.
+
+    When the callee token has no definition of its own, basedpyright answers with the
+    enclosing call's callee instead: on letta, `log_event(a=t.model_dump())` asked at
+    `model_dump` gave `log_event`. Checking the name drops those.
+    """
+    out = []
+    for loc in locs:
+        src, _ = repo.source_at(_path(loc))
+        start, end = loc["range"]["start"], loc["range"]["end"]
+        if src is None or start["line"] != end["line"] or start["line"] >= len(src.lines):
+            continue
+        text = src.lines[start["line"]].encode("utf-16-le")
+        name = text[2 * start["character"] : 2 * end["character"]].decode("utf-16-le", "replace")
+        if name in names:
+            out.append(loc)
+    return out
+
+
+def _path(loc: dict) -> Path:
+    return Path(unquote(urlparse(loc["uri"]).path)).resolve()
+
+
+def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[list[tuple]]:
+    """Per site, the targets as (source, in_repo, ("def", qualname, line)).
+
+    Every distinct repo definition counts. Failing those, an `x = y` alias in the repo is
+    followed with one more definition request at `y` (all of one round go out together),
+    and failing that the first library definition is kept.
+    """
+    targets: list[list[tuple]] = [[] for _ in answers]
+    pending = dict(enumerate(answers))
+    for _ in range(ALIAS_HOPS + 1):
+        follow: dict[int, tuple[_Source, int, int, str]] = {}
+        for i, locs in pending.items():
+            local, library, alias = [], [], None
+            for loc in locs:
+                src, in_repo = repo.source_at(_path(loc))
+                entry = src.tokens.get(_pos(loc)) if src else None
+                if entry is None:
+                    continue
+                if entry[0] == "alias":
+                    alias = alias or ((src, *entry[1:]) if in_repo else None)
+                elif in_repo:
+                    if (src, True, entry) not in local:
+                        local.append((src, True, entry))
+                else:
+                    library.append((src, False, entry))
+            if local:
+                targets[i] = local
+            elif alias:
+                follow[i] = alias
+            elif library:
+                targets[i] = library[:1]
+        if not follow:
+            break
+        keys = list(follow)
+        got = lsp.definitions([(src.path, line, col16) for src, line, col16, _ in follow.values()])
+        pending = {}
+        for k, locs in zip(keys, got, strict=True):
+            src, _, _, name = follow[k]
+            pending[k] = _named(repo, locs, repo.known_as(src, name, [name]))
+    return targets
