@@ -99,6 +99,23 @@ sinks:
               - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec
         - focus-metavariable: $CODE
 
+  - id: sympy-parse
+    reason: >
+      SymPy's parse_expr turns its string into Python source and eval()s it,
+      and sympify does the same for any string it is given, so input such as
+      "__import__('os').system('id')" runs. SymPy documents both as unsafe
+      for unsanitized input. local_dict and transformations do not change
+      that. Only the expression argument is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: sympy.parsing.sympy_parser.parse_expr($EXPR, ...)
+            - pattern: sympy.parsing.parse_expr($EXPR, ...)
+            - pattern: sympy.parse_expr($EXPR, ...)
+            - pattern: sympy.sympify($EXPR, ...)
+            - pattern: sympy.S($EXPR, ...)
+        - focus-metavariable: $EXPR
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -112,6 +129,8 @@ fixtures:
     - code/tool_langchain_exec.py
     - code/tool_basetool_runpy.py
     - code/file_hub_runpy.py
+    - code/tool_fastmcp_sympy.py
+    - code/llm_google_adk_eval.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py

@@ -138,6 +138,27 @@ sinks:
             - pattern: marshal.loads($DATA, ...)
         - focus-metavariable: $DATA
 
+  - id: langchain-load
+    reason: >
+      langchain_core.load.load and loads rebuild LangChain objects from a
+      serialized manifest and call each class's constructor with the
+      manifest's kwargs. LangChain's own docs say not to use them on
+      untrusted input: the default allowed_objects="core" and "all" let a
+      crafted manifest build a chat model pointed at an attacker's host, or
+      read environment secrets. Only allowed_objects="messages" or an
+      explicit class list is the documented safe form, so those calls are
+      excluded. Only the data argument is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: langchain_core.load.load($DATA, ...)
+            - pattern: langchain_core.load.loads($DATA, ...)
+            - pattern: langchain_core.load.load.load($DATA, ...)
+            - pattern: langchain_core.load.load.loads($DATA, ...)
+        - pattern-not: $LOAD($DATA, ..., allowed_objects="messages", ...)
+        - pattern-not: $LOAD($DATA, ..., allowed_objects=[...], ...)
+        - focus-metavariable: $DATA
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -150,8 +171,10 @@ fixtures:
     - deserialize/tool_basetool_dill.py
     - deserialize/file_hub_torch_load.py
     - deserialize/file_hub_pickle_joblib.py
+    - deserialize/http_flask_langchain_loads.py
   safe:
     - deserialize/safe_torch_weights_only.py
     - deserialize/safe_yaml_safe_load.py
     - deserialize/safe_json_loads.py
     - deserialize/safe_constant_path.py
+    - deserialize/safe_langchain_load_messages.py

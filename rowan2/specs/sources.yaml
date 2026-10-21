@@ -262,3 +262,176 @@ sources:
             patterns:
               - pattern: $NAME
               - pattern-not: '"..."'
+
+  - id: py-mcp-server-tool
+    kind: tool_param
+    language: python
+    reason: >
+      An MCP server tool's arguments are chosen by whichever client calls it,
+      and in practice by the model driving that client. FastMCP (the official
+      SDK's mcp.server.fastmcp and the standalone fastmcp package) registers
+      tools with @server.tool or @server.tool(...); the SDK's low-level Server
+      routes every call through one @server.call_tool() handler that takes
+      the tool name and an arguments dict. The receiver must be built from
+      one of those classes, so another object's `.tool` decorator does not
+      match. A parameter annotated Context is injected by FastMCP, not sent
+      by the client, and is not a source.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $SERVER = $CTOR(...)
+            ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: fastmcp.FastMCP
+              - pattern: mcp.server.FastMCP
+              - pattern: mcp.server.fastmcp.FastMCP
+              - pattern: mcp.server.Server
+              - pattern: mcp.server.lowlevel.Server
+        - pattern-either:
+            - pattern-inside: |
+                @$SERVER.$DEC
+                def $FUNC(...):
+                  ...
+            - pattern-inside: |
+                @$SERVER.$DEC(...)
+                def $FUNC(...):
+                  ...
+        - metavariable-regex:
+            metavariable: $DEC
+            regex: ^(tool|call_tool)$
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    def $FUNC(..., $PARAM, ...):
+                      ...
+                - pattern-not-inside: |
+                    def $FUNC(..., $PARAM: $TYPE, ...):
+                      ...
+            - patterns:
+                - pattern-inside: |
+                    def $FUNC(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: ^(?!([\w.]*\.)?Context\b)
+        - pattern: $PARAM
+
+  - id: py-pydantic-ai-tool
+    kind: tool_param
+    language: python
+    reason: >
+      Pydantic AI passes the model's chosen arguments to functions registered
+      with @agent.tool or @agent.tool_plain. The agent must be built from
+      pydantic_ai.Agent. The RunContext parameter carries the application's
+      own deps, not model input, so it is not a source.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $AGENT = pydantic_ai.Agent(...)
+            ...
+        - pattern-either:
+            - pattern-inside: |
+                @$AGENT.$DEC
+                def $FUNC(...):
+                  ...
+            - pattern-inside: |
+                @$AGENT.$DEC(...)
+                def $FUNC(...):
+                  ...
+        - metavariable-regex:
+            metavariable: $DEC
+            regex: ^(tool|tool_plain)$
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    def $FUNC(..., $PARAM, ...):
+                      ...
+                - pattern-not-inside: |
+                    def $FUNC(..., $PARAM: $TYPE, ...):
+                      ...
+            - patterns:
+                - pattern-inside: |
+                    def $FUNC(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: ^(?!([\w.]*\.)?RunContext\b)
+        - pattern: $PARAM
+
+  - id: py-openai-agents-runner
+    kind: llm_output
+    language: python
+    reason: >
+      The OpenAI Agents SDK's Runner.run, run_sync and run_streamed return
+      the agent run's result, whose final_output is the model's reply.
+      Import-qualified, so another library's Runner does not match.
+    opengrep:
+      pattern-either:
+        - pattern: agents.Runner.run(...)
+        - pattern: agents.Runner.run_sync(...)
+        - pattern: agents.Runner.run_streamed(...)
+
+  - id: py-pydantic-ai-run
+    kind: llm_output
+    language: python
+    reason: >
+      A Pydantic AI agent's run, run_sync and run_stream return the run
+      result, whose output is the model's reply. The receiver must be built
+      from pydantic_ai.Agent, because `.run` is a common method name.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $AGENT = pydantic_ai.Agent(...)
+            ...
+        - pattern-either:
+            - pattern: $AGENT.run(...)
+            - pattern: $AGENT.run_sync(...)
+            - pattern: $AGENT.run_stream(...)
+
+  - id: py-google-adk-runner
+    kind: llm_output
+    language: python
+    reason: >
+      Google ADK's Runner.run_async and run yield the agent's events, and an
+      event's content parts hold the model's text. The runner must be built
+      from google.adk's Runner or InMemoryRunner in the same scope or at
+      module level.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $RUNNER = $CTOR(...)
+            ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: google.adk.runners.Runner
+              - pattern: google.adk.runners.InMemoryRunner
+              - pattern: google.adk.Runner
+        - pattern-either:
+            - pattern: $RUNNER.run_async(...)
+            - pattern: $RUNNER.run(...)
+
+  - id: py-claude-agent-sdk
+    kind: llm_output
+    language: python
+    reason: >
+      The Claude Agent SDK's query() yields the agent's messages, and a
+      ResultMessage's result is the model's final reply; ClaudeSDKClient
+      yields the same messages from receive_response and receive_messages.
+      The client must be built from ClaudeSDKClient in the same scope.
+    opengrep:
+      pattern-either:
+        - pattern: claude_agent_sdk.query(...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    $CLIENT = claude_agent_sdk.ClaudeSDKClient(...)
+                    ...
+                - pattern-inside: |
+                    async with claude_agent_sdk.ClaudeSDKClient(...) as $CLIENT:
+                      ...
+            - pattern-either:
+                - pattern: $CLIENT.receive_response()
+                - pattern: $CLIENT.receive_messages()

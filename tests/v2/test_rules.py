@@ -9,7 +9,9 @@ import yaml
 from pydantic import ValidationError
 
 from rowan2 import opengrep
+from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import generate, load_rules
+from rowan2.scan import scan
 from rowan2.schema import EvidenceTier, StepKind, to_canonical_json
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "rules"
@@ -207,10 +209,24 @@ def _findings_in(result, rel: str, class_id: str):
     ]
 
 
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+# Cross-file fixtures are only found when the call resolver runs.
+needs_langserver = pytest.mark.skipif(
+    not _have_langserver(), reason="no basedpyright-langserver (set ROWAN2_PYRIGHT)"
+)
+
+
 @pytest.fixture(scope="module")
 def fixture_scan():
     rules = load_rules()
-    return rules, opengrep.scan(FIXTURES_DIR, rules)
+    return rules, scan(FIXTURES_DIR, rules)
 
 
 def _fixture_cases(kind: str):
@@ -218,7 +234,8 @@ def _fixture_cases(kind: str):
     for cls in load_rules().classes:
         for rel in getattr(cls.fixtures, kind):
             path = rel if kind != "pending" else rel.path
-            cases.append(pytest.param(path, cls.id, id=path))
+            marks = [needs_langserver] if "/cross_file/" in path and kind == "vulnerable" else []
+            cases.append(pytest.param(path, cls.id, id=path, marks=marks))
     return cases
 
 
@@ -293,7 +310,7 @@ def test_coverage_lists_failed_files_by_name(tmp_path):
 @needs_opengrep
 def test_scan_result_is_byte_identical_across_runs(fixture_scan):
     rules, first = fixture_scan
-    second = opengrep.scan(FIXTURES_DIR, rules)
+    second = scan(FIXTURES_DIR, rules)
     assert to_canonical_json(first) == to_canonical_json(second)
 
 

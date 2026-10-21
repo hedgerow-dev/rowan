@@ -14,6 +14,9 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
   with machine load, so they are turned off; the subprocess timeout is the
   safety net.
 * Rule files are read in the locale's encoding, so the child gets C.UTF-8.
+* --taint-intrafile is off: on `self.m(a, b)` it binds argument i to parameter i
+  counting `self`, so every argument lands one parameter off. Calls between
+  functions are followed by rowan2.crossfile instead, same file included.
 """
 
 import hashlib
@@ -25,8 +28,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from rowan2 import __version__
-from rowan2.rules import BugClass, RuleSet, generate
+from rowan2.rules import BugClass, RuleSet, _NoAliasDumper, generate
 from rowan2.schema import (
     EvidenceTier,
     Finding,
@@ -89,7 +94,6 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: i
         "--json",
         "--verbose",
         "--dataflow-traces",
-        "--taint-intrafile",
         "--no-git-ignore",
         "--timeout",
         "0",
@@ -186,9 +190,13 @@ def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind
     )
 
 
-def scan(target: Path, ruleset: RuleSet, timeout: int = 600) -> ScanResult:
+def scan(
+    target: Path, ruleset: RuleSet, timeout: int = 600, sanitizers: list[dict] | None = None
+) -> ScanResult:
     """Scan a file or directory. Paths in the result are relative to the
-    directory (or to the file's parent) and use POSIX separators."""
+    directory (or to the file's parent) and use POSIX separators. `sanitizers` are
+    added to every rule (rowan2.crossfile uses them to stop calls into repo code
+    passing taint through); the rules version is that of the specs alone."""
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
@@ -200,9 +208,15 @@ def scan(target: Path, ruleset: RuleSet, timeout: int = 600) -> ScanResult:
     root, files = discover(Path(target).resolve(), languages)
     rules = ruleset.rules()
     rules_yaml = generate(ruleset)
+    run_yaml = rules_yaml
+    if sanitizers:
+        doc = yaml.safe_load(rules_yaml)
+        for rule in doc["rules"]:
+            rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *sanitizers]
+        run_yaml = yaml.dump(doc, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
-        rules_file.write_text(rules_yaml, encoding="utf-8")
+        rules_file.write_text(run_yaml, encoding="utf-8")
         try:
             out = _run(binary, rules_file, root, files, timeout) if files else {}
             timed_out = False

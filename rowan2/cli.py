@@ -1,4 +1,4 @@
-"""CLI for Rowan v2. A thin shell over rowan2.opengrep.scan and the schema's
+"""CLI for Rowan v2. A thin shell over rowan2.scan.scan and the schema's
 output formats; no analysis happens here."""
 
 import json
@@ -11,6 +11,7 @@ import click
 
 from rowan2 import __version__, opengrep
 from rowan2.rules import load_rules
+from rowan2.scan import scan as run_scan
 from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
 
 FAIL_ON = ["low", "medium", "high", "critical"]
@@ -81,10 +82,16 @@ def main():
 @click.option("-f", "--format", "fmt", type=click.Choice(["json", "sarif", "text"]), default="text")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--fail-on", type=click.Choice(FAIL_ON), help="Exit 1 on a finding this severe.")
-def scan(path: Path, fmt: str, output: Path | None, fail_on: str | None):
+@click.option(
+    "--python",
+    "python",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The project's Python interpreter, so calls into its dependencies resolve.",
+)
+def scan(path: Path, fmt: str, output: Path | None, fail_on: str | None, python: Path | None):
     """Scan PATH (a file or directory)."""
     try:
-        result = opengrep.scan(path, load_rules())
+        result = run_scan(path, load_rules(), python)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 

@@ -1,0 +1,45 @@
+"""One scan: Opengrep's in-file findings, then the cross-file layer when the Python
+call resolver can run, merged into one ScanResult."""
+
+from pathlib import Path
+
+from rowan2 import crossfile, opengrep
+from rowan2.resolve_py import LangserverError, resolve_calls
+from rowan2.rules import RuleSet
+from rowan2.schema import LanguageCoverage, ScanResult
+
+
+def scan(
+    path: Path, ruleset: RuleSet, python: Path | None = None, timeout: int = 600
+) -> ScanResult:
+    """Scan a file or directory. `python` is the project's interpreter, so the resolver
+    sees its installed dependencies. A single file has no other files to follow calls
+    into, so it gets the in-file scan only."""
+    target = Path(path).resolve()
+    if target.is_file():
+        return opengrep.scan(path, ruleset, timeout)
+    try:
+        edges = resolve_calls(target, python)
+    except LangserverError:
+        # No call is followed. The schema has no field for a note, so the gap shows as
+        # every call in the repo counted unresolved.
+        result = opengrep.scan(path, ruleset, timeout)
+        files = opengrep.discover(target, {"python"})[1]
+        new, stats = [], crossfile.Stats(calls_unresolved=crossfile.count_calls(target, files))
+    else:
+        # Calls into repo code are followed by the cross-file layer, in-file scan included.
+        opaque = crossfile.opaque_calls(target, edges)
+        result = opengrep.scan(path, ruleset, timeout, crossfile.opaque_sanitizers(opaque))
+        new, stats = crossfile.analyze(target, ruleset, edges, result.findings, opaque, timeout)
+    if "python" not in result.coverage:
+        return result
+    cov = result.coverage["python"].model_dump()
+    cov["calls_unresolved"] += stats.calls_unresolved
+    cov["bounds_hit"] += stats.bounds_hit
+    return ScanResult(
+        engine_version=result.engine_version,
+        rules_version=result.rules_version,
+        input_hash=result.input_hash,
+        coverage={**result.coverage, "python": LanguageCoverage(**cov)},
+        findings=[*result.findings, *new],
+    )

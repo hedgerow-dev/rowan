@@ -1,0 +1,834 @@
+"""Calls between functions for Python taint: Opengrep's per-function results stitched
+along the resolver's call edges, in the same file or across files.
+
+Opengrep stays the only taint engine, so precision inside a function and sanitizers are
+its own. Its own same-file call following (--taint-intrafile) binds `self.m(a, b)`
+arguments one parameter off, so it is off and every call goes through here instead,
+where `_bind` matches arguments to parameters. This module generates more taint rules
+from the same specs, with function parameters and call results as extra sources, and
+joins their results backward from the sinks:
+
+* A search pass (`xf-kind`) finds every real source and its kind. A source's value
+  can only travel up through returns and then down through arguments, so only the
+  functions connected that way to a source are followed (`_Walk.prune`).
+* Round 0 runs over the whole repo: which parameters and call results reach a sink of
+  each class (`xf-sink`).
+* Each later round runs one Opengrep pass over only the files involved. A parameter
+  that reaches a sink makes every call site of its function a question: what reaches
+  the argument bound to it? A call result that reaches a sink asks what the callee
+  returns. `xf-flow` rules answer with parameters, call results and real sources.
+  A real source closes a chain; a parameter or a call result opens the next round.
+
+Opengrep on its own assumes every call passes its arguments through to its result. For
+calls into repo code that is replaced by what the callee does: those calls are
+sanitizers (`opaque_calls`), their results are sources, and a result reaching a sink asks what reaches
+the callee's return. A real source there closes a chain; a parameter there leads back
+to the matching argument of that same call (pass-through); a call result recurses.
+
+Locations are matched by byte offset: Opengrep reports them, and Python's ast gives
+UTF-8 byte columns. Each file is parsed once, only when the walk reaches it, and only
+offset tables are kept.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import tempfile
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from rowan2 import opengrep
+from rowan2.resolve_py import CallEdge, _module_name
+from rowan2.rules import BugClass, RuleSet, _NoAliasDumper
+from rowan2.schema import Assumption, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
+
+# A round is one Opengrep run and one step across a call, into a callee or back out to
+# a caller, so a chain through n functions needs about n rounds. Real chains from an
+# entry point to a sink are short, every round costs an Opengrep start, and an unbounded
+# walk would follow hub helpers through half a large repo. v1's Go pass stopped at the
+# same depth. A node the walk would reach after the last round counts in bounds_hit.
+MAX_ROUNDS = 6
+# How many calls deep the walk follows a return value into callees within one chain
+# (`r = a(x)` where a returns b(x), b returns c(x)...). Each level asks about every call
+# whose result reaches the return, so the work grows fast with depth, while helpers
+# that hand a value back through more than two levels are rare. Deeper ones count in
+# bounds_hit.
+MAX_NEST = 2
+
+_PARAMS = {
+    "patterns": [
+        {
+            "pattern-either": [
+                {"pattern": "def $F(..., $P, ...):\n  ...\n"},
+                {"pattern": "async def $F(..., $P, ...):\n  ...\n"},
+            ]
+        },
+        {"focus-metavariable": "$P"},
+    ]
+}
+
+Span = tuple[int, int]  # byte offsets, end exclusive
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class Stats:
+    """What the cross-file layer could not follow, for LanguageCoverage."""
+
+    calls_unresolved: int = 0
+    bounds_hit: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Generated rules
+# ---------------------------------------------------------------------------
+
+
+# Opengrep's regex engine rejects a pattern much past 60 KB, which a large repo's
+# name list reaches (letta: 3,000 names), so each list is split into chunks.
+CHUNK = 300
+
+
+def _by_name(names: set[str], var: str, head: list[dict], tail: list[dict]) -> list[dict]:
+    """One pattern entry per chunk of names: head, the name regex on var, then tail."""
+    ordered = sorted(names)
+    out = []
+    for i in range(0, len(ordered), CHUNK):
+        regex = "^(" + "|".join(ordered[i : i + CHUNK]) + ")$"
+        out.append(
+            {
+                "patterns": [
+                    *head,
+                    {"metavariable-regex": {"metavariable": var, "regex": regex}},
+                    *tail,
+                ]
+            }
+        )
+    return out
+
+
+def _arg_sinks(names: set[str]) -> list[dict]:
+    calls = ["$N(..., $A, ...)", "$O.$N(..., $A, ...)", "$N(..., $K=$A, ...)"]
+    calls.append("$O.$N(..., $K=$A, ...)")
+    head = [{"pattern-either": [{"pattern": c} for c in calls]}]
+    return _by_name(names, "$N", head, [{"focus-metavariable": "$A"}])
+
+
+def _return_sinks(names: set[str]) -> list[dict]:
+    defs = ["def $H(...):\n  ...\n", "async def $H(...):\n  ...\n"]
+    head = [{"pattern-either": [{"pattern-inside": d} for d in defs]}]
+    return _by_name(names, "$H", head, [{"pattern": "return $X"}, {"focus-metavariable": "$X"}])
+
+
+def _calls(names: set[str]) -> list[dict]:
+    """Results of calls by these names, as sources."""
+    head = [{"pattern-either": [{"pattern": "$N(...)"}, {"pattern": "$O.$N(...)"}]}]
+    return _by_name(names, "$N", head, [])
+
+
+def _rule(
+    rule_id: str, cls: BugClass, sources: list, sinks: list, ruleset: RuleSet, opaque: set[str]
+) -> dict:
+    sanitizers = sorted(
+        (
+            s
+            for s in ruleset.sanitizers
+            if s.language == cls.language and cls.sink_class in s.clears
+        ),
+        key=lambda s: s.id,
+    )
+    rule = {
+        "id": rule_id,
+        "mode": "taint",
+        "languages": [cls.language],
+        "severity": "INFO",
+        # Opengrep keeps one result per sink and message, so the message names the
+        # parameter or call: one result each. Unbound names stay as written.
+        "message": "$P|$O|$N",
+        "metadata": {"rowan_xf": cls.id},
+        "pattern-sources": sources,
+        "pattern-sinks": sinks,
+    }
+    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque)]
+    if patterns:
+        rule["pattern-sanitizers"] = patterns
+    return rule
+
+
+def _real_sources(ruleset: RuleSet, cls: BugClass) -> list[dict]:
+    return [
+        s.opengrep
+        for s in sorted(ruleset.sources, key=lambda s: s.id)
+        if s.language == cls.language and s.kind in cls.source_kinds
+    ]
+
+
+def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
+    """Search rules that mark where each real source of a kind is."""
+    out = []
+    for kind in sorted(kinds):
+        patterns = [
+            s.opengrep
+            for s in sorted(ruleset.sources, key=lambda s: s.id)
+            if s.language == "python" and s.kind == kind
+        ]
+        out.append(
+            {
+                "id": f"xf-kind.{kind.value}",
+                "languages": ["python"],
+                "severity": "INFO",
+                "message": kind.value,
+                "metadata": {"rowan_kind": kind.value},
+                "pattern-either": patterns,
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Per-file offset tables
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Func:
+    qualname: str  # module.qualname, as CallEdge names it
+    name: str
+    line: int
+    cls: str | None  # the class a method is defined in
+    static: bool
+    positional: list[str]
+    kwonly: list[str]
+
+
+@dataclass
+class _Call:
+    span: Span
+    key: tuple[int, int]  # (line, char col) of the callee name token, as CallEdge has it
+    token: str | None  # `f` in f(), `run` in a.b.run()
+    receiver: str | None  # `X` in X.m(...)
+    args: list[Span | None]  # positional arguments; None for *starred
+    keywords: dict[str, Span]
+    star: bool  # has *args or **kwargs, so binding may be unknowable
+
+
+@dataclass
+class _File:
+    rel: str
+    funcs: dict[str, _Func] = field(default_factory=dict)  # by qualname
+    by_line: dict[int, _Func] = field(default_factory=dict)  # by def line
+    params: dict[int, tuple[str, str]] = field(default_factory=dict)  # start -> (qualname, name)
+    calls: dict[Span, _Call] = field(default_factory=dict)
+    by_key: dict[tuple[int, int], _Call] = field(default_factory=dict)
+    owners: dict[Span, _Call] = field(default_factory=dict)  # argument -> its call
+    returns: dict[Span, str] = field(default_factory=dict)  # return value -> qualname
+    spans: list[tuple[int, int, str]] = field(default_factory=list)  # function extents
+
+    def enclosing(self, start: int) -> str | None:
+        """The qualname of the innermost function around an offset."""
+        inside = [(e - s, q) for s, e, q in self.spans if s <= start < e]
+        return min(inside)[1] if inside else None
+
+
+def _index(root: Path, rel: str) -> _File:
+    data = (root / rel).read_bytes()
+    out = _File(rel)
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return out
+    lines = data.split(b"\n")
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
+
+    def off(line: int, col: int) -> int:
+        return starts[line - 1] + col if line - 1 < len(starts) else -1
+
+    def span(node: ast.AST) -> Span:
+        return off(node.lineno, node.col_offset), off(node.end_lineno, node.end_col_offset)
+
+    def char_col(line: int, col: int) -> int:
+        return len(lines[line - 1][:col].decode("utf-8", errors="replace"))
+
+    module = _module_name(Path(rel))
+
+    def walk(node: ast.AST, stack: list[tuple[str, bool]]) -> None:
+        for child in ast.iter_child_nodes(node):
+            visit(child, stack)
+
+    def visit(node: ast.AST, stack: list[tuple[str, bool]]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            q = ".".join([module, *(n for n, _ in stack), node.name]).lstrip(".")
+            a = node.args
+            static = any(
+                isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list
+            )
+            cls = stack[-1][0] if stack and not stack[-1][1] else None
+            fn = _Func(
+                q,
+                node.name,
+                node.lineno,
+                cls,
+                static,
+                [p.arg for p in a.posonlyargs + a.args],
+                [p.arg for p in a.kwonlyargs],
+            )
+            out.funcs[q] = out.by_line[node.lineno] = fn
+            out.spans.append((*span(node), q))
+            for p in a.posonlyargs + a.args + a.kwonlyargs:
+                out.params[off(p.lineno, p.col_offset)] = (q, p.arg)
+            for n in [*node.decorator_list, a, node.returns]:
+                if n is not None:
+                    visit(n, stack)
+            for s in node.body:
+                visit(s, [*stack, (node.name, True)])
+            return
+        if isinstance(node, ast.ClassDef):
+            for n in [*node.decorator_list, *node.bases, *node.keywords]:
+                visit(n, stack)
+            for s in node.body:
+                visit(s, [*stack, (node.name, False)])
+            return
+        if isinstance(node, ast.Return) and node.value is not None:
+            funcs = [i for i, (_, is_fn) in enumerate(stack) if is_fn]
+            if funcs:
+                names = [n for n, _ in stack[: funcs[-1] + 1]]
+                out.returns[span(node.value)] = ".".join([module, *names]).lstrip(".")
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                line = f.end_lineno or f.lineno
+                key = line, char_col(line, (f.end_col_offset or 0) - len(f.attr.encode("utf-8")))
+                token = f.attr
+                receiver = f.value.id if isinstance(f.value, ast.Name) else None
+            else:
+                key, receiver = (f.lineno, char_col(f.lineno, f.col_offset)), None
+                token = f.id if isinstance(f, ast.Name) else None
+            args = [None if isinstance(x, ast.Starred) else span(x) for x in node.args]
+            keywords = {k.arg: span(k.value) for k in node.keywords if k.arg}
+            star = None in args or any(k.arg is None for k in node.keywords)
+            call = _Call(span(node), key, token, receiver, args, keywords, star)
+            out.calls[call.span] = call
+            out.by_key.setdefault(key, call)
+            for a in [*args, *keywords.values()]:
+                if a is not None:
+                    out.owners[a] = call
+        walk(node, stack)
+
+    walk(tree, [])
+    return out
+
+
+def _bind(fn: _Func, call: _Call, name: str) -> Span | None:
+    """The argument at `call` that binds parameter `name` of `fn`, if one does."""
+    positional = fn.positional
+    if fn.cls and not fn.static and call.receiver != fn.cls:
+        positional = positional[1:]  # self or cls, bound by the call
+    if name in positional:
+        i = positional.index(name)
+        if i < len(call.args) and None not in call.args[: i + 1]:
+            return call.args[i]
+    return call.keywords.get(name)
+
+
+# ---------------------------------------------------------------------------
+# Opengrep results
+# ---------------------------------------------------------------------------
+
+
+def _innermost(node: list) -> dict:
+    """The location a trace source or sink comes down to (inside same-file calls)."""
+    tag, data = node
+    return data[0] if tag == "CliLoc" else _innermost(data[2])
+
+
+@dataclass(frozen=True)
+class _Hit:
+    cls: str
+    origin: tuple[str, int, int]  # file, start, end
+    sink: tuple[str, int, int]
+    steps: tuple[FlowStep, ...]
+
+
+def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
+    """(taint hits, real source spans -> kinds) for these rules, or None on a timeout."""
+    text = yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
+    with tempfile.TemporaryDirectory(prefix="rowan2_xf_") as tmp:
+        rules_file = Path(tmp) / "rules.yaml"
+        rules_file.write_text(text, encoding="utf-8")
+        try:
+            out = opengrep._run(binary, rules_file, root, files, timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    hits, kinds = [], {}
+    for r in out.get("results", []):
+        meta = r["extra"]["metadata"]
+        if "rowan_kind" in meta:
+            at = (r["path"], r["start"]["offset"], r["end"]["offset"])
+            kinds.setdefault(at, set()).add(SourceKind(meta["rowan_kind"]))
+            continue
+        trace = r["extra"]["dataflow_trace"]
+        src, snk = _innermost(trace["taint_source"]), _innermost(trace["taint_sink"])
+        origin = (src["path"], src["start"]["offset"], src["end"]["offset"])
+        sink = (snk["path"], snk["start"]["offset"], snk["end"]["offset"])
+        if origin[0] == sink[0] and origin[1:] != sink[1:]:
+            # a call source also matches the very call whose argument is the sink
+            if origin[1] <= sink[1] and sink[2] <= origin[2]:
+                continue
+        middle = [
+            opengrep._step(v["location"], v["content"], StepKind.propagate)
+            for v in trace.get("intermediate_vars", [])
+        ]
+        steps = [
+            *opengrep._source_steps(trace["taint_source"]),
+            *middle,
+            *opengrep._sink_steps(trace["taint_sink"]),
+        ]
+        hits.append(_Hit(meta["rowan_xf"], origin, sink, tuple(steps)))
+    return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
+
+
+class _Lines:
+    """Source lines of repo files, read once each."""
+
+    def __init__(self, root: Path):
+        self.root, self.cache = root, {}
+
+    def __call__(self, rel: str, line: int) -> str:
+        if rel not in self.cache:
+            text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+            self.cache[rel] = text.splitlines()
+        lines = self.cache[rel]
+        return lines[line - 1] if 0 < line <= len(lines) else ""
+
+
+def _token(lines: _Lines, e: CallEdge) -> str | None:
+    m = _IDENT.match(lines(e.file, e.line), e.col)
+    return m.group() if m else None
+
+
+def _call_names(root: Path, edges: list[CallEdge]) -> set[str]:
+    """The callee name tokens at these calls."""
+    lines = _Lines(root)
+    return {t for e in edges if (t := _token(lines, e))}
+
+
+def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
+    """Names of calls into repo functions, whose pass-through the walk works out from the
+    callee instead of assuming it. Left out: names that also call a library or an
+    unresolved target somewhere, and constructors (an object keeps what it was built
+    from)."""
+    lines = _Lines(Path(root).resolve())
+    repo, other = set(), set()
+    for e in edges:
+        token = _token(lines, e)
+        ctor = e.callee is not None and e.callee.endswith(".__init__")
+        if e.callee_file and e.callee_line and not ctor:
+            ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
+        if token:
+            (repo if e.callee_file and not ctor else other).add(token)
+    return repo - other
+
+
+def opaque_sanitizers(opaque: set[str]) -> list[dict]:
+    """Sanitizer patterns that stop these calls passing taint from their arguments to
+    their result. The arguments stay tainted after the call, but a sink inside the
+    call's own arguments is cleared too, so argument questions leave their call out."""
+    return _calls(opaque)
+
+
+# ---------------------------------------------------------------------------
+# The backward walk
+# ---------------------------------------------------------------------------
+
+# Graph nodes, all starting with the class id:
+#   (cls, "param", file, qualname, name, ctx)  a parameter that leads to a sink
+#   (cls, "arg", file, start, end, ctx)        an argument that leads to a sink
+#   (cls, "result", file, start, end, ctx)     a call whose result leads to a sink
+#   (cls, "source", file, start, end, kind)    a real source: the start of a chain
+#   (cls, "sink", file, start, end)            a class sink: the end of a chain
+# ctx is the stack of calls (file, start, end) the walk entered through their return
+# value. A parameter reached with a ctx leads back out to that call only, not to every
+# caller, so a chain never enters a function from one call and leaves through another.
+# Edges point from source side to sink side and carry the flow steps between, plus the
+# CallEdge when they cross a call.
+
+
+class _Walk:
+    def __init__(
+        self, root: Path, ruleset: RuleSet, edges: list[CallEdge], opaque: set[str], timeout: int
+    ):
+        self.root, self.ruleset, self.opaque, self.timeout = root, ruleset, opaque, timeout
+        self.classes = {c.id: c for c in ruleset.classes if c.language == "python"}
+        self.binary = opengrep.find_opengrep()
+        if self.binary is None:
+            raise opengrep.OpengrepError("opengrep not found; run `rowan install-engine`")
+        self.by_site: dict[tuple[str, int, int], list[CallEdge]] = {}
+        self.callers: dict[tuple[str, int], list[CallEdge]] = {}
+        for e in edges:
+            self.by_site.setdefault((e.file, e.line, e.col), []).append(e)
+            if e.callee_file and e.callee_line:
+                self.callers.setdefault((e.callee_file, e.callee_line), []).append(e)
+        self.edges = edges
+        self.call_names: set[str] = set()  # calls whose results are sources
+        # caller and callee functions, as (file, qualname)
+        self.up: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        self.down: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        for e in edges:
+            if e.callee_file and e.callee:
+                caller, callee = (e.file, e.caller), (e.callee_file, e.callee)
+                self.up.setdefault(callee, set()).add(caller)
+                self.down.setdefault(caller, set()).add(callee)
+        self.near: set[tuple[str, str]] = set()  # may hold a value from a real source
+        self.kinds: dict[tuple[str, int, int], set[SourceKind]] = {}  # real source spans
+        self.files: dict[str, _File] = {}
+        self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
+        self.seen: set[tuple] = set()
+        self.asked: set[tuple] = set()  # questions Opengrep has answered
+        self.answers: dict[tuple, list[_Hit]] = {}  # (cls, file, start, end) of a sink -> hits
+        self.next: set[tuple] = set()
+        self.sources: set[tuple] = set()
+        self.unresolved: set[tuple] = set()
+        self.bounded: set[tuple] = set()
+        self.round = 0
+
+    def file(self, rel: str) -> _File:
+        if rel not in self.files:
+            self.files[rel] = _index(self.root, rel)
+        return self.files[rel]
+
+    def link(self, origin: tuple, target: tuple, steps: tuple, edge: CallEdge | None) -> None:
+        self.out.setdefault(origin, {}).setdefault(target, (steps, edge))
+
+    def reach(self, node: tuple) -> None:
+        """Queue a node that needs an Opengrep question in the next round."""
+        if node in self.seen:
+            return
+        self.seen.add(node)
+        if self.round + 1 > MAX_ROUNDS:
+            self.bounded.add(node)
+        else:
+            self.next.add(node)
+
+    def origin(self, hit: _Hit, ctx: tuple) -> tuple | None:
+        """The graph node a hit starts from, or None when it is not a node."""
+        path, start, end = hit.origin
+        paired = self.kinds.get(hit.origin, set()) & set(self.classes[hit.cls].source_kinds)
+        if paired:
+            return (hit.cls, "source", path, start, end, min(paired).value)
+        f = self.file(path)
+        if start in f.params:
+            return (hit.cls, "param", path, *f.params[start], ctx)
+        if (start, end) in f.calls:
+            return (hit.cls, "result", path, start, end, ctx)
+        return None
+
+    def arrive(self, node: tuple) -> None:
+        """Handle a node just linked into the graph."""
+        if node[1] == "source":
+            self.sources.add(node)
+        elif node[1] == "result":
+            self.reach(node)
+        elif node[1] == "param" and node not in self.seen:
+            self.seen.add(node)
+            cls, _, path, qualname, name, ctx = node
+            fn = self.file(path).funcs.get(qualname)
+            if fn is None:
+                return
+            if ctx:  # entered from a call through its return: back out to that call only
+                cfile, start, end = ctx[-1]
+                key = self.file(cfile).calls[(start, end)].key
+                edges = [
+                    e
+                    for e in self.by_site.get((cfile, *key), [])
+                    if (e.callee_file, e.callee_line) == (path, fn.line)
+                ]
+            else:
+                edges = [
+                    e
+                    for e in self.callers.get((path, fn.line), [])
+                    if (e.file, e.caller) in self.near
+                ]
+            for e in edges:
+                call = self.file(e.file).by_key.get((e.line, e.col))
+                if call is None:
+                    continue
+                span = _bind(fn, call, name)
+                if span is None:
+                    if call.star:  # *args or **kwargs may carry it; cannot tell
+                        self.unresolved.add((e.file, e.line, e.col))
+                    continue
+                arg = (cls, "arg", e.file, *span, ctx[:-1])
+                self.link(arg, node, (), e)
+                self.reach(arg)
+
+    def rules(
+        self, prefix: str, cls: BugClass, sinks: list, real: bool, asked: set[str]
+    ) -> list[dict]:
+        """Rules for one class: parameters, call results, and (when asked) real sources
+        each in a rule of their own. In one rule, a source that is the whole sink
+        expression (`run_it(foo(x))`) hides the other sources inside it."""
+        groups = {"params": [_PARAMS], "calls": _calls(self.call_names)}
+        if real:
+            groups["src"] = _real_sources(self.ruleset, cls)
+        # Repo calls do not pass taint through on their own: the walk follows the
+        # callee instead. Except calls asked about (their arguments are the sinks), and
+        # in the calls rule the source calls (a sanitizer would erase the source).
+        return [
+            _rule(
+                f"{prefix}-{name}.{cls.id}",
+                cls,
+                sources,
+                sinks,
+                self.ruleset,
+                self.opaque - asked - (self.call_names if name == "calls" else set()),
+            )
+            for name, sources in groups.items()
+            if sources
+        ]
+
+    def ask(self, files: list[str], rules: list[dict]) -> list[_Hit] | None:
+        got = _run(self.binary, self.root, files, rules, self.timeout)
+        if got is None:
+            return None
+        hits, kinds = got
+        for at, k in kinds.items():
+            self.kinds.setdefault(at, set()).update(k)
+        return hits
+
+    def run(self) -> None:
+        files = opengrep.discover(self.root, {"python"})[1]
+        kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
+        if not files:
+            return
+        if self.ask(files, _kind_rules(self.ruleset, kinds)) is None:
+            self.bounded.add(("source search",))
+            return
+        if not self.kinds:
+            return  # no real source anywhere, so no chain can start
+        self.prune()
+        rules = []
+        for cls in self.classes.values():
+            sinks = [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
+            rules += self.rules("xf-sink", cls, sinks, real=False, asked=set())
+        hits = self.ask(files, rules)
+        if hits is None:
+            self.bounded.add(("round 0",))
+            hits = []
+        for hit in hits:
+            node = self.origin(hit, ())
+            if node is not None:
+                self.link(node, (hit.cls, "sink", *hit.sink), hit.steps, None)
+                self.arrive(node)
+        while self.next:
+            self.round += 1
+            frontier, self.next = sorted(self.next), set()
+            self.step(frontier)
+
+    def prune(self) -> None:
+        """Find the functions a real source's value can be in, from the source search.
+
+        A value leaves a function through its return (to callers) and enters one
+        through arguments (to callees), so a chain goes up from the source's function
+        and then down: only callees of the source's callers, at any depth, can hold it,
+        and only those callers can return it. The walk follows nothing else.
+        """
+        start = set()
+        for path, s, _ in sorted(self.kinds):
+            q = self.file(path).enclosing(s)
+            if q:
+                start.add((path, q))
+        self.near = _closure(_closure(start, self.up), self.down)
+        # Results of repo calls are sources (the callee may return a source or pass
+        # an argument through), and so are unresolved calls, to be counted when reached.
+        near = [e for e in self.edges if (e.file, e.caller) in self.near]
+        repo = [e for e in near if e.callee_file]
+        self.call_names = _call_names(self.root, repo + [e for e in near if e.how == "unresolved"])
+
+    def step(self, frontier: list[tuple]) -> None:
+        # What to ask: the arguments, and the return values of the callees of the results.
+        args: dict[tuple, list[tuple]] = {}  # (cls, file, start, end) -> [arg node]
+        returns: dict[tuple, list[tuple]] = {}  # (cls, file, qualname) -> [(result, edge)]
+        for node in frontier:
+            cls, kind, path, start, end, _ = node
+            if kind == "arg":
+                if self.file(path).owners[(start, end)].token:
+                    args.setdefault((cls, path, start, end), []).append(node)
+                continue
+            if len(node[-1]) >= MAX_NEST:
+                self.bounded.add(node)
+                continue
+            call = self.file(path).calls[(start, end)]
+            for e in self.by_site.get((path, *call.key), []):
+                if (e.file, e.caller) not in self.near:
+                    continue
+                if e.how == "unresolved":
+                    self.unresolved.add((e.file, e.line, e.col))
+                elif e.callee_file and e.callee_line:
+                    fn = self.file(e.callee_file).by_line.get(e.callee_line)
+                    if fn is not None and fn.name != "__init__":
+                        returns.setdefault((cls, e.callee_file, fn.qualname), []).append((node, e))
+        # Opengrep answers each question once; a node met again in another context
+        # reuses the answer.
+        new = [*sorted(set(args) - self.asked), *sorted(set(returns) - self.asked)]
+        if new:
+            names: dict[str, tuple[set[str], set[str]]] = {}  # cls -> (call names, def names)
+            files = set()
+            for key in new:
+                cls, path = key[0], key[1]
+                arg_names, ret_names = names.setdefault(cls, (set(), set()))
+                if len(key) == 4:
+                    arg_names.add(self.file(path).owners[key[2:]].token)
+                else:
+                    ret_names.add(self.file(path).funcs[key[2]].name)
+                files.add(path)
+            rules = []
+            for cls_id, (arg_names, ret_names) in sorted(names.items()):
+                sinks = _arg_sinks(arg_names) + _return_sinks(ret_names)
+                cls = self.classes[cls_id]
+                rules += self.rules("xf-flow", cls, sinks, real=True, asked=arg_names)
+            hits = self.ask(sorted(files), rules)
+            if hits is None:
+                self.bounded.update(frontier)
+                return
+            self.asked.update(new)
+            for hit in hits:
+                self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
+        for key, targets in sorted(args.items()):
+            for hit in self.answers.get(key, []):
+                # An argument's sources are in its own function, so they share its context.
+                for target in targets:
+                    node = self.origin(hit, target[-1])
+                    if node is not None:
+                        self.link(node, target, hit.steps, None)
+                        self.arrive(node)
+        for (cls, path, qualname), results in sorted(returns.items()):
+            spans = sorted(sp for sp, q in self.file(path).returns.items() if q == qualname)
+            for hit in [h for sp in spans for h in self.answers.get((cls, path, *sp), [])]:
+                for result, e in results:
+                    # Inside the callee, remember the call it must return to.
+                    node = self.origin(hit, (*result[-1], tuple(result[2:5])))
+                    if node is not None:
+                        self.link(node, result, hit.steps, e)
+                        self.arrive(node)
+
+    # -- chains --------------------------------------------------------------
+
+    def findings(self) -> list[Finding]:
+        out = []
+        for src in sorted(self.sources):
+            pred: dict[tuple, tuple | None] = {src: None}
+            queue = deque([src])
+            while queue:
+                node = queue.popleft()
+                for target in sorted(self.out.get(node, {})):
+                    if target in pred:
+                        continue
+                    pred[target] = node
+                    if target[1] == "sink":
+                        out.append(self.chain(src, target, pred))
+                    else:
+                        queue.append(target)
+        return out
+
+    def chain(self, src: tuple, sink: tuple, pred: dict) -> Finding:
+        hops = []
+        node = sink
+        while pred[node] is not None:
+            hops.append((pred[node], node))
+            node = pred[node]
+        steps: list[FlowStep] = []
+        assumptions = []
+        seen = set()  # a call entered and returned through is one assumption
+        for origin, target in reversed(hops):
+            seg, edge = self.out[origin][target]
+            if edge is not None:
+                if edge.how == "name-match" and (edge.file, edge.line) not in seen:
+                    seen.add((edge.file, edge.line))
+                    assumptions.append(
+                        Assumption(
+                            kind="name-match-call",
+                            file=edge.file,
+                            line=edge.line,
+                            detail=f"call to {edge.callee} resolved by import name, not by type",
+                        )
+                    )
+            for s in seg:
+                key = (s.file, s.line, s.column, s.snippet)
+                if (
+                    not steps
+                    or (steps[-1].file, steps[-1].line, steps[-1].column, steps[-1].snippet) != key
+                ):
+                    steps.append(s.model_copy(update={"kind": StepKind.propagate}))
+            if edge is not None and steps:
+                # a call hop: an argument into the callee, or the callee's return value out
+                note = f"{'argument to' if target[1] == 'param' else 'returned by'} {edge.callee}"
+                steps[-1] = steps[-1].model_copy(update={"note": note})
+        steps[0] = steps[0].model_copy(update={"kind": StepKind.source})
+        steps[-1] = steps[-1].model_copy(update={"kind": StepKind.sink})
+        cls = self.classes[src[0]]
+        kind = SourceKind(src[5])
+        return Finding(
+            rule=f"{cls.id}.{kind.value}",
+            cwe=cls.cwe,
+            base_severity=cls.base_severity,
+            evidence_tier=EvidenceTier.taint_flow,
+            source_kind=kind,
+            flow=steps,
+            assumptions=assumptions,
+            message=" ".join(cls.message.split()),
+        )
+
+
+def _closure(start: set, graph: dict) -> set:
+    out, todo = set(start), sorted(start)
+    while todo:
+        for nxt in sorted(graph.get(todo.pop(), set()) - out):
+            out.add(nxt)
+            todo.append(nxt)
+    return out
+
+
+def _ends(f: Finding) -> tuple:
+    a, b = f.flow[0], f.flow[-1]
+    return f.rule, a.file, a.line, a.column, b.file, b.line, b.column
+
+
+def analyze(
+    root: Path,
+    ruleset: RuleSet,
+    edges: list[CallEdge],
+    in_file: list[Finding],
+    opaque: set[str],
+    timeout: int = 600,
+) -> tuple[list[Finding], Stats]:
+    """Findings through calls for the repo at root, leaving out any chain an in-file
+    finding already reports (same rule, source and sink). `opaque` is opaque_calls()
+    for these edges, and the in-file scan must have run with opaque_sanitizers(opaque)."""
+    walk = _Walk(Path(root).resolve(), ruleset, edges, opaque, timeout)
+    walk.run()
+    known = {_ends(f) for f in in_file}
+    findings = []
+    for f in walk.findings():
+        if _ends(f) not in known:
+            known.add(_ends(f))
+            findings.append(f)
+    return findings, Stats(len(walk.unresolved), len(walk.bounded))
+
+
+def count_calls(root: Path, files: list[str]) -> int:
+    """Every call in the files: what goes unfollowed when the resolver cannot run."""
+    n = 0
+    for rel in files:
+        try:
+            tree = ast.parse((root / rel).read_bytes())
+        except (SyntaxError, ValueError):
+            continue
+        n += sum(isinstance(node, ast.Call) for node in ast.walk(tree))
+    return n

@@ -30,7 +30,8 @@ sinks:
     reason: >
       A pathlib.Path built from input reads or writes the file it names. The
       receiver is the sink. For .open() the call must look like Path.open,
-      with no argument or a mode string first, because ZipFile.open(name)
+      with no argument, a mode string first, or only Path.open's own keyword
+      arguments (such as encoding= and errors=), because ZipFile.open(name)
       takes a member name and an uploaded zip is not a path.
     opengrep:
       patterns:
@@ -41,7 +42,11 @@ sinks:
                     metavariable: $METHOD
                     regex: ^(read_text|read_bytes|write_text|write_bytes)$
             - pattern: $PATH.open()
-            - pattern: $PATH.open(mode=$MODE, ...)
+            - patterns:
+                - pattern: $PATH.open($KW=$VALUE, ...)
+                - metavariable-regex:
+                    metavariable: $KW
+                    regex: ^(mode|buffering|encoding|errors|newline)$
             - patterns:
                 - pattern: $PATH.open("$MODE", ...)
                 - metavariable-regex:
@@ -121,6 +126,22 @@ sinks:
                   ...
         - focus-metavariable: $TAR
 
+  - id: openpyxl-load-workbook
+    reason: >
+      openpyxl.load_workbook (also exported as openpyxl.open) opens and
+      parses the workbook file at its first argument. Spreadsheet MCP
+      servers take that file name as a tool argument, and one that accepts
+      absolute paths reads any workbook on the host. Only the file name is
+      the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: openpyxl.load_workbook($PATH, ...)
+            - pattern: openpyxl.load_workbook(..., filename=$PATH, ...)
+            - pattern: openpyxl.reader.excel.load_workbook($PATH, ...)
+            - pattern: openpyxl.open($PATH, ...)
+        - focus-metavariable: $PATH
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -131,9 +152,12 @@ fixtures:
     - path/tool_langchain_files.py
     - path/tool_basetool_extract.py
     - path/llm_openai_write_file.py
+    - path/tool_mcp_server_files.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_basename.py
     - path/safe_constant_path.py
     - path/safe_pathlib_containment.py
     - path/safe_flask_send_from_directory.py
+    - path/safe_tool_injected_context.py
+    - path/safe_pathlib_name.py

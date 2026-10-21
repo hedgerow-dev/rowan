@@ -103,6 +103,8 @@ fixtures:
     - sql/tool_basetool_script.py
     - sql/llm_openai_text_to_sql.py
     - sql/llm_langchain_read_sql.py
+    - sql/tool_pydantic_ai_query.py
+    - sql/llm_openai_agents_sql.py
   safe:
     - sql/safe_parameterized.py
     - sql/safe_constant_query.py

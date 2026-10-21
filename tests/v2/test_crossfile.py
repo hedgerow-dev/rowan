@@ -1,0 +1,142 @@
+"""Tests for the cross-file layer (rowan2.crossfile) through rowan2.scan.
+
+Each case under fixtures/crossfile/ is scanned as its own repo. A vulnerable case
+marks each expected sink line with `# expect: <source_kind>`; a case without
+markers must stay clean. Run with ROWAN2_PYRIGHT pointing at a
+basedpyright-langserver; without one (or without Opengrep) everything skips.
+"""
+
+import re
+from functools import cache
+from pathlib import Path
+
+import pytest
+
+from rowan2 import opengrep
+from rowan2.resolve_py import LangserverError, find_langserver
+from rowan2.rules import load_rules
+from rowan2.scan import scan
+from rowan2.schema import ScanResult, Severity, StepKind, to_canonical_json
+
+FIXTURES = Path(__file__).parent / "fixtures" / "crossfile"
+EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
+
+
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+needs_engines = pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_langserver(),
+    reason="needs Opengrep and a basedpyright-langserver (set ROWAN2_PYRIGHT)",
+)
+
+
+@cache
+def _scan(case: str) -> ScanResult:
+    return scan(FIXTURES / case, load_rules())
+
+
+def _expected(case: str) -> set[tuple[str, int, str]]:
+    marks = set()
+    for f in sorted((FIXTURES / case).rglob("*.py")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            m = EXPECT.search(line)
+            if m:
+                marks.add((f.relative_to(FIXTURES / case).as_posix(), n, m.group(1)))
+    return marks
+
+
+def _got(result: ScanResult) -> set[tuple[str, int, str]]:
+    return {(f.sink.file, f.sink.line, f.source_kind.value) for f in result.findings}
+
+
+def _files(finding) -> list[str]:
+    """The files a finding's flow passes through, in order, without repeats."""
+    out: list[str] = []
+    for step in finding.flow:
+        if not out or out[-1] != step.file:
+            out.append(step.file)
+    return out
+
+
+@needs_engines
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two_hop",
+        "pass_through",
+        "sanitizer_in_middle",
+        "name_match",
+        "recursion",
+        "same_file",
+        "self_shift",
+        "helper_drops_argument",
+    ],
+)
+def test_case_finds_exactly_the_marked_sinks(case):
+    assert _got(_scan(case)) == _expected(case)
+
+
+@needs_engines
+def test_two_hop_flow_walks_source_to_sink_through_both_calls():
+    (f,) = _scan("two_hop").findings
+    assert f.rule == "py-command-injection.tool_param"
+    assert _files(f) == ["tools.py", "service.py", "shell.py"]
+    assert f.flow[0].kind == StepKind.source
+    assert f.flow[-1].kind == StepKind.sink
+    assert all(s.kind == StepKind.propagate for s in f.flow[1:-1])
+    # the call-site step and the callee's parameter step for each hop
+    assert ("tools.py", 9) in [(s.file, s.line) for s in f.flow]
+    assert ("service.py", 5) in [(s.file, s.line) for s in f.flow]
+    assert ("shell.py", 4) in [(s.file, s.line) for s in f.flow]
+    assert f.assumptions == []
+    assert f.severity == Severity.critical
+
+
+@needs_engines
+def test_pass_through_return_value_counts_as_tainted():
+    (f,) = _scan("pass_through").findings
+    # into the helper through its argument, back out through its return
+    assert _files(f) == ["app.py", "runner.py", "fmt.py", "runner.py"]
+    assert [s.note for s in f.flow if s.note] == [
+        "argument to runner.ping",
+        "argument to fmt.build_command",
+        "returned by fmt.build_command",
+    ]
+
+
+@needs_engines
+def test_name_match_edge_adds_an_assumption_and_lowers_severity():
+    (f,) = _scan("name_match").findings
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [("name-match-call", "app.py", 7)]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+@needs_engines
+def test_recursion_terminates_with_one_finding():
+    result = _scan("recursion")
+    assert len(result.findings) == 1
+    assert _files(result.findings[0]) == ["app.py", "ping.py", "pong.py"]
+
+
+@needs_engines
+def test_cross_file_scan_is_byte_identical_across_runs():
+    rules = load_rules()
+    first = to_canonical_json(scan(FIXTURES / "two_hop", rules))
+    second = to_canonical_json(scan(FIXTURES / "two_hop", rules))
+    assert first == second
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_missing_resolver_is_a_coverage_gap(monkeypatch):
+    monkeypatch.setenv("ROWAN2_PYRIGHT", "/nonexistent/basedpyright-langserver")
+    result = scan(FIXTURES / "two_hop", load_rules())
+    assert result.findings == []
+    # Every call counts as unresolved: tools.py 2, service.py 1, shell.py 1.
+    assert result.coverage["python"].calls_unresolved == 4

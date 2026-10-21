@@ -134,6 +134,9 @@ fixtures:
     - ssrf/tool_basetool_aiohttp.py
     - ssrf/llm_openai_fetch.py
     - ssrf/llm_anthropic_webhook.py
+    - ssrf/tool_mcp_lowlevel_fetch.py
+    - ssrf/llm_pydantic_ai_fetch.py
+    - ssrf/llm_claude_agent_sdk_fetch.py
   safe:
     - ssrf/safe_fixed_host.py
     - ssrf/safe_fixed_host_constant.py

@@ -28,13 +28,18 @@ sanitizers:
       table name that cannot be a bound parameter. Opengrep taints a
       subscript through its index, so without this the lookup result stays
       tainted. Plugin loaders use the same shape to allowlist a module name
-      before importlib.import_module.
+      before importlib.import_module. `.get` counts too, but only with no
+      default or a constant one, since a tainted default would pass through.
     opengrep:
       patterns:
         - pattern-inside: |
             $MAP = {...}
             ...
-        - pattern: $MAP[$KEY]
+        - pattern-either:
+            - pattern: $MAP[$KEY]
+            - pattern: $MAP.get($KEY)
+            - pattern: $MAP.get($KEY, "...")
+            - pattern: $MAP.get($KEY, None)
         - metavariable-regex:
             metavariable: $MAP
             regex: ^[A-Z][A-Z0-9_]*$
@@ -58,6 +63,20 @@ sanitizers:
       so it clears path sinks only.
     opengrep:
       pattern: os.path.basename(...)
+
+  - id: py-pathlib-name
+    language: python
+    clears: [path]
+    reason: >
+      The .name of a pathlib path built from input, as in
+      ROOT / Path(name).name, is its last component, the pathlib form of
+      os.path.basename. Only a Path constructed in the expression counts,
+      because `.name` on any other object is just an attribute.
+    opengrep:
+      pattern-either:
+        - pattern: pathlib.Path(...).name
+        - pattern: pathlib.PurePath(...).name
+        - pattern: pathlib.PurePosixPath(...).name
 
   - id: py-url-fixed-host-concat
     language: python

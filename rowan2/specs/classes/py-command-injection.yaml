@@ -78,14 +78,30 @@ fixtures:
     - command/llm_openai_os_system.py
     - command/llm_anthropic_shell.py
     - command/llm_langchain_invoke.py
+    # Cross-file flows, copied from benchmark/ground_truth/cross_file. Found
+    # only when the call resolver runs (rowan2.crossfile).
+    - command/cross_file/aliased_from_import
+    - command/cross_file/constructor_edge_into_init
+    - command/cross_file/dotted_import
+    - command/cross_file/init_reexport
+    - command/cross_file/keyword_and_positional_only_params
+    - command/cross_file/list_form_shell_interpreter
+    - command/cross_file/multiline_sink_call
+    - command/cross_file/receiver_attr_from_init_param
+    - command/cross_file/receiver_module_level
+    - command/cross_file/return_consumed_by_sink
+    - command/cross_file/same_named_method_masked
+    - command/cross_file/source_read_in_match_arm
+    - command/cross_file/star_import
+    - command/cross_file/tainted_argument_through_relay
   safe:
     - command/safe_shlex_quote.py
     - command/safe_list_form.py
     - command/safe_constant_command.py
     - command/safe_unrelated_receivers.py
     # Copied from benchmark/ground_truth/cross_file. Every file there holds
-    # either the source or the sink, never both, so single-file taint finds
-    # nothing and the negatives must stay clean.
+    # either the source or the sink, never both, so these check that the
+    # cross-file layer does not join flows that do not exist.
     - command/cross_file/neg_benign_same_named_method
     - command/cross_file/neg_builtin_call_same_named_method
     - command/cross_file/neg_constant_argument
@@ -96,32 +112,3 @@ fixtures:
     - command/cross_file/neg_receiver_module_level_other_class
     - command/cross_file/neg_return_not_consumed
     - command/cross_file/neg_return_unused_by_sink
-  pending:
-    - path: command/cross_file/aliased_from_import
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/constructor_edge_into_init
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/dotted_import
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/init_reexport
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/keyword_and_positional_only_params
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/list_form_shell_interpreter
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/multiline_sink_call
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/receiver_attr_from_init_param
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/receiver_module_level
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/return_consumed_by_sink
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/same_named_method_masked
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/source_read_in_match_arm
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/star_import
-      reason: cross-file flow; needs the cross-file layer
-    - path: command/cross_file/tainted_argument_through_relay
-      reason: cross-file flow; needs the cross-file layer
