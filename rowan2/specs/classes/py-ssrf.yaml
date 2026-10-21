@@ -137,5 +137,6 @@ fixtures:
   safe:
     - ssrf/safe_fixed_host.py
     - ssrf/safe_fixed_host_constant.py
+    - ssrf/safe_fixed_host_path_prefix.py
     - ssrf/safe_body_to_fixed_url.py
     - ssrf/safe_unrelated_sessions.py

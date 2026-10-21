@@ -135,4 +135,5 @@ fixtures:
     - path/safe_secure_filename.py
     - path/safe_basename.py
     - path/safe_constant_path.py
+    - path/safe_pathlib_containment.py
     - path/safe_flask_send_from_directory.py

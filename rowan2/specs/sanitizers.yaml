@@ -90,7 +90,8 @@ sanitizers:
       The f-string form of py-url-fixed-host-concat: the f-string starts with
       a literal scheme and host, or with a constant holding them, followed by
       /, ? or #, so input placed later lands in the path or query of a fixed
-      host.
+      host. The constant may carry a path prefix after its host, as API base
+      URLs such as "https://api.example.com/v4" usually do.
     opengrep:
       pattern-either:
         - pattern-regex: \bf["']https?://[^/?#"'@{]+[/?#][^"'\n]*["']
@@ -103,7 +104,7 @@ sanitizers:
                   - pattern: '"$S"'
                   - metavariable-regex:
                       metavariable: $S
-                      regex: ^["']?https?://[^/?#"'@]+$
+                      regex: ^["']?https?://[^/?#"'@]+(/[^"'?#]*)?$
 
   - id: py-sqlalchemy-statement
     language: python
@@ -126,3 +127,21 @@ sanitizers:
         - metavariable-regex:
             metavariable: $CTOR
             regex: ^(select|insert|update|delete)$
+
+  - id: py-pathlib-containment-check
+    language: python
+    clears: [path]
+    reason: >
+      Path.relative_to raises and is_relative_to returns False when a
+      resolved path leaves its base, and a base in p.parents is the same
+      containment test. Code that checks one of these before opening the
+      path has confined it to the base directory.
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern-either:
+            - pattern: $P.relative_to(...)
+            - pattern: $P.is_relative_to(...)
+            - pattern: $B in $P.parents
+            - pattern: $B not in $P.parents
+        - focus-metavariable: $P
