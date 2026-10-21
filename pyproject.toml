@@ -57,6 +57,7 @@ mcp = [
 [project.scripts]
 rowan = "rowan.cli:main"
 rowan-mcp = "rowan.mcp_server:main"
+rowan2 = "rowan2.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["rowan*", "rules*"]

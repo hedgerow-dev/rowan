@@ -1,0 +1,135 @@
+"""CLI for Rowan v2. A thin shell over rowan2.opengrep.scan and the schema's
+output formats; no analysis happens here."""
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import NoReturn
+
+import click
+
+from rowan2 import __version__, opengrep
+from rowan2.rules import load_rules
+from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
+
+FAIL_ON = ["low", "medium", "high", "critical"]
+
+# A minimal command injection: one HTTP source flowing into one shell sink.
+SELF_TEST_SNIPPET = """\
+import os
+
+from flask import request
+
+
+def ping():
+    os.system("ping -c 1 " + request.args.get("host"))
+"""
+
+
+def _one_line(text: object) -> str:
+    return " ".join(str(text).split())
+
+
+def _fail(message: str) -> NoReturn:
+    click.echo(f"rowan2: error: {_one_line(message)}", err=True)
+    sys.exit(2)
+
+
+def _text(result: ScanResult) -> str:
+    lines = []
+    for f in result.findings:
+        source = f.source_kind.value if f.source_kind else "none"
+        lines.append(
+            f"{f.severity.value.upper():8} {f.rule}  {f.sink.file}:{f.sink.line}"
+            f"  source={source}  assumptions={len(f.assumptions)}"
+        )
+    if lines:
+        lines.append("")
+    lines.append("Coverage:")
+    for lang, cov in result.coverage.items():
+        lines.append(
+            f"  {lang}: {cov.files_parsed} parsed, {cov.files_failed} failed or skipped, "
+            f"{cov.bounds_hit} hit a resource bound"
+        )
+        lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
+    exts = ", ".join(ext for lang in result.coverage for ext in opengrep.EXTENSIONS[lang])
+    skipped = ", ".join(sorted(opengrep.SKIP_DIRS))
+    lines.append(
+        f"Not analyzed: files other than {exts}, symlinks, dot-directories, and {skipped}."
+    )
+    lines.append(f"{len(result.findings)} findings" if result.findings else "No findings")
+    return "\n".join(lines) + "\n"
+
+
+def _render(result: ScanResult, fmt: str) -> str:
+    if fmt == "json":
+        return to_canonical_json(result)
+    if fmt == "sarif":
+        return json.dumps(to_sarif(result), sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+    return _text(result)
+
+
+@click.group()
+@click.version_option(__version__, prog_name="rowan2")
+def main():
+    """Rowan v2: deterministic evidence for AI and agent code."""
+
+
+@main.command()
+@click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option("-f", "--format", "fmt", type=click.Choice(["json", "sarif", "text"]), default="text")
+@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--fail-on", type=click.Choice(FAIL_ON), help="Exit 1 on a finding this severe.")
+def scan(path: Path, fmt: str, output: Path | None, fail_on: str | None):
+    """Scan PATH (a file or directory)."""
+    try:
+        result = opengrep.scan(path, load_rules())
+    except (opengrep.OpengrepError, ValueError) as exc:
+        _fail(str(exc))
+
+    text = _render(result, fmt)
+    if output is None:
+        click.echo(text, nl=False)
+    else:
+        try:
+            output.write_text(text, encoding="utf-8", newline="")
+        except OSError as exc:
+            _fail(f"cannot write {output}: {exc.strerror}")
+
+    if fail_on and any(f.severity >= Severity(fail_on) for f in result.findings):
+        sys.exit(1)
+
+
+@main.command("self-test")
+def self_test():
+    """Check that the rules load, Opengrep is found, and a known bug is found."""
+    ok = True
+
+    def report(passed: bool, name: str, reason: str = "") -> None:
+        nonlocal ok
+        ok = ok and passed
+        click.echo(f"[OK] {name}" if passed else f"[FAIL] {name}: {reason}")
+
+    try:
+        ruleset = load_rules()
+        report(True, "rules load")
+    except ValueError as exc:
+        ruleset = None
+        report(False, "rules load", _one_line(exc))
+
+    binary = opengrep.find_opengrep()
+    report(binary is not None, "opengrep found", "not found; run `rowan install-engine`")
+
+    if ruleset is None or binary is None:
+        report(False, "known bug found", "skipped, needs the rules and Opengrep")
+    else:
+        with tempfile.TemporaryDirectory(prefix="rowan2_selftest_") as tmp:
+            Path(tmp, "app.py").write_text(SELF_TEST_SNIPPET, encoding="utf-8")
+            try:
+                n = len(opengrep.scan(Path(tmp), ruleset).findings)
+                report(n == 1, "known bug found", f"expected 1 finding, got {n}")
+            except opengrep.OpengrepError as exc:
+                report(False, "known bug found", _one_line(exc))
+
+    sys.exit(0 if ok else 1)

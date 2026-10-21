@@ -1,0 +1,90 @@
+"""Tests for the v2 command line (rowan2.cli)."""
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from rowan2 import opengrep
+from rowan2.cli import main
+
+COMMAND_DIR = Path(__file__).parent / "fixtures" / "rules" / "command"
+VULNERABLE = COMMAND_DIR / "http_flask_os_system.py"
+SAFE = COMMAND_DIR / "safe_constant_command.py"
+
+needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
+def _run(*args: str):
+    return CliRunner().invoke(main, list(args))
+
+
+@needs_opengrep
+def test_json_is_byte_identical_across_runs():
+    first = _run("scan", str(COMMAND_DIR), "-f", "json")
+    second = _run("scan", str(COMMAND_DIR), "-f", "json")
+    assert first.exit_code == 0, first.stderr
+    assert first.stdout_bytes == second.stdout_bytes
+    assert json.loads(first.stdout)["findings"]
+
+
+@needs_opengrep
+def test_sarif_is_valid_json_version_2_1_0(tmp_path):
+    out = tmp_path / "out.sarif"
+    result = _run("scan", str(VULNERABLE), "-f", "sarif", "-o", str(out))
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == ""
+    text = out.read_text(encoding="utf-8")
+    assert text.endswith("}\n")
+    assert json.loads(text)["version"] == "2.1.0"
+
+
+@needs_opengrep
+def test_fail_on_high_exits_1_on_vulnerable_and_0_on_safe():
+    assert _run("scan", str(VULNERABLE), "--fail-on", "high").exit_code == 1
+    assert _run("scan", str(SAFE), "--fail-on", "high").exit_code == 0
+
+
+@needs_opengrep
+def test_text_on_safe_file_reports_coverage_and_no_findings():
+    result = _run("scan", str(SAFE), "-f", "text")
+    assert result.exit_code == 0, result.stderr
+    assert "Coverage" in result.stdout
+    assert "Not analyzed" in result.stdout
+    assert result.stdout.rstrip().endswith("No findings")
+
+
+@needs_opengrep
+def test_text_lists_one_line_per_finding():
+    result = _run("scan", str(VULNERABLE), "-f", "text")
+    assert result.exit_code == 0, result.stderr
+    assert "http_flask_os_system.py:" in result.stdout
+    assert "No findings" not in result.stdout
+
+
+def test_missing_path_exits_2(tmp_path):
+    assert _run("scan", str(tmp_path / "nope")).exit_code == 2
+
+
+def test_engine_failure_exits_2_with_one_line_error(monkeypatch):
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    result = _run("scan", str(SAFE))
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1
+
+
+def test_self_test_fails_without_opengrep(monkeypatch):
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    result = _run("self-test")
+    assert result.exit_code == 1
+    assert "[OK] rules load" in result.stdout
+    assert "[FAIL]" in result.stdout
+
+
+@needs_opengrep
+def test_self_test_passes():
+    result = _run("self-test")
+    assert result.exit_code == 0, result.stdout
+    assert "[FAIL]" not in result.stdout
