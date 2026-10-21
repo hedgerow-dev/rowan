@@ -1,0 +1,110 @@
+# Python SQL injection. A sink is the query text handed to a database API.
+# Only that argument is the sink: bound parameters are the fix, so a
+# constant query with tainted parameters never reaches a sink. v1 learned
+# this twice: its whole-call sink fired when the handle itself carried taint
+# (TNT-SQLI-002), and its `execute($SQL, $PARAMS)` sanitizer hid f-string
+# queries that also passed parameters (#74).
+
+id: py-sql-injection
+language: python
+cwe: CWE-89
+base_severity: high
+sink_class: sql
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is built into SQL query text. Pass values as bound
+  parameters (cursor.execute(sql, params), text(sql).bindparams(...)) and
+  map identifiers such as column names through a fixed allowlist.
+
+sinks:
+  - id: execute-query-string
+    reason: >
+      DB-API cursors and connections (sqlite3, psycopg, MySQLdb) and
+      SQLAlchemy engines, connections and sessions run their first argument
+      as SQL. The receiver name must look like a database handle, because
+      task runners and agent executors also have an `.execute`. A text()
+      query is reported at text() itself, so it is not reported again here;
+      SQLAlchemy statements are cleared by py-sqlalchemy-statement.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $DB.execute($SQL, ...)
+            - pattern: $DB.executemany($SQL, ...)
+            - pattern: $DB.executescript($SQL)
+        - metavariable-regex:
+            metavariable: $DB
+            regex: (?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|engine|session|sess|tx|txn|transaction)|.*\.cursor\(\))$
+        - pattern-not: $DB.$M(<... sqlalchemy.text(...) ...>, ...)
+        - pattern-not-inside: |
+            $SQL = <... sqlalchemy.text(...) ...>
+            ...
+        - focus-metavariable: $SQL
+
+  - id: sqlalchemy-text
+    reason: >
+      sqlalchemy.text() marks a string as literal SQL; anything formatted
+      into it is executed as written. Its own bind parameters (:name) are the
+      safe form.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: sqlalchemy.text($SQL, ...)
+            - pattern: sqlalchemy.sql.text($SQL, ...)
+        - focus-metavariable: $SQL
+
+  - id: django-raw-sql
+    reason: >
+      Django's Manager.raw() and the RawSQL expression run their first
+      argument as SQL, with a separate params argument for values.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $MANAGER.raw($SQL, ...)
+            - pattern: django.db.models.expressions.RawSQL($SQL, ...)
+            - pattern: django.db.models.RawSQL($SQL, ...)
+        - focus-metavariable: $SQL
+
+  - id: django-extra
+    reason: >
+      QuerySet.extra() pastes its select, where, tables and order_by strings
+      into the generated SQL; only its params and select_params are bound.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $QS.extra($SQL, ...)
+            - pattern: $QS.extra(..., where=$SQL, ...)
+            - pattern: $QS.extra(..., select=$SQL, ...)
+            - pattern: $QS.extra(..., tables=$SQL, ...)
+            - pattern: $QS.extra(..., order_by=$SQL, ...)
+        - focus-metavariable: $SQL
+
+  - id: pandas-read-sql
+    reason: >
+      pandas.read_sql and read_sql_query send a query string to the
+      connection as written; their params argument is the bound form.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: pandas.read_sql($SQL, ...)
+            - pattern: pandas.read_sql(..., sql=$SQL, ...)
+            - pattern: pandas.read_sql_query($SQL, ...)
+            - pattern: pandas.read_sql_query(..., sql=$SQL, ...)
+        - pattern-not: pandas.$F(<... sqlalchemy.text(...) ...>, ...)
+        - focus-metavariable: $SQL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - sql/http_flask_cursor.py
+    - sql/http_fastapi_sqlalchemy.py
+    - sql/http_django_raw.py
+    - sql/tool_langchain_query.py
+    - sql/tool_basetool_script.py
+    - sql/llm_openai_text_to_sql.py
+    - sql/llm_langchain_read_sql.py
+  safe:
+    - sql/safe_parameterized.py
+    - sql/safe_constant_query.py
+    - sql/safe_allowlisted_identifier.py
+    - sql/safe_orm_query.py

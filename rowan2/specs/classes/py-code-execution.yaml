@@ -1,0 +1,120 @@
+# Python code injection. A sink runs a string, file or module name it is
+# given as Python code. LLM output is the headline source: "chat with your
+# data" and charting assistants that exec() the code the model wrote (the
+# Vanna.ai class, CVE-2024-5565, where model-written Plotly code was passed to
+# exec) let anyone who can steer the prompt run code on the host.
+#
+# compile() is not a sink on its own: it only builds a code object. Its
+# result carries the taint to the exec() or eval() that runs it, so a
+# compile-then-exec flow is reported once, at the exec.
+#
+# Known gap: an allow-list check that guards the sink (`if name not in
+# ALLOWED: abort()`) does not clear taint in Opengrep, and neither does a
+# subscript lookup (`ALLOWED[name]`), which propagates taint from its key.
+# Only a `.get()` lookup on the allow-list comes out clean.
+
+id: py-code-execution
+language: python
+cwe: CWE-94
+base_severity: critical
+sink_class: code
+source_kinds: [http_input, tool_param, llm_output, file]
+message: >
+  Untrusted input reaches a call that runs it as Python code. Never execute
+  model output or request data; parse data with ast.literal_eval or json, and
+  map names to code through an explicit allow-list.
+
+sinks:
+  - id: eval-exec
+    reason: >
+      eval and exec run their first argument as Python, whether a string or a
+      code object from compile(). A restricted globals dict such as
+      exec(code, {"__builtins__": {}}) is still escapable through object
+      introspection, so only the code argument is the sink and the dicts do
+      not make it safe.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: eval($CODE, ...)
+            - pattern: exec($CODE, ...)
+        - focus-metavariable: $CODE
+
+  - id: runpy
+    reason: >
+      runpy.run_path executes the file at a path and runpy.run_module imports
+      and runs a module as __main__, so whoever picks the path or name picks
+      the code that runs.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: runpy.run_path($TARGET, ...)
+            - pattern: runpy.run_module($TARGET, ...)
+        - focus-metavariable: $TARGET
+
+  - id: dynamic-import
+    reason: >
+      importlib.import_module and __import__ run the top-level code of the
+      module they are named. A chosen name can load any importable module,
+      including one an attacker wrote to a directory on sys.path, and plugin
+      loaders that import a request or tool argument are the real-code shape
+      (v1 TNT-ML-017). Only the name argument is the sink; `package=` is not.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: importlib.import_module($NAME, ...)
+            - pattern: __import__($NAME, ...)
+        - focus-metavariable: $NAME
+
+  - id: python-repl-tool
+    reason: >
+      LangChain's PythonREPL utility and its PythonREPLTool and
+      PythonAstREPLTool wrappers exec the string they are given, and
+      LlamaIndex's CodeInterpreterToolSpec runs it with `python -c`. Agents
+      wire these up so the model's code runs directly. The receiver must be
+      built from one of those classes in the same scope or at module level,
+      because `.run` and `.invoke` are common method names.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $REPL = $CLS(...)
+                    ...
+                - pattern-either:
+                    - pattern: $REPL.run($CODE, ...)
+                    - pattern: $REPL.invoke($CODE, ...)
+                    - pattern: $REPL.code_interpreter($CODE, ...)
+            - pattern: $CLS(...).run($CODE, ...)
+            - pattern: $CLS(...).invoke($CODE, ...)
+            - pattern: $CLS(...).code_interpreter($CODE, ...)
+        - metavariable-pattern:
+            metavariable: $CLS
+            pattern-either:
+              - pattern: langchain_experimental.utilities.PythonREPL
+              - pattern: langchain_experimental.utilities.python.PythonREPL
+              - pattern: langchain_experimental.tools.PythonREPLTool
+              - pattern: langchain_experimental.tools.PythonAstREPLTool
+              - pattern: langchain_experimental.tools.python.tool.PythonREPLTool
+              - pattern: langchain_experimental.tools.python.tool.PythonAstREPLTool
+              - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec
+        - focus-metavariable: $CODE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - code/llm_vanna_plotly_exec.py
+    - code/llm_anthropic_compile_exec.py
+    - code/llm_langchain_python_repl.py
+    - code/llm_llamaindex_code_interpreter.py
+    - code/http_flask_eval.py
+    - code/http_fastapi_import.py
+    - code/tool_langchain_exec.py
+    - code/tool_basetool_runpy.py
+    - code/file_hub_runpy.py
+  safe:
+    - code/safe_literal_eval.py
+    - code/safe_constant_code.py
+    - code/safe_allowlisted_module.py
+    - code/safe_allowlisted_module_subscript.py
+    - code/safe_unrelated_receivers.py

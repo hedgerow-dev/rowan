@@ -17,3 +17,112 @@ sanitizers:
       argument stays tainted.
     opengrep:
       pattern: shlex.quote(...)
+
+  - id: py-constant-map-lookup
+    language: python
+    clears: [code, sql]
+    reason: >
+      Looking input up in a module-level dict literal with an UPPER_CASE
+      name, such as SORT_COLUMNS[request.args["sort"]], returns one of the
+      table's own values, which is how code allowlists an ORDER BY column or
+      table name that cannot be a bound parameter. Opengrep taints a
+      subscript through its index, so without this the lookup result stays
+      tainted. Plugin loaders use the same shape to allowlist a module name
+      before importlib.import_module.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $MAP = {...}
+            ...
+        - pattern: $MAP[$KEY]
+        - metavariable-regex:
+            metavariable: $MAP
+            regex: ^[A-Z][A-Z0-9_]*$
+
+  - id: py-werkzeug-secure-filename
+    language: python
+    clears: [path]
+    reason: >
+      werkzeug.utils.secure_filename drops path separators and leading dots,
+      so its result is a single file name that cannot climb out of the
+      directory it is joined to. Call form only: the argument stays tainted.
+    opengrep:
+      pattern: werkzeug.utils.secure_filename(...)
+
+  - id: py-os-path-basename
+    language: python
+    clears: [path]
+    reason: >
+      os.path.basename keeps only the last path component, so `..` and
+      directory parts in the input are gone. It is no help for SQL or URLs,
+      so it clears path sinks only.
+    opengrep:
+      pattern: os.path.basename(...)
+
+  - id: py-url-fixed-host-concat
+    language: python
+    clears: [ssrf]
+    reason: >
+      A URL built by appending input to a constant that already holds the
+      scheme, host and a following /, ? or #, such as
+      "https://api.example.com/users/" + uid or a module constant used the
+      same way, sends the request to that fixed host whatever the input is.
+      The separator matters: "https://api.example.com" + "@evil.test" changes
+      the host. Opengrep's constant propagation lets $P be a module constant.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $P + $X
+            - pattern: $P % $X
+            - pattern: $P.format(...)
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: ^["']?https?://[^/?#"'@]+[/?#]
+
+  - id: py-url-fixed-host-fstring
+    language: python
+    clears: [ssrf]
+    reason: >
+      The f-string form of py-url-fixed-host-concat: the f-string starts with
+      a literal scheme and host, or with a constant holding them, followed by
+      /, ? or #, so input placed later lands in the path or query of a fixed
+      host.
+    opengrep:
+      pattern-either:
+        - pattern-regex: \bf["']https?://[^/?#"'@{]+[/?#][^"'\n]*["']
+        - patterns:
+            - pattern: f"{$B}..."
+            - pattern-regex: \bf["']\{[A-Za-z_][\w.]*\}[/?#][^"'\n]*["']
+            - metavariable-pattern:
+                metavariable: $B
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?https?://[^/?#"'@]+$
+
+  - id: py-sqlalchemy-statement
+    language: python
+    clears: [sql]
+    reason: >
+      SQLAlchemy Core and SQLModel statements built with select, insert,
+      update and delete, and their method chains such as
+      select(User).where(User.email == email), send every Python value as a
+      bound parameter. Opengrep passes taint from call arguments to results,
+      so without this the statement handed to session.execute stays tainted.
+      Raw SQL inside the chain, text(...), is still reported at text().
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $LIB.$CTOR(...)
+            - pattern: $LIB.$CTOR(...). ... .$METHOD(...)
+        - metavariable-regex:
+            metavariable: $LIB
+            regex: ^(sqlalchemy|sqlmodel)$
+        - metavariable-regex:
+            metavariable: $CTOR
+            regex: ^(select|insert|update|delete)$

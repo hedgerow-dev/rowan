@@ -186,3 +186,79 @@ sources:
         - metavariable-regex:
             metavariable: $LLM
             regex: (?i)(llm|model|chat|chain|agent|gpt|claude)
+
+  - id: py-flask-request-body
+    kind: http_input
+    language: python
+    reason: >
+      Uploaded files and the raw request body. Endpoints that accept a model,
+      a pickled job or a YAML config read it from request.files, the
+      request.stream file object or request.get_data(), none of which
+      py-flask-request covers. Import-qualified like that source.
+    opengrep:
+      pattern-either:
+        - pattern: flask.request.files
+        - pattern: flask.request.stream
+        - pattern: flask.request.get_data(...)
+
+  - id: py-django-request-files
+    kind: http_input
+    language: python
+    reason: >
+      Django puts uploaded files in the uppercase FILES MultiValueDict of the
+      HttpRequest, the same attribute shape as GET and POST. The raw
+      `request.body` is left out because `.body` is too common an attribute
+      name (email and HTTP client messages have one) to match by shape.
+    opengrep:
+      pattern: $REQ.FILES
+
+  - id: py-fastapi-upload-file
+    kind: http_input
+    language: python
+    reason: >
+      A FastAPI handler argument annotated UploadFile is a file the client
+      uploaded; its read() returns the client's bytes. py-fastapi-route-param
+      only takes string-like annotations, so uploads need their own source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                async def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(get|post|put|patch|delete|api_route)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(UploadFile|Optional\[UploadFile\]|UploadFile \| None|list\[UploadFile\]|List\[UploadFile\])$
+        - pattern: $PARAM
+
+  - id: py-hf-hub-download
+    kind: file
+    language: python
+    reason: >
+      huggingface_hub's hf_hub_download and snapshot_download fetch files from
+      whatever Hub repo they are named, and anyone can publish a repo. When the
+      repo id is not a string literal (a config value, a CLI or function
+      argument) the downloaded file's contents are chosen by whoever controls
+      that name: the user-steered model download chain v1's TNT-SUPPLY-001
+      modeled (smolagents, skops, kserve). A repo id that is a string literal,
+      or a constant Opengrep can resolve to one, is pinned by the author and
+      is not matched; an f-string that interpolates a name is.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: huggingface_hub.hf_hub_download(..., repo_id=$REPO, ...)
+            - pattern: huggingface_hub.hf_hub_download($REPO, ...)
+            - pattern: huggingface_hub.snapshot_download(..., repo_id=$REPO, ...)
+            - pattern: huggingface_hub.snapshot_download($REPO, ...)
+        - metavariable-pattern:
+            metavariable: $REPO
+            patterns:
+              - pattern: $NAME
+              - pattern-not: '"..."'

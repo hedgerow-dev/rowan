@@ -79,6 +79,9 @@ class BugClass(_Spec):
     cwe: Annotated[str, Field(pattern=r"^CWE-[0-9]+$")]
     base_severity: Severity
     sink_class: Id
+    # The source kinds this class pairs with. A file name fetched by tainted
+    # id makes sense for deserialization, not as a path traversal source.
+    source_kinds: Annotated[list[SourceKind], Field(min_length=1)]
     message: Text
     sinks: Annotated[list[Sink], Field(min_length=1)]
     fixtures: Fixtures
@@ -93,7 +96,8 @@ class RuleSet(_Spec):
         """Generated rule id -> (class, source kind), sorted by id."""
         out = {}
         for cls in self.classes:
-            for kind in sorted({s.kind for s in self.sources if s.language == cls.language}):
+            available = {s.kind for s in self.sources if s.language == cls.language}
+            for kind in sorted(available & set(cls.source_kinds)):
                 out[f"{cls.id}.{kind.value}"] = (cls, kind)
         return dict(sorted(out.items()))
 

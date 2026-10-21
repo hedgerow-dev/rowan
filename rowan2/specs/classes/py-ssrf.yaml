@@ -1,0 +1,141 @@
+# Python server-side request forgery. A sink is the URL argument of an HTTP
+# client call. Only the URL decides where the request goes: a tainted
+# params=, body or header sent to a fixed host is not SSRF (v1 #72). Input
+# that lands after a constant scheme, host and separator, as in
+# f"https://api.example.com/users/{uid}", cannot move the request either;
+# the py-url-fixed-host-* sanitizers clear those, which the v2 spikes found
+# to be the main false-positive class here.
+
+id: py-ssrf
+language: python
+cwe: CWE-918
+base_severity: high
+sink_class: ssrf
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses the URL of a server-side HTTP request. Keep the
+  scheme and host fixed and put input only in the path or query, or check
+  the parsed host against an allowlist and block internal addresses.
+
+sinks:
+  - id: requests-httpx-module
+    reason: >
+      The module-level helpers of requests and httpx (requests.get,
+      httpx.post, requests.request and so on) send a request to their URL
+      argument, the first positional one or `url=`, and the method-first
+      request and stream helpers take it second.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: requests.$METHOD($URL, ...)
+                    - pattern: httpx.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options)$
+            - patterns:
+                - pattern-either:
+                    - pattern: requests.$METHOD($VERB, $URL, ...)
+                    - pattern: httpx.$METHOD($VERB, $URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(request|stream)$
+            - patterns:
+                - pattern-either:
+                    - pattern: requests.$METHOD(..., url=$URL, ...)
+                    - pattern: httpx.$METHOD(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|request|stream)$
+        - focus-metavariable: $URL
+
+  - id: http-client-session
+    reason: >
+      requests.Session, httpx.Client, httpx.AsyncClient and
+      aiohttp.ClientSession objects send requests to the URL passed to their
+      verb methods. The receiver must be bound to one of those constructors
+      in the same scope, or be named like an HTTP client (http, http_client),
+      because SQLAlchemy sessions and cache clients also have get and delete
+      methods.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $CLIENT = $CTOR(...)
+                        ...
+                    - pattern-inside: |
+                        with $CTOR(...) as $CLIENT:
+                          ...
+                    - pattern-inside: |
+                        async with $CTOR(...) as $CLIENT:
+                          ...
+                - metavariable-pattern:
+                    metavariable: $CTOR
+                    pattern-either:
+                      - pattern: requests.Session
+                      - pattern: requests.session
+                      - pattern: httpx.Client
+                      - pattern: httpx.AsyncClient
+                      - pattern: aiohttp.ClientSession
+            - patterns:
+                - pattern: $CLIENT.$METHOD(...)
+                - metavariable-regex:
+                    metavariable: $CLIENT
+                    regex: (?i)^(.*[._])?(async_?)?https?x?(_?client|_?session)?$
+        - pattern-either:
+            - patterns:
+                - pattern: $CLIENT.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options)$
+            - patterns:
+                - pattern: $CLIENT.$METHOD($VERB, $URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(request|stream)$
+            - patterns:
+                - pattern: $CLIENT.$METHOD(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|request|stream)$
+        - focus-metavariable: $URL
+
+  - id: urllib-urlopen
+    reason: >
+      urllib.request.urlopen fetches its URL argument, and a
+      urllib.request.Request carries the URL it will be opened with. When
+      urlopen is given a Request built in the same scope, the Request's URL
+      is the sink, so a tainted body or header on a fixed-URL Request is not
+      reported.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: urllib.request.urlopen($URL, ...)
+                - pattern-not-inside: |
+                    $URL = urllib.request.Request(...)
+                    ...
+                - pattern-not: urllib.request.urlopen(urllib.request.Request(...), ...)
+            - pattern: urllib.request.Request($URL, ...)
+            - pattern: urllib.request.Request(..., url=$URL, ...)
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ssrf/http_flask_requests.py
+    - ssrf/http_fastapi_httpx.py
+    - ssrf/http_django_urlopen.py
+    - ssrf/tool_langchain_fetch.py
+    - ssrf/tool_basetool_aiohttp.py
+    - ssrf/llm_openai_fetch.py
+    - ssrf/llm_anthropic_webhook.py
+  safe:
+    - ssrf/safe_fixed_host.py
+    - ssrf/safe_fixed_host_constant.py
+    - ssrf/safe_body_to_fixed_url.py
+    - ssrf/safe_unrelated_sessions.py

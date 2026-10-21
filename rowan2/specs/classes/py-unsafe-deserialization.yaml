@@ -1,0 +1,157 @@
+# Python unsafe deserialization. A sink turns bytes, a file or a path into
+# Python objects with a format that can name arbitrary callables (pickle and
+# everything built on it, YAML's python/object tags, jsonpickle's py/reduce),
+# so loading attacker-chosen data runs attacker-chosen code. Model files are
+# the common real-code case: .pt, .pkl and .joblib checkpoints are pickles.
+#
+# Safe forms are excluded in the sink patterns rather than as sanitizers:
+# torch.load with weights_only=True, numpy.load without allow_pickle=True, and
+# yaml.load with a SafeLoader are the same calls with a safe argument, and a
+# call-shaped sanitizer would clear the value for every class instead of
+# marking this one call safe.
+
+id: py-unsafe-deserialization
+language: python
+cwe: CWE-502
+base_severity: critical
+sink_class: deserialize
+source_kinds: [http_input, tool_param, llm_output, file]
+message: >
+  Untrusted data reaches a deserializer that can construct arbitrary objects,
+  which runs code on load. Use json or safetensors, yaml.safe_load, or
+  torch.load(..., weights_only=True), and never unpickle data from a client,
+  a tool argument or a downloaded file.
+
+sinks:
+  - id: pickle-family
+    reason: >
+      pickle, its Python 2 and C names (cPickle, _pickle), and dill all call
+      the callables a payload's REDUCE opcodes name, so a crafted pickle runs
+      code on load. Unpickler(stream) is matched at the constructor, where
+      the tainted file or BytesIO goes in. Only the data or file argument is
+      the sink; a tainted encoding= is not.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: pickle.load($DATA, ...)
+            - pattern: pickle.loads($DATA, ...)
+            - pattern: pickle.Unpickler($DATA, ...)
+            - pattern: cPickle.load($DATA, ...)
+            - pattern: cPickle.loads($DATA, ...)
+            - pattern: cPickle.Unpickler($DATA, ...)
+            - pattern: _pickle.load($DATA, ...)
+            - pattern: _pickle.loads($DATA, ...)
+            - pattern: _pickle.Unpickler($DATA, ...)
+            - pattern: dill.load($DATA, ...)
+            - pattern: dill.loads($DATA, ...)
+            - pattern: dill.Unpickler($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: joblib-load
+    reason: >
+      joblib.load unpickles the file it is given (scikit-learn models are
+      shipped as .joblib), so a model file from an untrusted source runs code
+      when loaded.
+    opengrep:
+      patterns:
+        - pattern: joblib.load($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: torch-load-without-weights-only
+    reason: >
+      torch.load unpickles a checkpoint unless weights_only=True restricts it
+      to tensors and plain containers. PyTorch 2.6 made weights_only=True the
+      default, but the call does not show which version runs it, and
+      weights_only=False is explicitly unsafe on every version, so only an
+      explicit weights_only=True is excluded.
+    opengrep:
+      patterns:
+        - pattern: torch.load($DATA, ...)
+        - pattern-not: torch.load($DATA, ..., weights_only=True, ...)
+        - focus-metavariable: $DATA
+
+  - id: numpy-load-allow-pickle
+    reason: >
+      numpy.load reads object arrays by unpickling them when
+      allow_pickle=True. The default (False since NumPy 1.16.3) refuses them,
+      so only the explicit opt-in is a sink.
+    opengrep:
+      patterns:
+        - pattern: numpy.load($DATA, ..., allow_pickle=True, ...)
+        - focus-metavariable: $DATA
+
+  - id: yaml-unsafe-load
+    reason: >
+      PyYAML's Loader and UnsafeLoader construct Python objects from
+      python/object tags, which reaches arbitrary callables (CVE-2017-18342),
+      and FullLoader did too before PyYAML 5.4 (CVE-2020-14343). The call
+      does not show the installed version, so full_load stays a sink. A
+      one-argument yaml.load used the unsafe Loader before 5.1 and FullLoader
+      until 6.0 made Loader required. SafeLoader, CSafeLoader and BaseLoader
+      build only plain data and are not sinks.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: yaml.load($DATA, ...)
+            - pattern: yaml.load_all($DATA, ...)
+            - pattern: yaml.unsafe_load($DATA, ...)
+            - pattern: yaml.unsafe_load_all($DATA, ...)
+            - pattern: yaml.full_load($DATA, ...)
+            - pattern: yaml.full_load_all($DATA, ...)
+        - pattern-not: yaml.$FUNC($DATA, Loader=yaml.SafeLoader)
+        - pattern-not: yaml.$FUNC($DATA, Loader=yaml.CSafeLoader)
+        - pattern-not: yaml.$FUNC($DATA, Loader=yaml.BaseLoader)
+        - pattern-not: yaml.$FUNC($DATA, yaml.SafeLoader)
+        - pattern-not: yaml.$FUNC($DATA, yaml.CSafeLoader)
+        - pattern-not: yaml.$FUNC($DATA, yaml.BaseLoader)
+        - focus-metavariable: $DATA
+
+  - id: jsonpickle-decode
+    reason: >
+      jsonpickle.decode rebuilds objects from py/object and py/reduce keys
+      in the JSON, so a crafted document calls arbitrary callables. Its
+      safe= flag only turns off the legacy eval-based repr path.
+    opengrep:
+      patterns:
+        - pattern: jsonpickle.decode($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: shelve-open
+    reason: >
+      A shelf stores every value as a pickle, so opening a shelf file the
+      caller chose and reading from it unpickles that file's contents. The
+      path argument is the sink.
+    opengrep:
+      patterns:
+        - pattern: shelve.open($PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: marshal-load
+    reason: >
+      marshal is documented as unsafe for untrusted data: crafted input can
+      crash the interpreter, and it is used to load code objects, which the
+      caller then runs. Python's docs point to pickle or json instead.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: marshal.load($DATA, ...)
+            - pattern: marshal.loads($DATA, ...)
+        - focus-metavariable: $DATA
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - deserialize/http_flask_pickle_upload.py
+    - deserialize/http_flask_yaml_config.py
+    - deserialize/http_fastapi_upload.py
+    - deserialize/http_django_numpy_upload.py
+    - deserialize/tool_langchain_torch_load.py
+    - deserialize/tool_basetool_dill.py
+    - deserialize/file_hub_torch_load.py
+    - deserialize/file_hub_pickle_joblib.py
+  safe:
+    - deserialize/safe_torch_weights_only.py
+    - deserialize/safe_yaml_safe_load.py
+    - deserialize/safe_json_loads.py
+    - deserialize/safe_constant_path.py

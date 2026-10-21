@@ -8,6 +8,7 @@ language: python
 cwe: CWE-78
 base_severity: critical
 sink_class: command
+source_kinds: [http_input, tool_param, llm_output]
 message: >
   Untrusted input reaches a shell command. Pass arguments as a list without
   shell=True, or quote each value with shlex.quote.

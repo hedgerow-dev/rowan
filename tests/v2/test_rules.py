@@ -58,6 +58,7 @@ language: python
 cwe: CWE-78
 base_severity: critical
 sink_class: command
+source_kinds: [http_input]
 message: test
 sinks:
   - id: os-system
@@ -148,7 +149,12 @@ def test_one_rule_per_class_and_source_kind():
     rules = load_rules()
     doc = yaml.safe_load(generate(rules))
     ids = [r["id"] for r in doc["rules"]]
-    pairs = {(c.id, s.kind.value) for c in rules.classes for s in rules.sources}
+    pairs = {
+        (c.id, s.kind.value)
+        for c in rules.classes
+        for s in rules.sources
+        if s.kind in c.source_kinds
+    }
     expected = sorted(f"{cls}.{kind}" for cls, kind in pairs)
     assert ids == expected
     assert "py-command-injection.http_input" in ids
@@ -190,8 +196,15 @@ def _expected_sinks(rel: str) -> set[tuple[str, int, str]]:
     return marks
 
 
-def _findings_in(result, rel: str):
-    return [f for f in result.findings if f.sink.file == rel or f.sink.file.startswith(rel + "/")]
+def _findings_in(result, rel: str, class_id: str):
+    """Findings of one class under a fixture. Another class may rightly fire
+    on the same file (a command fixture can also hold a path traversal)."""
+    return [
+        f
+        for f in result.findings
+        if f.rule.startswith(class_id + ".")
+        and (f.sink.file == rel or f.sink.file.startswith(rel + "/"))
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -205,49 +218,55 @@ def _fixture_cases(kind: str):
     for cls in load_rules().classes:
         for rel in getattr(cls.fixtures, kind):
             path = rel if kind != "pending" else rel.path
-            cases.append(pytest.param(path, id=path))
+            cases.append(pytest.param(path, cls.id, id=path))
     return cases
 
 
 @needs_opengrep
-@pytest.mark.parametrize("rel", _fixture_cases("vulnerable"))
-def test_vulnerable_fixture_found(fixture_scan, rel):
+@pytest.mark.parametrize(("rel", "class_id"), _fixture_cases("vulnerable"))
+def test_vulnerable_fixture_found(fixture_scan, rel, class_id):
     _, result = fixture_scan
     expected = _expected_sinks(rel)
     assert expected, f"{rel} has no `# expect:` markers"
-    got = {(f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel)}
+    got = {
+        (f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel, class_id)
+    }
     assert expected <= got, f"missed: {sorted(expected - got)}"
     assert got <= expected, f"unexpected: {sorted(got - expected)}"
 
 
 @needs_opengrep
-@pytest.mark.parametrize("rel", _fixture_cases("safe"))
-def test_safe_fixture_clean(fixture_scan, rel):
+@pytest.mark.parametrize(("rel", "class_id"), _fixture_cases("safe"))
+def test_safe_fixture_clean(fixture_scan, rel, class_id):
     _, result = fixture_scan
     assert not _expected_sinks(rel), f"{rel} is safe but has `# expect:` markers"
-    assert [(f.sink.file, f.sink.line, f.rule) for f in _findings_in(result, rel)] == []
+    assert [(f.sink.file, f.sink.line, f.rule) for f in _findings_in(result, rel, class_id)] == []
 
 
 @needs_opengrep
-@pytest.mark.parametrize("rel", _fixture_cases("pending"))
-def test_pending_fixture_still_missed(fixture_scan, rel):
+@pytest.mark.parametrize(("rel", "class_id"), _fixture_cases("pending"))
+def test_pending_fixture_still_missed(fixture_scan, rel, class_id):
     """Known misses. When one starts passing, move it to `vulnerable`."""
     _, result = fixture_scan
     expected = _expected_sinks(rel)
     assert expected, f"{rel} has no `# expect:` markers"
-    got = {(f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel)}
+    got = {
+        (f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel, class_id)
+    }
     if expected <= got:
         pytest.fail(f"{rel} is now found; move it from pending to vulnerable")
 
 
 @needs_opengrep
 def test_findings_carry_taint_evidence(fixture_scan):
-    _, result = fixture_scan
+    rules, result = fixture_scan
+    by_rule = rules.rules()
     assert result.findings
     for f in result.findings:
+        cls, kind = by_rule[f.rule]
         assert f.evidence_tier == EvidenceTier.taint_flow
-        assert f.rule == f"py-command-injection.{f.source_kind.value}"
-        assert f.cwe == "CWE-78"
+        assert f.source_kind == kind
+        assert f.cwe == cls.cwe
         assert f.flow[0].kind == StepKind.source
         assert f.flow[-1].kind == StepKind.sink
         assert all(s.kind == StepKind.propagate for s in f.flow[1:-1])
@@ -282,3 +301,9 @@ def test_scan_without_opengrep_raises(monkeypatch):
     monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
     with pytest.raises(opengrep.OpengrepError):
         opengrep.scan(FIXTURES_DIR, load_rules())
+
+
+def test_class_pairs_only_with_its_source_kinds():
+    pairs = load_rules().rules()
+    assert "py-unsafe-deserialization.file" in pairs
+    assert "py-path-traversal.file" not in pairs

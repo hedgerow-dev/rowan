@@ -1,0 +1,138 @@
+# Python path traversal. A sink is a filesystem path argument. Only the
+# path is the sink: file contents written to a fixed path are not a
+# traversal. v1's TNT-PATH-002 matched whole calls (open(...), send_file(...)),
+# so tainted data written to a constant file was reported too.
+
+id: py-path-traversal
+language: python
+cwe: CWE-22
+base_severity: high
+sink_class: path
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses a filesystem path. Reduce it to a bare file name
+  with werkzeug.utils.secure_filename or os.path.basename, or resolve the
+  path and check it is still under the intended base directory.
+
+sinks:
+  - id: builtin-open
+    reason: open() and io.open() open whatever path they are given, so `..`
+      or an absolute path in the input reaches any file the process can read
+      or write.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: open($PATH, ...)
+            - pattern: io.open($PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: pathlib-file-io
+    reason: >
+      A pathlib.Path built from input reads or writes the file it names. The
+      receiver is the sink. For .open() the call must look like Path.open,
+      with no argument or a mode string first, because ZipFile.open(name)
+      takes a member name and an uploaded zip is not a path.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $PATH.$METHOD(...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(read_text|read_bytes|write_text|write_bytes)$
+            - pattern: $PATH.open()
+            - pattern: $PATH.open(mode=$MODE, ...)
+            - patterns:
+                - pattern: $PATH.open("$MODE", ...)
+                - metavariable-regex:
+                    metavariable: $MODE
+                    regex: ^[rwxabt+U]+$
+        - focus-metavariable: $PATH
+
+  - id: os-remove
+    reason: os.remove and os.unlink delete the file at the given path.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: os.remove($PATH, ...)
+            - pattern: os.unlink($PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: shutil-file-ops
+    reason: >
+      The shutil copy, move, delete and unpack helpers take a source and a
+      destination path as their first two arguments; either one chosen by
+      the input reads, overwrites or deletes files outside the intended
+      directory.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: shutil.$FUNC($PATH, ...)
+            - pattern: shutil.$FUNC($OTHER, $PATH, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(copy|copy2|copyfile|copytree|move|rmtree|unpack_archive)$
+        - focus-metavariable: $PATH
+
+  - id: flask-send-file
+    reason: >
+      flask.send_file serves whatever path it is given. send_from_directory
+      passes its filename through werkzeug's safe_join and refuses paths that
+      leave the directory, so only its directory argument is a sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: flask.send_file($PATH, ...)
+            - pattern: flask.send_from_directory($PATH, ...)
+            - pattern: flask.send_from_directory(..., directory=$PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: fastapi-file-response
+    reason: >
+      FastAPI's and Starlette's FileResponse stream the file at their path
+      argument back to the client.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: fastapi.responses.FileResponse($PATH, ...)
+            - pattern: fastapi.responses.FileResponse(..., path=$PATH, ...)
+            - pattern: starlette.responses.FileResponse($PATH, ...)
+            - pattern: starlette.responses.FileResponse(..., path=$PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: tarfile-extractall
+    reason: >
+      TarFile.extractall writes each member to the path stored in the
+      archive, `..` and absolute paths included, unless a filter such as
+      filter="data" is passed (CVE-2007-4559). The archive, the receiver,
+      is the sink. zipfile is left out on purpose: ZipFile.extract and
+      extractall strip absolute paths and `..` from member names.
+    opengrep:
+      patterns:
+        - pattern: $TAR.extractall(...)
+        - pattern-not: $TAR.extractall(..., filter=$FILTER, ...)
+        - pattern-either:
+            - pattern-inside: tarfile.open(...).extractall(...)
+            - pattern-inside: |
+                $TAR = tarfile.open(...)
+                ...
+            - pattern-inside: |
+                with tarfile.open(...) as $TAR:
+                  ...
+        - focus-metavariable: $TAR
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - path/http_flask_open.py
+    - path/http_fastapi_file_response.py
+    - path/http_django_shutil.py
+    - path/tool_langchain_files.py
+    - path/tool_basetool_extract.py
+    - path/llm_openai_write_file.py
+  safe:
+    - path/safe_secure_filename.py
+    - path/safe_basename.py
+    - path/safe_constant_path.py
+    - path/safe_flask_send_from_directory.py
