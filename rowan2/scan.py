@@ -6,7 +6,7 @@ import importlib.metadata
 import subprocess
 from pathlib import Path
 
-from rowan2 import crossfile, opengrep, resolve_ts
+from rowan2 import crossfile, models, opengrep, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, resolve_calls
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
@@ -68,7 +68,7 @@ def scan(
     sanitizers = crossfile.opaque_sanitizers(py_opaque)
     sanitizers += crossfile.opaque_sanitizers(ts_opaque, "typescript")
     result = opengrep.scan(path, ruleset, timeout, sanitizers)
-    version = "; ".join([result.engine_version, *versions])
+    version = "; ".join([result.engine_version, *versions, models.RULES_VERSION])
 
     new = []
     stats: dict[str, crossfile.Stats] = {}
@@ -98,12 +98,16 @@ def scan(
             data["calls_unresolved"] += stats[lang].calls_unresolved
             data["bounds_hit"] += stats[lang].bounds_hit
         coverage[lang] = LanguageCoverage(**data)
+    # Model files carry no dataflow, so they skip the cross-file layer and guard check.
+    model_findings, model_coverage = models.scan_models(target)
+    if model_coverage.files_parsed or model_coverage.files_failed:
+        coverage["models"] = model_coverage
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
         input_hash=result.input_hash,
         coverage=coverage,
-        findings=filter_guarded(target, [*result.findings, *new])[0],
+        findings=[*filter_guarded(target, [*result.findings, *new])[0], *model_findings],
     )
 
 

@@ -17,6 +17,8 @@ from click.testing import CliRunner
 
 from rowan2 import models
 from rowan2.cli import main
+from rowan2.rules import load_rules
+from rowan2.scan import scan
 from rowan2.schema import EvidenceTier, Severity
 
 # Protocol 0's old-style instantiation opcodes. INST names the class inline
@@ -223,3 +225,12 @@ def test_check_model_fail_on_and_formats(tmp_path):
     assert text.exit_code == 0, text.output
     assert "model-pickle-denied-callable  inst.pkl:1" in text.stdout
     assert "models: 1 parsed" in text.stdout
+
+
+def test_directory_scan_includes_model_findings(tmp_path):
+    _write(tmp_path, "weights/inst.pkl", INST_PAYLOAD)
+    _write(tmp_path, "app.py", b"print('hello')\n")
+    result = scan(tmp_path, load_rules(), cache=False)
+    assert [f.rule for f in result.findings] == ["model-pickle-denied-callable"]
+    assert result.coverage["models"].files_parsed == 1
+    assert "hayward" in result.engine_version
