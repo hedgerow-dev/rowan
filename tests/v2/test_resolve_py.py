@@ -6,10 +6,13 @@ Run with ROWAN2_PYRIGHT pointing at a basedpyright-langserver; without one, ever
 """
 
 import json
+import sys
+import threading
 from pathlib import Path
 
 import pytest
 
+from rowan2 import opengrep, resolve_py
 from rowan2.resolve_py import CallEdge, LangserverError, find_langserver, resolve_calls
 
 FIXTURES = Path(__file__).parent / "fixtures" / "resolve"
@@ -138,3 +141,115 @@ def test_missing_langserver_is_a_clear_error(monkeypatch, tmp_path):
     monkeypatch.setenv("ROWAN2_PYRIGHT", str(tmp_path / "nope"))
     with pytest.raises(LangserverError, match="ROWAN2_PYRIGHT"):
         resolve_calls(tmp_path)
+
+
+# ── Failure handling, against a fake langserver ───────────────────────────
+
+FAKE_SERVER = """\
+import json
+import sys
+
+MODE = {mode!r}
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+
+
+def read():
+    length = 0
+    while line := inp.readline().strip():
+        key, _, value = line.partition(b":")
+        if key.lower() == b"content-length":
+            length = int(value)
+    if not length:
+        sys.exit(0)
+    return json.loads(inp.read(length))
+
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    out.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
+    out.flush()
+
+
+while True:
+    msg = read()
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{}}}}}})
+    elif method == "initialized" and MODE == "flood":
+        # Many requests of its own, written without reading stdin in between.
+        for i in range(5000):
+            item = {{"section": "python"}}
+            params = {{"items": [item]}}
+            send({{"jsonrpc": "2.0", "id": i, "method": "workspace/configuration", "params": params}})
+    elif method == "exit":
+        sys.exit(0)
+    elif method and "id" in msg and MODE != "silent":
+        bad = MODE == "malformed" and method == "textDocument/definition"
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"bad": 1}}] if bad else None}})
+"""
+
+
+def _fake_langserver(monkeypatch, tmp_path: Path, mode: str) -> Path:
+    exe = tmp_path / "fake-langserver"
+    exe.write_text(f"#!{sys.executable}\n" + FAKE_SERVER.format(mode=mode), encoding="utf-8")
+    exe.chmod(0o755)
+    monkeypatch.setenv("ROWAN2_PYRIGHT", str(exe))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # Large enough that its didOpen does not fit in a pipe buffer.
+    (repo / "a.py").write_text("def f():\n    g()\n" + "# pad\n" * 50_000, encoding="utf-8")
+    return repo
+
+
+def _resolve_within(repo: Path, seconds: float):
+    """resolve_calls(repo)'s result or exception; fails the test if it hangs."""
+    box: list = []
+
+    def run():
+        try:
+            box.append(resolve_calls(repo))
+        except Exception as exc:  # handed back to the test
+            box.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), f"resolve_calls still running after {seconds}s"
+    return box[0]
+
+
+def test_server_that_stops_answering_is_an_error(monkeypatch, tmp_path):
+    repo = _fake_langserver(monkeypatch, tmp_path, "silent")
+    monkeypatch.setattr(resolve_py, "STALL_SECONDS", 1, raising=False)
+    got = _resolve_within(repo, 20)
+    assert isinstance(got, LangserverError), got
+
+
+def test_server_requests_during_a_large_write_do_not_deadlock(monkeypatch, tmp_path):
+    repo = _fake_langserver(monkeypatch, tmp_path, "flood")
+    got = _resolve_within(repo, 60)
+    assert [(e.caller, e.how) for e in got] == [("a.f", "unresolved")]
+
+
+def test_malformed_answer_is_a_langserver_error(monkeypatch, tmp_path):
+    repo = _fake_langserver(monkeypatch, tmp_path, "malformed")
+    assert isinstance(_resolve_within(repo, 20), LangserverError)
+
+
+def test_unrunnable_langserver_is_a_langserver_error(monkeypatch, tmp_path):
+    exe = tmp_path / "not-a-program"
+    exe.write_bytes(b"\x00\x01\x02 not an executable format")
+    exe.chmod(0o755)
+    monkeypatch.setenv("ROWAN2_PYRIGHT", str(exe))
+    (tmp_path / "a.py").write_text("def f():\n    g()\n", encoding="utf-8")
+    with pytest.raises(LangserverError):
+        resolve_calls(tmp_path)
+
+
+def test_resolver_indexes_the_same_files_as_the_in_file_scan(tmp_path):
+    for rel in ["app.py", "pkg/build/b.py", "build/lib/x.py", "env/pyvenv.cfg", "env/lib/y.py",
+                "venv2/pyvenv.cfg", "venv2/z.py", "node_modules/n.py"]:  # fmt: skip
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x = 1\n", encoding="utf-8")
+    got = [p.relative_to(tmp_path).as_posix() for p in resolve_py._py_files(tmp_path)]
+    assert sorted(got) == opengrep.discover(tmp_path, {"python"})[1]

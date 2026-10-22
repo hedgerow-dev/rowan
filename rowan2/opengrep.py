@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,12 @@ from rowan2.schema import (
 
 EXTENSIONS = {"python": (".py",)}
 SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
+# Build output, skipped at the scan root only: a source package may be named build.
+ROOT_SKIP_DIRS = frozenset({"build", "dist"})
+# File paths per Opengrep run: the list goes on the command line, and ARG_MAX is 1 MiB on
+# macOS and can be as low as 128 KiB on Linux. Runs are independent (no inter-file
+# analysis), so splitting the list does not change the results.
+ARGV_BYTES = 100_000
 MAX_TARGET_BYTES = 1_000_000
 MAX_MEMORY_MIB = 4096
 # Error types and skip reasons that mean a resource bound, not bad input.
@@ -70,22 +77,45 @@ def find_opengrep() -> str | None:
 def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     """Return the scan root and the sorted repo-relative POSIX paths to scan.
 
-    Symlinks, dot-directories (.git, .venv) and vendored trees are skipped.
+    Symlinks, dot-directories (.git, .venv), virtualenvs under any name (a directory
+    holding pyvenv.cfg), top-level build output and vendored trees are skipped.
     """
     exts = tuple(ext for lang in sorted(languages) for ext in EXTENSIONS[lang])
     if target.is_file():
         return target.parent, [target.name]
     files = []
-    for path in target.rglob("*"):
-        parts = path.relative_to(target).parts
-        if any(p.startswith(".") or p in SKIP_DIRS for p in parts):
-            continue
-        if path.is_file() and not path.is_symlink() and path.name.endswith(exts):
-            files.append(path.relative_to(target).as_posix())
+    for dirpath, dirnames, filenames in os.walk(target):  # does not follow symlinks
+        here = Path(dirpath)
+        skip = SKIP_DIRS | ROOT_SKIP_DIRS if here == target else SKIP_DIRS
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not (d.startswith(".") or d in skip or (here / d / "pyvenv.cfg").exists())
+        ]
+        for name in filenames:
+            path = here / name
+            if name.startswith(".") or not name.endswith(exts):
+                continue
+            if path.is_file() and not path.is_symlink():
+                files.append(path.relative_to(target).as_posix())
     return target, sorted(files)
 
 
-def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: int) -> dict:
+def _batches(files: list[str]) -> list[list[str]]:
+    """Consecutive runs of `files` whose paths fit in ARGV_BYTES."""
+    batches: list[list[str]] = []
+    size = 0
+    for f in files:
+        n = len(f.encode("utf-8")) + 1
+        if not batches or size + n > ARGV_BYTES:
+            batches.append([])
+            size = 0
+        batches[-1].append(f)
+        size += n
+    return batches
+
+
+def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: float) -> dict:
     args = [
         binary,
         "scan",
@@ -214,29 +244,49 @@ def scan(
         for rule in doc["rules"]:
             rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *sanitizers]
         run_yaml = yaml.dump(doc, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
+    # One Opengrep run per batch of files, all within the one timeout.
+    out: dict[str, list] = {"results": [], "errors": [], "scanned": [], "skipped": []}
+    timed_out: set[str] = set()
+    deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        try:
-            out = _run(binary, rules_file, root, files, timeout) if files else {}
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            out, timed_out = {}, True
+        for batch in _batches(files):
+            left = deadline - time.monotonic()
+            try:
+                part = _run(binary, rules_file, root, batch, left) if left > 0 else None
+            except subprocess.TimeoutExpired:
+                part = None
+            if part is None:
+                timed_out.update(batch)
+                continue
+            out["results"] += part.get("results", [])
+            out["errors"] += part.get("errors", [])
+            out["scanned"] += part.get("paths", {}).get("scanned", [])
+            out["skipped"] += part.get("paths", {}).get("skipped", [])
 
     # Every file handed to Opengrep is either parsed or listed as failed.
     failed: dict[str, bool] = {}  # path -> failed because a bound was hit
-    for err in out.get("errors", []):
+    for err in out["errors"]:
         kind = err.get("type")
         kind = kind[0] if isinstance(kind, list) else kind
         failed[err["path"]] = failed.get(err["path"], False) or kind in BOUND_ERRORS
-    for skip in out.get("paths", {}).get("skipped", []):
+    for skip in out["skipped"]:
         if skip["path"] in files:
             bound = skip.get("reason") in BOUND_SKIPS
             failed[skip["path"]] = failed.get(skip["path"], False) or bound
-    scanned = set(out.get("paths", {}).get("scanned", []))
+    scanned = set(out["scanned"])
     for path in files:
         if path not in scanned:
-            failed.setdefault(path, timed_out)
+            failed.setdefault(path, path in timed_out)
+    # A result without a dataflow trace has no evidence to report. Its file counts as
+    # not fully analyzed, as if a bound was hit there, rather than silently losing it.
+    findings = []
+    for r in out["results"]:
+        if "dataflow_trace" in r["extra"]:
+            findings.append(_finding(r, rules))
+        else:
+            failed[r["path"]] = True
 
     coverage = {}
     for lang in sorted(languages):
@@ -255,5 +305,5 @@ def scan(
         rules_version="sha256:" + hashlib.sha256(rules_yaml.encode("utf-8")).hexdigest()[:16],
         input_hash=hash_inputs((p, (root / p).read_bytes()) for p in files),
         coverage=coverage,
-        findings=[_finding(r, rules) for r in out.get("results", [])],
+        findings=findings,
     )

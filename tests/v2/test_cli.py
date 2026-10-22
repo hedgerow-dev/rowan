@@ -1,6 +1,8 @@
 """Tests for the v2 command line (rowan2.cli)."""
 
 import json
+import platform
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,12 +10,26 @@ from click.testing import CliRunner
 
 from rowan2 import opengrep
 from rowan2.cli import main
+from rowan2.resolve_py import LangserverError, find_langserver
 
 COMMAND_DIR = Path(__file__).parent / "fixtures" / "rules" / "command"
 VULNERABLE = COMMAND_DIR / "http_flask_os_system.py"
 SAFE = COMMAND_DIR / "safe_constant_command.py"
 
 needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+needs_langserver = pytest.mark.skipif(
+    not _have_langserver(), reason="no basedpyright-langserver (set ROWAN2_PYRIGHT)"
+)
 
 
 def _run(*args: str):
@@ -88,3 +104,15 @@ def test_self_test_passes():
     result = _run("self-test")
     assert result.exit_code == 0, result.stdout
     assert "[FAIL]" not in result.stdout
+
+
+@needs_opengrep
+@needs_langserver
+def test_engine_version_names_the_resolver_and_its_interpreter():
+    with_python = _run("scan", str(COMMAND_DIR), "-f", "json", "--python", sys.executable)
+    without = _run("scan", str(COMMAND_DIR), "-f", "json")
+    assert with_python.exit_code == 0, with_python.stderr
+    version = json.loads(with_python.stdout)["engine_version"]
+    assert "; basedpyright " in version
+    assert version.endswith(f"; python Python {platform.python_version()}")
+    assert json.loads(without.stdout)["engine_version"].endswith("; python none")

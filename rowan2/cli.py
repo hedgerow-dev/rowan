@@ -56,8 +56,10 @@ def _text(result: ScanResult) -> str:
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
     exts = ", ".join(ext for lang in result.coverage for ext in opengrep.EXTENSIONS[lang])
     skipped = ", ".join(sorted(opengrep.SKIP_DIRS))
+    top = ", ".join(sorted(opengrep.ROOT_SKIP_DIRS))
     lines.append(
-        f"Not analyzed: files other than {exts}, symlinks, dot-directories, and {skipped}."
+        f"Not analyzed: files other than {exts}, symlinks, dot-directories, virtualenvs,"
+        f" {skipped}, and top-level {top}."
     )
     lines.append(f"{len(result.findings)} findings" if result.findings else "No findings")
     return "\n".join(lines) + "\n"

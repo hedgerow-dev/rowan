@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -25,8 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-SKIP_DIRS = {"node_modules", "site-packages", "__pycache__", "venv"}
+from rowan2 import opengrep
+
 WINDOW = 256  # definition requests in flight at once
+# The server is taken to be stuck after this long with requests out and no answer. It is
+# counted from the last answer or request, so a large repo that keeps answering never trips it.
+STALL_SECONDS = 300
 ALIAS_HOPS = 3
 ANALYSIS = {
     "typeCheckingMode": "off",
@@ -281,15 +286,8 @@ def _dotted(node: ast.expr) -> list[str] | None:
 
 
 def _py_files(root: Path) -> list[Path]:
-    out = []
-    for p in sorted(root.rglob("*.py")):
-        dirs = p.relative_to(root).parts[:-1]
-        if any(d in SKIP_DIRS or d.startswith(".") for d in dirs):
-            continue
-        if not p.resolve().is_relative_to(root):  # symlink out of the repo
-            continue
-        out.append(p)
-    return out
+    """The files the in-file scan sees, in Path order (a package before a same-named module)."""
+    return sorted(root / f for f in opengrep.discover(root, {"python"})[1])
 
 
 class _Repo:
@@ -379,16 +377,29 @@ class _Lsp:
         self.replies: dict[int, dict] = {}
         self.cv = threading.Condition()
         self.window = threading.Semaphore(WINDOW)
-        self.write_lock = threading.Lock()
+        self.progress = time.monotonic()
         self.dead = False
+        self.error = "exited unexpectedly"
+        # Only the writer thread writes. If the reader wrote its replies to the server's
+        # requests itself, it could block behind a large didOpen while the server blocks
+        # writing to a reader that has stopped reading.
+        self.outbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
         threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._write, daemon=True).start()
 
     def _send(self, msg: dict) -> None:
         body = json.dumps(msg).encode()
-        with self.write_lock:
-            assert self.proc.stdin is not None
-            self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
-            self.proc.stdin.flush()
+        self.outbox.put(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    def _write(self) -> None:
+        stdin = self.proc.stdin
+        assert stdin is not None
+        try:
+            while (data := self.outbox.get()) is not None:
+                stdin.write(data)
+                stdin.flush()
+        except OSError:
+            pass  # the server is gone; the reader sees its output end
 
     def _read(self) -> None:
         out = self.proc.stdout
@@ -408,8 +419,11 @@ class _Lsp:
                 elif "id" in msg:
                     with self.cv:
                         self.replies[msg["id"]] = msg
+                        self.progress = time.monotonic()
                         self.cv.notify_all()
                     self.window.release()
+        except Exception as exc:  # any bad frame ends the connection
+            self.error = f"sent a malformed message ({type(exc).__name__})"
         finally:
             with self.cv:
                 self.dead = True
@@ -432,11 +446,17 @@ class _Lsp:
                     result.append({})
         self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
 
+    def _stuck(self) -> LangserverError:
+        self.proc.kill()
+        return LangserverError(f"basedpyright-langserver gave no answer for {STALL_SECONDS}s")
+
     def request(self, method: str, params: dict | None) -> int:
-        self.window.acquire()
+        if not self.window.acquire(timeout=STALL_SECONDS):
+            raise self._stuck()
         if self.dead:
-            raise LangserverError("basedpyright-langserver exited unexpectedly")
+            raise LangserverError(f"basedpyright-langserver {self.error}")
         self.next_id += 1
+        self.progress = time.monotonic()
         self._send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         return self.next_id
 
@@ -446,9 +466,11 @@ class _Lsp:
             for i in ids:
                 while i not in self.replies:
                     if self.dead:
-                        raise LangserverError("basedpyright-langserver exited unexpectedly")
+                        raise LangserverError(f"basedpyright-langserver {self.error}")
                     if deadline is not None and time.monotonic() > deadline:
                         raise LangserverError("basedpyright-langserver stopped answering")
+                    if time.monotonic() - self.progress > STALL_SECONDS:
+                        raise self._stuck()
                     self.cv.wait(1)
             return [self.replies.pop(i).get("result") for i in ids]
 
@@ -520,6 +542,7 @@ class _Lsp:
         except (LangserverError, OSError, subprocess.TimeoutExpired):
             self.proc.kill()
             self.proc.wait()
+        self.outbox.put(None)
 
 
 def _qualify(module: str, qualname: str) -> str:
@@ -542,8 +565,15 @@ def resolve_calls(root: Path, python: Path | None = None) -> list[CallEdge]:
     Usually one edge per call. A call on a union-typed receiver (`a: A | B; a.run()`)
     gets one edge per repo method Pyright names, since any of them may run.
     `python` is the project's interpreter, so Pyright can see installed dependencies.
+    Every failure, the langserver's or a malformed answer, is raised as LangserverError.
     """
-    root = Path(root).resolve()
+    try:
+        return _resolve(Path(root).resolve(), python)
+    except (OSError, ValueError, LookupError, TypeError) as exc:
+        raise LangserverError(f"call resolution failed: {type(exc).__name__}: {exc}") from exc
+
+
+def _resolve(root: Path, python: Path | None) -> list[CallEdge]:
     exe = find_langserver()
     repo = _Repo(root)
     sites: list[_Site] = []

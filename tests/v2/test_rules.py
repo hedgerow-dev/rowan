@@ -314,6 +314,75 @@ def test_scan_result_is_byte_identical_across_runs(fixture_scan):
     assert to_canonical_json(first) == to_canonical_json(second)
 
 
+@needs_opengrep
+def test_file_list_is_split_under_the_argv_budget(monkeypatch):
+    rules = load_rules()
+    whole = opengrep.scan(FIXTURES_DIR, rules)
+    budget = 2000
+    batches = []
+    real_run = opengrep._run
+
+    def run(binary, rules_file, root, files, timeout):
+        batches.append(files)
+        return real_run(binary, rules_file, root, files, timeout)
+
+    monkeypatch.setattr(opengrep, "ARGV_BYTES", budget, raising=False)
+    monkeypatch.setattr(opengrep, "_run", run)
+    split = opengrep.scan(FIXTURES_DIR, rules)
+    assert len(batches) > 1
+    assert all(sum(len(f.encode()) + 1 for f in b) <= budget for b in batches)
+    assert [f for b in batches for f in b] == opengrep.discover(FIXTURES_DIR, {"python"})[1]
+    assert to_canonical_json(split) == to_canonical_json(whole)
+
+
+def test_discovery_skips_virtualenvs_build_output_and_symlinks(tmp_path):
+    for rel in [
+        "app.py",
+        "pkg/ok.py",
+        "env/pyvenv.cfg",
+        "env/lib/python3.12/x.py",
+        "build/lib/pkg/ok.py",
+        "dist/z.py",
+        "pkg/build/wheel.py",  # a source package named build, below the root
+        "pkg/dist/meta.py",
+        "node_modules/n.py",
+        "pkg/site-packages/s.py",
+        "pkg/__pycache__/c.py",
+        ".venv/v.py",
+        "outside/o.py",
+    ]:
+        _write(tmp_path, rel, "x = 1\n")
+    (tmp_path / "pkg" / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    (tmp_path / "pkg" / "linked.py").symlink_to(tmp_path / "app.py")
+    files = opengrep.discover(tmp_path, {"python"})[1]
+    assert files == [
+        "app.py",
+        "outside/o.py",
+        "pkg/build/wheel.py",
+        "pkg/dist/meta.py",
+        "pkg/ok.py",
+    ]
+
+
+def test_result_without_a_trace_is_a_coverage_gap(monkeypatch, tmp_path):
+    rules = load_rules()
+    _write(tmp_path, "a.py", "x = 1\n")
+    _write(tmp_path, "b.py", "x = 1\n")
+    rule_id = sorted(rules.rules())[0]
+    out = {
+        "results": [{"path": "a.py", "extra": {"metadata": {"rowan_rule": rule_id}}}],
+        "errors": [],
+        "paths": {"scanned": ["a.py", "b.py"]},
+    }
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    monkeypatch.setattr(opengrep, "_version", lambda binary: "test")
+    monkeypatch.setattr(opengrep, "_run", lambda *args: out)
+    result = opengrep.scan(tmp_path, rules)
+    assert result.findings == []
+    cov = result.coverage["python"]
+    assert (cov.files_parsed, cov.failed_files, cov.bounds_hit) == (1, ["a.py"], 1)
+
+
 def test_scan_without_opengrep_raises(monkeypatch):
     monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
     with pytest.raises(opengrep.OpengrepError):
