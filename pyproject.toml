@@ -36,6 +36,8 @@ dependencies = [
     "filelock>=3.16,<4.0",
     "tomli>=2.0,<3.0; python_version < '3.11'",
     "basedpyright>=1.40,<2.0",
+    "tree-sitter>=0.23,<1.0",
+    "tree-sitter-go>=0.23,<1.0",
 ]
 
 [project.optional-dependencies]

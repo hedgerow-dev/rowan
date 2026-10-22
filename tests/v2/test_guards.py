@@ -7,11 +7,12 @@ the py_agent_cases fixed and vulnerable twins."""
 import ast
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
-from rowan2 import opengrep
+from rowan2 import opengrep, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
@@ -69,8 +70,8 @@ def _cases() -> dict[str, Finding]:
 CASE_FINDINGS = _cases()
 
 
-def test_non_python_finding_is_kept(tmp_path):
-    """The guard check is Python-only; a TypeScript sink file is never parsed."""
+def test_sink_outside_a_function_is_kept(tmp_path):
+    """A TypeScript sink at module level has no function to find a guard in."""
     (tmp_path / "app.ts").write_text("x = 1\n", encoding="utf-8")
     finding = _finding("app.ts", 1, "x", 1, "fetch(x)")
     assert filter_guarded(tmp_path, [finding]) == ([finding], [])
@@ -205,3 +206,154 @@ def test_scan_applies_the_guard_check(tmp_path):
     )
     assert opengrep.scan(app, load_rules()).findings
     assert scan(app, load_rules()).findings == []
+
+
+# TypeScript, JavaScript and Go: the same shapes, from cases.ts and cases.go.
+
+_CASE_START = re.compile(r"\b((?:guarded|kept)_\w+)\b[^(\n]*\((\w+)")
+_LANG_RULE = {".ts": "ts", ".go": "go"}
+_CWE_CLASS = {"CWE-22": "path-traversal", "CWE-78": "command-injection", "CWE-89": "sql-injection"}
+
+
+def _foreign_cases(name: str) -> dict[str, Finding]:
+    """One finding per guarded_*/kept_* function, as in _cases(): the first
+    parameter is the source and the `// sink: <expr>` line is the sink. Names
+    with `_path_` are CWE-22, `_cmd_` CWE-78, `_sql_` CWE-89, the rest SSRF."""
+    lines = (FIXTURES / name).read_text(encoding="utf-8").splitlines()
+    starts = [(n, m) for n, line in enumerate(lines, 1) if (m := _CASE_START.search(line))]
+    cases = {}
+    for i, (start, match) in enumerate(starts):
+        end = starts[i + 1][0] if i + 1 < len(starts) else len(lines) + 1
+        sinks = [
+            (n, m.group(1))
+            for n in range(start, end)
+            if (m := re.search(r"// sink: (.+)$", lines[n - 1]))
+        ]
+        case = match.group(1)
+        assert len(sinks) == 1, case
+        cwe = "CWE-918"
+        for part, code in (("_path_", "CWE-22"), ("_cmd_", "CWE-78"), ("_sql_", "CWE-89")):
+            if part in case:
+                cwe = code
+        finding = _finding(name, start, match.group(2), sinks[0][0], sinks[0][1], cwe)
+        rule = f"{_LANG_RULE[Path(name).suffix]}-{_CWE_CLASS.get(cwe, 'ssrf')}.tool_param"
+        cases[f"{name}:{case}"] = finding.model_copy(update={"rule": rule})
+    return cases
+
+
+FOREIGN_FINDINGS = {**_foreign_cases("cases.ts"), **_foreign_cases("cases.go")}
+
+
+@pytest.mark.parametrize("name", sorted(FOREIGN_FINDINGS))
+def test_foreign_case(name):
+    finding = FOREIGN_FINDINGS[name]
+    kept, suppressed = filter_guarded(FIXTURES, [finding])
+    if name.split(":")[1].startswith("guarded_"):
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
+def test_foreign_cases_in_one_call_keep_order():
+    """All cases at once: one extractor run for the TypeScript files, the same
+    split as one at a time, input order kept."""
+    findings = list(FOREIGN_FINDINGS.values())
+    kept, suppressed = filter_guarded(FIXTURES, findings)
+    assert suppressed == [f for f in findings if ":guarded_" in _case_key(f)]
+    assert kept == [f for f in findings if ":kept_" in _case_key(f)]
+
+
+def _case_key(finding: Finding) -> str:
+    return next(k for k, f in FOREIGN_FINDINGS.items() if f is finding)
+
+
+def test_go_without_tree_sitter_keeps_findings(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tree_sitter_go", None)
+    finding = FOREIGN_FINDINGS["cases.go:guarded_map_bool"]
+    assert filter_guarded(FIXTURES, [finding]) == ([finding], [])
+
+
+def test_typescript_without_node_keeps_findings(monkeypatch):
+    def no_node():
+        raise resolve_ts.ResolverError("no node")
+
+    monkeypatch.setattr(resolve_ts, "find_node", no_node)
+    finding = FOREIGN_FINDINGS["cases.ts:guarded_includes_const"]
+    assert filter_guarded(FIXTURES, [finding]) == ([finding], [])
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_opengrep_go_and_typescript_guards(tmp_path):
+    """Real Opengrep findings: the early-exit guard drops the guarded copy of each
+    handler and keeps the unguarded one."""
+    (tmp_path / "files.go").write_text(
+        "package files\n\n"
+        'import (\n\t"net/http"\n\t"os"\n\t"path/filepath"\n\t"strings"\n)\n\n'
+        'const root = "/srv/notes"\n\n'
+        "func readSafe(w http.ResponseWriter, r *http.Request) {\n"
+        '\tfull := filepath.Join(root, r.URL.Query().Get("name"))\n'
+        '\tif !strings.HasPrefix(full, root+"/") {\n'
+        '\t\thttp.Error(w, "bad path", http.StatusBadRequest)\n'
+        "\t\treturn\n"
+        "\t}\n"
+        "\tos.ReadFile(full)\n"
+        "}\n\n"
+        "func readOpen(w http.ResponseWriter, r *http.Request) {\n"
+        '\tfull := filepath.Join(root, r.URL.Query().Get("name"))\n'
+        "\tos.ReadFile(full)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "server.ts").write_text(
+        'import express from "express";\n'
+        'import { exec } from "child_process";\n\n'
+        "const app = express();\n"
+        "const NAME_RE = /^[a-z]{1,20}$/;\n\n"
+        'app.get("/safe", (req, res) => {\n'
+        "  const name = String(req.query.name);\n"
+        "  if (!NAME_RE.test(name)) {\n"
+        "    return res.status(400).end();\n"
+        "  }\n"
+        '  exec("ls " + name);\n'
+        "});\n\n"
+        'app.get("/open", (req, res) => {\n'
+        "  const name = String(req.query.name);\n"
+        '  exec("ls " + name);\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    findings = opengrep.scan(tmp_path, load_rules()).findings
+    kept, suppressed = filter_guarded(tmp_path, findings)
+    assert sorted((f.sink.file, f.sink.line) for f in suppressed) == [
+        ("files.go", 18),
+        ("server.ts", 12),
+    ]
+    assert sorted((f.sink.file, f.sink.line) for f in kept) == [
+        ("files.go", 23),
+        ("server.ts", 17),
+    ]
+
+
+def test_go_allowlist_written_in_another_package_file(tmp_path):
+    """A package-level map is shared by every file of the package: a write in a
+    sibling file means it is no constant."""
+    guard = (
+        "package hosts\n\n"
+        'var allowed = map[string]bool{"a.example": true}\n\n'
+        "func get(host string) {\n"
+        "\tif !allowed[host] {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\thttp.Get(host)\n"
+        "}\n"
+    )
+    (tmp_path / "get.go").write_text(guard, encoding="utf-8")
+    finding = _finding("get.go", 5, "host", 9, "host")
+    assert filter_guarded(tmp_path, [finding]) == ([], [finding])
+    (tmp_path / "init.go").write_text(
+        'package hosts\n\nfunc init() {\n\tallowed[os.Getenv("EXTRA")] = true\n}\n',
+        encoding="utf-8",
+    )
+    assert filter_guarded(tmp_path, [finding]) == ([finding], [])
+    (tmp_path / "init.go").write_text("package hosts\n\nfunc init() {\n", encoding="utf-8")
+    assert filter_guarded(tmp_path, [finding]) == ([finding], [])

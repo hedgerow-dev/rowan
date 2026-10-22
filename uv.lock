@@ -968,6 +968,8 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
+    { name = "tree-sitter" },
+    { name = "tree-sitter-go" },
 ]
 
 [package.optional-dependencies]
@@ -1005,7 +1007,9 @@ requires-dist = [
     { name = "rich", specifier = ">=13.0,<14.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4,<1.0" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0,<3.0" },
+    { name = "tree-sitter", specifier = ">=0.23,<1.0" },
     { name = "tree-sitter", marker = "extra == 'js-crossfile'", specifier = ">=0.21,<1.0" },
+    { name = "tree-sitter-go", specifier = ">=0.23,<1.0" },
     { name = "tree-sitter-go", marker = "extra == 'js-crossfile'", specifier = ">=0.21,<1.0" },
     { name = "tree-sitter-javascript", marker = "extra == 'js-crossfile'", specifier = ">=0.21,<1.0" },
     { name = "tree-sitter-typescript", marker = "extra == 'js-crossfile'", specifier = ">=0.21,<1.0" },

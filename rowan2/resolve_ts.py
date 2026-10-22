@@ -102,14 +102,33 @@ def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[
         raise ResolverError(f"call resolution failed: {type(exc).__name__}: {exc}") from exc
 
 
-def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict]]:
+def guard_facts(root: Path, files: list[str]) -> dict[str, dict | None]:
+    """The extractor's guard mode: for each file, the form of its functions that
+    rowan2.guards checks for early-exit guards, or None for a file that does not
+    parse. Only parses, so it is quick and needs no call resolution. Every failure
+    is raised as ResolverError."""
+    if not files:
+        return {}
+    try:
+        out = json.loads(
+            _run({"root": str(Path(root).resolve()), "files": files, "mode": "guards"})
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ResolverError(f"guard facts failed: {exc}") from exc
+    if not isinstance(out, dict):
+        raise ResolverError("guard facts failed: not an object")
+    return out
+
+
+def _run(request: dict) -> bytes:
+    """The extractor's output for one request."""
     node, typescript = find_node(), find_typescript()
-    request = json.dumps({"root": str(root), "files": files, "typescript": str(typescript)})
+    data = json.dumps({**request, "typescript": str(typescript)})
     try:
         # The bundled runtime and Rowan's own extractor, list-form argv, no shell.
         proc = subprocess.run(  # noqa: S603
             [str(node), str(EXTRACTOR)],
-            input=request.encode("utf-8"),
+            input=data.encode("utf-8"),
             capture_output=True,
             timeout=TIMEOUT,
             cwd=TS_DIR,
@@ -119,7 +138,11 @@ def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, di
     if proc.returncode:
         tail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:]
         raise ResolverError(f"the TypeScript extractor exited {proc.returncode}: {' '.join(tail)}")
-    out = json.loads(proc.stdout)
+    return proc.stdout
+
+
+def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict]]:
+    out = json.loads(_run({"root": str(root), "files": files}))
     edges = _edges(out["edges"], set(files))
     tables = {t["file"]: t for t in out["files"]}
     if not _well_formed(tables, set(files)):

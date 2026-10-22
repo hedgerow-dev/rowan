@@ -34,6 +34,9 @@ rowan2.crossfile of each return value) protects its callers.
 Ported from v1 rowan/analysis/guard_clause.py: the exit test, membership
 polarity (allowlist `not in`, named blocklist `in`), the one-hop alias and the
 reassignment check, the latter widened to cover loops that re-run the sink.
+
+TypeScript, JavaScript and Go sinks get the same check on a language-neutral
+form of each function (see the section at the end of this file).
 """
 
 import ast
@@ -41,6 +44,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from rowan2 import resolve_ts
 from rowan2.schema import Finding, FlowStep
 
 _BLOCKLIST_NAME_RE = re.compile(r"(?i)block|deny|forbid|ban|reject")
@@ -67,8 +71,17 @@ def filter_guarded(
     its sink. When `candidates` is given, each kept finding behind a generic
     predicate guard is appended to it with the guard's line."""
     repo = Repo(root)
+    foreign = _Foreign(root, findings)
     kept, suppressed = [], []
     for finding in findings:
+        if finding.sink.file.endswith(_FOREIGN_EXTS):
+            facts = foreign.facts(finding.sink.file)
+            try:
+                kind = _ir_check(facts, finding.flow, finding.cwe) if facts else None
+            except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+                kind = None  # a malformed or too deeply nested form keeps the finding
+            (suppressed if kind else kept).append(finding)
+            continue
         tree = repo.tree(finding.sink.file)
         kind, line = _check(repo, tree, finding.flow, finding.cwe) if tree else (None, 0)
         if kind == "candidate" and candidates is not None:
@@ -859,3 +872,890 @@ def _call_name(call: ast.Call) -> str | None:
     if isinstance(call.func, ast.Attribute):
         return call.func.attr
     return None
+
+
+# ---------------------------------------------------------------------------
+# TypeScript, JavaScript and Go
+#
+# The same check, on a language-neutral form of each function in the sink's
+# file: ts/extract.js builds it in guard mode (the bundled TypeScript compiler's
+# parser) and _GoFile builds it from tree-sitter-go. A file that does not parse,
+# or a parser that is not installed, keeps every finding in it.
+#
+# A file's form is {"lang", "funcs"}; each function is
+#   {"start", "end", "locals", "stores": [[name, line, nested]], "loops":
+#    [[start, end]], "body": [stmt]}
+# where a store is any write or declaration of a name (an element or property
+# write counts against its root name), `nested` marks one inside a closure, which
+# may run at any time, and a statement is
+#   {"line", "end", "blocks": [[stmt]], "assigns": [assign]} plus, for an if,
+#   "kind": "if", "test", "exits" (the then-branch's last statement leaves),
+#   "init" (Go's `if init; cond`), with blocks [then, else].
+# An assign is {"line", "targets", "value"}, the value one of {"copy": name},
+# {"collapse": true} (realpath, path.resolve, filepath.Clean and the like),
+# {"url": name} (new URL(name), url.Parse(name)), or {"slot", "nil", "test"}: the
+# target at `slot` is true (nil when "nil") exactly when "test" holds, as for
+# `ok := ALLOWED.includes(x)` or Go's `_, err := strconv.Atoi(x)`.
+#
+# A test is {"not": t}, {"and": [t]}, {"or": [t]}, {"var": name, "nil": bool}
+# (a boolean name, or Go's `err == nil`), or a closed shape that holds when the
+# value passed, on a subject "s" = {"name", "collapsed"?, "host"?}:
+#   {"member": true}  equal to an element of a constant collection: an array,
+#                     Set, Go map or slice literal, or such a file-level constant
+#                     that the file never writes or hands out,
+#   {"prefix": {"value", "sep"}}  starts with a constant: its value when known,
+#                     and whether it is a constant that ends in a path separator,
+#   {"regex": pattern, "flags"}  matches a literal or constant pattern,
+#   {"type": true}    is a number (Number.isInteger, typeof "number", a Go
+#                     strconv.Atoi that returned no error).
+# The producers resolve constants, so every shape here is already closed; the
+# soundness rules that depend on the finding (its class, its variable, `..`
+# collapsed) are applied below, as for Python. A shape never counts for SSRF when
+# it only proves the value is a number: http://2130706433/ is 127.0.0.1.
+# ---------------------------------------------------------------------------
+
+_TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_FOREIGN_EXTS = (*_TS_EXTS, ".go")
+_IDENT = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
+
+
+class _Foreign:
+    """The forms of the TypeScript, JavaScript and Go sink files, built on first
+    use. One extractor run covers every TypeScript and JavaScript sink file."""
+
+    def __init__(self, root: Path, findings: list[Finding]):
+        self.root = Path(root)
+        self.ts_files = sorted({f.sink.file for f in findings if f.sink.file.endswith(_TS_EXTS)})
+        self.ts: dict | None = None
+        self.go: dict[str, dict | None] = {}
+        self.go_trees: dict[Path, object] = {}
+
+    def go_tree(self, path: Path):
+        if path not in self.go_trees:
+            self.go_trees[path] = _go_parse(path)
+        return self.go_trees[path]
+
+    def facts(self, rel: str) -> dict | None:
+        if rel.endswith(_TS_EXTS):
+            if self.ts is None:
+                try:
+                    self.ts = resolve_ts.guard_facts(self.root, self.ts_files)
+                except resolve_ts.ResolverError:
+                    self.ts = {}
+            return self.ts.get(rel)
+        if rel not in self.go:
+            # A package-level var is shared by every file in the directory's package,
+            # so all of them are read to tell whether a collection is a constant.
+            path = self.root / rel
+            tree = self.go_tree(path)
+            siblings = [self.go_tree(p) for p in sorted(path.parent.glob("*.go")) if p != path]
+            try:
+                self.go[rel] = _GoFile(tree, siblings).facts() if tree is not None else None
+            except RecursionError:  # nesting deeper than Python's stack
+                self.go[rel] = None
+        return self.go[rel]
+
+
+def _ir_check(facts: dict, flow: list[FlowStep], cwe: str) -> str | None:
+    """The kind of guard that protects the flow's sink, or None: _check on the
+    language-neutral form."""
+    sink_line = flow[-1].line
+    funcs = [f for f in facts["funcs"] if f["start"] <= sink_line <= f["end"]]
+    if not funcs:
+        return None
+    func = max(funcs, key=lambda f: (f["start"], -f["end"]))
+    var = _ir_sink_var(func, flow)
+    if var is None:
+        return None
+    found, dominating = _ir_dominating(func["body"], sink_line)
+    if not found:
+        return None
+
+    def ctx_at(stmt: dict) -> _IrCtx:
+        before = [s for s in dominating if s["end"] < stmt["line"]]
+        init = stmt.get("init", [])
+        assigns = [a for s in before for a in s.get("assigns", ())] + init
+        ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, facts["lang"], assigns)
+        # Go's `if x := other; ...` tests a new x, not the one the sink reads.
+        shadowed = {t for a in init for t in a["targets"]}
+        ctx.names -= shadowed
+        ctx.collapsed -= shadowed
+        return ctx
+
+    # Stores are counted from the line before the branch that is known to run (the
+    # one after an exiting then-branch, or the then-branch itself), so an else
+    # branch or a store sharing the check's line is never skipped.
+    for stmt in dominating:
+        if stmt.get("kind") != "if" or not stmt["exits"]:
+            continue
+        kind = _passes({"not": stmt["test"]}, ctx_at(stmt))
+        if kind and not _ir_reassigned(func, var, stmt["blocks"][0][-1]["end"] - 1, sink_line):
+            return kind
+    # The sink inside the branch a check selects: `if (ALLOWED.includes(h)) fetch(h)`.
+    for stmt in _ir_enclosing_ifs(func["body"], sink_line):
+        kind = _passes(stmt["test"], ctx_at(stmt))
+        if kind and not _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
+            return kind
+    return None
+
+
+def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
+    """_sink_var without a parser for the snippet: every identifier in it that is
+    not a property name (after a single `.`) and is a local of the function.
+    Identifiers inside string literals are counted too, which can only keep a
+    finding."""
+    sink = flow[-1]
+    text = sink.snippet
+    local = set(func["locals"])
+    in_sink = set()
+    for m in _IDENT.finditer(text):
+        i = m.start()
+        if text[i - 1 : i] == "." and text[max(0, i - 3) : i] != "...":
+            continue
+        if m.group() in local:
+            in_sink.add(m.group())
+    if len(in_sink) != 1:
+        return None
+    var = in_sink.pop()
+    on_flow = any(step.file == sink.file and step.snippet == var for step in flow[:-1])
+    return var if on_flow or text.strip() == var else None
+
+
+def _ir_dominating(block: list[dict], sink_line: int) -> tuple[bool, list[dict]]:
+    """_dominating on the neutral form: a statement's blocks are its branches."""
+    before: list[dict] = []
+    for stmt in block:
+        if not stmt["line"] <= sink_line <= stmt["end"]:
+            before.append(stmt)
+            continue
+        # A branch holding the sink's line; none when two do, since a line shared
+        # by two branches does not say which one the sink is in.
+        holding = []
+        for sub in stmt.get("blocks", ()):
+            found, inner = _ir_dominating(sub, sink_line)
+            if found:
+                holding.append(inner)
+        return True, before + (holding[0] if len(holding) == 1 else [])
+    return False, []
+
+
+def _ir_enclosing_ifs(block: list[dict], sink_line: int) -> list[dict]:
+    """_enclosing_ifs on the neutral form. A line shared by two branches does not
+    say which one the sink is in, so it ends the walk."""
+    for stmt in block:
+        if not stmt["line"] <= sink_line <= stmt["end"]:
+            continue
+        blocks = stmt.get("blocks", [])
+        holding = [b for b in blocks if b and b[0]["line"] <= sink_line <= b[-1]["end"]]
+        if len(holding) != 1:
+            return []
+        inner = _ir_enclosing_ifs(holding[0], sink_line)
+        if stmt.get("kind") == "if":
+            return [stmt, *inner] if holding[0] is blocks[0] else inner
+        return inner
+    return []
+
+
+def _ir_reassigned(func: dict, name: str, after: int, until: int) -> bool:
+    """_reassigned on the neutral form. A store inside a closure counts wherever
+    it is, since the closure may run between the check and the sink, and so does
+    one on the sink's own line (`x = y; fetch(x)`)."""
+    if "by_name" not in func:
+        func["by_name"] = {}
+        for n, line, nested in func["stores"]:
+            func["by_name"].setdefault(n, []).append((line, nested))
+    stores = func["by_name"].get(name)
+    if not stores:
+        return False
+    end = until
+    for start, stop in func["loops"]:
+        if after < start <= until <= stop:
+            end = max(end, stop)
+    return any(nested or after < line <= end for line, nested in stores)
+
+
+class _IrCtx:
+    """What a test at `line` may assume: the tainted names (the variable and its
+    one-hop copies), the ones holding a `..`-collapsed path, the URL objects
+    parsed from them, and the assignments on the path before the test. A host
+    check on a URL object covers the string it was parsed from, never the object
+    itself, which a call it is handed may change without a store."""
+
+    def __init__(
+        self, func: dict, var: str, line: int, sink_line: int, cwe: str, lang: str, assigns
+    ):
+        self.func, self.line, self.sink_line = func, line, sink_line
+        self.cwe, self.lang, self.assigns = cwe, lang, assigns
+        self.names = {var}
+        for a in assigns:
+            target, value = a["targets"][0], a["value"] or {}
+            if value.get("copy") == var and self.fresh(target, a) and self.fresh(var, a):
+                self.names.add(target)
+        self.collapsed = set()
+        self.urls = set()
+        for a in assigns:
+            target, value = a["targets"][0], a["value"] or {}
+            if value.get("collapse") and target in self.names and self.fresh(target, a):
+                self.collapsed.add(target)
+            source = value.get("url")
+            if source in self.names and self.fresh(target, a) and self.fresh(source, a):
+                self.urls.add(target)
+
+    def fresh(self, name: str, assign: dict) -> bool:
+        """`name` is not stored to after `assign` and before the sink."""
+        return not _ir_reassigned(self.func, name, assign["line"], self.sink_line)
+
+
+def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None:
+    """The kind of closed check that `test` being true (false when negated)
+    proves the tainted value passed, or None. A conjunction proves what any of
+    its parts proves; a disjunction proves nothing."""
+    if not test:
+        return None
+    if "not" in test:
+        return _passes(test["not"], ctx, not negated)
+    for op, conjunction in (("and", True), ("or", False)):
+        if op in test:
+            if conjunction == negated:
+                return None
+            for part in test[op]:
+                kind = _passes(part, ctx, negated)
+                if kind:
+                    return kind
+            return None
+    return None if negated else _ir_leaf(test, ctx)
+
+
+def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
+    if "var" in test:
+        return _ir_var(test, ctx)
+    subject = test.get("s")
+    if not subject:
+        return None
+    host = subject.get("host")
+    if host:
+        # `new URL(x).host` or `u.hostname` for a u parsed from x: SSRF only.
+        if ctx.cwe != "CWE-918":
+            return None
+        if subject["name"] not in (ctx.names if host == "direct" else ctx.urls):
+            return None
+    elif subject["name"] not in ctx.names:
+        return None
+    if "member" in test:
+        return "membership"
+    if "regex" in test:
+        return "regex" if _ir_anchored(test["regex"], test["flags"], ctx.lang) else None
+    if host:
+        return None
+    if "prefix" in test:
+        prefix = test["prefix"]
+        if ctx.cwe == "CWE-22":
+            collapsed = subject.get("collapsed") or subject["name"] in ctx.collapsed
+            # A prefix that is only a separator ("/", path.sep) admits every
+            # absolute path.
+            base = prefix["value"] is None or prefix["value"].strip("/\\")
+            return "prefix" if collapsed and prefix["sep"] and base else None
+        if ctx.cwe == "CWE-918":
+            return "prefix" if _URL_PREFIX.match(prefix["value"] or "") else None
+        return None
+    if "type" in test and ctx.cwe != "CWE-918":
+        return "type"
+    return None
+
+
+def _ir_var(test: dict, ctx: _IrCtx) -> str | None:
+    """A boolean name, or Go's `err == nil`: the test its last assignment on the
+    path recorded, when neither the name nor the values that test checked were
+    stored to since."""
+    name = test["var"]
+    last = None
+    for a in ctx.assigns:
+        if name in a["targets"]:
+            last = a
+    if last is None:
+        return None
+    value = last["value"] or {}
+    if "test" not in value or last["targets"].index(name) != value["slot"]:
+        return None
+    if value["nil"] != test["nil"]:
+        return None
+    if _ir_reassigned(ctx.func, name, last["line"], ctx.line):
+        return None
+    if any(not ctx.fresh(n, last) for n in _ir_subjects(value["test"])):
+        return None
+    return _passes(value["test"], ctx)
+
+
+def _ir_subjects(test: dict | None) -> set[str]:
+    if not test:
+        return set()
+    if "not" in test:
+        return _ir_subjects(test["not"])
+    parts = test.get("and") or test.get("or")
+    if parts:
+        return set().union(*(_ir_subjects(p) for p in parts))
+    return {test["s"]["name"]} if test.get("s") else set()
+
+
+def _ir_anchored(pattern: str, flags: str, lang: str) -> bool:
+    """The pattern must match the whole value. In JavaScript ^ and $ anchor the
+    input unless the m flag is set, and \\Z is a literal Z. In Go (RE2) $ is the
+    end of the text unless (?m) is set anywhere; \\A and \\z always anchor."""
+    if _top_level_alternation(pattern):
+        return False
+    if lang == "go":
+        weak_ok = not re.search(r"\(\?[a-zA-Z-]*m", pattern)
+        end = _ends_unescaped(pattern, "\\z") or (weak_ok and _ends_unescaped(pattern, "$"))
+        start = pattern.startswith("\\A") or (weak_ok and pattern.startswith("^"))
+        return end and start
+    return "m" not in flags and pattern.startswith("^") and _ends_unescaped(pattern, "$")
+
+
+# Go, on tree-sitter-go.
+
+_GO_FUNCS = ("function_declaration", "method_declaration", "func_literal")
+_GO_EXIT_CALLS = frozenset(
+    {("os", "Exit")}
+    | {("log", f"{verb}{tail}") for verb in ("Fatal", "Panic") for tail in ("", "f", "ln")}
+)
+_GO_NUMBER_PARSERS = frozenset(
+    {("strconv", "Atoi"), ("strconv", "ParseInt"), ("strconv", "ParseUint")}
+)
+# filepath.Join and path.Join call Clean; Abs and EvalSymlinks return a cleaned path.
+_GO_COLLAPSERS = frozenset(
+    {("filepath", "Clean"), ("path", "Clean"), ("filepath", "Join"), ("path", "Join")}
+)
+_GO_COLLAPSERS_ERR = frozenset({("filepath", "Abs"), ("filepath", "EvalSymlinks")})
+_GO_SEPARATORS = frozenset({"os.PathSeparator", "filepath.Separator"})
+_GO_CASES = ("expression_case", "default_case", "type_case", "communication_case")
+# How a constant collection may be used: read by key, searched, measured, ranged.
+_GO_COLL_READERS = frozenset({("slices", "Contains"), ("slices", "Index"), (None, "len")})
+
+
+def _go_parse(path: Path):
+    """The file's syntax tree, or None when it does not parse, cannot be read, or
+    tree-sitter-go is not installed."""
+    try:
+        import tree_sitter_go
+        from tree_sitter import Language, Parser
+    except ImportError:
+        return None
+    try:
+        source = path.read_bytes()
+    except OSError:
+        return None
+    root = Parser(Language(tree_sitter_go.language())).parse(source).root_node
+    return None if root.has_error else root
+
+
+def _walk(node):
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(reversed(n.children))
+
+
+def _gtext(node) -> str:
+    return node.text.decode("utf-8", "replace")
+
+
+def _named(node) -> list:
+    return [c for c in node.named_children if c.type != "comment"] if node is not None else []
+
+
+def _go_qual(call) -> tuple[str | None, str] | None:
+    """("strings", "HasPrefix") for strings.HasPrefix(...), (None, "len") for len(...)."""
+    fn = call.child_by_field_name("function")
+    if fn is None:
+        return None
+    if fn.type == "identifier":
+        return None, _gtext(fn)
+    if fn.type == "selector_expression":
+        operand = fn.child_by_field_name("operand")
+        if operand.type == "identifier":
+            return _gtext(operand), _gtext(fn.child_by_field_name("field"))
+    return None
+
+
+def _go_args(call) -> list:
+    return _named(call.child_by_field_name("arguments"))
+
+
+def _go_root(node) -> str | None:
+    """The name an assignment target writes: x for x, x.f, x[i], *x."""
+    while node is not None and node.type in (
+        "selector_expression",
+        "index_expression",
+        "parenthesized_expression",
+        "unary_expression",
+    ):
+        operand = node.child_by_field_name("operand")
+        node = operand if operand is not None else (_named(node) or [None])[0]
+    return _gtext(node) if node is not None and node.type == "identifier" else None
+
+
+def _go_str(node) -> str | None:
+    """A string literal's value; None for an interpreted string with an escape
+    other than \\\\ or \\"."""
+    text = _gtext(node)
+    if node.type == "raw_string_literal":
+        return text[1:-1].replace("\r", "")
+    if node.type != "interpreted_string_literal":
+        return None
+    out, body, i = [], text[1:-1], 0
+    while i < len(body):
+        if body[i] == "\\":
+            if body[i + 1 : i + 2] not in ("\\", '"'):
+                return None
+            i += 1
+        out.append(body[i])
+        i += 1
+    return "".join(out)
+
+
+def _go_specs(decl) -> list:
+    """The const_spec or var_spec nodes of a declaration, grouped or not."""
+    out = []
+    for child in _named(decl):
+        if child.type in ("const_spec", "var_spec"):
+            out.append(child)
+        elif child.type == "var_spec_list":
+            out += [c for c in _named(child) if c.type == "var_spec"]
+    return out
+
+
+def _go_literal_coll(node) -> bool:
+    """A map or slice literal whose keys (map) or elements (slice) are all string
+    literals."""
+    if node.type != "composite_literal":
+        return False
+    kind = node.child_by_field_name("type")
+    body = node.child_by_field_name("body")
+    if kind is None or body is None or kind.type not in ("map_type", "slice_type", "array_type"):
+        return False
+    for element in _named(body):
+        if element.type == "keyed_element":
+            element = _named(element)[0]
+        literal = _named(element)
+        if len(literal) != 1 or _go_str(literal[0]) is None:
+            return False
+    return True
+
+
+class _GoFile:
+    """The neutral form of a Go file's functions, with the file's constants,
+    constant collections and compiled regexes resolved. `siblings` are the other
+    files of the package (None for one that did not parse); a package-level var
+    is only a constant if none of them writes or hands it out either. An exported
+    var never is: any importer may change it."""
+
+    def __init__(self, root, siblings: list):
+        self.root = root
+        self.consts: dict[str, str | None] = {}
+        self.colls: set[str] = set()
+        self.regexes: dict[str, str] = {}
+        self.scopes: dict[int, set[str]] = {}
+        for decl in _named(root):
+            if decl.type not in ("const_declaration", "var_declaration"):
+                continue
+            for spec in _go_specs(decl):
+                names = [_gtext(n) for n in spec.children_by_field_name("name")]
+                values = _named(spec.child_by_field_name("value"))
+                for i, name in enumerate(names):
+                    value = values[i] if len(values) == len(names) else None
+                    if decl.type == "const_declaration":
+                        self.consts[name] = _go_str(value) if value is not None else None
+                    elif value is None or name[:1].isupper():
+                        continue
+                    elif _go_literal_coll(value):
+                        self.colls.add(name)
+                    elif value.type == "call_expression":
+                        args = _go_args(value)
+                        if _go_qual(value) == ("regexp", "MustCompile") and len(args) == 1:
+                            pattern = _go_str(args[0])
+                            if pattern is not None:
+                                self.regexes[name] = pattern
+        if any(tree is None for tree in siblings):
+            self.colls.clear()
+            self.regexes.clear()
+        for tree in [root, *(t for t in siblings if t is not None)]:
+            self._drop_escaped(tree, tree is root)
+
+    def _drop_escaped(self, tree, own: bool) -> None:
+        """A collection or regex used other than by reading it is not a constant:
+        written, handed to a call, copied, or declared again (a local of the same
+        name hides which one a use means)."""
+        for node in _walk(tree):
+            if node.type != "identifier":
+                continue
+            name = _gtext(node)
+            if name not in self.colls and name not in self.regexes:
+                continue
+            if own and self._top(node) is None and node.parent.type == "var_spec":
+                continue  # the declaration itself
+            parent = node.parent
+            if name in self.regexes:
+                if parent.type != "selector_expression":
+                    del self.regexes[name]
+                continue
+            if parent.type == "index_expression" and parent.child_by_field_name("operand") == node:
+                if not self._written(parent):
+                    continue
+            elif parent.type == "argument_list" and _go_qual(parent.parent) in _GO_COLL_READERS:
+                if _go_args(parent.parent)[0] == node:
+                    continue
+            elif parent.type == "range_clause" and parent.child_by_field_name("right") == node:
+                continue
+            self.colls.discard(name)
+
+    @staticmethod
+    def _written(node) -> bool:
+        parent = node.parent
+        if parent.type in ("inc_statement", "dec_statement"):
+            return True
+        if parent.type == "unary_expression":
+            return _gtext(parent.child_by_field_name("operator")) == "&"
+        return (
+            parent.type == "expression_list"
+            and parent.parent.type == "assignment_statement"
+            and parent.parent.child_by_field_name("left") == parent
+        )
+
+    @staticmethod
+    def _top(node):
+        """The outermost function around node, or None at file level."""
+        top = None
+        while node is not None:
+            if node.type in _GO_FUNCS:
+                top = node
+            node = node.parent
+        return top
+
+    def scope(self, top) -> set[str]:
+        """Every name declared anywhere in the top-level function `top`."""
+        if top.id not in self.scopes:
+            names = set()
+            for node in _walk(top):
+                if node.type in ("parameter_declaration", "variadic_parameter_declaration"):
+                    names |= {_gtext(n) for n in node.children_by_field_name("name")}
+                elif node.type in ("short_var_declaration", "range_clause", "receive_statement"):
+                    left = node.child_by_field_name("left")
+                    names |= {_gtext(n) for n in _named(left) if n.type == "identifier"}
+                elif node.type in ("var_spec", "const_spec"):
+                    names |= {_gtext(n) for n in node.children_by_field_name("name")}
+                elif node.type == "type_switch_statement":
+                    alias = node.child_by_field_name("alias")
+                    names |= {_gtext(n) for n in _named(alias) if n.type == "identifier"}
+            self.scopes[top.id] = names
+        return self.scopes[top.id]
+
+    def facts(self) -> dict:
+        funcs = []
+        for node in _walk(self.root):
+            if node.type in _GO_FUNCS and node.child_by_field_name("body") is not None:
+                funcs.append(self._func(node, self.scope(self._top(node))))
+        return {"lang": "go", "funcs": funcs}
+
+    def _func(self, fn, scope: set[str]) -> dict:
+        stores: list[list] = []
+        loops: list[list[int]] = []
+        params = set()
+        for field in ("receiver", "parameters", "result"):
+            for p in _named(fn.child_by_field_name(field)):
+                params |= {_gtext(n) for n in p.children_by_field_name("name")}
+        body = fn.child_by_field_name("body")
+        stack = [(c, False) for c in body.children]
+        opaque = False  # a goto can jump past a guard
+        while stack:
+            node, nested = stack.pop()
+            line = node.start_point[0] + 1
+            kind = node.type
+            if kind == "func_literal":
+                for p in _named(node.child_by_field_name("parameters")):
+                    stores += [[_gtext(n), line, True] for n in p.children_by_field_name("name")]
+                nested = True
+            elif kind in ("short_var_declaration", "assignment_statement", "range_clause"):
+                left = node.child_by_field_name("left")
+                stores += [[r, line, nested] for r in map(_go_root, _named(left)) if r]
+            elif kind in ("inc_statement", "dec_statement"):
+                stores += [[r, line, nested] for r in map(_go_root, _named(node)) if r]
+            elif kind in ("var_spec", "const_spec"):
+                stores += [[_gtext(n), line, nested] for n in node.children_by_field_name("name")]
+            elif kind == "receive_statement" and node.child_by_field_name("left") is not None:
+                left = node.child_by_field_name("left")
+                stores += [[r, line, nested] for r in map(_go_root, _named(left)) if r]
+            elif kind == "type_switch_statement" and node.child_by_field_name("alias") is not None:
+                alias = node.child_by_field_name("alias")
+                stores += [[_gtext(n), line, nested] for n in _named(alias)]
+            elif kind == "unary_expression" and _gtext(node.child_by_field_name("operator")) == "&":
+                # A pointer to x lets any later write through it change x.
+                root = _go_root(node.child_by_field_name("operand"))
+                if root:
+                    stores.append([root, line, True])
+            elif kind == "for_statement":
+                loops.append([line, node.end_point[0] + 1])
+            elif kind == "goto_statement":
+                opaque = True
+            stack += [(c, nested) for c in node.children]
+        return {
+            "start": fn.start_point[0] + 1,
+            "end": fn.end_point[0] + 1,
+            "locals": sorted(params | {s[0] for s in stores}),
+            "stores": stores,
+            "loops": loops,
+            "body": [] if opaque else self._block(body, scope),
+        }
+
+    def _statements(self, node) -> list:
+        out = []
+        for child in _named(node):
+            out += self._statements(child) if child.type == "statement_list" else [child]
+        return out
+
+    def _block(self, node, scope) -> list[dict]:
+        return [self._stmt(s, scope) for s in self._statements(node)]
+
+    def _stmt(self, node, scope) -> dict:
+        out: dict = {"line": node.start_point[0] + 1, "end": node.end_point[0] + 1}
+        kind = node.type
+        if kind == "if_statement":
+            then = self._statements(node.child_by_field_name("consequence"))
+            blocks = [[self._stmt(s, scope) for s in then]]
+            alt = node.child_by_field_name("alternative")
+            if alt is not None:
+                blocks.append(
+                    self._block(alt, scope) if alt.type == "block" else [self._stmt(alt, scope)]
+                )
+            init = node.child_by_field_name("initializer")
+            out.update(
+                kind="if",
+                test=self._cond(node.child_by_field_name("condition"), scope),
+                exits=bool(then) and self._exits(then[-1]),
+                blocks=blocks,
+                init=self._assigns(init, scope) if init is not None else [],
+            )
+        elif kind == "for_statement":
+            out["blocks"] = [self._block(node.child_by_field_name("body"), scope)]
+        elif kind == "block":
+            out["blocks"] = [self._block(node, scope)]
+        elif kind in ("expression_switch_statement", "type_switch_statement", "select_statement"):
+            out["blocks"] = [
+                [
+                    self._stmt(s, scope)
+                    for part in _named(case)
+                    if part.type == "statement_list"
+                    for s in self._statements(part)
+                ]
+                for case in _named(node)
+                if case.type in _GO_CASES
+            ]
+        elif kind == "labeled_statement":
+            inner = [c for c in _named(node) if c.type != "label_name"]
+            out["blocks"] = [[self._stmt(s, scope) for s in inner]]
+        elif kind in ("short_var_declaration", "assignment_statement", "var_declaration"):
+            out["assigns"] = self._assigns(node, scope)
+        return out
+
+    @staticmethod
+    def _exits(node) -> bool:
+        if node.type in ("return_statement", "continue_statement", "break_statement"):
+            return True
+        call = _named(node)[0] if node.type == "expression_statement" else None
+        if call is None or call.type != "call_expression":
+            return False
+        return _go_qual(call) in {*_GO_EXIT_CALLS, (None, "panic")}
+
+    def _assigns(self, node, scope) -> list[dict]:
+        line = node.start_point[0] + 1
+        if node.type == "var_declaration":
+            pairs = [
+                (
+                    [_gtext(n) for n in spec.children_by_field_name("name")],
+                    _named(spec.child_by_field_name("value")),
+                )
+                for spec in _go_specs(node)
+            ]
+        else:
+            if node.type == "assignment_statement":
+                if _gtext(node.child_by_field_name("operator")) != "=":
+                    return []
+            left = [
+                _gtext(n) if n.type == "identifier" else ""
+                for n in _named(node.child_by_field_name("left"))
+            ]
+            pairs = [(left, _named(node.child_by_field_name("right")))]
+        out = []
+        for targets, values in pairs:
+            if len(values) == 1:
+                out.append(
+                    {
+                        "line": line,
+                        "targets": targets,
+                        "value": self._value(values[0], len(targets), scope),
+                    }
+                )
+            elif len(values) == len(targets):
+                for target, value in zip(targets, values, strict=True):
+                    out.append(
+                        {"line": line, "targets": [target], "value": self._value(value, 1, scope)}
+                    )
+        return out
+
+    def _value(self, node, count: int, scope) -> dict | None:
+        if count == 1 and node.type == "identifier":
+            return {"copy": _gtext(node)}
+        if node.type == "call_expression":
+            qual, args = _go_qual(node), _go_args(node)
+            first = _gtext(args[0]) if args and args[0].type == "identifier" else None
+            if qual in _GO_NUMBER_PARSERS and count == 2 and first:
+                return {"slot": 1, "nil": True, "test": {"type": True, "s": {"name": first}}}
+            if (qual in _GO_COLLAPSERS and count == 1) or (
+                qual in _GO_COLLAPSERS_ERR and count == 2
+            ):
+                return {"collapse": True}
+            if qual == ("url", "Parse") and count == 2 and first:
+                return {"url": first}
+        if node.type == "index_expression" and count == 2:
+            if self._coll(node.child_by_field_name("operand"), scope):
+                subject = self._subject(node.child_by_field_name("index"))
+                return {"slot": 1, "nil": False, "test": {"member": True, "s": subject}}
+            return None
+        test = self._cond(node, scope) if count == 1 else None
+        return {"slot": 0, "nil": False, "test": test} if test else None
+
+    def _cond(self, node, scope) -> dict | None:
+        if node is None:
+            return None
+        kind = node.type
+        if kind == "parenthesized_expression":
+            return self._cond(_named(node)[0], scope)
+        if kind == "unary_expression":
+            if _gtext(node.child_by_field_name("operator")) != "!":
+                return None
+            return {"not": self._cond(node.child_by_field_name("operand"), scope)}
+        if kind == "identifier":
+            return {"var": _gtext(node), "nil": False}
+        if kind == "binary_expression":
+            op = _gtext(node.child_by_field_name("operator"))
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if op in ("&&", "||"):
+                return {
+                    "and" if op == "&&" else "or": [
+                        self._cond(left, scope),
+                        self._cond(right, scope),
+                    ]
+                }
+            if op in ("==", "!=") and right.type == "nil" and left.type == "identifier":
+                leaf = {"var": _gtext(left), "nil": True}
+                return leaf if op == "==" else {"not": leaf}
+            return None
+        if kind == "index_expression":
+            if self._coll(node.child_by_field_name("operand"), scope):
+                return {"member": True, "s": self._subject(node.child_by_field_name("index"))}
+            return None
+        if kind != "call_expression":
+            return None
+        qual, args = _go_qual(node), _go_args(node)
+        if qual == ("strings", "HasPrefix") and len(args) == 2:
+            return {"prefix": self._prefix(args[1], scope), "s": self._subject(args[0])}
+        if qual == ("slices", "Contains") and len(args) == 2 and self._coll(args[0], scope):
+            return {"member": True, "s": self._subject(args[1])}
+        fn = node.child_by_field_name("function")
+        if (
+            fn.type == "selector_expression"
+            and _gtext(fn.child_by_field_name("field")) == "MatchString"
+            and len(args) == 1
+        ):
+            pattern = self._pattern(fn.child_by_field_name("operand"), scope)
+            if pattern is not None:
+                return {"regex": pattern, "flags": "", "s": self._subject(args[0])}
+        return None
+
+    def _pattern(self, node, scope) -> str | None:
+        if node.type == "identifier":
+            name = _gtext(node)
+            return self.regexes.get(name) if name not in scope else None
+        if node.type == "call_expression" and _go_qual(node) == ("regexp", "MustCompile"):
+            args = _go_args(node)
+            return _go_str(args[0]) if len(args) == 1 else None
+        return None
+
+    def _coll(self, node, scope) -> bool:
+        if node.type == "identifier":
+            return _gtext(node) in self.colls and _gtext(node) not in scope
+        return _go_literal_coll(node)
+
+    @staticmethod
+    def _subject(node) -> dict | None:
+        """x, filepath.Clean(x), or the host of a parsed URL u (u.Host, u.Hostname())."""
+        if node.type == "identifier":
+            return {"name": _gtext(node)}
+        if node.type == "parenthesized_expression":
+            return _GoFile._subject(_named(node)[0])
+        if node.type == "selector_expression":
+            operand = node.child_by_field_name("operand")
+            if operand.type == "identifier" and _gtext(node.child_by_field_name("field")) == "Host":
+                return {"name": _gtext(operand), "host": "prop"}
+            return None
+        if node.type != "call_expression":
+            return None
+        args = _go_args(node)
+        if _go_qual(node) in (("filepath", "Clean"), ("path", "Clean")) and len(args) == 1:
+            if args[0].type == "identifier":
+                return {"name": _gtext(args[0]), "collapsed": True}
+            return None
+        fn = node.child_by_field_name("function")
+        if fn.type == "selector_expression" and not args:
+            operand = fn.child_by_field_name("operand")
+            if (
+                operand.type == "identifier"
+                and _gtext(fn.child_by_field_name("field")) == "Hostname"
+            ):
+                return {"name": _gtext(operand), "host": "prop"}
+        return None
+
+    def _prefix(self, node, scope) -> dict:
+        return {"value": self._str(node, scope), "sep": self._ends_sep(node, scope)}
+
+    def _str(self, node, scope) -> str | None:
+        if node.type in ("interpreted_string_literal", "raw_string_literal"):
+            return _go_str(node)
+        if self._separator(node):
+            return "/"  # as a value only to tell a bare separator from a base
+        if node.type == "identifier":
+            name = _gtext(node)
+            return self.consts.get(name) if name not in scope else None
+        if node.type == "binary_expression" and _gtext(node.child_by_field_name("operator")) == "+":
+            left = self._str(node.child_by_field_name("left"), scope)
+            right = self._str(node.child_by_field_name("right"), scope)
+            return left + right if left is not None and right is not None else None
+        return None
+
+    def _is_const(self, node, scope) -> bool:
+        if node.type in ("interpreted_string_literal", "raw_string_literal"):
+            return _go_str(node) is not None
+        if node.type == "identifier":
+            return _gtext(node) in self.consts and _gtext(node) not in scope
+        if node.type == "binary_expression" and _gtext(node.child_by_field_name("operator")) == "+":
+            return self._is_const(node.child_by_field_name("left"), scope) and self._is_const(
+                node.child_by_field_name("right"), scope
+            )
+        return self._separator(node)
+
+    def _ends_sep(self, node, scope) -> bool:
+        if node.type == "binary_expression" and _gtext(node.child_by_field_name("operator")) == "+":
+            return self._is_const(node.child_by_field_name("left"), scope) and self._ends_sep(
+                node.child_by_field_name("right"), scope
+            )
+        if self._separator(node):
+            return True
+        return (self._str(node, scope) or "").endswith(("/", "\\"))
+
+    @staticmethod
+    def _separator(node) -> bool:
+        """string(os.PathSeparator) or string(filepath.Separator)."""
+        if node.type != "call_expression" or _go_qual(node) != (None, "string"):
+            return False
+        args = _go_args(node)
+        return len(args) == 1 and _gtext(args[0]) in _GO_SEPARATORS

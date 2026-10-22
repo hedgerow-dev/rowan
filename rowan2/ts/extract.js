@@ -17,6 +17,451 @@ const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const ts = require(input.typescript);
 const root = input.root;
 
+// ---------------------------------------------------------------------------
+// Guard mode. With {"mode": "guards"} the files are only parsed, with no program
+// or checker, and the output is {file: form or null}: the language-neutral form
+// of each function that rowan2.guards checks for early-exit guards (described
+// there). A file with a syntax error gets null, so its findings are all kept.
+// Constants are resolved here: a module-level `const` that no function declares
+// again, and for a collection or regex, one the file only reads.
+// ---------------------------------------------------------------------------
+
+// Calls whose result is a path with `..` collapsed; the first group also when
+// they are handed the value alone, so the result names the same file.
+const GUARD_COLLAPSE_ONE = new Set([
+  "path.resolve", "path.normalize", "path.join", "path.posix.resolve", "path.posix.normalize",
+  "path.posix.join", "fs.realpathSync", "fs.realpathSync.native", "realpathSync",
+]);
+const GUARD_COLLAPSE = new Set([
+  ...GUARD_COLLAPSE_ONE, "fs.promises.realpath", "fsp.realpath", "realpath",
+]);
+// The reads a constant collection or regex may get; anything else may change it.
+const GUARD_COLL_READS = new Set(["includes", "has", "indexOf", "length", "size"]);
+const GUARD_REGEX_READS = new Set(["test", "exec", "source", "flags"]);
+const GUARD_NUMBER_TYPES = new Set(["number", "bigint", "boolean"]);
+
+function guardFacts(files) {
+  const out = {};
+  for (const rel of files) {
+    const file = path.join(root, rel);
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      out[rel] = null;
+      continue;
+    }
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, guardScriptKind(rel));
+    out[rel] = sf.parseDiagnostics.length ? null : guardFile(sf);
+  }
+  return out;
+}
+
+function guardScriptKind(rel) {
+  if (/\.tsx$/.test(rel)) return ts.ScriptKind.TSX;
+  if (/\.jsx$/.test(rel)) return ts.ScriptKind.JSX;
+  if (/\.[cm]?js$/.test(rel)) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+function bindingNames(name) {
+  if (ts.isIdentifier(name)) return [name.text];
+  if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+    return name.elements.flatMap((e) => (ts.isOmittedExpression(e) ? [] : bindingNames(e.name)));
+  }
+  return [];
+}
+
+// The name an assignment target writes: x for x, x.f, x[i]; every identifier in
+// a destructuring target.
+function targetNames(expr) {
+  expr = unwrap(expr);
+  while (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) expr = unwrap(expr.expression);
+  if (ts.isIdentifier(expr)) return [expr.text];
+  if (ts.isObjectLiteralExpression(expr) || ts.isArrayLiteralExpression(expr)) {
+    const names = [];
+    const walk = (n) => {
+      if (ts.isIdentifier(n)) names.push(n.text);
+      n.forEachChild(walk);
+    };
+    walk(expr);
+    return names;
+  }
+  return [];
+}
+
+function isAssignment(node) {
+  return (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  );
+}
+
+function calleeText(call) {
+  return call.expression.getText().replace(/\s+/g, "");
+}
+
+function guardFile(sf) {
+  const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  const endOf = (n) => sf.getLineAndCharacterOfPosition(n.getEnd()).line + 1;
+
+  const consts = new Map(); // module-level const -> string value, or null
+  const colls = new Set(); // module-level consts holding an array or Set of literals
+  const regexes = new Map(); // module-level consts holding a regex literal -> [pattern, flags]
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
+    // An exported array, Set or regex can be changed by any importer.
+    const exported = (st.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    for (const d of st.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue;
+      const init = unwrap(d.initializer);
+      consts.set(d.name.text, literalString(init));
+      if (exported) continue;
+      if (literalCollection(init)) colls.add(d.name.text);
+      if (ts.isRegularExpressionLiteral(init)) regexes.set(d.name.text, splitRegex(init.text));
+    }
+  }
+
+  const scopes = new Map(); // outermost function -> every name declared in it
+  function scopeOf(top) {
+    if (!scopes.has(top)) {
+      const names = new Set();
+      const walk = (n) => {
+        if (isFunctionLike(n)) for (const p of n.parameters) bindingNames(p.name).forEach((x) => names.add(x));
+        if (ts.isVariableDeclaration(n)) bindingNames(n.name).forEach((x) => names.add(x));
+        if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && n.name) names.add(n.name.text);
+        n.forEachChild(walk);
+      };
+      walk(top);
+      scopes.set(top, names);
+    }
+    return scopes.get(top);
+  }
+  function outermost(node) {
+    let top = null;
+    for (let n = node; n !== undefined; n = n.parent) if (isFunctionLike(n)) top = n;
+    return top;
+  }
+
+  // A module-level name declared again outside any function (in a block) is
+  // not the constant either.
+  const outside = new Map();
+  const visitDecls = (n) => {
+    if (isFunctionLike(n)) return;
+    if (ts.isVariableDeclaration(n)) {
+      for (const x of bindingNames(n.name)) outside.set(x, (outside.get(x) ?? 0) + 1);
+    }
+    n.forEachChild(visitDecls);
+  };
+  sf.forEachChild(visitDecls);
+  for (const [name, count] of outside) {
+    if (count > 1) {
+      consts.delete(name);
+      colls.delete(name);
+      regexes.delete(name);
+    }
+  }
+
+  // A collection or regex the file uses other than by reading it is not a
+  // constant: written, handed to a call, copied, or declared again (a local of
+  // the same name hides which one a use means).
+  const visitUses = (n) => {
+    if (ts.isIdentifier(n) && (colls.has(n.text) || regexes.has(n.text))) {
+      const parent = n.parent;
+      const declaration = ts.isVariableDeclaration(parent) && parent.name === n && outermost(n) === null;
+      if (!declaration) {
+        const reads = colls.has(n.text) ? GUARD_COLL_READS : GUARD_REGEX_READS;
+        const read = ts.isPropertyAccessExpression(parent) && parent.expression === n && reads.has(parent.name.text);
+        if (!read) {
+          colls.delete(n.text);
+          regexes.delete(n.text);
+        }
+      }
+    }
+    n.forEachChild(visitUses);
+  };
+  sf.forEachChild(visitUses);
+
+  function constName(name, scope) {
+    return consts.has(name) && !scope.has(name);
+  }
+
+  function literalString(e) {
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+    return null;
+  }
+
+  function literalCollection(e) {
+    if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Set") {
+      if (!e.arguments || e.arguments.length !== 1) return false;
+      e = unwrap(e.arguments[0]);
+    }
+    return (
+      ts.isArrayLiteralExpression(e) &&
+      e.elements.every((x) => ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x) || ts.isNumericLiteral(x))
+    );
+  }
+
+  function splitRegex(text) {
+    const cut = text.lastIndexOf("/");
+    return [text.slice(1, cut), text.slice(cut + 1)];
+  }
+
+  // The tested value: x, path.resolve(x) and the like, or the host of a URL.
+  function subject(e) {
+    e = unwrap(e);
+    if (ts.isIdentifier(e)) return { name: e.text };
+    if (ts.isCallExpression(e) && e.arguments.length === 1 && ts.isIdentifier(unwrap(e.arguments[0]))) {
+      if (GUARD_COLLAPSE_ONE.has(calleeText(e))) return { name: unwrap(e.arguments[0]).text, collapsed: true };
+      return null;
+    }
+    if (ts.isPropertyAccessExpression(e) && ["host", "hostname"].includes(e.name.text)) {
+      const of = unwrap(e.expression);
+      if (ts.isIdentifier(of)) return { name: of.text, host: "prop" };
+      if (urlOf(of) !== null && urlOf(of) !== "") return { name: urlOf(of), host: "direct" };
+    }
+    return null;
+  }
+
+  // For new URL(...): the name it parses ("" when it is not one name alone), else null.
+  function urlOf(e) {
+    if (!ts.isNewExpression(e) || !ts.isIdentifier(e.expression) || e.expression.text !== "URL") return null;
+    const args = e.arguments ?? [];
+    return args.length === 1 && ts.isIdentifier(unwrap(args[0])) ? unwrap(args[0]).text : "";
+  }
+
+  function stringValue(e, scope) {
+    e = unwrap(e);
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+    if (isSep(e)) return "/"; // as a value only to tell a bare separator from a base
+    if (ts.isIdentifier(e)) return constName(e.text, scope) ? consts.get(e.text) : null;
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = stringValue(e.left, scope);
+      const right = stringValue(e.right, scope);
+      return left !== null && right !== null ? left + right : null;
+    }
+    if (ts.isTemplateExpression(e)) {
+      let s = e.head.text;
+      for (const span of e.templateSpans) {
+        const v = stringValue(span.expression, scope);
+        if (v === null) return null;
+        s += v + span.literal.text;
+      }
+      return s;
+    }
+    return null;
+  }
+
+  function isSep(e) {
+    return ts.isPropertyAccessExpression(e) && calleeTextOf(e) === "path.sep";
+  }
+  function calleeTextOf(e) {
+    return e.getText().replace(/\s+/g, "");
+  }
+
+  function isConst(e, scope) {
+    e = unwrap(e);
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return true;
+    if (ts.isIdentifier(e)) return constName(e.text, scope);
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return isConst(e.left, scope) && isConst(e.right, scope);
+    }
+    if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isConst(s.expression, scope));
+    return isSep(e);
+  }
+
+  function endsWithSep(e, scope) {
+    e = unwrap(e);
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return isConst(e.left, scope) && endsWithSep(e.right, scope);
+    }
+    if (isSep(e)) return true;
+    if (ts.isTemplateExpression(e)) {
+      if (!isConst(e, scope)) return false;
+      const last = e.templateSpans[e.templateSpans.length - 1];
+      if (/[/\\]$/.test(last.literal.text)) return true;
+      return last.literal.text === "" && endsWithSep(last.expression, scope);
+    }
+    return /[/\\]$/.test(stringValue(e, scope) ?? "");
+  }
+
+  // A test in positive form: the closed shape that holds when the value passed.
+  function cond(e, scope) {
+    e = unwrap(e);
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+      return { not: cond(e.operand, scope) };
+    }
+    if (ts.isIdentifier(e)) return { var: e.text, nil: false };
+    if (ts.isBinaryExpression(e)) {
+      const op = e.operatorToken.kind;
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken) return { and: [cond(e.left, scope), cond(e.right, scope)] };
+      if (op === ts.SyntaxKind.BarBarToken) return { or: [cond(e.left, scope), cond(e.right, scope)] };
+      const equal = [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken].includes(op);
+      const unequal = [ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken].includes(op);
+      if (!equal && !unequal) return null;
+      for (const [a, b] of [[e.left, e.right], [e.right, e.left]]) {
+        const of = unwrap(a);
+        const kind = unwrap(b);
+        if (ts.isTypeOfExpression(of) && ts.isStringLiteral(kind) && GUARD_NUMBER_TYPES.has(kind.text)) {
+          const inner = unwrap(of.expression);
+          if (!ts.isIdentifier(inner)) return null;
+          const leaf = { type: true, s: { name: inner.text } };
+          return equal ? leaf : { not: leaf };
+        }
+      }
+      return null;
+    }
+    if (!ts.isCallExpression(e) || e.arguments.length !== 1) return null;
+    const arg = e.arguments[0];
+    const callee = unwrap(e.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return null;
+    const method = callee.name.text;
+    const receiver = unwrap(callee.expression);
+    if (method === "includes" || method === "has") {
+      const known = ts.isIdentifier(receiver)
+        ? colls.has(receiver.text) && !scope.has(receiver.text)
+        : literalCollection(receiver);
+      return known ? { member: true, s: subject(arg) } : null;
+    }
+    if (method === "startsWith") {
+      return { prefix: { value: stringValue(arg, scope), sep: endsWithSep(arg, scope) }, s: subject(receiver) };
+    }
+    if (method === "test") {
+      let regex = null;
+      if (ts.isRegularExpressionLiteral(receiver)) regex = splitRegex(receiver.text);
+      else if (ts.isIdentifier(receiver) && !scope.has(receiver.text)) regex = regexes.get(receiver.text) ?? null;
+      return regex === null ? null : { regex: regex[0], flags: regex[1], s: subject(arg) };
+    }
+    if (["Number.isInteger", "Number.isSafeInteger"].includes(calleeTextOf(callee))) {
+      const inner = unwrap(arg);
+      return ts.isIdentifier(inner) ? { type: true, s: { name: inner.text } } : null;
+    }
+    return null;
+  }
+
+  function value(e, scope) {
+    e = unwrap(e);
+    if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
+    if (ts.isIdentifier(e)) return { copy: e.text };
+    if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) return { collapse: true };
+    const url = urlOf(e);
+    if (url !== null) return { url };
+    const test = cond(e, scope);
+    return test ? { slot: 0, nil: false, test } : null;
+  }
+
+  function assigns(node, scope) {
+    const out = [];
+    if (ts.isVariableStatement(node)) {
+      for (const d of node.declarationList.declarations) {
+        const targets = bindingNames(d.name);
+        if (!targets.length) continue;
+        const v = d.initializer !== undefined && ts.isIdentifier(d.name) ? value(d.initializer, scope) : null;
+        out.push({ line: lineOf(d), targets, value: v });
+      }
+    } else if (ts.isExpressionStatement(node) && isAssignment(node.expression)) {
+      const e = node.expression;
+      const targets = targetNames(e.left);
+      const plain = e.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrap(e.left));
+      if (targets.length) out.push({ line: lineOf(node), targets, value: plain ? value(e.right, scope) : null });
+    }
+    return out;
+  }
+
+  function exits(s) {
+    if (ts.isReturnStatement(s) || ts.isThrowStatement(s) || ts.isContinueStatement(s) || ts.isBreakStatement(s)) {
+      return true;
+    }
+    return ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && calleeText(s.expression) === "process.exit";
+  }
+
+  const asList = (s) => (ts.isBlock(s) ? [...s.statements] : [s]);
+
+  function stmt(node, scope) {
+    const out = { line: lineOf(node), end: endOf(node) };
+    const block = (list) => list.map((s) => stmt(s, scope));
+    if (ts.isIfStatement(node)) {
+      const then = asList(node.thenStatement);
+      const blocks = [block(then)];
+      if (node.elseStatement !== undefined) blocks.push(block(asList(node.elseStatement)));
+      return {
+        ...out, kind: "if", test: cond(node.expression, scope),
+        exits: then.length > 0 && exits(then[then.length - 1]), blocks,
+      };
+    }
+    if (ts.isIterationStatement(node, false)) return { ...out, blocks: [block(asList(node.statement))] };
+    if (ts.isBlock(node)) return { ...out, blocks: [block([...node.statements])] };
+    if (ts.isTryStatement(node)) {
+      const parts = [node.tryBlock, node.catchClause?.block, node.finallyBlock].filter((b) => b !== undefined);
+      return { ...out, blocks: parts.map((b) => block([...b.statements])) };
+    }
+    if (ts.isSwitchStatement(node)) return { ...out, blocks: node.caseBlock.clauses.map((c) => block([...c.statements])) };
+    if (ts.isLabeledStatement(node)) return { ...out, blocks: [block([node.statement])] };
+    const found = assigns(node, scope);
+    return found.length ? { ...out, assigns: found } : out;
+  }
+
+  function func(fn, scope) {
+    const stores = [];
+    const loops = [];
+    let opaque = false; // a direct eval or `with` can write any local
+    const params = fn.parameters.flatMap((p) => bindingNames(p.name));
+    const walk = (n, nested) => {
+      const line = lineOf(n);
+      if (isFunctionLike(n)) {
+        for (const p of n.parameters) bindingNames(p.name).forEach((x) => stores.push([x, line, true]));
+        if (n.name !== undefined && ts.isIdentifier(n.name)) stores.push([n.name.text, line, nested]);
+        n.forEachChild((c) => walk(c, true));
+        return;
+      }
+      if (ts.isVariableDeclaration(n)) bindingNames(n.name).forEach((x) => stores.push([x, line, nested]));
+      else if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+        // Field initializers and static blocks run at `new` or later, not here.
+        if (n.name !== undefined) stores.push([n.name.text, line, nested]);
+        n.forEachChild((c) => walk(c, true));
+        return;
+      }
+      else if (isAssignment(n)) targetNames(n.left).forEach((x) => stores.push([x, line, nested]));
+      else if (
+        (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+        [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(n.operator)
+      ) {
+        targetNames(n.operand).forEach((x) => stores.push([x, line, nested]));
+      } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        targetNames(n.initializer).forEach((x) => stores.push([x, line, nested]));
+      } else if (ts.isWithStatement(n)) opaque = true;
+      else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "eval") opaque = true;
+      else if (ts.isIdentifier(n) && n.text === "arguments") {
+        // In sloppy mode, arguments[0] = v rewrites the first parameter, from an
+        // arrow function inside too.
+        params.forEach((x) => stores.push([x, line, true]));
+      }
+      if (ts.isIterationStatement(n, false)) loops.push([line, endOf(n)]);
+      n.forEachChild((c) => walk(c, nested));
+    };
+    fn.body.forEachChild((c) => walk(c, false));
+    const body = ts.isBlock(fn.body) && !opaque ? fn.body.statements.map((s) => stmt(s, scope)) : [];
+    return {
+      start: lineOf(fn), end: endOf(fn), locals: [...new Set([...params, ...stores.map((s) => s[0])])],
+      stores, loops, body,
+    };
+  }
+
+  const funcs = [];
+  const visit = (n) => {
+    if (isFunctionLike(n) && n.body !== undefined) funcs.push(func(n, scopeOf(outermost(n))));
+    n.forEachChild(visit);
+  };
+  sf.forEachChild(visit);
+  return { lang: "typescript", funcs };
+}
+
+if (input.mode === "guards") {
+  process.stdout.write(JSON.stringify(guardFacts(input.files)));
+  return;
+}
+
 // Compiler options: the repo's root tsconfig.json or jsconfig.json for path aliases and
 // module settings when there is one, otherwise permissive defaults. A few settings are
 // forced so that nothing is emitted or written and JavaScript is included.
