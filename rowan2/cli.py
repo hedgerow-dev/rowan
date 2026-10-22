@@ -9,7 +9,7 @@ from typing import NoReturn
 
 import click
 
-from rowan2 import __version__, opengrep
+from rowan2 import __version__, models, opengrep
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
@@ -54,13 +54,15 @@ def _text(result: ScanResult) -> str:
             f"{cov.bounds_hit} hit a resource bound"
         )
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
-    exts = ", ".join(ext for lang in result.coverage for ext in opengrep.EXTENSIONS[lang])
+    # Coverage keys that are not source languages (models) have no extension list.
+    exts = ", ".join(ext for lang in result.coverage for ext in opengrep.EXTENSIONS.get(lang, ()))
     skipped = ", ".join(sorted(opengrep.SKIP_DIRS))
     top = ", ".join(sorted(opengrep.ROOT_SKIP_DIRS))
-    lines.append(
-        f"Not analyzed: files other than {exts}, symlinks, dot-directories, virtualenvs,"
-        f" {skipped}, and top-level {top}."
-    )
+    if exts:
+        lines.append(
+            f"Not analyzed: files other than {exts}, symlinks, dot-directories, virtualenvs,"
+            f" {skipped}, and top-level {top}."
+        )
     lines.append(f"{len(result.findings)} findings" if result.findings else "No findings")
     return "\n".join(lines) + "\n"
 
@@ -107,6 +109,32 @@ def scan(
         result = run_scan(path, load_rules(), python, cache=not no_cache)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
+
+    text = _render(result, fmt)
+    if output is None:
+        click.echo(text, nl=False)
+    else:
+        try:
+            output.write_text(text, encoding="utf-8", newline="")
+        except OSError as exc:
+            _fail(f"cannot write {output}: {exc.strerror}")
+
+    if fail_on and any(f.severity >= Severity(fail_on) for f in result.findings):
+        sys.exit(1)
+
+
+@main.command("check-model")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("-f", "--format", "fmt", type=click.Choice(["json", "sarif", "text"]), default="text")
+@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--fail-on", type=click.Choice(FAIL_ON), help="Exit 1 on a finding this severe.")
+def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
+    """Check one model FILE (pickle, PyTorch, safetensors, GGUF, ONNX, Keras and more)
+    without loading it."""
+    try:
+        result = models.check_model(file)
+    except OSError as exc:
+        _fail(f"cannot read {file}: {exc.strerror}")
 
     text = _render(result, fmt)
     if output is None:
