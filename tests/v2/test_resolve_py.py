@@ -270,3 +270,188 @@ def test_a_repo_venv_interpreter_is_never_run(tmp_path):
     (repo / "app.py").write_text("def f(x):\n    return g(x)\n\n\ndef g(y):\n    return y\n")
     resolve_calls(repo)
     assert not marker.exists()
+
+
+# ── Persistent cache ──────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _cache_dir(monkeypatch, tmp_path_factory):
+    """Every test caches into its own directory, never the user's cache."""
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+
+
+def _dump(got: list[CallEdge]) -> str:
+    return json.dumps([list(e.__dict__.values()) for e in got])
+
+
+class _Spy:
+    """Counts langserver starts and records which files had definitions asked."""
+
+    def __init__(self, monkeypatch):
+        self.starts = 0
+        self.asked: set[str] = set()
+        real, spy = resolve_py._Lsp, self
+
+        class Lsp(real):
+            def __init__(self, *a, **k):
+                spy.starts += 1
+                super().__init__(*a, **k)
+
+            def definitions(self, queries):
+                spy.asked |= {p.name for p, _, _ in queries}
+                return super().definitions(queries)
+
+        monkeypatch.setattr(resolve_py, "_Lsp", Lsp)
+
+    def reset(self):
+        self.starts, self.asked = 0, set()
+
+
+def _cache_repo(monkeypatch, tmp_path: Path) -> Path:
+    """A fake langserver the cache accepts, and a repo: top imports mid imports base."""
+    exe = tmp_path / "fake-langserver"
+    exe.write_text(f"#!{sys.executable}\n" + FAKE_SERVER.format(mode="ok"), encoding="utf-8")
+    exe.chmod(0o755)
+    monkeypatch.setenv("ROWAN2_PYRIGHT", str(exe))
+    monkeypatch.setattr(resolve_py, "_pyright_version", lambda exe: "fake 1.0")
+    repo = tmp_path / "repo"
+    files = {
+        "base.py": "def helper():\n    return int(1)\n",
+        "mid.py": "from base import helper\n\n\ndef f():\n    return helper()\n",
+        "top.py": "import mid\n\n\ndef g():\n    return mid.f()\n",
+        "lone.py": "def h():\n    return len([])\n",
+        "pkg/__init__.py": "",
+        "pkg/rel.py": "from . import sib\n\n\ndef r():\n    sib.s()\n",
+        "pkg/sib.py": "def s():\n    print(1)\n",
+    }
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    return repo
+
+
+def test_unchanged_repo_starts_no_langserver(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    spy = _Spy(monkeypatch)
+    first = resolve_calls(repo)
+    assert spy.starts == 1
+    spy.reset()
+    assert _dump(resolve_calls(repo)) == _dump(first)
+    assert spy.starts == 0
+    assert _dump(resolve_calls(repo, cache=False)) == _dump(first)
+
+
+def test_changed_file_invalidates_it_and_its_importers(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    spy = _Spy(monkeypatch)
+    resolve_calls(repo)
+    (repo / "base.py").write_text("def helper():\n    return int(2)\n", encoding="utf-8")
+    spy.reset()
+    got = resolve_calls(repo)
+    assert spy.asked == {"base.py", "mid.py", "top.py"}  # lone.py and pkg/ reuse the cache
+    assert _dump(got) == _dump(resolve_calls(repo, cache=False))
+    # a relative import is followed too; a removed file invalidates its importers
+    (repo / "pkg" / "sib.py").unlink()
+    spy.reset()
+    got = resolve_calls(repo)
+    assert spy.asked == {"rel.py"}
+    assert _dump(got) == _dump(resolve_calls(repo, cache=False))
+
+
+def test_added_file_invalidates_files_whose_import_it_satisfies(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    (repo / "late.py").write_text("from extra import x\n\n\ndef k():\n    x()\n", encoding="utf-8")
+    spy = _Spy(monkeypatch)
+    resolve_calls(repo)
+    (repo / "extra.py").write_text("def x():\n    pass\n", encoding="utf-8")
+    spy.reset()
+    resolve_calls(repo)
+    assert spy.asked == {"late.py"}  # extra.py has no calls of its own
+
+
+def _fake_python(path: Path, version: str) -> Path:
+    path.write_text(f'#!/bin/sh\necho \'["{version}", "/x", []]\'\n', encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_interpreter_or_langserver_change_is_a_miss(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    spy = _Spy(monkeypatch)
+    python = _fake_python(tmp_path / "python", "3.99.0")
+    resolve_calls(repo, python)
+    resolve_calls(repo, python)
+    assert spy.starts == 1
+    _fake_python(python, "3.99.1")  # same path, new version
+    resolve_calls(repo, python)
+    assert spy.starts == 2
+    resolve_calls(repo, _fake_python(tmp_path / "python2", "3.99.1"))  # new path
+    assert spy.starts == 3
+    monkeypatch.setattr(resolve_py, "_pyright_version", lambda exe: "fake 2.0")
+    resolve_calls(repo, python)
+    assert spy.starts == 4
+
+
+def test_corrupt_cache_is_a_miss(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    spy = _Spy(monkeypatch)
+    first = resolve_calls(repo)
+    (store,) = Path(resolve_py._cache_dir()).iterdir()
+    good = store.read_text(encoding="utf-8")
+    data = json.loads(good)
+    bad_edge = json.loads(good)
+    bad_edge["files"]["mid.py"][0][5] = "../../etc/passwd"  # callee_file outside the repo
+    bad = ["{not json", "[]", json.dumps({**data, "files": 3}), json.dumps(bad_edge)]
+    for raw in [b"\xff\xfe not utf-8", *(text.encode() for text in bad)]:
+        store.write_bytes(raw)
+        spy.reset()
+        assert _dump(resolve_calls(repo)) == _dump(first)
+        assert spy.starts == 1
+    spy.reset()
+    resolve_calls(repo)  # the miss rewrote a good cache
+    assert spy.starts == 0
+
+
+def test_cache_dir_is_never_inside_the_scanned_root(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(repo / ".rowan-cache"))
+    before = sorted(p for p in repo.rglob("*"))
+    spy = _Spy(monkeypatch)
+    resolve_calls(repo)
+    resolve_calls(repo)
+    assert spy.starts == 2  # no cache, so no hit
+    assert sorted(p for p in repo.rglob("*")) == before
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(repo))
+    resolve_calls(repo)
+    assert sorted(p for p in repo.rglob("*")) == before
+
+
+def test_default_cache_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("ROWAN2_CACHE_DIR")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    got = resolve_py._cache_dir()
+    if sys.platform == "darwin":
+        assert got == Path.home() / "Library" / "Caches" / "rowan2"
+    else:
+        assert got == tmp_path / "xdg" / "rowan2"
+
+
+@needs_langserver
+def test_cached_edges_are_identical_with_pyright(monkeypatch, tmp_path):
+    import shutil
+
+    repo = tmp_path / "hard"
+    shutil.copytree(FIXTURES / "hard", repo)
+    spy = _Spy(monkeypatch)
+    cold = resolve_calls(repo)
+    assert _dump(cold) == _dump(resolve_calls(repo, cache=False))
+    spy.reset()
+    assert _dump(resolve_calls(repo)) == _dump(cold)
+    assert spy.starts == 0
+    impl = repo / "pkg" / "impl.py"
+    impl.write_text(impl.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    spy.reset()
+    partial = resolve_calls(repo)
+    assert "runner.py" not in spy.asked and "impl.py" in spy.asked
+    assert _dump(partial) == _dump(resolve_calls(repo, cache=False))

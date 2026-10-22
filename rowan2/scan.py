@@ -13,7 +13,11 @@ from rowan2.schema import LanguageCoverage, ScanResult
 
 
 def scan(
-    path: Path, ruleset: RuleSet, python: Path | None = None, timeout: int = 600
+    path: Path,
+    ruleset: RuleSet,
+    python: Path | None = None,
+    timeout: int = 600,
+    cache: bool = True,
 ) -> ScanResult:
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
@@ -22,7 +26,7 @@ def scan(
     if target.is_file():
         return _without_guarded(opengrep.scan(path, ruleset, timeout), target.parent)
     try:
-        edges = resolve_calls(target, python)
+        edges = resolve_calls(target, python, cache=cache)
     except LangserverError:
         # No call is followed. The schema has no field for a note, so the gap shows as
         # every call in the repo counted unresolved.

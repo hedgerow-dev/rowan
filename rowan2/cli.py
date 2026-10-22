@@ -93,10 +93,18 @@ def main():
         "The resolver runs it, so only pass an interpreter you trust."
     ),
 )
-def scan(path: Path, fmt: str, output: Path | None, fail_on: str | None, python: Path | None):
+@click.option("--no-cache", is_flag=True, help="Resolve every call again; ignore the cache.")
+def scan(
+    path: Path,
+    fmt: str,
+    output: Path | None,
+    fail_on: str | None,
+    python: Path | None,
+    no_cache: bool,
+):
     """Scan PATH (a file or directory)."""
     try:
-        result = run_scan(path, load_rules(), python)
+        result = run_scan(path, load_rules(), python, cache=not no_cache)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 

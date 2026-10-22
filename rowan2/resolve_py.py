@@ -10,11 +10,15 @@ When Pyright has no answer, the usual cause is `try: from .x import A` / `except
 ImportError: from .y import A` with module x absent. If the caller's module imports the
 name from repo code, the imports are followed by name and the edge is marked
 how="name-match": a guess, never reported as type-resolved.
+
+Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
+starts no server, and after an edit only the files that could see the change are asked again.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import queue
@@ -23,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -563,43 +567,52 @@ def _pos(loc: dict) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 
-def resolve_calls(root: Path, python: Path | None = None) -> list[CallEdge]:
+def resolve_calls(root: Path, python: Path | None = None, cache: bool = True) -> list[CallEdge]:
     """CallEdges for every call inside a function or method in root's .py files.
 
     Usually one edge per call. A call on a union-typed receiver (`a: A | B; a.run()`)
     gets one edge per repo method Pyright names, since any of them may run.
     `python` is the project's interpreter, so Pyright can see installed dependencies.
     Every failure, the langserver's or a malformed answer, is raised as LangserverError.
+    `cache=False` neither reads nor writes the cache.
     """
     try:
-        return _resolve(Path(root).resolve(), python)
+        root = Path(root).resolve()
+        return _cached(root, python) if cache else _resolve(root, python)
     except (OSError, ValueError, LookupError, TypeError) as exc:
         raise LangserverError(f"call resolution failed: {type(exc).__name__}: {exc}") from exc
 
 
-def _resolve(root: Path, python: Path | None) -> list[CallEdge]:
+def _resolve(
+    root: Path, python: Path | None, reuse: dict[str, list[CallEdge]] | None = None
+) -> list[CallEdge]:
+    """Edges for every repo file, taking a file's from `reuse` when it is there."""
+    reuse = reuse or {}
     exe = find_langserver()
     repo = _Repo(root)
     sites: list[_Site] = []
     for src in repo.files.values():
-        if src.tree is not None:
+        if src.tree is not None and repo.rel(src) not in reuse:
             visitor = _Sites(src)
             visitor.visit(src.tree)
             sites += visitor.out
     asked = [i for i, s in enumerate(sites) if s.token]  # x[0]() has no name to look up
     answers: list[list[dict]] = [[] for _ in sites]
-    lsp = _Lsp(exe, root, python)
-    try:
-        lsp.start()
-        got = lsp.definitions([(sites[i].src.path, sites[i].line, sites[i].col16) for i in asked])
-        for i, locs in zip(asked, got, strict=True):
-            site = sites[i]
-            answers[i] = _named(repo, locs, repo.known_as(site.src, site.token or "", site.names))
-        targets = _follow_aliases(lsp, repo, answers)
-    finally:
-        lsp.stop()
+    targets: list[list[tuple]] = [[] for _ in sites]
+    if asked:
+        lsp = _Lsp(exe, root, python)
+        try:
+            lsp.start()
+            queries = [(sites[i].src.path, sites[i].line, sites[i].col16) for i in asked]
+            for i, locs in zip(asked, lsp.definitions(queries), strict=True):
+                site = sites[i]
+                names = repo.known_as(site.src, site.token or "", site.names)
+                answers[i] = _named(repo, locs, names)
+            targets = _follow_aliases(lsp, repo, answers)
+        finally:
+            lsp.stop()
 
-    edges = []
+    edges = [e for file_edges in reuse.values() for e in file_edges]
     for site, found, locs in zip(sites, targets, answers, strict=True):
         file = repo.rel(site.src)
         how = "type-resolved"
@@ -615,8 +628,14 @@ def _resolve(root: Path, python: Path | None) -> list[CallEdge]:
             )
         if not found:
             edges.append(CallEdge(*at, None, None, None, "unresolved"))
-    edges.sort(key=lambda e: (e.file, e.line, e.col, e.callee or "", e.how))
+    edges.sort(key=_order)
     return edges
+
+
+def _order(e: CallEdge) -> tuple:
+    # Stable: a file's edges keep their relative order, so a file's reused edges sort
+    # back into the order a fresh run gives.
+    return e.file, e.line, e.col, e.callee or "", e.how
 
 
 def _gave_up(repo: _Repo, locs: list[dict]) -> bool:
@@ -696,3 +715,304 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
             src, _, _, name = follow[k]
             pending[k] = _named(repo, locs, repo.known_as(src, name, [name]))
     return targets
+
+
+# ---------------------------------------------------------------------------
+# Cache
+#
+# A call edge depends on its own file, on every repo module that file's names can resolve
+# through (imports, base classes, attribute types: all reached by imports), and on things
+# outside the repo: basedpyright, the interpreter and its installed packages, the analysis
+# settings, the repo's Pyright config, and this module's own code. The outside things form
+# the cache's `env`; any change there is a full miss. Inside the repo, every .py and .pyi
+# file is hashed. With nothing changed, the cached edges are returned and no server starts.
+# Otherwise a file's cached edges are reused only when the file and everything it imports,
+# transitively, is unchanged, and the rest are asked again.
+#
+# Pyright resolves an import by looking under a search root (the repo root, `src`, a
+# configured extra path, a .pth entry, the importing file's own directory), so a repo file
+# it reaches as module `a.b` has a root-relative dotted path ending in `a.b`. Matching
+# imports to every file with such a path over-approximates Pyright's own resolution, so no
+# real dependency is missed. Not covered: files under a symlinked directory or a
+# dot-directory that a Pyright config names as an extra search path.
+# ---------------------------------------------------------------------------
+
+CACHE_FORMAT = 1
+CONFIG_FILES = ("pyproject.toml", "pyrightconfig.json")  # where basedpyright reads settings
+LIBRARY_FILES = (".py", ".pyi", ".pth", "py.typed")
+HOWS = ("type-resolved", "name-match", "unresolved")
+RESOLVER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()  # the code running now
+# Run in the project's interpreter, as basedpyright runs it, to learn its search paths.
+# The cwd entry goes before json is imported, so a json.py in the repo is never loaded.
+PROBE = (
+    "import sys; sys.path[:] = [p for p in sys.path if p]; import json; "
+    "print(json.dumps([sys.version, sys.prefix, sys.path]))"
+)
+
+
+def _cache_dir() -> Path:
+    env = os.environ.get("ROWAN2_CACHE_DIR")
+    if env:
+        return Path(env).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "rowan2"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".cache") / "rowan2"
+
+
+def _cached(root: Path, python: Path | None) -> list[CallEdge]:
+    exe = find_langserver()
+    store = _store(root)
+    try:
+        env = _env(root, exe, python) if store else None
+        tree = _tree(root) if env else {}
+    except OSError:  # an unreadable library or config file: run without the cache
+        env = None
+    if store is None or env is None:
+        return _resolve(root, python)
+    indexed = opengrep.discover(root, {"python"})[1]
+    old = _load(store, env)
+    if old and old["tree"] == tree and old["files"].keys() == set(indexed):
+        return sorted((e for rel in indexed for e in old["files"][rel]), key=_order)
+    edges = _resolve(root, python, _reusable(root, old, tree, indexed) if old else None)
+    files: dict[str, list] = {rel: [] for rel in indexed}
+    for e in edges:
+        files.setdefault(e.file, []).append(list(astuple(e)))
+    _save(store, {"env": env, "tree": tree, "files": files})
+    return edges
+
+
+def _store(root: Path) -> Path | None:
+    """The cache file for root, or None when the cache directory would be inside root."""
+    try:
+        cache = _cache_dir().resolve()
+    except (OSError, RuntimeError):  # RuntimeError: no home directory
+        return None
+    if cache.is_relative_to(root):
+        return None
+    return cache / f"calls-{hashlib.sha256(str(root).encode()).hexdigest()[:32]}.json"
+
+
+def _env(root: Path, exe: Path, python: Path | None) -> dict | None:
+    """Everything outside the repo that edges depend on, or None when it cannot be known."""
+    pyright = _pyright_version(exe)
+    if pyright is None:
+        return None
+    interpreter = python or Path(sys.executable)
+    try:
+        # The project's interpreter, list-form argv, no shell; basedpyright runs it too.
+        proc = subprocess.run(  # noqa: S603
+            [str(interpreter), "-c", PROBE], cwd=root, capture_output=True, text=True, timeout=60
+        )
+        version, prefix, paths = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        return None
+    if proc.returncode or not isinstance(paths, list):
+        return None
+    if not all(isinstance(p, str) for p in [version, prefix, *paths]):
+        return None
+    config = {}
+    for name in CONFIG_FILES:
+        path = root / name
+        config[name] = _sha256(path) if path.is_file() else None
+    return {
+        "format": CACHE_FORMAT,
+        "resolver": RESOLVER,
+        "langserver": [str(exe), pyright],
+        "python": [str(interpreter), version, prefix, paths, _libraries(root, paths)],
+        "analysis": ANALYSIS,
+        "config": config,
+    }
+
+
+def _pyright_version(exe: Path) -> str | None:
+    """basedpyright's dist-info name, found next to the langserver script, or None."""
+    for bin_dir in {exe.parent, exe.resolve().parent}:
+        prefix = bin_dir.parent
+        found = sorted(
+            p.name
+            for pattern in ("lib/python*/site-packages", "Lib/site-packages")
+            for p in prefix.glob(f"{pattern}/basedpyright-*.dist-info")
+        )
+        if found:
+            return " ".join(found)
+    return None
+
+
+def _libraries(root: Path, paths: list[str]) -> str:
+    """Size and mtime of every Python file on the interpreter's search path."""
+    h = hashlib.sha256()
+    for entry in paths:
+        top = Path(entry)
+        if top == root:  # the repo itself, hashed by content in the tree
+            continue
+        if top.is_file():  # a zip
+            st = top.stat()
+            h.update(f"{top}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = sorted(d for d in dirnames if not _unimportable(Path(dirpath), d))
+            for name in sorted(filenames):
+                if name.endswith(LIBRARY_FILES):
+                    path = os.path.join(dirpath, name)
+                    try:
+                        st = os.stat(path)
+                    except OSError:  # a broken symlink
+                        continue
+                    h.update(f"{path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """sha256 of every .py and .pyi file Pyright could import from the repo, by
+    repo-relative POSIX path."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not _unimportable(Path(dirpath), d)]
+        here = Path(dirpath)
+        for name in filenames:
+            if name.endswith((".py", ".pyi")):
+                path = here / name
+                try:
+                    out[path.relative_to(root).as_posix()] = _sha256(path)
+                except OSError:  # a broken symlink
+                    continue
+    return dict(sorted(out.items()))
+
+
+def _unimportable(parent: Path, name: str) -> bool:
+    """No import can pass through a dot-directory or bytecode cache, and a virtualenv's
+    packages are reached only as the interpreter's own search path."""
+    return name.startswith(".") or name == "__pycache__" or (parent / name / "pyvenv.cfg").exists()
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load(store: Path, env: dict) -> dict | None:
+    """The cache, checked for shape: {"tree": {rel: sha}, "files": {rel: [CallEdge]}}.
+    Unreadable, malformed or for another env: None."""
+    try:
+        data = json.loads(store.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("env") != env:
+        return None
+    tree, files = data.get("tree"), data.get("files")
+    if not isinstance(tree, dict) or not isinstance(files, dict):
+        return None
+    for rel, sha in tree.items():
+        parts = rel.split("/")
+        if not isinstance(sha, str) or rel.startswith("/") or ".." in parts or "" in parts:
+            return None
+    out: dict[str, list[CallEdge]] = {}
+    for rel, rows in files.items():
+        if rel not in tree or not isinstance(rows, list):
+            return None
+        out[rel] = []
+        for row in rows:
+            if not (isinstance(row, list) and len(row) == 8):
+                return None
+            caller, file, line, col, callee, callee_file, callee_line, how = row
+            if not (
+                isinstance(caller, str)
+                and file == rel
+                and type(line) is int
+                and type(col) is int
+                and (callee is None or isinstance(callee, str))
+                and (callee_file is None or callee_file in tree)
+                and (callee_line is None or type(callee_line) is int)
+                and how in HOWS
+            ):
+                return None
+            out[rel].append(CallEdge(*row))
+    return {"tree": tree, "files": out}
+
+
+def _save(store: Path, data: dict) -> None:
+    """Write atomically; a cache that cannot be written is skipped, not an error."""
+    tmp = store.with_name(f"{store.name}.{os.getpid()}.tmp")
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, store)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _reusable(
+    root: Path, old: dict, tree: dict[str, str], indexed: list[str]
+) -> dict[str, list[CallEdge]]:
+    """Cached edges of the files that neither changed nor import, transitively, a file
+    that was added, removed or changed."""
+    before: dict[str, str] = old["tree"]
+    paths = before.keys() | tree.keys()
+    changed = {p for p in paths if before.get(p) != tree.get(p)}
+    # Every dotted suffix of a file's module name, and of its package's, maps to the file.
+    as_module: dict[str, set[str]] = {}
+    as_child: dict[str, set[str]] = {}
+    for p in paths:
+        parts = _graph_name(_module_name(Path(p))).split(".")
+        for i in range(len(parts)):
+            as_module.setdefault(".".join(parts[i:]), set()).add(p)
+            if i < len(parts) - 1:
+                as_child.setdefault(".".join(parts[i:-1]), set()).add(p)
+    users: dict[str, set[str]] = {}  # file -> unchanged files that depend on it
+    for p in tree.keys() - changed:
+        imported = _imports(root, p)
+        if imported is None:  # unparsable, so its imports are unknown
+            changed.add(p)
+            continue
+        names, packages = imported
+        deps = {e.callee_file for e in old["files"].get(p, []) if e.callee_file}
+        for name in names:
+            deps |= as_module.get(_graph_name(name), set())
+        for name in packages:
+            deps |= as_child.get(_graph_name(name), set())
+        for d in deps:
+            users.setdefault(d, set()).add(p)
+    dirty, todo = set(changed), list(changed)
+    while todo:
+        for user in users.get(todo.pop(), ()):
+            if user not in dirty:
+                dirty.add(user)
+                todo.append(user)
+    return {
+        p: old["files"][p] for p in indexed if p in old["files"] and p in tree and p not in dirty
+    }
+
+
+def _graph_name(module: str) -> str:
+    """`foo-stubs.x` is how Pyright finds stubs for `foo.x`."""
+    return ".".join(part.removesuffix("-stubs") for part in module.split("."))
+
+
+def _imports(root: Path, rel: str) -> tuple[set[str], set[str]] | None:
+    """(every module an import in the file may load, every imported name that may be a
+    package whose submodules it can reach) from imports at any depth, or None if the
+    file does not parse. Both over-approximate what Pyright follows."""
+    path = Path(rel)
+    src = _Source(root / path, _module_name(path), path.stem == "__init__")
+    if src.tree is None:
+        return None
+    names: set[str] = set()
+    packages: set[str] = set()
+    for node in ast.walk(src.tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                names |= _prefixes(a.name)
+                packages.add(a.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = src._import_base(node)
+            names |= _prefixes(base)
+            for a in node.names:
+                full = base if a.name == "*" else f"{base}.{a.name}" if base else a.name
+                names.add(full)
+                packages.add(full)
+    return names, packages
+
+
+def _prefixes(dotted: str) -> set[str]:
+    """`a.b.c` -> {a, a.b, a.b.c}: importing a submodule loads every package above it."""
+    parts = dotted.split(".") if dotted else []
+    return {".".join(parts[: i + 1]) for i in range(len(parts))}
