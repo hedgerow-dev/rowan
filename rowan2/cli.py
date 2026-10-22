@@ -88,7 +88,10 @@ def main():
     "--python",
     "python",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="The project's Python interpreter, so calls into its dependencies resolve.",
+    help=(
+        "The project's Python interpreter, so calls into its dependencies resolve. "
+        "The resolver runs it, so only pass an interpreter you trust."
+    ),
 )
 def scan(path: Path, fmt: str, output: Path | None, fail_on: str | None, python: Path | None):
     """Scan PATH (a file or directory)."""

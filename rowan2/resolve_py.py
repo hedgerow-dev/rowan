@@ -20,6 +20,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -439,7 +440,10 @@ class _Lsp:
             for item in msg["params"]["items"]:
                 section = item.get("section") or ""
                 if section == "python":
-                    result.append({"pythonPath": str(self.python)} if self.python else {})
+                    # Always name the interpreter. Left unset, the server picks up a
+                    # .venv inside the scanned repo and runs its python, which would
+                    # execute the repo's own code.
+                    result.append({"pythonPath": str(self.python or sys.executable)})
                 elif section.endswith("analysis"):
                     result.append(ANALYSIS)
                 else:

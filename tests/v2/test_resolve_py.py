@@ -253,3 +253,20 @@ def test_resolver_indexes_the_same_files_as_the_in_file_scan(tmp_path):
         (tmp_path / rel).write_text("x = 1\n", encoding="utf-8")
     got = [p.relative_to(tmp_path).as_posix() for p in resolve_py._py_files(tmp_path)]
     assert sorted(got) == opengrep.discover(tmp_path, {"python"})[1]
+
+
+@needs_langserver
+def test_a_repo_venv_interpreter_is_never_run(tmp_path):
+    """Left to itself the server runs the scanned repo's .venv/bin/python to find
+    its search paths, which would execute the repo's own code."""
+    repo = tmp_path / "repo"
+    (repo / ".venv" / "bin").mkdir(parents=True)
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    marker = tmp_path / "ran"
+    fake = repo / ".venv" / "bin" / "python"
+    fake.write_text(f'#!/bin/sh\ntouch "{marker}"\nexec /usr/bin/python3 "$@"\n')
+    fake.chmod(0o755)
+    (repo / ".venv" / "bin" / "python3").symlink_to("python")
+    (repo / "app.py").write_text("def f(x):\n    return g(x)\n\n\ndef g(y):\n    return y\n")
+    resolve_calls(repo)
+    assert not marker.exists()
