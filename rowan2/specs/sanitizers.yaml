@@ -134,8 +134,13 @@ sanitizers:
       select(User).where(User.email == email), send every Python value as a
       bound parameter. Opengrep passes taint from call arguments to results,
       so without this the statement handed to session.execute stays tainted.
-      Raw SQL inside the chain, text(...), is still reported at text().
+      Raw SQL inside the chain, text(...), is still reported at text():
+      `exact` clears the statement only, not the arguments inside it, which
+      Opengrep would otherwise clear along with it. A chain that calls
+      prefix_with, suffix_with or with_hint is not cleared, because those
+      paste their string arguments into the SQL as written.
     opengrep:
+      exact: true
       patterns:
         - pattern-either:
             - pattern: $LIB.$CTOR(...)
@@ -146,6 +151,102 @@ sanitizers:
         - metavariable-regex:
             metavariable: $CTOR
             regex: ^(select|insert|update|delete)$
+        - pattern-not-regex: \.(prefix_with|suffix_with|with_hint)\(
+
+  - id: py-sqlalchemy-dialect-insert
+    language: python
+    clears: [sql]
+    reason: >
+      The dialect forms of insert (PostgreSQL, SQLite, MySQL), usually
+      imported as `insert as pg_insert`, build the same parameterized
+      statement as sqlalchemy.insert, and their upsert methods
+      (on_conflict_do_update, on_duplicate_key_update) take column values
+      that are bound too. `exact` and the raw-text methods as in
+      py-sqlalchemy-statement.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - pattern: sqlalchemy.dialects.$DIALECT.insert(...)
+            - pattern: sqlalchemy.dialects.$DIALECT.insert(...). ... .$METHOD(...)
+        - pattern-not-regex: \.(prefix_with|suffix_with|with_hint)\(
+
+  - id: py-sqlalchemy-statement-step
+    language: python
+    clears: [sql]
+    reason: >
+      A statement is often built one clause at a time: stmt = select(X),
+      then stmt = stmt.where(X.a == a) under an if, then
+      stmt.values(...) or stmt.on_conflict_do_update(...). Each builder
+      method on a variable that holds a SQLAlchemy statement returns a new
+      statement whose Python values are bound parameters, the same as the
+      one-expression chain py-sqlalchemy-statement clears. Only clause
+      builders count, and a chain that calls prefix_with, suffix_with or
+      with_hint, which paste raw text into the SQL, is not cleared. `exact`
+      keeps a text(...) inside a clause reported, as in
+      py-sqlalchemy-statement.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $S = $LIB.$CTOR(...)
+                        ...
+                    - pattern-inside: |
+                        $S = $LIB.$CTOR(...). ... .$M0(...)
+                        ...
+                - metavariable-regex:
+                    metavariable: $LIB
+                    regex: ^(sqlalchemy|sqlmodel)$
+                - metavariable-regex:
+                    metavariable: $CTOR
+                    regex: ^(select|insert|update|delete)$
+            - pattern-inside: |
+                $S = sqlalchemy.dialects.$DIALECT.insert(...)
+                ...
+            - pattern-inside: |
+                $S = sqlalchemy.dialects.$DIALECT.insert(...). ... .$M0(...)
+                ...
+        - pattern-either:
+            - pattern: $S.$METHOD(...)
+            - pattern: $S.$METHOD(...). ... .$M1(...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(where|filter|filter_by|values|order_by|group_by|having|limit|offset|join|outerjoin|join_from|select_from|distinct|returning|options|with_only_columns|add_columns|execution_options|on_conflict_do_update|on_conflict_do_nothing|on_duplicate_key_update)$
+        - pattern-not-regex: \.(prefix_with|suffix_with|with_hint)\(
+
+  - id: py-query-builder-method
+    language: python
+    clears: [sql]
+    reason: >
+      Helpers that add clauses to a statement they are handed, such as
+      def apply_filters(query, name): return query.where(Model.name == name),
+      cannot see where the statement was built, so py-sqlalchemy-statement-step
+      does not apply. A clause method (where, filter, order_by, limit,
+      on_conflict_do_update and the like) on a variable named as a query or
+      statement (query, stmt, main_query, subquery, qs) is a SQLAlchemy 1.4+
+      or Django query builder, which binds its values; since 1.4 SQLAlchemy
+      refuses a plain string in where and filter and reads one in order_by as
+      a column label. Python strings and dicts have none of these methods.
+      The call that decides is the last one in the chain, so
+      query.join(X).where(...) counts but a bare str.join or dict.values
+      does not. `exact` and the raw-text methods as in
+      py-sqlalchemy-statement.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - pattern: $Q.$METHOD(...)
+            - pattern: $Q.$M0(...). ... .$METHOD(...)
+        - metavariable-regex:
+            metavariable: $Q
+            regex: (?i)^(.*[._])?(query|stmt|statement|subquery|q|qs|queryset)$
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(where|filter|filter_by|exclude|order_by|group_by|having|limit|offset|outerjoin|join_from|select_from|distinct|returning|options|with_only_columns|add_columns|execution_options|on_conflict_do_update|on_conflict_do_nothing|on_duplicate_key_update)$
+        - pattern-not-regex: \.(prefix_with|suffix_with|with_hint)\(
 
   - id: py-pathlib-containment-check
     language: python

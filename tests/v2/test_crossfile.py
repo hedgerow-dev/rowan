@@ -76,6 +76,9 @@ def _files(finding) -> list[str]:
         "same_file",
         "self_shift",
         "helper_drops_argument",
+        "db_lookup",
+        "asked_together",
+        "sink_in_helper_args",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):

@@ -13,6 +13,7 @@ import pytest
 
 from rowan2 import opengrep
 from rowan2.guards import filter_guarded
+from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
 from rowan2.scan import scan
 from rowan2.schema import EvidenceTier, Finding, FlowStep, Severity, SourceKind, StepKind
@@ -26,7 +27,8 @@ def _finding(
     file: str, source_line: int, var: str, sink_line: int, sink: str, cwe: str = "CWE-918"
 ) -> Finding:
     return Finding(
-        rule="py-path-traversal.tool_param" if cwe == "CWE-22" else "py-ssrf.tool_param",
+        rule={"CWE-22": "py-path-traversal", "CWE-78": "py-command-injection"}.get(cwe, "py-ssrf")
+        + ".tool_param",
         cwe=cwe,
         base_severity=Severity.high,
         evidence_tier=EvidenceTier.taint_flow,
@@ -42,7 +44,8 @@ def _finding(
 def _cases() -> dict[str, Finding]:
     """One finding per guarded_*/kept_* function: the first parameter is the
     source and the `# sink: <expr>` line is the sink. Names with `_path_` are
-    path traversal (CWE-22) findings, the rest SSRF."""
+    path traversal (CWE-22) findings, names with `_cmd_` command injection
+    (CWE-78), the rest SSRF."""
     text = (FIXTURES / CASES).read_text(encoding="utf-8")
     lines = text.splitlines()
     cases = {}
@@ -57,6 +60,8 @@ def _cases() -> dict[str, Finding]:
         assert len(sinks) == 1, func.name
         line, expr = sinks[0]
         cwe = "CWE-22" if "_path_" in func.name else "CWE-918"
+        if "_cmd_" in func.name:
+            cwe = "CWE-78"
         cases[func.name] = _finding(CASES, func.lineno, func.args.args[0].arg, line, expr, cwe)
     return cases
 
@@ -103,8 +108,8 @@ def test_unreadable_or_unparsable_file_is_kept(tmp_path):
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_corpus_fixed_twins(tmp_path):
     """The in-function guard in fastmcp_sympy_fixed suppresses its finding. The
-    read and workbook fixes check the path inside a helper function, which this
-    check does not follow, so those findings stay until helper summaries land."""
+    read and workbook fixes check the path inside a helper function, which the
+    in-file scan does not follow; the cross-file layer does (next test)."""
     names = ["fastmcp_read", "fastmcp_sympy", "fastmcp_workbook"]
     for name in names:
         for variant in ("fixed", "vulnerable"):
@@ -118,6 +123,63 @@ def test_corpus_fixed_twins(tmp_path):
         "fastmcp_read_vulnerable.py",
         "fastmcp_sympy_vulnerable.py",
         "fastmcp_workbook_fixed.py",
+        "fastmcp_workbook_vulnerable.py",
+    ]
+
+
+def test_predicate_helper_imported_from_another_file(tmp_path):
+    """The helper is found through `from pkg.paths import is_inside`, with the
+    package under src/."""
+    (tmp_path / "src/pkg").mkdir(parents=True)
+    (tmp_path / "src/pkg/paths.py").write_text(
+        "def is_inside(child, parent):\n    return parent.resolve() in child.resolve().parents\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/pkg/app.py").write_text(
+        "from pathlib import Path\n"
+        "from pkg.paths import is_inside\n\n"
+        "BASE = Path('/srv/data')\n\n\n"
+        "def read(name):\n"
+        "    target = BASE / name\n"
+        "    if not is_inside(target, BASE):\n"
+        "        raise PermissionError(name)\n"
+        "    return target.read_text()\n",
+        encoding="utf-8",
+    )
+    finding = _finding("src/pkg/app.py", 7, "name", 11, "target", "CWE-22")
+    finding = finding.model_copy(
+        update={
+            "flow": [
+                finding.flow[0],
+                FlowStep(file="src/pkg/app.py", line=8, snippet="target", kind=StepKind.propagate),
+                finding.flow[1],
+            ]
+        }
+    )
+    assert filter_guarded(tmp_path, [finding]) == ([], [finding])
+
+
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_langserver(),
+    reason="needs Opengrep and a basedpyright-langserver",
+)
+def test_scan_follows_helper_guards(tmp_path):
+    """A helper that raises unless the path it returns stays in its base protects
+    its caller; the vulnerable twins' helpers check nothing."""
+    for name in ("fastmcp_read", "fastmcp_workbook"):
+        for variant in ("fixed", "vulnerable"):
+            shutil.copy(CORPUS / f"{name}_{variant}.py", tmp_path)
+    result = scan(tmp_path, load_rules())
+    assert sorted(f.sink.file for f in result.findings) == [
+        "fastmcp_read_vulnerable.py",
         "fastmcp_workbook_vulnerable.py",
     ]
 

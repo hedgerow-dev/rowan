@@ -13,6 +13,7 @@ from flask import abort
 ALLOWED_HOSTS = {"a.example", "b.example"}
 BLOCKED_HOSTS = {"evil.example"}
 BASE_DIR = "/srv/data"
+API_BASE = "https://api.example.com/v1/"
 NAME_PATTERN = r"[a-z]{1,20}"
 NAME_RE = re.compile(NAME_PATTERN)
 
@@ -38,25 +39,25 @@ def guarded_in_blocklist(host):
     return fetch(host)  # sink: host
 
 
-def guarded_startswith(path):
+def kept_startswith_not_a_url_prefix(path):
     if not path.startswith(BASE_DIR):
         raise PermissionError(path)
     return open(path)  # sink: path
 
 
-def guarded_endswith_literal(name):
+def kept_endswith_literal(name):
     if not name.endswith(".txt"):
         return None
     return open(name)  # sink: name
 
 
-def guarded_realpath_startswith(path):
+def guarded_path_realpath_startswith(path):
     if not os.path.realpath(path).startswith(BASE_DIR + os.sep):
         raise PermissionError(path)
     return open(path)  # sink: path
 
 
-def guarded_abspath_join_startswith(name):
+def kept_path_abspath_join_no_separator(name):
     if not os.path.abspath(os.path.join(BASE_DIR, name)).startswith(BASE_DIR):
         return None
     return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
@@ -68,13 +69,13 @@ def guarded_regex_fullmatch_abort(name):
     return run(name)  # sink: name
 
 
-def guarded_regex_const_is_none(name):
+def kept_regex_match_unanchored_const(name):
     if re.match(NAME_PATTERN, name) is None:
         return None
     return run(name)  # sink: name
 
 
-def guarded_compiled_match(name):
+def kept_compiled_match(name):
     if not NAME_RE.match(name):
         raise ValueError(name)
     return run(name)  # sink: name
@@ -248,6 +249,91 @@ def kept_and_is_not_a_guard(column, strict):
     return db.execute("SELECT " + column)  # sink: "SELECT " + column
 
 
+# Regex guards: the whole value must match.
+
+
+def guarded_compiled_fullmatch(name):
+    if not NAME_RE.fullmatch(name):
+        raise ValueError(name)
+    return run(name)  # sink: name
+
+
+def guarded_regex_match_end_anchored(name):
+    if re.match(r"[a-z]{1,20}$", name) is None:
+        return None
+    return run(name)  # sink: name
+
+
+def guarded_regex_search_both_anchored(name):
+    if not re.search(r"\A[a-z]{1,20}\Z", name):
+        abort(400)
+    return run(name)  # sink: name
+
+
+def kept_regex_search_unanchored(name):
+    # "abc; rm -rf /" contains a match.
+    if not re.search(r"[a-z]+", name):
+        abort(400)
+    return run(name)  # sink: name
+
+
+def kept_regex_search_end_only(name):
+    if not re.search(r"[a-z]+$", name):
+        abort(400)
+    return run(name)  # sink: name
+
+
+def kept_regex_match_alternation(name):
+    # Each branch has one anchor: "b; rm -rf /" matches ^b.
+    if not re.match(r"^b|[a-z]+$", name):
+        abort(400)
+    return run(name)  # sink: name
+
+
+def kept_regex_match_multiline(name):
+    # Under re.M, $ matches before the first newline: "abc\nrm -rf /".
+    if not re.match(r"^[a-z]+$", name, re.M):
+        abort(400)
+    return run(name)  # sink: name
+
+
+# Prefix guards: only for a path or a URL, and only up to a boundary.
+
+
+def guarded_url_prefix(url):
+    if not url.startswith("https://api.example.com/"):
+        return None
+    return fetch(url)  # sink: url
+
+
+def guarded_url_prefix_const(url):
+    if not url.startswith(API_BASE):
+        return None
+    return fetch(url)  # sink: url
+
+
+def kept_url_prefix_without_slash(url):
+    # "https://api.example.com.evil.net/" passes.
+    if not url.startswith("https://api.example.com"):
+        return None
+    return fetch(url)  # sink: url
+
+
+def kept_cmd_startswith(cmd):
+    # "ls; rm -rf /" passes.
+    if not cmd.startswith("ls"):
+        return None
+    return os.system(cmd)  # sink: cmd
+
+
+def kept_path_collapsed_prefix_without_separator(name):
+    # "/srv/data-evil/x" passes.
+    full = os.path.realpath(os.path.join(BASE_DIR, name))
+    if not full.startswith(BASE_DIR):
+        raise PermissionError(name)
+    return open(full)  # sink: full
+
+
 # Path traversal (CWE-22): a prefix check needs a value with `..` collapsed.
 
 
@@ -261,4 +347,121 @@ def guarded_path_realpath_then_startswith(name):
 def kept_path_plain_startswith(path):
     if not path.startswith(BASE_DIR):
         raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+# Containment shapes compare path parts, so the path must be collapsed first.
+
+
+def kept_path_is_relative_to_unresolved(path):
+    # Path("/srv/data/../../etc/passwd").is_relative_to("/srv/data") is True.
+    if not Path(path).is_relative_to(BASE_DIR):
+        raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+def kept_path_commonpath_unresolved(path):
+    if os.path.commonpath([BASE_DIR, path]) != BASE_DIR:
+        raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+# Predicate helpers: a function that returns a closed-shape check of a parameter.
+
+
+def is_inside(child, parent):
+    """True when child resolves to a path under parent."""
+    return parent.resolve() in child.resolve().parents
+
+
+def is_inside_unresolved(child, parent):
+    return parent in child.parents
+
+
+def guarded_path_helper_predicate(path):
+    if not is_inside(Path(path), Path(BASE_DIR)):
+        raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+def guarded_path_helper_predicate_branch(path):
+    if is_inside(Path(path), Path(BASE_DIR)) and os.path.isfile(path):
+        return open(path)  # sink: path
+    return None
+
+
+def kept_path_helper_predicate_unresolved(path):
+    if not is_inside_unresolved(Path(path), Path(BASE_DIR)):
+        raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+def kept_path_helper_predicate_other_argument(path):
+    # The helper checks its first parameter; path is passed as the base.
+    if not is_inside(Path(BASE_DIR), Path(path)):
+        raise PermissionError(path)
+    return open(path)  # sink: path
+
+
+# The sink inside the branch a closed-shape check selects.
+
+
+def guarded_branch_allowlist(host):
+    if host in ALLOWED_HOSTS:
+        return fetch(host)  # sink: host
+    return None
+
+
+def kept_branch_or(host, flag):
+    if host in ALLOWED_HOSTS or flag:
+        return fetch(host)  # sink: host
+    return None
+
+
+def kept_branch_else(host):
+    if host in ALLOWED_HOSTS:
+        return None
+    else:
+        return fetch(host)  # sink: host
+
+
+# Helpers that raise unless the value passes a check, called as a statement.
+
+
+def check_in_base(path):
+    resolved = os.path.realpath(path)
+    if not resolved.startswith(BASE_DIR + os.sep):
+        raise PermissionError(path)
+
+
+def check_translated(path):
+    try:
+        check_in_base(path)
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def check_soft(path):
+    if not os.path.realpath(path).startswith(BASE_DIR + os.sep):
+        return False
+    return True
+
+
+def guarded_path_raising_helper(path):
+    check_in_base(path)
+    return open(path)  # sink: path
+
+
+def guarded_path_raising_helper_translated(path):
+    check_translated(path)
+    return open(path)  # sink: path
+
+
+def kept_path_helper_that_returns(path):
+    check_soft(path)
+    return open(path)  # sink: path
+
+
+def kept_path_raising_helper_on_other_value(path, other):
+    check_in_base(other)
     return open(path)  # sink: path

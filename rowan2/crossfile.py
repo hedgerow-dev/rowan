@@ -43,6 +43,7 @@ from pathlib import Path
 import yaml
 
 from rowan2 import opengrep
+from rowan2.guards import Repo, guarded
 from rowan2.resolve_py import CallEdge, _module_name
 from rowan2.rules import BugClass, RuleSet, _NoAliasDumper
 from rowan2.schema import Assumption, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
@@ -71,6 +72,76 @@ _PARAMS = {
         {"focus-metavariable": "$P"},
     ]
 }
+
+# Database and ORM reads, as sanitizers for the question "what reaches this function's
+# return value?". A record fetched by an attacker-supplied key, as in
+# `get_job_by_id(job_id)`, is the database's data, not the attacker's: the key picks
+# a row, it does not write one. What an attacker stored earlier is a different taint
+# ("store") with its own sources. Without this, Opengrep's argument-to-result
+# pass-through marks every lookup helper as returning its parameter. The receiver must
+# look like a database handle (the SQL sink's own test), and Session.get only counts with
+# a model class first, so an HTTP session's get(url), whose response the caller of a
+# fetch helper does control, still passes through. Django's create methods return an
+# object built from their arguments, so they are not reads.
+_DB_HANDLE = (
+    r"(?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|engine|session"
+    r"|sess|tx|txn|transaction)|.*\.cursor\(\))$"
+)
+_DB_READS = (
+    {
+        "patterns": [
+            {
+                "pattern-either": [
+                    {"pattern": f"$DB.{m}(...)"}
+                    for m in (
+                        "execute",
+                        "exec",  # SQLModel's Session.exec
+                        "scalar",
+                        "scalars",
+                        "query",
+                        "fetchone",
+                        "fetchall",
+                        "fetchmany",
+                        "fetch",
+                        "fetchrow",
+                        "fetchval",
+                    )
+                ]
+            },
+            {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}},
+        ]
+    },
+    {
+        "patterns": [
+            {"pattern": "$DB.get($MODEL, ...)"},
+            {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}},
+            {
+                "metavariable-regex": {
+                    "metavariable": "$MODEL",
+                    "regex": r"^([A-Za-z_]\w*\.)*[A-Z][a-z]\w*$",
+                }
+            },
+        ]
+    },
+    {
+        "patterns": [
+            {"pattern": "$M.objects.$F(...)"},
+            {
+                "metavariable-regex": {
+                    "metavariable": "$F",
+                    "regex": r"^a?(get|filter|exclude|all|first|last|values|values_list|in_bulk)$",
+                }
+            },
+        ]
+    },
+)
+
+_BUILTIN_METHODS = frozenset(
+    name
+    for t in (str, bytes, dict, list, set, tuple)
+    for name in dir(t)
+    if not name.startswith("_")
+)
 
 Span = tuple[int, int]  # byte offsets, end exclusive
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -132,7 +203,13 @@ def _calls(names: set[str]) -> list[dict]:
 
 
 def _rule(
-    rule_id: str, cls: BugClass, sources: list, sinks: list, ruleset: RuleSet, opaque: set[str]
+    rule_id: str,
+    cls: BugClass,
+    sources: list,
+    sinks: list,
+    ruleset: RuleSet,
+    opaque: set[str],
+    extra: tuple[dict, ...] = (),
 ) -> dict:
     sanitizers = sorted(
         (
@@ -154,7 +231,7 @@ def _rule(
         "pattern-sources": sources,
         "pattern-sinks": sinks,
     }
-    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque)]
+    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque), *extra]
     if patterns:
         rule["pattern-sanitizers"] = patterns
     return rule
@@ -228,11 +305,21 @@ class _File:
     owners: dict[Span, _Call] = field(default_factory=dict)  # argument -> its call
     returns: dict[Span, str] = field(default_factory=dict)  # return value -> qualname
     spans: list[tuple[int, int, str]] = field(default_factory=list)  # function extents
+    _called: dict[str, set[str]] | None = None  # by function, built on first use
 
     def enclosing(self, start: int) -> str | None:
         """The qualname of the innermost function around an offset."""
         inside = [(e - s, q) for s, e, q in self.spans if s <= start < e]
         return min(inside)[1] if inside else None
+
+    def called(self, qualname: str) -> set[str]:
+        """The names of the calls made directly in a function ("" for module level)."""
+        if self._called is None:
+            self._called = {}
+            for (start, _), call in self.calls.items():
+                if call.token:
+                    self._called.setdefault(self.enclosing(start) or "", set()).add(call.token)
+        return self._called.get(qualname, set())
 
 
 def _index(root: Path, rel: str) -> _File:
@@ -421,13 +508,24 @@ def _call_names(root: Path, edges: list[CallEdge]) -> set[str]:
 
 def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
     """Names of calls into repo functions, whose pass-through the walk works out from the
-    callee instead of assuming it. Left out: names that also call a library or an
-    unresolved target somewhere, and constructors (an object keeps what it was built
-    from)."""
+    callee instead of assuming it. Left out: names that also call a library somewhere,
+    and constructors (an object keeps what it was built from).
+
+    A call Pyright cannot resolve does not count against a name the repo's own calls
+    resolve to: it most likely calls that same function (the reading name-match edges
+    rest on too), usually through a receiver whose type is unknown, such as a test's
+    fixture. Counting it against the name would make every call by that name pass its
+    arguments through, so a lookup like get_agent_by_id(agent_id) would hand the id's
+    taint to the record it returns. At the unresolved call itself the walk then stops
+    and counts it in calls_unresolved instead of guessing. Names of str, bytes, dict,
+    list, set and tuple methods are the exception: an untyped value, such as parsed
+    JSON, is often one of those, so `data.get(k)` may well be dict.get."""
     lines = _Lines(Path(root).resolve())
     repo, other = set(), set()
     for e in edges:
         token = _token(lines, e)
+        if e.how == "unresolved" and token not in _BUILTIN_METHODS:
+            continue
         ctor = e.callee is not None and e.callee.endswith(".__init__")
         if e.callee_file and e.callee_line and not ctor:
             ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
@@ -438,9 +536,10 @@ def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
 
 def opaque_sanitizers(opaque: set[str]) -> list[dict]:
     """Sanitizer patterns that stop these calls passing taint from their arguments to
-    their result. The arguments stay tainted after the call, but a sink inside the
-    call's own arguments is cleared too, so argument questions leave their call out."""
-    return _calls(opaque)
+    their result. `exact` clears the call's result only: without it Opengrep clears
+    everything inside the call too, so a sink in its arguments, such as the argument
+    an argument question asks about or `log(cursor.execute(sql))`, would go unseen."""
+    return [{**p, "exact": True} for p in _calls(opaque)]
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +587,7 @@ class _Walk:
         self.near: set[tuple[str, str]] = set()  # may hold a value from a real source
         self.kinds: dict[tuple[str, int, int], set[SourceKind]] = {}  # real source spans
         self.files: dict[str, _File] = {}
+        self.guard_repo = Repo(root)  # parsed files for the guard check
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
         self.seen: set[tuple] = set()
         self.asked: set[tuple] = set()  # questions Opengrep has answered
@@ -569,7 +669,13 @@ class _Walk:
                 self.reach(arg)
 
     def rules(
-        self, prefix: str, cls: BugClass, sinks: list, real: bool, asked: set[str]
+        self,
+        prefix: str,
+        cls: BugClass,
+        sinks: list,
+        real: bool,
+        asked: set[str] = frozenset(),
+        extra: tuple[dict, ...] = (),
     ) -> list[dict]:
         """Rules for one class: parameters, call results, and (when asked) real sources
         each in a rule of their own. In one rule, a source that is the whole sink
@@ -578,8 +684,10 @@ class _Walk:
         if real:
             groups["src"] = _real_sources(self.ruleset, cls)
         # Repo calls do not pass taint through on their own: the walk follows the
-        # callee instead. Except calls asked about (their arguments are the sinks), and
-        # in the calls rule the source calls (a sanitizer would erase the source).
+        # callee instead. Except calls asked about (Opengrep checks no sink that is a
+        # direct argument of a sanitized call, exact or not; `exact` only keeps sinks
+        # nested deeper), and in the calls rule the source calls (a sanitizer would
+        # erase the source).
         return [
             _rule(
                 f"{prefix}-{name}.{cls.id}",
@@ -588,6 +696,7 @@ class _Walk:
                 sinks,
                 self.ruleset,
                 self.opaque - asked - (self.call_names if name == "calls" else set()),
+                extra,
             )
             for name, sources in groups.items()
             if sources
@@ -616,7 +725,7 @@ class _Walk:
         rules = []
         for cls in self.classes.values():
             sinks = [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
-            rules += self.rules("xf-sink", cls, sinks, real=False, asked=set())
+            rules += self.rules("xf-sink", cls, sinks, real=False)
         hits = self.ask(files, rules)
         if hits is None:
             self.bounded.add(("round 0",))
@@ -651,6 +760,26 @@ class _Walk:
         repo = [e for e in near if e.callee_file]
         self.call_names = _call_names(self.root, repo + [e for e in near if e.how == "unresolved"])
 
+    def batches(self, asked: dict[str, set[tuple[str, str]]]) -> list[set[str]]:
+        """Split the call names asked about into groups that each get a rule of their
+        own. An asked call cannot be a sanitizer in its rule, so there it passes its
+        arguments through again: in `q = apply_a(q, name); apply_b(q)`, asking about
+        both calls in one rule would carry `name` into apply_b's argument. A name joins
+        a group only when no call by another name in the group is made in a function
+        it is asked in, and the other way round. Two calls by the same name in one
+        function still share a rule, so they can still pass taint to each other."""
+        groups: list[tuple[set[str], set[str]]] = []  # (names, names called near them)
+        for name in sorted(asked):
+            near = set().union(*(self.file(p).called(q) for p, q in asked[name]))
+            for names, called in groups:
+                if not (near & names) and name not in called:
+                    names.add(name)
+                    called |= near
+                    break
+            else:
+                groups.append(({name}, near))
+        return [names for names, _ in groups]
+
     def step(self, frontier: list[tuple]) -> None:
         # What to ask: the arguments, and the return values of the callees of the results.
         args: dict[tuple, list[tuple]] = {}  # (cls, file, start, end) -> [arg node]
@@ -678,28 +807,41 @@ class _Walk:
         # reuses the answer.
         new = [*sorted(set(args) - self.asked), *sorted(set(returns) - self.asked)]
         if new:
-            names: dict[str, tuple[set[str], set[str]]] = {}  # cls -> (call names, def names)
+            # cls -> (call name -> functions it is asked in, def names)
+            names: dict[str, tuple[dict[str, set[tuple[str, str]]], set[str]]] = {}
             files = set()
+            wanted = set()  # the sinks asked about: only their answers are kept
             for key in new:
                 cls, path = key[0], key[1]
-                arg_names, ret_names = names.setdefault(cls, (set(), set()))
+                arg_names, ret_names = names.setdefault(cls, ({}, set()))
+                f = self.file(path)
                 if len(key) == 4:
-                    arg_names.add(self.file(path).owners[key[2:]].token)
+                    func = (path, f.enclosing(key[2]) or "")
+                    arg_names.setdefault(f.owners[key[2:]].token, set()).add(func)
+                    wanted.add(key)
                 else:
-                    ret_names.add(self.file(path).funcs[key[2]].name)
+                    ret_names.add(f.funcs[key[2]].name)
+                    wanted.update((cls, path, *sp) for sp, q in f.returns.items() if q == key[2])
                 files.add(path)
             rules = []
             for cls_id, (arg_names, ret_names) in sorted(names.items()):
-                sinks = _arg_sinks(arg_names) + _return_sinks(ret_names)
                 cls = self.classes[cls_id]
-                rules += self.rules("xf-flow", cls, sinks, real=True, asked=arg_names)
+                for i, batch in enumerate(self.batches(arg_names)):
+                    sinks = _arg_sinks(batch)
+                    rules += self.rules(f"xf-flow{i}", cls, sinks, real=True, asked=batch)
+                if ret_names:
+                    # Return values get rules of their own, with database reads as
+                    # sanitizers (_DB_READS).
+                    sinks = _return_sinks(ret_names)
+                    rules += self.rules("xf-ret", cls, sinks, real=True, extra=_DB_READS)
             hits = self.ask(sorted(files), rules)
             if hits is None:
                 self.bounded.update(frontier)
                 return
             self.asked.update(new)
             for hit in hits:
-                self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
+                if (hit.cls, *hit.sink) in wanted:
+                    self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
         for key, targets in sorted(args.items()):
             for hit in self.answers.get(key, []):
                 # An argument's sources are in its own function, so they share its context.
@@ -711,6 +853,10 @@ class _Walk:
         for (cls, path, qualname), results in sorted(returns.items()):
             spans = sorted(sp for sp, q in self.file(path).returns.items() if q == qualname)
             for hit in [h for sp in spans for h in self.answers.get((cls, path, *sp), [])]:
+                # A helper that exits unless the value it returns passed a closed-shape
+                # check returns only checked values.
+                if guarded(self.guard_repo, list(hit.steps), self.classes[cls].cwe):
+                    continue
                 for result, e in results:
                     # Inside the callee, remember the call it must return to.
                     node = self.origin(hit, (*result[-1], tuple(result[2:5])))

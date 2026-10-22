@@ -153,6 +153,7 @@ fixtures:
     - path/tool_basetool_extract.py
     - path/llm_openai_write_file.py
     - path/tool_mcp_server_files.py
+    - path/tool_mcp_helper_unchecked.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_basename.py
@@ -161,3 +162,4 @@ fixtures:
     - path/safe_flask_send_from_directory.py
     - path/safe_tool_injected_context.py
     - path/safe_pathlib_name.py
+    - path/safe_helper_guard.py
