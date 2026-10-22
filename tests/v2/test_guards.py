@@ -28,7 +28,11 @@ def _finding(
     file: str, source_line: int, var: str, sink_line: int, sink: str, cwe: str = "CWE-918"
 ) -> Finding:
     return Finding(
-        rule={"CWE-22": "py-path-traversal", "CWE-78": "py-command-injection"}.get(cwe, "py-ssrf")
+        rule={
+            "CWE-22": "py-path-traversal",
+            "CWE-78": "py-command-injection",
+            "CWE-89": "py-sql-injection",
+        }.get(cwe, "py-ssrf")
         + ".tool_param",
         cwe=cwe,
         base_severity=Severity.high,
@@ -45,8 +49,8 @@ def _finding(
 def _cases() -> dict[str, Finding]:
     """One finding per guarded_*/kept_* function: the first parameter is the
     source and the `# sink: <expr>` line is the sink. Names with `_path_` are
-    path traversal (CWE-22) findings, names with `_cmd_` command injection
-    (CWE-78), the rest SSRF."""
+    path traversal (CWE-22) findings, `_cmd_` command injection (CWE-78),
+    `_sql_` SQL injection (CWE-89), the rest SSRF."""
     text = (FIXTURES / CASES).read_text(encoding="utf-8")
     lines = text.splitlines()
     cases = {}
@@ -63,6 +67,8 @@ def _cases() -> dict[str, Finding]:
         cwe = "CWE-22" if "_path_" in func.name else "CWE-918"
         if "_cmd_" in func.name:
             cwe = "CWE-78"
+        if "_sql_" in func.name:
+            cwe = "CWE-89"
         cases[func.name] = _finding(CASES, func.lineno, func.args.args[0].arg, line, expr, cwe)
     return cases
 

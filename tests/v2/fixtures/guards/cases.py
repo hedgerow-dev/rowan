@@ -8,10 +8,15 @@ import re
 import sys
 from pathlib import Path
 
+from config import IMPORTED_HOSTS
 from flask import abort
 
 ALLOWED_HOSTS = {"a.example", "b.example"}
 BLOCKED_HOSTS = {"evil.example"}
+TUPLE_HOSTS = ("a.example", "b.example")
+MUTABLE_HOSTS = {"a.example"}
+REBOUND_HOSTS = ("a.example",)
+HOST_TEXT = "a.example,b.example"
 BASE_DIR = "/srv/data"
 API_BASE = "https://api.example.com/v1/"
 NAME_PATTERN = r"[a-z]{1,20}"
@@ -94,19 +99,19 @@ def guarded_commonpath(path):
     return open(full)  # sink: full
 
 
-def guarded_isdigit(user_id):
+def guarded_sql_isdigit(user_id):
     if not user_id.isdigit():
         return None
     return db.execute("SELECT * FROM users WHERE id = " + user_id)  # sink: "SELECT * FROM users WHERE id = " + user_id
 
 
-def guarded_isinstance(count):
+def guarded_sql_isinstance(count):
     if not isinstance(count, (int, float)):
         raise TypeError("count")
     return db.execute(f"SELECT * FROM t LIMIT {count}")  # sink: f"SELECT * FROM t LIMIT {count}"
 
 
-def guarded_or_isidentifier(column):
+def guarded_sql_or_isidentifier(column):
     if not column or not column.isidentifier():
         sys.exit(1)
     return db.execute("SELECT " + column)  # sink: "SELECT " + column
@@ -127,7 +132,7 @@ def guarded_sink_nested_after(host, flag):
     return None
 
 
-def guarded_continue_same_loop(names):
+def guarded_cmd_continue_same_loop(names):
     for name in names:
         if not name.isalnum():
             continue
@@ -465,3 +470,123 @@ def kept_path_helper_that_returns(path):
 def kept_path_raising_helper_on_other_value(path, other):
     check_in_base(other)
     return open(path)  # sink: path
+
+
+# A number is no SSRF guard: http://2130706433/ is 127.0.0.1, and "localhost"
+# is alphanumeric.
+
+
+def kept_url_isdigit(port):
+    if not port.isdigit():
+        return None
+    return fetch("http://" + port)  # sink: "http://" + port
+
+
+def kept_url_isalnum(host):
+    if not host.isalnum():
+        return None
+    return fetch("http://" + host)  # sink: "http://" + host
+
+
+# A prefix that is only a separator admits every absolute path.
+
+
+def kept_path_prefix_only_separator(name):
+    full = os.path.realpath(name)
+    if not full.startswith(os.sep):
+        raise PermissionError(name)
+    return open(full)  # sink: full
+
+
+def kept_path_prefix_only_slash(name):
+    if not os.path.realpath(name).startswith("/"):
+        raise PermissionError(name)
+    return open(name)  # sink: name
+
+
+# A store that can run between the guard and the sink cancels the guard.
+
+
+def kept_else_reassigns(host, other):
+    if host not in ALLOWED_HOSTS:
+        return None
+    else:
+        host = other
+    return fetch(host)  # sink: host
+
+
+def kept_elif_reassigns(host, other, flag):
+    if host not in ALLOWED_HOSTS:
+        return None
+    elif flag:
+        host = other
+    return fetch(host)  # sink: host
+
+
+def kept_store_on_sink_line(host, other):
+    if host not in ALLOWED_HOSTS:
+        return None
+    host = other; return fetch(host)  # sink: host
+
+
+def kept_sink_result_stored_in_loop(host):
+    if host not in ALLOWED_HOSTS:
+        return None
+    while True:
+        host = fetch(host)  # sink: host
+
+
+def kept_nonlocal_closure(host, other):
+    def change():
+        nonlocal host
+        host = other
+
+    if host not in ALLOWED_HOSTS:
+        return None
+    change()
+    return fetch(host)  # sink: host
+
+
+# An allowlist is a literal, or a module-level constant collection that nothing
+# changes.
+
+
+def guarded_tuple_constant_logged(host):
+    log.info("allowed: %s", TUPLE_HOSTS)
+    if host not in TUPLE_HOSTS:
+        return None
+    return fetch(host)  # sink: host
+
+
+def add_host(extra):
+    MUTABLE_HOSTS.add(extra)
+
+
+def reset_hosts(extra):
+    global REBOUND_HOSTS
+    REBOUND_HOSTS = (extra,)
+
+
+def kept_membership_mutated(host):
+    if host not in MUTABLE_HOSTS:
+        return None
+    return fetch(host)  # sink: host
+
+
+def kept_membership_rebound(host):
+    if host not in REBOUND_HOSTS:
+        return None
+    return fetch(host)  # sink: host
+
+
+def kept_membership_imported(host):
+    if host not in IMPORTED_HOSTS:
+        return None
+    return fetch(host)  # sink: host
+
+
+def kept_membership_in_string(host):
+    # A substring test: "a" passes.
+    if host not in HOST_TEXT:
+        return None
+    return fetch(host)  # sink: host

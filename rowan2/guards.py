@@ -44,7 +44,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from rowan2 import resolve_ts
+from rowan2 import opengrep, resolve_ts
 from rowan2.schema import Finding, FlowStep
 
 _BLOCKLIST_NAME_RE = re.compile(r"(?i)block|deny|forbid|ban|reject")
@@ -59,6 +59,27 @@ _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 # A URL prefix that fixes the host: scheme, host, then the / that ends the host.
 _URL_PREFIX = re.compile(r"(?i)^https?://[^/?#@\s]+/")
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_COMPOUND = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    getattr(ast, "TryStar", ast.Try),
+    ast.Match,
+    *_FUNCS,
+    ast.ClassDef,
+)
+# Calls that make a literal into a collection; the first two are immutable.
+_COLL_CALLS = ("frozenset", "tuple", "set", "list")
+# What a mutable constant collection may be handed to or asked without changing.
+_READ_CALLS = frozenset(
+    {"len", "sorted", "list", "tuple", "set", "frozenset", "any", "all", "min", "max"}
+    | {"enumerate", "repr", "str", "iter"}
+)
+_READ_METHODS = frozenset({"get", "keys", "values", "items", "copy", "index", "count"})
 
 
 def filter_guarded(
@@ -106,6 +127,10 @@ class Repo:
         self.trees: dict[str, ast.Module | None] = {}
         self.predicates: dict[tuple, int | None] = {}
         self._files: list[str] | None = None
+        self.colls: dict[str, frozenset[str]] = {}
+        self.parents: dict[str, dict[int, ast.AST]] = {}
+        self.texts: dict[str, str | None] = {}
+        self.scanned: list[str] | None = None
 
     def tree(self, rel: str) -> ast.Module | None:
         """The parsed module, or None for a file that is not Python source."""
@@ -144,7 +169,8 @@ class Repo:
         rejects = ast.UnaryOp(op=ast.Not(), operand=body[0].value)
         for i, param in enumerate(params):
             collapsed = set() if cwe == "CWE-22" else None
-            if _classify(rejects, _Ctx({param}, collapsed, cwe, consts)):
+            ctx = _Ctx({param}, collapsed, cwe, consts, colls=self.constant_colls(home))
+            if _classify(rejects, ctx):
                 return i
         return None
 
@@ -204,7 +230,7 @@ class Repo:
                     collapsed.add(stmt.targets[0].id)
                 continue
             if isinstance(stmt, ast.If) and _raises(stmt.body):
-                ctx = _Ctx(names, collapsed, cwe, consts, self, home)
+                ctx = _Ctx(names, collapsed, cwe, consts, self, home, self.constant_colls(home))
                 if _classify(stmt.test, ctx):
                     return True
             if self.checking_call(stmt, home, names, cwe, depth + 1):
@@ -275,6 +301,123 @@ class Repo:
                 return hits[0]
         return None
 
+    def constant_colls(self, rel: str) -> frozenset[str]:
+        """The module-level names in `rel` bound to a literal collection of
+        constants (a list, tuple, set or dict, or frozenset/tuple/set/list of
+        one) that nothing changes: no other store of the name, and for a mutable
+        one, no use but a read (`in`, iteration, len() and the like), in any
+        Python file the scan covers that mentions the name. A file that names it
+        but does not parse could change it, so it counts against."""
+        if rel not in self.colls:
+            self.colls[rel] = self._constant_colls(rel)
+        return self.colls[rel]
+
+    def _constant_colls(self, rel: str) -> frozenset[str]:
+        tree = self.tree(rel)
+        found: dict[str, tuple[ast.Name, bool]] = {}
+        for stmt in tree.body if tree else []:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target, value = stmt.target, stmt.value
+            else:
+                continue
+            immutable = _literal_coll(value)
+            if isinstance(target, ast.Name) and immutable is not None:
+                found[target.id] = (target, immutable)
+        return frozenset(
+            name
+            for name, (node, immutable) in found.items()
+            if self._only_read(name, node, immutable)
+        )
+
+    def _only_read(self, name: str, definition: ast.Name, immutable: bool) -> bool:
+        if self.scanned is None:
+            self.scanned = opengrep.discover(self.root, {"python"})[1]
+        for rel in self.scanned:
+            if rel not in self.texts:
+                try:
+                    self.texts[rel] = (self.root / rel).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    self.texts[rel] = None
+            text = self.texts[rel]
+            if text is not None and name not in text:
+                continue
+            tree = self.tree(rel)
+            if tree is None:
+                return False
+            if rel not in self.parents:
+                self.parents[rel] = {
+                    id(child): node
+                    for node in ast.walk(tree)
+                    for child in ast.iter_child_nodes(node)
+                }
+            parents = self.parents[rel]
+            for node in ast.walk(tree):
+                if node is definition:
+                    continue
+                named = (isinstance(node, ast.Name) and node.id == name) or (
+                    isinstance(node, ast.Attribute) and node.attr == name
+                )
+                if not named:
+                    continue
+                if not isinstance(node.ctx, ast.Load):
+                    return False
+                if not immutable and not _is_read(node, parents):
+                    return False
+        return True
+
+
+def _literal_coll(value: ast.expr) -> bool | None:
+    """True for an immutable literal collection of constants (a tuple, or
+    frozenset or tuple of a literal), False for a mutable one (list, set, dict,
+    or set or list of a literal), None for anything else."""
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in _COLL_CALLS
+        and len(value.args) == 1
+        and not value.keywords
+    ):
+        if _literal_coll(value.args[0]) is None:
+            return None
+        return value.func.id in ("frozenset", "tuple")
+    if isinstance(value, ast.Dict):
+        elts = value.keys
+    elif isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        elts = value.elts
+    else:
+        return None
+    if not all(isinstance(e, ast.Constant) for e in elts):
+        return None
+    return isinstance(value, ast.Tuple)
+
+
+def _is_read(node: ast.expr, parents: dict[int, ast.AST]) -> bool:
+    """`node` is only read where it stands: the right of `in`, iterated, handed
+    to len() or a builtin like it, a read method (`.get(k)`), indexed, joined or
+    formatted."""
+    parent = parents.get(id(node))
+    if isinstance(parent, ast.Compare):
+        return any(
+            c is node and isinstance(op, (ast.In, ast.NotIn))
+            for op, c in zip(parent.ops, parent.comparators, strict=True)
+        )
+    if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)):
+        return parent.iter is node
+    if isinstance(parent, ast.Call):
+        func = parent.func
+        return any(a is node for a in parent.args) and (
+            (isinstance(func, ast.Name) and func.id in _READ_CALLS)
+            or (isinstance(func, ast.Attribute) and func.attr == "join")
+        )
+    if isinstance(parent, ast.Attribute) and parent.attr in _READ_METHODS:
+        call = parents.get(id(parent))
+        return isinstance(call, ast.Call) and call.func is parent
+    if isinstance(parent, ast.Subscript):
+        return parent.value is node and isinstance(parent.ctx, ast.Load)
+    return isinstance(parent, ast.FormattedValue)
+
 
 def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
     """True when a closed-shape guard on the tainted variable dominates the flow's
@@ -307,6 +450,7 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
         return None, 0
     candidate = None
     consts = _module_strings(tree)
+    colls = repo.constant_colls(flow[-1].file)
 
     def ctx_before(line: int) -> _Ctx:
         before = [s for s in dominating if s.end_lineno < line]
@@ -314,7 +458,7 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
         collapsed = None
         if cwe == "CWE-22":
             collapsed = _collapsed(func, before, names, sink_line)
-        return _Ctx(names, collapsed, cwe, consts, repo, flow[-1].file)
+        return _Ctx(names, collapsed, cwe, consts, repo, flow[-1].file, colls)
 
     for stmt in dominating:
         if isinstance(stmt, ast.Expr):
@@ -328,7 +472,8 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
             continue
         ctx = ctx_before(stmt.lineno)
         kind = _classify(stmt.test, ctx)
-        if kind and not _reassigned(func, var, stmt.end_lineno, sink_line):
+        # From the end of the exiting branch, so a store in the else branch counts.
+        if kind and not _reassigned(func, var, stmt.body[-1].end_lineno, sink_line):
             return kind, stmt.lineno
         if kind is None and candidate is None and _is_predicate(stmt.test, ctx.names):
             candidate = stmt.lineno
@@ -501,22 +646,46 @@ def _collapsed(func: ast.AST, before: list[ast.stmt], names: set[str], sink_line
 
 
 def _reassigned(func: ast.AST, name: str, after: int, sink_line: int) -> bool:
-    """True if `name` is stored to after line `after` and before the sink, or
-    anywhere in a loop that starts after `after` and re-runs the sink.
+    """True if `name` can be stored to between line `after` and the sink: a store
+    after `after` up to the sink's line, anywhere in a loop that starts after
+    `after` and re-runs the sink, or anywhere at all when a `nonlocal` or `global`
+    lets a closure or another function store it. On the sink's own line only the
+    targets of the sink's statement are exempt (`x = fetch(x)` stores after the
+    sink), and only when that line holds one statement and no loop re-runs it.
     Line-based over the whole function, so a store in an unrelated branch also
     counts; that only keeps a finding, never drops one."""
-    end = sink_line
+    end, looped = sink_line, False
     for node in ast.walk(func):
         if isinstance(node, _LOOPS) and after < node.lineno <= sink_line <= node.end_lineno:
-            end = max(end, node.end_lineno)
+            end, looped = max(end, node.end_lineno), True
+        if isinstance(node, (ast.Nonlocal, ast.Global)) and name in node.names:
+            return True
+    exempt = set() if looped else _sink_targets(func, sink_line)
     return any(
         isinstance(n, ast.Name)
         and isinstance(n.ctx, ast.Store)
         and n.id == name
         and after < n.lineno <= end
-        and n.lineno != sink_line
+        and id(n) not in exempt
         for n in ast.walk(func)
     )
+
+
+def _sink_targets(func: ast.AST, line: int) -> set[int]:
+    """The names the assignment on `line` stores, when it is the only simple
+    statement on that line: they are stored after its value, the sink, runs."""
+    simple = [
+        s
+        for s in ast.walk(func)
+        if isinstance(s, ast.stmt)
+        and not isinstance(s, _COMPOUND)
+        and s.lineno <= line <= s.end_lineno
+    ]
+    if len(simple) != 1 or not isinstance(simple[0], (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        return set()
+    stmt = simple[0]
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+    return {id(n) for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)}
 
 
 # Guard shapes. Each recognizer gets the test with leading `not`s and a
@@ -534,6 +703,7 @@ class _Ctx:
     consts: dict[str, str]  # module-level string constants
     repo: Repo | None = None  # to look up predicate helpers; None inside one
     file: str = ""  # the file the test is in
+    colls: frozenset[str] = frozenset()  # the module's constant collections
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -548,7 +718,7 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
     test, negated = _unwrap(test)
     if isinstance(test, ast.Compare):
         return (
-            _membership(test, negated, names)
+            _membership(test, negated, ctx)
             or _commonpath(test, negated, ctx)
             or _in_parents(test, negated, ctx)
         )
@@ -560,7 +730,9 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
         return "regex"
     if _is_relative_to(test, ctx):
         return "containment"
-    if _type_shape(test, names):
+    # A number or a word is still a host: http://2130706433/ is 127.0.0.1, and
+    # "localhost" is alphanumeric.
+    if ctx.cwe != "CWE-918" and _type_shape(test, names):
         return "type"
     if _helper_predicate(test, ctx):
         return "helper"
@@ -617,10 +789,12 @@ def _unwrap(test: ast.expr) -> tuple[ast.expr, bool]:
     return test, negated
 
 
-def _membership(test: ast.Compare, negated: bool, names: set[str]) -> str | None:
-    """`x not in ALLOWED` (an UPPER_CASE name or a literal collection), or
-    `x in BLOCKED` for an UPPER_CASE name that says it is a blocklist. Exiting
-    on `x in ALLOWED` sends the unknown values on, so it is not a guard."""
+def _membership(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
+    """`x not in ALLOWED` (a literal collection, or a module constant collection
+    that nothing changes: Repo.constant_colls), or `x in BLOCKED` for an
+    UPPER_CASE name that says it is a blocklist. Exiting on `x in ALLOWED` sends
+    the unknown values on, so it is not a guard."""
+    names = ctx.names
     if not (
         len(test.ops) == 1
         and isinstance(test.ops[0], (ast.In, ast.NotIn))
@@ -633,7 +807,8 @@ def _membership(test: ast.Compare, negated: bool, names: set[str]) -> str | None
         literal = isinstance(coll, (ast.List, ast.Tuple, ast.Set)) and all(
             isinstance(e, ast.Constant) for e in coll.elts
         )
-        return "membership" if literal or _is_upper_name(coll) else None
+        constant = isinstance(coll, ast.Name) and coll.id in ctx.colls
+        return "membership" if literal or constant else None
     named_blocklist = _is_upper_name(coll) and _BLOCKLIST_NAME_RE.search(coll.id)
     return "membership" if named_blocklist else None
 
@@ -680,7 +855,7 @@ def _prefix(call: ast.Call, ctx: _Ctx) -> bool:
     arg = call.args[0]
     choices = arg.elts if isinstance(arg, ast.Tuple) and arg.elts else [arg]
     if ctx.cwe == "CWE-22":
-        return all(_ends_with_sep(c, ctx.consts) for c in choices)
+        return all(_ends_with_sep(c, ctx.consts) and not _only_seps(c, ctx.consts) for c in choices)
     return all(_URL_PREFIX.match(_str_value(c, ctx.consts) or "") for c in choices)
 
 
@@ -692,6 +867,17 @@ def _ends_with_sep(expr: ast.expr, consts: dict[str, str]) -> bool:
     if isinstance(expr, ast.Attribute) and expr.attr == "sep":
         return isinstance(expr.value, ast.Name) and expr.value.id == "os"
     return (_str_value(expr, consts) or "").endswith(("/", "\\"))
+
+
+def _only_seps(expr: ast.expr, consts: dict[str, str]) -> bool:
+    """The prefix is nothing but separators (os.sep, "/", a sum of those), which
+    every absolute path starts with."""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _only_seps(expr.left, consts) and _only_seps(expr.right, consts)
+    if isinstance(expr, ast.Attribute) and expr.attr == "sep":
+        return True
+    value = _str_value(expr, consts)
+    return value is not None and not value.strip("/\\")
 
 
 def _str_value(expr: ast.expr, consts: dict[str, str]) -> str | None:
