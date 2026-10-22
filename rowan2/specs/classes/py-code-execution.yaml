@@ -18,7 +18,7 @@ language: python
 cwe: CWE-94
 base_severity: critical
 sink_class: code
-source_kinds: [http_input, tool_param, llm_output, file]
+source_kinds: [http_input, tool_param, llm_output, file, store]
 message: >
   Untrusted input reaches a call that runs it as Python code. Never execute
   model output or request data; parse data with ast.literal_eval or json, and

@@ -95,8 +95,9 @@ class Repo:
         self._files: list[str] | None = None
 
     def tree(self, rel: str) -> ast.Module | None:
+        """The parsed module, or None for a file that is not Python source."""
         if rel not in self.trees:
-            self.trees[rel] = _parse(self.root / rel)
+            self.trees[rel] = _parse(self.root / rel) if rel.endswith(".py") else None
         return self.trees[rel]
 
     def predicate(self, rel: str, name: str, cwe: str) -> int | None:

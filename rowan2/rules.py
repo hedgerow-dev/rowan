@@ -14,8 +14,13 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from rowan2.schema import Severity, SourceKind
+from rowan2.stores import Store, load_stores
 
 RULES_DIR = Path(__file__).resolve().parent / "specs"
+# Spec language -> the Opengrep languages a rule in it runs as. TypeScript specs run on
+# JavaScript too: the sources and sinks are the same libraries, and Opengrep parses
+# both with one grammar. (A rule listing only `typescript` is not run on .js files.)
+OPENGREP_LANGUAGES = {"python": ("python",), "typescript": ("typescript", "javascript")}
 
 Text = Annotated[str, Field(min_length=1)]
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
@@ -91,6 +96,7 @@ class RuleSet(_Spec):
     sources: list[Source]
     sanitizers: list[Sanitizer]
     classes: list[BugClass]
+    stores: list[Store] = []
 
     def rules(self) -> dict[str, tuple[BugClass, SourceKind]]:
         """Generated rule id -> (class, source kind), sorted by id."""
@@ -114,6 +120,7 @@ def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
         sources=_read_yaml(root / "sources.yaml")["sources"],
         sanitizers=_read_yaml(root / "sanitizers.yaml")["sanitizers"],
         classes=[_read_yaml(p) for p in sorted((root / "classes").glob("*.yaml"))],
+        stores=load_stores(root / "stores.yaml"),
     )
 
     ids = [s.id for s in ruleset.sources] + [s.id for s in ruleset.sanitizers]
@@ -154,7 +161,7 @@ def generate(ruleset: RuleSet) -> str:
         rule: dict[str, Any] = {
             "id": rule_id,
             "mode": "taint",
-            "languages": [cls.language],
+            "languages": list(OPENGREP_LANGUAGES[cls.language]),
             "severity": "ERROR",
             "message": cls.message.strip(),
             "metadata": {

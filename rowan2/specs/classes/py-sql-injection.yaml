@@ -10,7 +10,7 @@ language: python
 cwe: CWE-89
 base_severity: high
 sink_class: sql
-source_kinds: [http_input, tool_param, llm_output]
+source_kinds: [http_input, tool_param, llm_output, store]
 message: >
   Untrusted input is built into SQL query text. Pass values as bound
   parameters (cursor.execute(sql, params), text(sql).bindparams(...)) and

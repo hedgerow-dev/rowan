@@ -1,0 +1,112 @@
+# TypeScript and JavaScript code injection. A sink runs a string it is given
+# as JavaScript: eval, the Function constructor, the vm module, a string
+# timer callback, and a chosen module path given to require. LLM output is
+# the headline source: "write me an expression" assistants that eval the
+# model's reply (v1's ts_agent llm_output_eval case) let anyone who can
+# steer the prompt run code in the process.
+
+id: ts-code-execution
+language: typescript
+cwe: CWE-94
+base_severity: critical
+sink_class: code
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches a call that runs it as JavaScript. Never execute
+  model output or request data; parse data with JSON.parse and validate it
+  against a schema, and map names to code through an explicit allow-list.
+
+sinks:
+  - id: eval-function
+    reason: >
+      eval runs its argument as JavaScript in the caller's scope, and the
+      Function constructor (with or without `new`) compiles its last
+      argument as a function body; earlier arguments are only parameter
+      names.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: eval($CODE)
+            - pattern: new Function(..., $CODE)
+            - pattern: Function(..., $CODE)
+        - focus-metavariable: $CODE
+
+  - id: vm-run
+    reason: >
+      vm.runInNewContext, runInThisContext, runInContext and compileFunction
+      compile and run their first argument, and new vm.Script compiles it to
+      run later. The vm module is not a sandbox (its own documentation says
+      so): code in a new context reaches the host through the constructor
+      chain. Both "vm" and "node:vm" import forms are covered.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: vm.$FUNC($CODE, ...)
+            - pattern: new vm.$FUNC($CODE, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $VM from "node:vm";
+                        ...
+                    - pattern-inside: |
+                        import $VM from "node:vm";
+                        ...
+                    - pattern-inside: |
+                        const $VM = require("node:vm");
+                        ...
+                - pattern-either:
+                    - pattern: $VM.$FUNC($CODE, ...)
+                    - pattern: new $VM.$FUNC($CODE, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:vm";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:vm");
+                        ...
+                - pattern: $FUNC($CODE, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(runInNewContext|runInThisContext|runInContext|compileFunction|Script)$
+        - focus-metavariable: $CODE
+
+  - id: timer-string
+    reason: >
+      setTimeout and setInterval given a string compile and run it like
+      eval. A function argument is the normal use and is not a sink, so
+      function literals are excluded; a tainted string reaching the first
+      argument is the only shape reported.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: setTimeout($CODE, ...)
+            - pattern: setInterval($CODE, ...)
+        - pattern-not: setTimeout((...) => $BODY, ...)
+        - pattern-not: setTimeout(function(...) {...}, ...)
+        - pattern-not: setInterval((...) => $BODY, ...)
+        - pattern-not: setInterval(function(...) {...}, ...)
+        - focus-metavariable: $CODE
+
+  - id: dynamic-require
+    reason: >
+      require with a chosen path loads and runs that module, including one
+      an attacker wrote to disk or any installed package's internals;
+      plugin loaders that require a request or tool argument are the shape.
+      Only the module argument is the sink.
+    opengrep:
+      patterns:
+        - pattern: require($NAME)
+        - focus-metavariable: $NAME
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/code/http_express_eval.ts
+    - ts/code/tool_mcp_vm.ts
+    - ts/code/tool_ai_sdk_function.ts
+    - ts/code/llm_ai_sdk_eval.ts
+  safe:
+    - ts/code/safe_json_parse.ts
+    - ts/code/safe_timer_callback.ts

@@ -1,0 +1,189 @@
+"""Tests for store taint (second-order flows): rowan2.stores and the store walks in
+rowan2.crossfile, through rowan2.scan.
+
+Each case under fixtures/stores/ is scanned as its own repo, one vulnerable and one
+safe case per store kind. A vulnerable case marks each expected sink line with
+`# expect: store`; a case without markers must stay clean.
+"""
+
+import re
+from functools import cache
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from rowan2 import opengrep, stores
+from rowan2.resolve_py import LangserverError, find_langserver
+from rowan2.rules import load_rules
+from rowan2.scan import scan
+from rowan2.schema import ScanResult, Severity, SourceKind, StepKind
+
+FIXTURES = Path(__file__).parent / "fixtures" / "stores"
+EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
+CASES = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
+
+
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+needs_engines = pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_langserver(),
+    reason="needs Opengrep and a basedpyright-langserver (set ROWAN2_PYRIGHT)",
+)
+
+
+@cache
+def _scan(case: str) -> ScanResult:
+    return scan(FIXTURES / case, load_rules())
+
+
+def _expected(case: str) -> set[tuple[str, int, str]]:
+    marks = set()
+    for f in sorted((FIXTURES / case).rglob("*.py")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            m = EXPECT.search(line)
+            if m:
+                marks.add((f.relative_to(FIXTURES / case).as_posix(), n, m.group(1)))
+    return marks
+
+
+def test_every_store_kind_has_a_vulnerable_and_a_safe_case():
+    kinds = {c.split("_")[0] for c in CASES}
+    assert kinds == {"orm", "vector", "graph", "queue"}
+    for case in CASES:
+        assert _expected(case) or case.endswith("_safe"), case
+
+
+@needs_engines
+@pytest.mark.parametrize("case", CASES)
+def test_case_finds_exactly_the_marked_sinks(case):
+    got = {(f.sink.file, f.sink.line, f.source_kind.value) for f in _scan(case).findings}
+    assert got == _expected(case)
+
+
+@needs_engines
+def test_flow_runs_from_the_real_source_through_the_write_and_the_read():
+    (f,) = _scan("orm_sqlalchemy").findings
+    assert f.rule == "py-command-injection.store"
+    assert f.source_kind == SourceKind.store
+    assert f.flow[0].kind == StepKind.source
+    assert f.flow[0].file == "app/api.py"
+    assert f.flow[-1].kind == StepKind.sink
+    notes = [(s.file, s.note) for s in f.flow if s.note]
+    assert notes == [
+        ("app/api.py", "stored in sqlalchemy-model app.models.Probe[host]"),
+        ("app/worker.py", "read back from sqlalchemy-model app.models.Probe[host]"),
+    ]
+    assert f.assumptions == []
+    assert f.severity == Severity.critical
+
+
+@needs_engines
+def test_dynamic_key_is_an_assumption_and_lowers_severity():
+    (f,) = _scan("graph_dynamic_key").findings
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [
+        ("store-key-match", "app/graph.py", 15)
+    ]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+# -- the index, without engines -----------------------------------------------
+
+
+def _index(tmp_path: Path, files: dict[str, str]):
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return stores.index(tmp_path, sorted(files), stores.load_stores())
+
+
+MODEL = (
+    "from django.db import models\n\nclass Invoice(models.Model):\n    notes = models.TextField()\n"
+)
+
+
+def test_same_named_models_in_two_apps_are_different_stores(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "billing/models.py": MODEL,
+            "support/models.py": MODEL,
+            "billing/views.py": (
+                "from billing.models import Invoice\n\n"
+                "def make(request):\n    Invoice(notes=request.POST['memo']).save()\n"
+            ),
+            "support/export.py": (
+                "from support.models import Invoice\n\n"
+                "def show():\n    return Invoice.objects.first().notes\n"
+            ),
+        },
+    )
+    (w,) = writes
+    (r,) = reads
+    assert w.key == stores.Key("orm", "billing.models.Invoice", frozenset({"notes"}))
+    assert r.key == stores.Key("orm", "support.models.Invoice", frozenset({"notes"}))
+    assert stores.match(w.key, r.key) is None
+
+
+def test_a_model_known_only_by_name_is_a_guess(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/models.py": MODEL,
+            "app/views.py": (
+                "from app.models import *\n\n"
+                "def make(request):\n    Invoice(notes=request.POST['memo']).save()\n"
+            ),
+            "app/export.py": (
+                "from app.models import Invoice\n\n"
+                "def show(pk):\n    return Invoice.objects.get(pk=pk).notes\n"
+            ),
+        },
+    )
+    assert [w.key.scope for w in writes] == ["?Invoice"]
+    assert [r.key.scope for r in reads] == ["app.models.Invoice"]
+    assert stores.match(writes[0].key, reads[0].key) == "guess"
+
+
+def test_plain_and_pydantic_classes_are_not_models(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/schemas.py": (
+                "from pydantic import BaseModel, Field\n\n"
+                "class Job(BaseModel):\n    command: str = Field(default='')\n"
+            ),
+            "app/views.py": (
+                "from app.schemas import Job\n\n"
+                "def make(request):\n    job = Job(command=request.POST['c'])\n"
+                "    return job.command\n"
+            ),
+        },
+    )
+    assert writes == [] and reads == []
+
+
+def test_match_needs_the_same_kind_scope_and_name():
+    k = stores.Key
+    assert stores.match(k("orm", "a.M", frozenset({"f"})), k("orm", "a.M", frozenset({"f"})))
+    assert (
+        stores.match(k("orm", "a.M", frozenset({"f"})), k("orm", "a.M", frozenset({"g"}))) is None
+    )
+    assert stores.match(k("orm", "a.M", frozenset({"f"})), k("vector", "a.M", None)) is None
+    assert stores.match(k("state", None, frozenset({"c"})), k("state", "S", None)) == "guess"
+    q = k("queue", "t", frozenset({"#0", "name"}))
+    assert stores.match(k("queue", "t", frozenset({"#0"})), q) == "exact"
+    assert stores.match(k("queue", "t", frozenset({"#1"})), q) is None
+
+
+def test_store_spec_must_name_exactly_its_kinds_roles():
+    with pytest.raises(ValidationError):
+        stores.Store(id="x", kind="queue", reason="r", shapes={"tasks": [], "sends": []})

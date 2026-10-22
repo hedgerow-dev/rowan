@@ -265,3 +265,113 @@ sanitizers:
             - pattern: $B in $P.parents
             - pattern: $B not in $P.parents
         - focus-metavariable: $P
+
+  # TypeScript and JavaScript (`language: typescript` runs on .js files too).
+  # URL host allowlists (`if (!ALLOWED_HOSTS.includes(new URL(u).host)) throw`)
+  # are guards, not sanitizers; rowan2.guards is Python-only for now, so they
+  # are still reported.
+
+  - id: ts-path-basename
+    language: typescript
+    clears: [path]
+    reason: >
+      path.basename keeps only the last path component, so `..` and
+      directory parts in the input are gone. Named-import form included:
+      a bare basename() is Node's. No help for SQL or URLs, so it clears
+      path sinks only.
+    opengrep:
+      pattern-either:
+        - pattern: path.basename(...)
+        - pattern: basename(...)
+
+  - id: ts-number-cast
+    language: typescript
+    clears: [sql, command]
+    reason: >
+      Number(), parseInt() and parseFloat() return a number (or NaN), and a
+      number interpolated into SQL text or a shell string carries no quotes
+      or metacharacters. Pagination and id parameters are cast this way
+      before being pasted into a query. Call form only: the argument stays
+      tainted.
+    opengrep:
+      pattern-either:
+        - pattern: Number(...)
+        - pattern: parseInt(...)
+        - pattern: parseFloat(...)
+
+  - id: ts-sql-tagged-template
+    language: typescript
+    clears: [sql]
+    reason: >
+      A tagged template such as sql`SELECT ... ${id}` (postgres.js, Drizzle,
+      slonik, sql-template-strings) or prisma.$queryRaw`...` turns each ${}
+      into a bound parameter, so the query object it returns is safe however
+      tainted the interpolated values are. Opengrep treats the tag as a call
+      and would pass the taint through to the query call around it. Only
+      the tags those libraries export count; a plain template literal is
+      still SQL text.
+    opengrep:
+      pattern-regex: \b(sql|SQL|\$queryRaw|\$executeRaw|Prisma\.sql)`[^`]*`
+
+  - id: ts-url-fixed-host-concat
+    language: typescript
+    clears: [ssrf]
+    reason: >
+      A URL built by appending input to a string that already holds the
+      scheme, host and a following /, ? or #, as in
+      "https://api.example.com/users/" + uid, sends the request to that
+      fixed host whatever the input is; the separator matters, because
+      "https://api.example.com" + "@evil.test" changes the host. Opengrep's
+      constant propagation lets $P be a module constant.
+    opengrep:
+      patterns:
+        - pattern: $P + $X
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: ^["']?https?://[^/?#"'@]+[/?#]
+
+  - id: ts-url-fixed-host-template
+    language: typescript
+    clears: [ssrf]
+    reason: >
+      The template-literal form of ts-url-fixed-host-concat: the literal
+      starts with a scheme and host followed by /, ? or #, so every ${}
+      lands in the path or query of a fixed host. A literal whose host part
+      is itself a ${} (such as `${base}/users/${id}`) is not cleared, since
+      the base may be chosen by the input (the AI SDK base-override case).
+    opengrep:
+      pattern-regex: '`https?://[^/?#`"''@$\s]+[/?#][^`]*`'
+
+  - id: ts-url-path-components
+    language: typescript
+    clears: [ssrf]
+    reason: >
+      The pathname, search and hash of a parsed URL (new URL(input, base))
+      hold no scheme or host, so appending them to a fixed base, the usual
+      fix for the base-override bug (`${API}${pathname}${search}`), keeps
+      the request on that base. Only components read from a URL built in
+      the expression or destructured from one count; `.pathname` on any
+      other object is just a property.
+    opengrep:
+      pattern-either:
+        - pattern: new URL(...).$PART
+        - patterns:
+            - pattern-inside: |
+                const {..., $PART, ...} = new URL(...);
+                ...
+            - pattern: $PART
+            - metavariable-regex:
+                metavariable: $PART
+                regex: ^(pathname|search|hash)$
+        - patterns:
+            - pattern-inside: |
+                const $U = new URL(...);
+                ...
+            - pattern: $U.$PART
+            - metavariable-regex:
+                metavariable: $PART
+                regex: ^(pathname|search|hash)$

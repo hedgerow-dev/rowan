@@ -1,0 +1,120 @@
+# Named stores for second-order taint (rowan2.stores). A store is anything one
+# request writes and a later, unrelated one reads back: a model field, a vector
+# collection, a key of an agent graph's state, a task queue's arguments. No call
+# joins the writer to the reader, so the cross-file layer pairs them by key
+# instead: when a tainted value reaches a write of key K, every read of K is a
+# source of kind `store`. A store nobody writes tainted data into is no source.
+#
+# Each entry names the AST shapes of its writes and reads by role. The roles a
+# kind takes, and what each means, are listed in rowan2/stores.py (ROLES). Names
+# are exact unless the role says it takes regular expressions, which match the
+# dotted text of a callee such as `db.Column` or `FAISS.load_local`.
+
+stores:
+  - id: sqlalchemy-model
+    kind: orm
+    reason: >
+      A SQLAlchemy (or Flask-SQLAlchemy, SQLModel-on-SQLAlchemy) model column
+      holds whatever the last writer put there, for every later reader of the
+      row. A class counts as a model only when its body declares columns with
+      Column, mapped_column or a Mapped[...] annotation, so pydantic schemas
+      and plain classes that share a constructor shape are not stores.
+      Instances come from the constructor, Flask-SQLAlchemy's Model.query, a
+      session read whose first argument is the model or select(Model), or a
+      parameter annotated with the model.
+    shapes:
+      fields: ['^(.+\.)?(Column|mapped_column)$', '^(.+\.)?Mapped$']
+      managers: [query]
+      queries: [get, get_one, query, scalars, scalar, execute, exec]
+      writes: [values]
+
+  - id: django-model
+    kind: orm
+    reason: >
+      A Django model field is the same kind of store. Fields are the class-body
+      calls on the `models` module (models.CharField, models.ForeignKey...),
+      the way Django's own documentation declares them; forms and serializers
+      declare look-alike *Field attributes on other modules and are not
+      stores. Model.objects (and its querysets) yield instances, and the
+      manager's create and update methods write fields by keyword.
+    shapes:
+      fields: ['^models\.\w+Field$', '^models\.ForeignKey$']
+      managers: [objects]
+      queries: []
+      writes: [create, acreate, update, aupdate]
+
+  - id: langchain-vectorstore
+    kind: vector
+    reason: >
+      A vector store keeps the documents and metadata it was given and hands
+      them back to whoever searches it, so a poisoned document reaches every
+      later query that retrieves it. The LangChain VectorStore methods
+      (add_texts, add_documents, similarity_search...) are specific enough to
+      count on any receiver. The generic ones (add, upsert, query, get,
+      retrieve, invoke) count only on a receiver built from a known store
+      class or from a store's as_retriever / as_query_engine, which covers
+      Chroma's native collections and LlamaIndex indexes. The collection name
+      (or index path) is the key when it is a literal or a module constant.
+    shapes:
+      stores:
+        - '^(.+\.)?(Chroma|FAISS|Qdrant|QdrantVectorStore|PGVector|Milvus|Weaviate|WeaviateVectorStore|PineconeVectorStore|ElasticsearchStore|LanceDB|InMemoryVectorStore|VectorStoreIndex)(\.\w+)?$'
+        - '^.+\.(get_collection|get_or_create_collection|create_collection)$'
+      writes: [add, upsert, insert, insert_nodes]
+      reads: [query, get, retrieve, invoke, ainvoke, aquery, aretrieve, search]
+      any_writes:
+        - add_texts
+        - aadd_texts
+        - add_documents
+        - aadd_documents
+        - from_texts
+        - afrom_texts
+        - from_documents
+        - afrom_documents
+      any_reads:
+        - similarity_search
+        - asimilarity_search
+        - similarity_search_with_score
+        - asimilarity_search_with_score
+        - similarity_search_with_relevance_scores
+        - asimilarity_search_with_relevance_scores
+        - similarity_search_by_vector
+        - asimilarity_search_by_vector
+        - max_marginal_relevance_search
+        - amax_marginal_relevance_search
+        - get_relevant_documents
+        - aget_relevant_documents
+      derive: [as_retriever, as_query_engine, as_chat_engine]
+      keys: [collection_name, index_name, table_name, persist_directory, folder_path, name]
+
+  - id: langgraph-state
+    kind: graph_state
+    reason: >
+      LangGraph merges what each node returns into the graph state, and later
+      nodes read it by key, so a node that stores model output under "code"
+      hands it to every node that reads state["code"] with no call between
+      them. Nodes are the functions registered with add_node in a module that
+      imports langgraph. Writes are a node's returned dict literal, a
+      Command(update=...) and an assignment to state[key]; the dict a caller
+      passes to a compiled graph's invoke or stream is the graph's input and
+      writes its keys too. The key is scoped to the node's annotated state
+      class when there is one.
+    shapes:
+      imports: [langgraph]
+      nodes: [add_node]
+      updates: [Command]
+      invokes: [invoke, ainvoke, stream, astream]
+      compile: [compile]
+
+  - id: celery-task
+    kind: queue
+    reason: >
+      A Celery task's arguments are serialized onto the broker by the caller
+      and handed to the task function in a worker process, so whatever the
+      caller enqueued is the task's parameter, with no call edge when the
+      caller dispatches by name (send_task). The key is the task name (the
+      decorator's name=, else module.function) and the parameter, by position
+      for positional arguments and by name for keywords.
+    shapes:
+      tasks: ['^(celery\.)?shared_task$', '^\w+\.task$']
+      sends: [send_task]
+      enqueues: [delay, apply_async]

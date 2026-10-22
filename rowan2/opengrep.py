@@ -32,7 +32,7 @@ from typing import Any
 import yaml
 
 from rowan2 import __version__
-from rowan2.rules import BugClass, RuleSet, _NoAliasDumper, generate
+from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, _NoAliasDumper, generate
 from rowan2.schema import (
     EvidenceTier,
     Finding,
@@ -44,7 +44,14 @@ from rowan2.schema import (
     hash_inputs,
 )
 
-EXTENSIONS = {"python": (".py",)}
+EXTENSIONS = {
+    "python": (".py",),
+    "typescript": (".ts", ".tsx", ".mts", ".cts"),
+    "javascript": (".js", ".jsx", ".mjs", ".cjs"),
+}
+_JS_TS = EXTENSIONS["typescript"] + EXTENSIONS["javascript"]
+# A JS or TS file whose lines average more than this many bytes is a minified bundle.
+MINIFIED_LINE_BYTES = 1000
 SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
 # Build output, skipped at the scan root only: a source package may be named build.
 ROOT_SKIP_DIRS = frozenset({"build", "dist"})
@@ -101,6 +108,15 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     return target, sorted(files)
 
 
+def _minified(path: Path) -> bool:
+    """A minified bundle: *.min.js and the like, or lines averaging over
+    MINIFIED_LINE_BYTES. Not source, so not analyzed, and reported as such."""
+    if ".min" in path.suffixes:
+        return True
+    data = path.read_bytes()
+    return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
+
+
 def _batches(files: list[str]) -> list[list[str]]:
     """Consecutive runs of `files` whose paths fit in ARGV_BYTES."""
     batches: list[list[str]] = []
@@ -133,6 +149,9 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
         str(MAX_MEMORY_MIB),
         "--max-target-bytes",
         str(MAX_TARGET_BYTES),
+        # Opengrep 1.31 does not know .mts and .cts; this runs every listed file through
+        # the rules' own languages. Files with known extensions are unaffected.
+        "--scan-unknown-extensions",
         "--",
         *files,
     ]
@@ -230,14 +249,19 @@ def scan(
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
-    languages = {cls.language for cls in ruleset.classes}
-    unknown = sorted(languages - EXTENSIONS.keys())
+    unknown = sorted({cls.language for cls in ruleset.classes} - OPENGREP_LANGUAGES.keys())
     if unknown:
         raise OpengrepError(f"no file discovery for languages {unknown}")
+    languages = {lang for cls in ruleset.classes for lang in OPENGREP_LANGUAGES[cls.language]}
 
     root, files = discover(Path(target).resolve(), languages)
+    # Minified bundles are left out of the runs; they end up listed as not analyzed.
+    minified = {p for p in files if p.endswith(_JS_TS) and _minified(root / p)}
     rules = ruleset.rules()
     rules_yaml = generate(ruleset)
+    # The store specs change what the cross-file layer reports, so they version it too.
+    stores = [s.model_dump() for s in ruleset.stores]
+    versioned = rules_yaml + (yaml.safe_dump(stores, sort_keys=True) if stores else "")
     run_yaml = rules_yaml
     if sanitizers:
         doc = yaml.safe_load(rules_yaml)
@@ -251,7 +275,7 @@ def scan(
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches(files):
+        for batch in _batches([p for p in files if p not in minified]):
             left = deadline - time.monotonic()
             try:
                 part = _run(binary, rules_file, root, batch, left) if left > 0 else None
@@ -302,7 +326,7 @@ def scan(
 
     return ScanResult(
         engine_version=f"rowan2 {__version__}; opengrep {_version(binary)}",
-        rules_version="sha256:" + hashlib.sha256(rules_yaml.encode("utf-8")).hexdigest()[:16],
+        rules_version="sha256:" + hashlib.sha256(versioned.encode("utf-8")).hexdigest()[:16],
         input_hash=hash_inputs((p, (root / p).read_bytes()) for p in files),
         coverage=coverage,
         findings=findings,

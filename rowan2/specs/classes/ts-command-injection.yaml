@@ -1,0 +1,198 @@
+# TypeScript and JavaScript OS command injection. A sink is a string handed
+# to a shell: child_process.exec and execSync, the spawn and execFile family
+# only with `shell: true` or with an explicit `sh -c`, and an exec promisified
+# with util.promisify (the MCP server shape of GHSA-xc68-rrqc-qgq3). execFile
+# and spawn with an argument array and no shell are not sinks, and
+# RegExp.prototype.exec is not child_process.exec, so the receiver is tied to
+# the module.
+#
+# Opengrep resolves `import { exec } from "child_process"` and
+# require("child_process") to the module name, so `child_process.exec` matches
+# both. It does not resolve the `node:` scheme, so each import form of
+# "node:child_process" is spelled out.
+
+id: ts-command-injection
+language: typescript
+cwe: CWE-78
+base_severity: critical
+sink_class: command
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches a shell command. Call execFile or spawn with an
+  argument array and no shell option, and allowlist the program.
+
+sinks:
+  - id: child-process-exec
+    reason: >
+      child_process.exec and execSync run their first argument through
+      /bin/sh -c (cmd.exe on Windows), so shell metacharacters in it are
+      executed.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: child_process.$FUNC($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        import $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const $CP = require("node:child_process");
+                        ...
+                - pattern: $CP.$FUNC($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:child_process");
+                        ...
+                - pattern: $FUNC($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC as $ALIAS } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC: $ALIAS } = require("node:child_process");
+                        ...
+                - pattern: $ALIAS($CMD, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(exec|execSync)$
+        - focus-metavariable: $CMD
+
+  - id: spawn-shell-true
+    reason: >
+      With `shell: true` in their options, spawn, spawnSync, execFile and
+      execFileSync run the command string through the shell, and the
+      argument array is joined into it unquoted, so each array item is a
+      sink as well as the command. Without that option the array is passed
+      as argv and nothing here is a sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: 'child_process.$FUNC($CMD, ..., {..., shell: true, ...})'
+            - pattern: 'child_process.$FUNC($PROG, [..., $CMD, ...], ..., {..., shell: true, ...})'
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        import $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const $CP = require("node:child_process");
+                        ...
+                - pattern-either:
+                    - pattern: '$CP.$FUNC($CMD, ..., {..., shell: true, ...})'
+                    - pattern: '$CP.$FUNC($PROG, [..., $CMD, ...], ..., {..., shell: true, ...})'
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:child_process");
+                        ...
+                - pattern-either:
+                    - pattern: '$FUNC($CMD, ..., {..., shell: true, ...})'
+                    - pattern: '$FUNC($PROG, [..., $CMD, ...], ..., {..., shell: true, ...})'
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+        - focus-metavariable: $CMD
+
+  - id: spawn-shell-interpreter
+    reason: >
+      spawn("sh", ["-c", script]) runs the third item as shell script text,
+      the same as exec. Later array items only become $0, $1 and so on, so
+      they are not the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: child_process.$FUNC($SHELL, [$FLAG, $CMD, ...], ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        import $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const $CP = require("node:child_process");
+                        ...
+                - pattern: $CP.$FUNC($SHELL, [$FLAG, $CMD, ...], ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:child_process");
+                        ...
+                - pattern: $FUNC($SHELL, [$FLAG, $CMD, ...], ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+        - metavariable-regex:
+            metavariable: $SHELL
+            regex: ^["'](/usr)?(/bin/)?(sh|bash|zsh|dash|ash|ksh)["']$
+        - metavariable-regex:
+            metavariable: $FLAG
+            regex: ^["']-[a-z]*c["']$
+        - focus-metavariable: $CMD
+
+  - id: promisified-exec
+    reason: >
+      const execAsync = promisify(exec) is the usual way to await exec; the
+      alias runs its first argument through the shell exactly as exec does.
+      The alias must be bound from exec in the same file. promisify(execFile)
+      keeps execFile's argument array and is not a sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                const $EXEC = $PROMISIFY(child_process.exec);
+                ...
+            - patterns:
+                - pattern-inside: |
+                    import { exec } from "node:child_process";
+                    ...
+                - pattern-inside: |
+                    const $EXEC = $PROMISIFY(exec);
+                    ...
+            - patterns:
+                - pattern-inside: |
+                    import { exec as $ALIAS } from "node:child_process";
+                    ...
+                - pattern-inside: |
+                    const $EXEC = $PROMISIFY($ALIAS);
+                    ...
+        - metavariable-regex:
+            metavariable: $PROMISIFY
+            regex: ^(util\.)?promisify$
+        - pattern: $EXEC($CMD, ...)
+        - focus-metavariable: $CMD
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/command/http_express_exec.ts
+    - ts/command/http_fastify_koa_next.ts
+    - ts/command/http_express_require.js
+    - ts/command/tool_mcp_exec.ts
+    - ts/command/tool_ai_sdk_spawn.ts
+    - ts/command/tool_langchain_exec.ts
+    - ts/command/llm_openai_anthropic_exec.ts
+  safe:
+    - ts/command/safe_execfile_array.ts
+    - ts/command/safe_number_cast.ts
+    - ts/command/safe_unrelated_receivers.ts

@@ -1,0 +1,117 @@
+# TypeScript and JavaScript server-side request forgery. A sink is the URL
+# argument of an HTTP client call: fetch, axios, got, undici and Node's
+# http/https. Only the URL decides where the request goes: a tainted body
+# or header sent to a fixed host is not SSRF. Input that lands after a
+# constant scheme, host and separator cannot move the request either; the
+# ts-url-fixed-host-* sanitizers clear those. new URL(input, base) is not
+# cleared: an absolute input replaces the base host (v1's ts_agent
+# ai_sdk_base_override case).
+
+id: ts-ssrf
+language: typescript
+cwe: CWE-918
+base_severity: high
+sink_class: ssrf
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses the URL of a server-side HTTP request. Keep the
+  scheme and host fixed and put input only in the path or query, or parse
+  the URL and check its host against an allowlist before sending.
+
+sinks:
+  - id: fetch
+    reason: >
+      The global fetch (Node 18+, node-fetch, undici's fetch) sends a request
+      to its first argument, a URL string, URL object or Request. A URL
+      object built from input carries the taint through new URL(...).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: fetch($URL, ...)
+            - pattern: undici.fetch($URL, ...)
+            - pattern: undici.request($URL, ...)
+        - focus-metavariable: $URL
+
+  - id: axios
+    reason: >
+      axios(url), axios.get(url) and the other verb helpers, the `url` key of
+      an axios config object, and the verb methods of an instance built with
+      axios.create in the same file all send to the URL they are given. The
+      instance must be bound from axios.create, because every HTTP-ish
+      object has a .get.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: axios($URL, ...)
+            - pattern: 'axios({..., url: $URL, ...})'
+            - patterns:
+                - pattern-either:
+                    - pattern: axios.$METHOD($URL, ...)
+                    - patterns:
+                        - pattern-inside: |
+                            const $AX = axios.create(...);
+                            ...
+                        - pattern: $AX.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|request)$
+        - focus-metavariable: $URL
+
+  - id: got
+    reason: >
+      got(url) and its verb helpers (got.get, got.post, got.stream and so on)
+      send a request to their first argument.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: got($URL, ...)
+            - patterns:
+                - pattern: got.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|stream|paginate)$
+        - focus-metavariable: $URL
+
+  - id: node-http
+    reason: >
+      http.get, https.get, http.request and https.request open a connection
+      to the URL or options object they are given. Both "http" and
+      "node:http" import forms are covered; the default import is the
+      common one (import https from "node:https").
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: http.$FUNC($URL, ...)
+            - pattern: https.$FUNC($URL, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $H from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import $H from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const $H = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^node:https?$
+                - pattern: $H.$FUNC($URL, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(get|request)$
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/ssrf/http_express_fetch.ts
+    - ts/ssrf/http_koa_axios.ts
+    - ts/ssrf/tool_mcp_lowlevel_fetch.ts
+    - ts/ssrf/tool_ai_sdk_base_override.ts
+    - ts/ssrf/llm_anthropic_got.ts
+  safe:
+    - ts/ssrf/safe_fixed_host.ts
+    - ts/ssrf/safe_body_to_fixed_url.ts

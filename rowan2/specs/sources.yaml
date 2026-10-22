@@ -435,3 +435,257 @@ sources:
             - pattern-either:
                 - pattern: $CLIENT.receive_response()
                 - pattern: $CLIENT.receive_messages()
+
+  # TypeScript and JavaScript. `language: typescript` runs on .js files too
+  # (rowan2.rules.OPENGREP_LANGUAGES). Opengrep ignores `async` and the
+  # arrow-versus-function form when matching a function pattern, so one
+  # `(...) => {...}` pattern covers both, but a typed parameter list only
+  # matches a typed pattern, hence the `: $T` twins.
+
+  - id: ts-express-request
+    kind: http_input
+    language: typescript
+    reason: >
+      Express, Fastify and Next.js pages-API handlers read the query string,
+      route parameters, body, headers and cookies from the request object,
+      the same five fields in all three. A handler is recognised in one of
+      three ways: it is passed to a verb method of a router or app
+      (app.get("/x", (req, res) => ...), router.post, app.use), its first
+      parameter is annotated with one of the frameworks' request types, or
+      it is an untyped (req, res) pair, the conventional names. A bare
+      `req.query` on an unrelated object does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: $APP.$METHOD(..., ($REQ, ...) => {...})
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|all|use)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: '($REQ: $T, ...) => {...}'
+                    - pattern-inside: 'function $F($REQ: $T, ...) {...}'
+                - metavariable-regex:
+                    metavariable: $T
+                    regex: ^((express\.)?Request|FastifyRequest|NextApiRequest)\b
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: ($REQ, $RES, ...) => {...}
+                    - pattern-inside: function $F($REQ, $RES, ...) {...}
+                - metavariable-regex:
+                    metavariable: $REQ
+                    regex: ^(req|request)$
+                - metavariable-regex:
+                    metavariable: $RES
+                    regex: ^(res|resp|response|reply)$
+        - pattern-either:
+            - pattern: $REQ.query
+            - pattern: $REQ.params
+            - pattern: $REQ.body
+            - pattern: $REQ.headers
+            - pattern: $REQ.cookies
+
+  - id: ts-nextjs-route-handler
+    kind: http_input
+    language: typescript
+    reason: >
+      A Next.js App Router route handler is an exported function named after
+      the HTTP verb; its NextRequest carries the query string in
+      nextUrl.searchParams, the body behind json(), formData() and text(),
+      the headers and cookies, and the full URL, and the route's dynamic
+      segments arrive as `params` in the second argument. The verb-name
+      export is the only shape, so a helper that happens to take a request
+      does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: export async function $VERB($REQ, ...) {...}
+            - pattern-inside: export function $VERB($REQ, ...) {...}
+        - metavariable-regex:
+            metavariable: $VERB
+            regex: ^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$
+        - pattern-either:
+            - pattern: $REQ.nextUrl
+            - pattern: $REQ.json()
+            - pattern: $REQ.formData()
+            - pattern: $REQ.text()
+            - pattern: $REQ.headers
+            - pattern: $REQ.cookies
+            - pattern: $REQ.url
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: function $VERB($REQ, {..., params, ...}) {...}
+                    - pattern-inside: 'function $VERB($REQ, {..., params, ...}: $T) {...}'
+                - pattern: params
+
+  - id: ts-koa-context
+    kind: http_input
+    language: typescript
+    reason: >
+      Koa handlers take a context whose query, params (from @koa/router),
+      request.body (from a body parser), headers and cookies come from the
+      client. The context is recognised by its conventional name, ctx or
+      context, inside a router or app registration, or by a Koa context
+      type annotation anywhere.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: $APP.$METHOD(..., ($CTX, ...) => {...})
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|all|use)$
+                - metavariable-regex:
+                    metavariable: $CTX
+                    regex: ^(ctx|context)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: '($CTX: $T, ...) => {...}'
+                    - pattern-inside: 'function $F($CTX: $T, ...) {...}'
+                - metavariable-regex:
+                    metavariable: $T
+                    regex: ^((Koa\.)?(Context|ParameterizedContext|DefaultContext)|RouterContext)\b
+        - pattern-either:
+            - pattern: $CTX.query
+            - pattern: $CTX.params
+            - pattern: $CTX.headers
+            - pattern: $CTX.request.body
+            - pattern: $CTX.request.query
+            - pattern: $CTX.request.headers
+            - pattern: $CTX.cookies.get(...)
+            - pattern: $CTX.get(...)
+
+  - id: ts-mcp-server-tool
+    kind: tool_param
+    language: typescript
+    reason: >
+      An MCP server tool's arguments are chosen by the client, in practice by
+      the model driving it. The TypeScript SDK's McpServer registers a tool
+      with server.tool(name, ..., handler) or server.registerTool(name,
+      config, handler); the handler gets the arguments object, usually
+      destructured. The low-level Server routes every tool call through one
+      setRequestHandler(CallToolRequestSchema, handler), whose request.params
+      holds the tool name and arguments. The name-first, handler-last call
+      shape is specific to the MCP SDK, so the receiver is not constrained.
+      A handler's second parameter (the request extra) is not a source.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $S.$REG($NAME, ..., ({..., $P, ...}) => {...})
+                - pattern: '$S.$REG($NAME, ..., ({..., $P, ...}: $T) => {...})'
+                - patterns:
+                    - pattern-either:
+                        - pattern: $S.$REG($NAME, ..., ($P, ...) => {...})
+                        - pattern: '$S.$REG($NAME, ..., ($P: $T, ...) => {...})'
+                    - metavariable-regex:
+                        metavariable: $P
+                        regex: ^[A-Za-z_$][\w$]*$
+            - metavariable-regex:
+                metavariable: $REG
+                regex: ^(tool|registerTool)$
+            - focus-metavariable: $P
+        - patterns:
+            - pattern-either:
+                - pattern-inside: $S.setRequestHandler(CallToolRequestSchema, ($REQ, ...) => {...})
+                - pattern-inside: '$S.setRequestHandler(CallToolRequestSchema, ($REQ: $T, ...) => {...})'
+            - pattern: $REQ.params
+
+  - id: ts-ai-sdk-tool
+    kind: tool_param
+    language: typescript
+    reason: >
+      The Vercel AI SDK's tool({ ..., execute }) hands the model's chosen
+      arguments to execute as its first parameter; the OpenAI Agents SDK for
+      JavaScript uses the same tool({ execute }) shape. The execute key inside
+      a tool(...) object literal is what identifies it; the second execute
+      parameter (tool call options) is not a source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: 'tool({..., execute: ({..., $P, ...}) => {...}, ...})'
+            - pattern: 'tool({..., execute: ({..., $P, ...}: $T) => {...}, ...})'
+            - patterns:
+                - pattern-either:
+                    - pattern: 'tool({..., execute: ($P, ...) => {...}, ...})'
+                    - pattern: 'tool({..., execute: ($P: $T, ...) => {...}, ...})'
+                - metavariable-regex:
+                    metavariable: $P
+                    regex: ^[A-Za-z_$][\w$]*$
+        - focus-metavariable: $P
+
+  - id: ts-langchain-tool
+    kind: tool_param
+    language: typescript
+    reason: >
+      LangChain.js builds a tool from a function with tool(fn, { name,
+      schema }) or new DynamicStructuredTool({ func }) and new DynamicTool({
+      func }); the function receives the model's arguments (a string for
+      DynamicTool). The function-first, options-second call and the func key
+      in the constructors identify them.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: tool(({..., $P, ...}) => {...}, $OPTS)
+            - pattern: 'tool(({..., $P, ...}: $T) => {...}, $OPTS)'
+            - patterns:
+                - pattern-either:
+                    - pattern: tool(($P, ...) => {...}, $OPTS)
+                    - pattern: 'tool(($P: $T, ...) => {...}, $OPTS)'
+                - metavariable-regex:
+                    metavariable: $P
+                    regex: ^[A-Za-z_$][\w$]*$
+            - patterns:
+                - pattern-either:
+                    - pattern: 'new $TOOL({..., func: ({..., $P, ...}) => {...}, ...})'
+                    - pattern: 'new $TOOL({..., func: ({..., $P, ...}: $T) => {...}, ...})'
+                    - patterns:
+                        - pattern-either:
+                            - pattern: 'new $TOOL({..., func: ($P, ...) => {...}, ...})'
+                            - pattern: 'new $TOOL({..., func: ($P: $T, ...) => {...}, ...})'
+                        - metavariable-regex:
+                            metavariable: $P
+                            regex: ^[A-Za-z_$][\w$]*$
+                - metavariable-regex:
+                    metavariable: $TOOL
+                    regex: ^(DynamicStructuredTool|DynamicTool)$
+        - focus-metavariable: $P
+
+  - id: ts-openai-chat-completion
+    kind: llm_output
+    language: typescript
+    reason: >
+      The OpenAI Node SDK's chat.completions.create and responses.create
+      return the model's reply, whose message content or output text an
+      attacker can steer through anything that reached the prompt. The
+      `model` key is required by both APIs and keeps unrelated `.create`
+      calls out.
+    opengrep:
+      pattern-either:
+        - pattern: '$CLIENT.chat.completions.create({..., model: $MODEL, ...})'
+        - pattern: '$CLIENT.responses.create({..., model: $MODEL, ...})'
+
+  - id: ts-anthropic-messages
+    kind: llm_output
+    language: typescript
+    reason: >
+      The Anthropic TypeScript SDK's messages.create returns the model's
+      reply. `max_tokens` is required by that API and separates it from
+      Twilio's client.messages.create, which sends an SMS.
+    opengrep:
+      pattern: '$CLIENT.messages.create({..., max_tokens: $MAX, ...})'
+
+  - id: ts-ai-sdk-generate-text
+    kind: llm_output
+    language: typescript
+    reason: >
+      The Vercel AI SDK's generateText and generateObject return the model's
+      reply (text, or the parsed object), and streamText's result exposes the
+      same reply as a promise. Opengrep resolves the import, so a local
+      function of the same name from another module does not match.
+    opengrep:
+      pattern-either:
+        - pattern: ai.generateText(...)
+        - pattern: ai.generateObject(...)
+        - pattern: ai.streamText(...)

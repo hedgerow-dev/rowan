@@ -8,7 +8,7 @@ language: python
 cwe: CWE-22
 base_severity: high
 sink_class: path
-source_kinds: [http_input, tool_param, llm_output]
+source_kinds: [http_input, tool_param, llm_output, store]
 message: >
   Untrusted input chooses a filesystem path. Reduce it to a bare file name
   with werkzeug.utils.secure_filename or os.path.basename, or resolve the

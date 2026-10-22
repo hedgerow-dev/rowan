@@ -16,7 +16,8 @@ from rowan2.schema import EvidenceTier, StepKind, to_canonical_json
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "rules"
 
-EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
+EXPECT = re.compile(r"(?:#|//)\s*expect:\s*(\w+)")
+SOURCE_EXTS = tuple(ext for exts in opengrep.EXTENSIONS.values() for ext in exts)
 
 
 def _write(root: Path, rel: str, text: str) -> None:
@@ -188,7 +189,9 @@ needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Op
 def _expected_sinks(rel: str) -> set[tuple[str, int, str]]:
     """(file, line, source_kind) for every `# expect:` marker under a fixture."""
     path = FIXTURES_DIR / rel
-    files = [path] if path.is_file() else sorted(path.rglob("*.py"))
+    files = (
+        [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.suffix in SOURCE_EXTS)
+    )
     marks = set()
     for f in files:
         for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
@@ -331,7 +334,8 @@ def test_file_list_is_split_under_the_argv_budget(monkeypatch):
     split = opengrep.scan(FIXTURES_DIR, rules)
     assert len(batches) > 1
     assert all(sum(len(f.encode()) + 1 for f in b) <= budget for b in batches)
-    assert [f for b in batches for f in b] == opengrep.discover(FIXTURES_DIR, {"python"})[1]
+    languages = set(opengrep.EXTENSIONS)
+    assert [f for b in batches for f in b] == opengrep.discover(FIXTURES_DIR, languages)[1]
     assert to_canonical_json(split) == to_canonical_json(whole)
 
 
@@ -362,6 +366,39 @@ def test_discovery_skips_virtualenvs_build_output_and_symlinks(tmp_path):
         "pkg/dist/meta.py",
         "pkg/ok.py",
     ]
+
+
+def test_discovery_by_language(tmp_path):
+    for rel in ["a.py", "b.ts", "c.tsx", "d.mts", "e.js", "f.mjs", "g.cjs", "node_modules/n.js"]:
+        _write(tmp_path, rel, "x = 1\n")
+    assert opengrep.discover(tmp_path, {"typescript"})[1] == ["b.ts", "c.tsx", "d.mts"]
+    assert opengrep.discover(tmp_path, {"javascript"})[1] == ["e.js", "f.mjs", "g.cjs"]
+    assert opengrep.discover(tmp_path, {"python", "javascript"})[1] == [
+        "a.py",
+        "e.js",
+        "f.mjs",
+        "g.cjs",
+    ]
+
+
+def test_typescript_rules_run_on_javascript_too():
+    doc = yaml.safe_load(generate(load_rules()))
+    languages = {r["id"].split(".")[0][:3]: r["languages"] for r in doc["rules"]}
+    assert languages == {"py-": ["python"], "ts-": ["typescript", "javascript"]}
+
+
+@needs_opengrep
+def test_minified_bundles_are_reported_not_analyzed(tmp_path):
+    source = 'const app = require("express")();\napp.get("/", (req, res) => eval(req.query.c));\n'
+    _write(tmp_path, "app.js", source)
+    _write(tmp_path, "vendor/app.min.js", source)
+    _write(tmp_path, "bundle.js", source.replace("\n", "") + "x = 1;" * 400 + "\n")
+    result = opengrep.scan(tmp_path, load_rules())
+    cov = result.coverage["javascript"]
+    assert cov.files_parsed == 1
+    assert cov.failed_files == ["bundle.js", "vendor/app.min.js"]
+    assert cov.bounds_hit == 0
+    assert [f.sink.file for f in result.findings] == ["app.js"]
 
 
 def test_result_without_a_trace_is_a_coverage_gap(monkeypatch, tmp_path):

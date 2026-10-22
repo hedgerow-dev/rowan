@@ -42,7 +42,7 @@ from pathlib import Path
 
 import yaml
 
-from rowan2 import opengrep
+from rowan2 import opengrep, stores
 from rowan2.guards import Repo, guarded
 from rowan2.resolve_py import CallEdge, _module_name
 from rowan2.rules import BugClass, RuleSet, _NoAliasDumper
@@ -561,10 +561,18 @@ def opaque_sanitizers(opaque: set[str]) -> list[dict]:
 
 class _Walk:
     def __init__(
-        self, root: Path, ruleset: RuleSet, edges: list[CallEdge], opaque: set[str], timeout: int
+        self,
+        root: Path,
+        ruleset: RuleSet,
+        edges: list[CallEdge],
+        opaque: set[str],
+        timeout: int,
+        classes: list[BugClass] | None = None,
     ):
         self.root, self.ruleset, self.opaque, self.timeout = root, ruleset, opaque, timeout
-        self.classes = {c.id: c for c in ruleset.classes if c.language == "python"}
+        if classes is None:
+            classes = [c for c in ruleset.classes if c.language == "python"]
+        self.classes = {c.id: c for c in classes}
         self.binary = opengrep.find_opengrep()
         if self.binary is None:
             raise opengrep.OpengrepError("opengrep not found; run `rowan install-engine`")
@@ -682,7 +690,7 @@ class _Walk:
         expression (`run_it(foo(x))`) hides the other sources inside it."""
         groups = {"params": [_PARAMS], "calls": _calls(self.call_names)}
         if real:
-            groups["src"] = _real_sources(self.ruleset, cls)
+            groups["src"] = self.src(cls)
         # Repo calls do not pass taint through on their own: the walk follows the
         # callee instead. Except calls asked about (Opengrep checks no sink that is a
         # direct argument of a sanitized call, exact or not; `exact` only keeps sinks
@@ -711,6 +719,17 @@ class _Walk:
             self.kinds.setdefault(at, set()).update(k)
         return hits
 
+    def src(self, cls: BugClass) -> list[dict]:
+        """The source patterns of a class's rules."""
+        return _real_sources(self.ruleset, cls)
+
+    def sinks(self, cls: BugClass) -> list[dict]:
+        return [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
+
+    def sink_nodes(self, hit: _Hit) -> list[tuple]:
+        """The sink nodes a round 0 hit ends at."""
+        return [(hit.cls, "sink", *hit.sink)]
+
     def run(self) -> None:
         files = opengrep.discover(self.root, {"python"})[1]
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
@@ -722,18 +741,24 @@ class _Walk:
         if not self.kinds:
             return  # no real source anywhere, so no chain can start
         self.prune()
+        self.walk(files, real=False)
+
+    def walk(self, files: list[str], real: bool) -> None:
+        """Round 0 over these files, then the rounds it leads to. `real` puts the
+        sources in round 0 too, for sinks the in-file scan does not report."""
         rules = []
         for cls in self.classes.values():
-            sinks = [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
-            rules += self.rules("xf-sink", cls, sinks, real=False)
+            rules += self.rules("xf-sink", cls, self.sinks(cls), real=real)
         hits = self.ask(files, rules)
         if hits is None:
             self.bounded.add(("round 0",))
             hits = []
         for hit in hits:
             node = self.origin(hit, ())
-            if node is not None:
-                self.link(node, (hit.cls, "sink", *hit.sink), hit.steps, None)
+            targets = self.sink_nodes(hit) if node is not None else []
+            for target in targets:
+                self.link(node, target, hit.steps, None)
+            if targets:
                 self.arrive(node)
         while self.next:
             self.round += 1
@@ -867,7 +892,10 @@ class _Walk:
     # -- chains --------------------------------------------------------------
 
     def findings(self) -> list[Finding]:
-        out = []
+        return [self.finding(src, *chain) for src, _, *chain in self.chains()]
+
+    def chains(self):
+        """(source node, sink node, flow steps, assumptions) for each chain found."""
         for src in sorted(self.sources):
             pred: dict[tuple, tuple | None] = {src: None}
             queue = deque([src])
@@ -878,12 +906,11 @@ class _Walk:
                         continue
                     pred[target] = node
                     if target[1] == "sink":
-                        out.append(self.chain(src, target, pred))
+                        yield src, target, *self.chain(src, target, pred)
                     else:
                         queue.append(target)
-        return out
 
-    def chain(self, src: tuple, sink: tuple, pred: dict) -> Finding:
+    def chain(self, src: tuple, sink: tuple, pred: dict) -> tuple[list[FlowStep], list]:
         hops = []
         node = sink
         while pred[node] is not None:
@@ -918,6 +945,9 @@ class _Walk:
                 steps[-1] = steps[-1].model_copy(update={"note": note})
         steps[0] = steps[0].model_copy(update={"kind": StepKind.source})
         steps[-1] = steps[-1].model_copy(update={"kind": StepKind.sink})
+        return steps, assumptions
+
+    def finding(self, src: tuple, steps: list[FlowStep], assumptions: list) -> Finding:
         cls = self.classes[src[0]]
         kind = SourceKind(src[5])
         return Finding(
@@ -930,6 +960,192 @@ class _Walk:
             assumptions=assumptions,
             message=" ".join(cls.message.split()),
         )
+
+
+# ---------------------------------------------------------------------------
+# Stores: second-order flows
+# ---------------------------------------------------------------------------
+
+
+def _meeting(accesses: list[stores.Access], at: tuple[str, int, int]) -> list[stores.Access]:
+    """The accesses whose span contains, or lies inside, an Opengrep location. Opengrep
+    reports the outermost of overlapping sink matches (a whole `args=[a, b]` list) and
+    sometimes the innermost source match (`store.get` of `store.get(k)`)."""
+    path, start, end = at
+    return [
+        a
+        for a in accesses
+        if a.file == path
+        and ((a.start <= start and end <= a.end) or (start <= a.start and a.end <= end))
+    ]
+
+
+class _StoreWalk(_Walk):
+    """One side of the stores. With `reads`, those reads are the only sources: which
+    stored values reach a sink? With `writes` (by class), those writes are the only
+    sinks and the real sources the sources: which writes store tainted values? Round 0
+    puts the sources in too, since the in-file scan reports neither, and runs only over
+    the files of the functions a source's value can be in."""
+
+    def __init__(self, *args, reads=None, writes=None, kinds=None, **kw):
+        super().__init__(*args, **kw)
+        self.reads: list[stores.Access] = reads or []
+        self.reads_in: dict[str, list[stores.Access]] = {}
+        for r in self.reads:
+            self.reads_in.setdefault(r.file, []).append(r)
+        self.writes: dict[str, list[stores.Access]] = writes or {}
+        if reads:
+            self.kinds = {(r.file, r.start, r.end): {SourceKind.store} for r in reads}
+        else:
+            self.kinds = {at: set(k) for at, k in (kinds or {}).items()}
+
+    def src(self, cls: BugClass) -> list[dict]:
+        return stores.source_patterns(self.reads) if self.reads else super().src(cls)
+
+    def sinks(self, cls: BugClass) -> list[dict]:
+        return stores.sink_patterns(self.writes[cls.id]) if self.writes else super().sinks(cls)
+
+    def sink_nodes(self, hit: _Hit) -> list[tuple]:
+        if not self.writes:
+            return super().sink_nodes(hit)
+        return [(hit.cls, "sink", w.file, w.start, w.end) for w in self.wrote(hit.cls, hit.sink)]
+
+    def wrote(self, cls: str, at: tuple[str, int, int]) -> list[stores.Access]:
+        return _meeting(self.writes.get(cls, []), at)
+
+    def origin(self, hit: _Hit, ctx: tuple) -> tuple | None:
+        """A read, when the hit starts at one. Opengrep may report part of it as the
+        source (`store.get` of `store.get(k)`, a parameter's name), but a parameter or
+        a call result inside a read is a source of its own."""
+        path, start, end = hit.origin
+        f = self.file(path)
+        call = (start, end) in f.calls
+        for r in sorted(self.reads_in.get(path, []), key=lambda a: (a.end - a.start, a)):
+            inside = r.start <= start and end <= r.end
+            own = not call and (start not in f.params or r.shape == "param")
+            if (r.start, r.end) == (start, end) or (inside and own):
+                return (hit.cls, "source", r.file, r.start, r.end, SourceKind.store.value)
+        return super().origin(hit, ctx)
+
+    def run(self) -> None:
+        if not self.kinds:
+            return
+        self.prune()
+        self.walk(sorted({path for path, _ in self.near}), real=True)
+
+
+def _second_order(
+    root: Path,
+    ruleset: RuleSet,
+    edges: list[CallEdge],
+    opaque: set[str],
+    timeout: int,
+    kinds: dict,
+) -> tuple[list[Finding], set, int]:
+    """Findings through stores, and the walks' unresolved calls and bounds hit.
+
+    Backward, as the call walk is: first which reads of a store some write could have
+    filled reach a sink of each class, then, for those reads only, whether a real
+    source reaches a write of the same key under that class's sanitizers. A store
+    with no tainted write is no source, so most store reads never count."""
+    files = opengrep.discover(root, {"python"})[1]
+    writes, reads = stores.index(root, files, ruleset.stores) if files else ([], [])
+    reads = [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
+    classes = [
+        c for c in ruleset.classes if c.language == "python" and SourceKind.store in c.source_kinds
+    ]
+    if not reads or not classes or not kinds:
+        return [], set(), 0
+    rwalk = _StoreWalk(root, ruleset, edges, opaque, timeout, classes, reads=reads)
+    rwalk.run()
+    at = {(r.file, r.start, r.end): r for r in reads}
+    found = [(at[src[2:5]], src, sink, steps, a) for src, sink, steps, a in rwalk.chains()]
+    unresolved, bounded = set(rwalk.unresolved), len(rwalk.bounded)
+    wanted: dict[str, set[stores.Access]] = {}  # pseudo-class id -> writes
+    for read, src, *_ in found:
+        pairs = {w for w in writes if stores.match(w.key, read.key)}
+        wanted.setdefault(f"{src[0]}--store", set()).update(pairs)
+    if not wanted:
+        return [], unresolved, bounded
+    by_id = {c.id: c for c in classes}
+    pseudo = [
+        by_id[cid.removesuffix("--store")].model_copy(update={"id": cid}) for cid in sorted(wanted)
+    ]
+    wwalk = _StoreWalk(
+        root,
+        ruleset,
+        edges,
+        opaque,
+        timeout,
+        pseudo,
+        writes={cid: sorted(w) for cid, w in wanted.items()},
+        kinds=kinds,
+    )
+    wwalk.run()
+    unresolved |= wwalk.unresolved
+    bounded += len(wwalk.bounded)
+    tainted: dict[tuple[str, stores.Access], tuple] = {}  # (class, write) -> first chain
+    for src, sink, steps, a in wwalk.chains():
+        cls = by_id[src[0].removesuffix("--store")]
+        # A write behind a check that rejects bad values stores only checked ones.
+        if guarded(wwalk.guard_repo, steps, cls.cwe):
+            continue
+        for w in wwalk.wrote(src[0], sink[2:5]):
+            tainted.setdefault((cls.id, w), (steps, a))
+
+    out = []
+    for read, src, _, steps, assumptions in found:
+        cls = by_id[src[0]]
+        options = sorted(
+            (stores.match(w.key, read.key) != "exact", w)
+            for (cid, w) in tainted
+            if cid == cls.id and stores.match(w.key, read.key)
+        )
+        if not options:
+            continue
+        guess, write = options[0]
+        wsteps, wassumptions = tainted[(cls.id, write)]
+        flow = [
+            *wsteps[:-1],
+            wsteps[-1].model_copy(update={"note": f"stored in {write.store} {write.key}"}),
+            steps[0].model_copy(update={"note": f"read back from {read.store} {read.key}"}),
+            *steps[1:],
+        ]
+        # Either half may be one step: a source stored as is, a read that is the sink.
+        last = len(flow) - 1
+        flow = [
+            s.model_copy(
+                update={
+                    "kind": StepKind.source
+                    if i == 0
+                    else (StepKind.sink if i == last else StepKind.propagate)
+                }
+            )
+            for i, s in enumerate(flow)
+        ]
+        extra = []
+        if guess:
+            extra.append(
+                Assumption(
+                    kind="store-key-match",
+                    file=read.file,
+                    line=read.line,
+                    detail=f"{read.store}: read of {read.key} paired with the write of {write.key}",
+                )
+            )
+        out.append(
+            Finding(
+                rule=f"{cls.id}.{SourceKind.store.value}",
+                cwe=cls.cwe,
+                base_severity=cls.base_severity,
+                evidence_tier=EvidenceTier.taint_flow,
+                source_kind=SourceKind.store,
+                flow=flow,
+                assumptions=[*wassumptions, *assumptions, *extra],
+                message=" ".join(cls.message.split()),
+            )
+        )
+    return out, unresolved, bounded
 
 
 def _closure(start: set, graph: dict) -> set:
@@ -957,15 +1173,17 @@ def analyze(
     """Findings through calls for the repo at root, leaving out any chain an in-file
     finding already reports (same rule, source and sink). `opaque` is opaque_calls()
     for these edges, and the in-file scan must have run with opaque_sanitizers(opaque)."""
-    walk = _Walk(Path(root).resolve(), ruleset, edges, opaque, timeout)
+    root = Path(root).resolve()
+    walk = _Walk(root, ruleset, edges, opaque, timeout)
     walk.run()
+    stored, unresolved, bounded = _second_order(root, ruleset, edges, opaque, timeout, walk.kinds)
     known = {_ends(f) for f in in_file}
     findings = []
-    for f in walk.findings():
+    for f in [*walk.findings(), *stored]:
         if _ends(f) not in known:
             known.add(_ends(f))
             findings.append(f)
-    return findings, Stats(len(walk.unresolved), len(walk.bounded))
+    return findings, Stats(len(walk.unresolved | unresolved), len(walk.bounded) + bounded)
 
 
 def count_calls(root: Path, files: list[str]) -> int:

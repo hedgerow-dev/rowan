@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Score Rowan v2 (rowan2) against v1 on v1's Python benchmark corpora.
+"""Score Rowan v2 (rowan2) against v1 on v1's Python benchmark corpora, plus
+the TypeScript ts_agent_cases pairs and the JavaScript vuln_cases entries.
 
 This decides the M1 gate: Python recall at least v1, and 0 High+ false
 positives on clean code. Both engines are scored per entry, through the same
@@ -244,13 +245,19 @@ def _neg_counts(findings: list) -> dict:
 
 
 def score_vuln_cases(engine: str) -> list[dict]:
-    """benchmark.run_vuln_cases on the Python cases: basename, then expected
-    rule id or category, then the CWE-class fallback (`_score_vuln_cases`).
-    v1 is scanned regex-only (the gated run) and taint-on; an entry counts as
-    found by v1 if either run credits it."""
+    """benchmark.run_vuln_cases on the Python and JavaScript cases: basename,
+    then expected rule id or category, then the CWE-class fallback
+    (`_score_vuln_cases`). v1 is scanned regex-only (the gated run) and
+    taint-on; an entry counts as found by v1 if either run credits it."""
     manifest = json.loads((GT / "vuln_cases" / "manifest.json").read_text(encoding="utf-8"))
-    cases = [c for c in manifest["cases"] if c["language"] == "python"]
-    target = GT / "vuln_cases" / "python"
+    rows = []
+    for language in ("python", "javascript"):
+        cases = [c for c in manifest["cases"] if c["language"] == language]
+        rows += _score_vuln_language(engine, cases, GT / "vuln_cases" / language)
+    return rows
+
+
+def _score_vuln_language(engine: str, cases: list[dict], target: Path) -> list[dict]:
     runs = (
         {"regex": scan_v1(target, no_taint=True), "taint": scan_v1(target)}
         if engine == "v1"
@@ -362,13 +369,13 @@ def score_second_order(engine: str) -> list[dict]:
     return rows
 
 
-def _score_pairs(corpus: str, engine: str) -> list[dict]:
+def _score_pairs(corpus: str, engine: str, subdir: str = "python") -> list[dict]:
     """benchmark._run_framework_pair_cases: the expected rule id anywhere in
     the vulnerable basename is a hit, and in the fixed basename an FP."""
     corpus_dir = GT / corpus
     manifest = json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8"))
     scan = scan_v1 if engine == "v1" else scan_v2
-    by_file = _by_basename(scan(corpus_dir / "python"))
+    by_file = _by_basename(scan(corpus_dir / subdir))
     rows = []
     for case in manifest["cases"]:
         expected = case["expected_rule_id"].lower()
@@ -410,6 +417,10 @@ def score_framework_cases(engine: str) -> list[dict]:
 
 def score_py_agent_cases(engine: str) -> list[dict]:
     return _score_pairs("py_agent_cases", engine)
+
+
+def score_ts_agent_cases(engine: str) -> list[dict]:
+    return _score_pairs("ts_agent_cases", engine, subdir="typescript")
 
 
 def score_ai_apps(engine: str) -> list[dict]:
@@ -478,6 +489,7 @@ CORPORA = {
     "second_order": score_second_order,
     "framework_cases": score_framework_cases,
     "py_agent_cases": score_py_agent_cases,
+    "ts_agent_cases": score_ts_agent_cases,
     "ai_apps": score_ai_apps,
 }
 

@@ -11,7 +11,7 @@ language: python
 cwe: CWE-918
 base_severity: high
 sink_class: ssrf
-source_kinds: [http_input, tool_param, llm_output]
+source_kinds: [http_input, tool_param, llm_output, store]
 message: >
   Untrusted input chooses the URL of a server-side HTTP request. Keep the
   scheme and host fixed and put input only in the path or query, or check

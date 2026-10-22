@@ -1,0 +1,115 @@
+# TypeScript and JavaScript SQL injection. A sink is the query text handed
+# to a database API: pg and mysql2's query and execute, knex.raw and the
+# *Raw builder methods, sequelize.query and literal, Prisma's
+# $queryRawUnsafe and $executeRawUnsafe, postgres.js's unsafe and Drizzle's
+# sql.raw. Only the text argument is the sink: bound parameters
+# (pool.query("... $1", [id])) are the fix and never reach it, and a tagged
+# template such as sql`... ${id}` binds its values, so
+# ts-sql-tagged-template clears it.
+
+id: ts-sql-injection
+language: typescript
+cwe: CWE-89
+base_severity: high
+sink_class: sql
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is built into SQL query text. Pass values as bound
+  parameters (pool.query(sql, [values]), a sql`...` tagged template,
+  prisma.$queryRaw) and map identifiers such as column names through a fixed
+  allowlist.
+
+sinks:
+  - id: query-execute
+    reason: >
+      pg's Pool and Client, mysql and mysql2 connections and pools,
+      Sequelize, TypeORM's DataSource, QueryRunner and EntityManager and
+      Knex run the first argument of query and execute as SQL. The receiver
+      name must look like a database handle, because GraphQL clients, Hono's
+      c.req.query(name) and search indexes also have a query method. pg also
+      takes a config object, whose `text` key is the SQL.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $DB.$METHOD($SQL, ...)
+                - pattern-not: $DB.$METHOD({...}, ...)
+            - pattern: '$DB.$METHOD({..., text: $SQL, ...}, ...)'
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(query|execute)$
+        - metavariable-regex:
+            metavariable: $DB
+            regex: (?i)^(.*[._])?(pool|client|db|database|conn|connection|sequelize|knex|pg|mysql|sql|tx|trx|transaction|datasource|data_source|queryrunner|query_runner|entitymanager|entity_manager|manager)$
+        - pattern-not: $X.req.query(...)
+        - focus-metavariable: $SQL
+
+  - id: knex-raw
+    reason: >
+      knex.raw, trx.raw, knex.schema.raw and Drizzle's sql.raw paste their
+      first argument into the SQL as written; the bindings argument is the
+      bound form. Knex's builder methods whereRaw, orderByRaw, havingRaw,
+      joinRaw, groupByRaw, selectRaw and fromRaw do the same on any query
+      builder, so those take any receiver.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $K.raw($SQL, ...)
+                    - pattern: $K.schema.raw($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $K
+                    regex: (?i)^(.*[._])?(knex|db|database|trx|tx|transaction|client|sql)$
+            - patterns:
+                - pattern: $Q.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(whereRaw|orWhereRaw|andWhereRaw|havingRaw|orHavingRaw|orderByRaw|joinRaw|groupByRaw|selectRaw|fromRaw)$
+        - focus-metavariable: $SQL
+
+  - id: sequelize-literal
+    reason: >
+      Sequelize.literal marks a string as raw SQL to be spliced into a
+      generated query wherever it is used (where, order, attributes).
+    opengrep:
+      patterns:
+        - pattern: $S.literal($SQL)
+        - metavariable-regex:
+            metavariable: $S
+            regex: (?i)^(.*[._])?sequelize$
+        - focus-metavariable: $SQL
+
+  - id: prisma-raw-unsafe
+    reason: >
+      Prisma's $queryRawUnsafe and $executeRawUnsafe run their first
+      argument as SQL text, with optional positional values after it; the
+      tagged-template $queryRaw and $executeRaw are the safe form. The
+      method names are unique to Prisma. postgres.js's sql.unsafe is the
+      same escape hatch.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $P.$queryRawUnsafe($SQL, ...)
+            - pattern: $P.$executeRawUnsafe($SQL, ...)
+            - patterns:
+                - pattern: $SQLC.unsafe($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $SQLC
+                    regex: (?i)^(.*[._])?(sql|db|postgres|pg)$
+        - focus-metavariable: $SQL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/sql/http_express_pg.ts
+    - ts/sql/http_next_prisma.ts
+    - ts/sql/tool_ai_sdk_pool.ts
+    - ts/sql/tool_mcp_knex.ts
+    - ts/sql/llm_openai_text_to_sql.ts
+  safe:
+    - ts/sql/safe_parameterized.ts
+    - ts/sql/safe_tagged_template.ts
+    - ts/sql/safe_number_cast.ts
+    - ts/sql/safe_unrelated_receivers.ts

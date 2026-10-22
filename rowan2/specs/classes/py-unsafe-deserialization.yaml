@@ -15,7 +15,7 @@ language: python
 cwe: CWE-502
 base_severity: critical
 sink_class: deserialize
-source_kinds: [http_input, tool_param, llm_output, file]
+source_kinds: [http_input, tool_param, llm_output, file, store]
 message: >
   Untrusted data reaches a deserializer that can construct arbitrary objects,
   which runs code on load. Use json or safetensors, yaml.safe_load, or

@@ -69,6 +69,13 @@ def _cases() -> dict[str, Finding]:
 CASE_FINDINGS = _cases()
 
 
+def test_non_python_finding_is_kept(tmp_path):
+    """The guard check is Python-only; a TypeScript sink file is never parsed."""
+    (tmp_path / "app.ts").write_text("x = 1\n", encoding="utf-8")
+    finding = _finding("app.ts", 1, "x", 1, "fetch(x)")
+    assert filter_guarded(tmp_path, [finding]) == ([finding], [])
+
+
 @pytest.mark.parametrize("name", sorted(CASE_FINDINGS))
 def test_case(name):
     kept, suppressed = filter_guarded(FIXTURES, [CASE_FINDINGS[name]])

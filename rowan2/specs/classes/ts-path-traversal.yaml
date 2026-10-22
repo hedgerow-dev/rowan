@@ -1,0 +1,100 @@
+# TypeScript and JavaScript path traversal. A sink is a filesystem path
+# argument: the fs functions that take one, and Express's res.sendFile and
+# res.download. Only the path is the sink: file contents written to a fixed
+# path are not a traversal. path.join and path.resolve are not sinks, they
+# pass the taint on to the fs call that uses their result, so
+# fs.readFile(path.join(ROOT, name)) is reported at readFile.
+#
+# Opengrep resolves `import * as fs from "fs"` and require("fs") to the module
+# name, but not "fs/promises" or the `node:` scheme, so those import forms are
+# spelled out.
+
+id: ts-path-traversal
+language: typescript
+cwe: CWE-22
+base_severity: high
+sink_class: path
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses a filesystem path. Reduce it to a bare file name
+  with path.basename, or resolve the joined path and check it is still under
+  the intended base directory before any fs call.
+
+sinks:
+  - id: fs-path
+    reason: >
+      The fs and fs/promises functions that read, write, stream, create,
+      list or delete the file or directory at their first argument. A `..`
+      or absolute path in the input reaches any file the process can. For
+      the two-path functions (copyFile, rename) only the first argument is
+      the sink. stat, access and exists are left out: they reveal only
+      whether a path exists.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: fs.$FUNC($PATH, ...)
+            - pattern: fs.promises.$FUNC($PATH, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $FS from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import $FS from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const $FS = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(node:)?fs(/promises)?$
+                - pattern: $FS.$FUNC($PATH, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(node:)?fs(/promises)?$
+                - pattern: $FUNC($PATH, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|readdir|readdirSync|mkdir|mkdirSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|copyFile|copyFileSync|rename|renameSync)$
+        - focus-metavariable: $PATH
+
+  - id: express-send-file
+    reason: >
+      Express's res.sendFile and res.download serve the file at their path
+      argument. With a `root` option the path is confined to that directory
+      (send refuses `..` segments under a root), so that form is not a
+      sink. Fastify's reply.sendFile always serves from the static plugin's
+      root, so only Express response names count.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $RES.sendFile($PATH, ...)
+            - pattern: $RES.download($PATH, ...)
+        - pattern-not: '$RES.$M($PATH, {..., root: $ROOT, ...}, ...)'
+        - pattern-not: '$RES.$M($PATH, $NAME, {..., root: $ROOT, ...}, ...)'
+        - metavariable-regex:
+            metavariable: $RES
+            regex: ^(res|resp|response)$
+        - focus-metavariable: $PATH
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/path/http_express_sendfile.ts
+    - ts/path/http_next_readfile.ts
+    - ts/path/tool_mcp_readfile.ts
+    - ts/path/tool_langchain_join.ts
+    - ts/path/llm_openai_write.ts
+  safe:
+    - ts/path/safe_basename.ts
+    - ts/path/safe_sendfile_root.ts
+    - ts/path/safe_constant_path.ts
