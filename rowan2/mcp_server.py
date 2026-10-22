@@ -300,7 +300,14 @@ def coverage() -> str:
     scans = {}
     for root, cached in sorted(_CACHE.items()):
         langs = cached.result.coverage
-        exts = ", ".join(ext for lang in langs for ext in opengrep.EXTENSIONS[lang])
+        # Coverage keys are languages, plus "models" for model files, which has no
+        # source extensions of its own.
+        exts = ", ".join(
+            ext
+            for lang in langs
+            if lang in opengrep.EXTENSIONS
+            for ext in opengrep.EXTENSIONS[lang]
+        )
         scans[str(root)] = {
             "input_hash": cached.result.input_hash,
             "languages": {lang: cov.model_dump(mode="json") for lang, cov in langs.items()},

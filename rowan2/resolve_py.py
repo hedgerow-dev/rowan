@@ -25,6 +25,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from dataclasses import astuple, dataclass
@@ -69,7 +70,12 @@ def find_langserver() -> Path:
         if path.is_file() and os.access(path, os.X_OK):
             return path
         raise LangserverError(f"ROWAN2_PYRIGHT={env} is not an executable file")
-    found = shutil.which("basedpyright-langserver")
+    # basedpyright is a dependency, so its script sits next to this interpreter's.
+    # Look there first: a pipx or uv tool install does not put that folder on PATH.
+    scripts = sysconfig.get_path("scripts")
+    found = shutil.which("basedpyright-langserver", path=scripts) or shutil.which(
+        "basedpyright-langserver"
+    )
     if found:
         return Path(found)
     raise LangserverError(

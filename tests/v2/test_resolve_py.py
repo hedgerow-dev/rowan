@@ -455,3 +455,10 @@ def test_cached_edges_are_identical_with_pyright(monkeypatch, tmp_path):
     partial = resolve_calls(repo)
     assert "runner.py" not in spy.asked and "impl.py" in spy.asked
     assert _dump(partial) == _dump(resolve_calls(repo, cache=False))
+
+
+def test_langserver_is_found_next_to_the_interpreter_without_path(monkeypatch):
+    """A pipx or uv tool install does not put its scripts folder on PATH."""
+    monkeypatch.delenv("ROWAN2_PYRIGHT", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert find_langserver().name == "basedpyright-langserver"

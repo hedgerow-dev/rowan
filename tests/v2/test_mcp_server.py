@@ -261,3 +261,15 @@ def test_tools_register_over_mcp():
 
     tools = asyncio.run(mcp_server.build_server().list_tools())
     assert sorted(t.name for t in tools) == ["check_flow", "coverage", "explain", "scan"]
+
+
+@needs_opengrep
+def test_coverage_with_a_model_file_in_the_repo(layout):
+    repo, _ = layout
+    # A protocol-0 pickle that would call os.system: a model file, never executed.
+    (repo / "weights.pkl").write_bytes(b"(S'echo pwned'\nios\nsystem\n.")
+    summary = _call(mcp_server.scan, str(repo))
+    assert "error" not in summary, summary
+    doc = _call(mcp_server.coverage)
+    entry = doc["scans"][str(repo.resolve())]
+    assert entry["languages"]["models"]["files_parsed"] == 1
