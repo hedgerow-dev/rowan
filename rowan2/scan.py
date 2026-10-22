@@ -59,14 +59,15 @@ def scan(
             versions.append(f"typescript {resolve_ts.version()}")
 
     # Calls into repo code are followed by the cross-file layer, in-file scan included.
-    # Every rule gets both languages' opaque calls as sanitizers: Opengrep takes one
-    # list for all rules, and a name used in both languages is rare.
+    # Each language's rules get that language's opaque calls as sanitizers.
     py_opaque = crossfile.opaque_calls(target, py_edges) if py_edges is not None else set()
     ts_opaque = set()
     if ts_edges is not None:
         ts_opaque = crossfile.opaque_calls(target, ts_edges, "typescript")
-    sanitizers = crossfile.opaque_sanitizers(py_opaque)
-    sanitizers += crossfile.opaque_sanitizers(ts_opaque, "typescript")
+    sanitizers = {
+        "python": crossfile.opaque_sanitizers(py_opaque),
+        "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript"),
+    }
     result = opengrep.scan(path, ruleset, timeout, sanitizers)
     version = "; ".join([result.engine_version, *versions, models.RULES_VERSION])
 

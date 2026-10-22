@@ -114,5 +114,5 @@ def test_engine_version_names_the_resolver_and_its_interpreter():
     assert with_python.exit_code == 0, with_python.stderr
     version = json.loads(with_python.stdout)["engine_version"]
     assert "; basedpyright " in version
-    assert version.endswith(f"; python Python {platform.python_version()}")
-    assert json.loads(without.stdout)["engine_version"].endswith("; python none")
+    assert f"; python Python {platform.python_version()};" in version
+    assert "; python none;" in json.loads(without.stdout)["engine_version"]

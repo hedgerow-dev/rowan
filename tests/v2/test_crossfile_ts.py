@@ -126,3 +126,28 @@ def test_missing_node_is_a_coverage_gap(monkeypatch):
     # shell.ts 2 and its function declaration.
     assert result.coverage["typescript"].calls_unresolved == 7
     assert "typescript" not in result.engine_version
+
+
+@needs_engines
+def test_python_opaque_name_does_not_sanitize_typescript(tmp_path):
+    # `join` is a repo function in Python, so its calls are opaque there. In TypeScript
+    # `path.join` is a library call that passes the request's taint on to the sink.
+    (tmp_path / "helpers.py").write_text("def join(parts):\n    return parts\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        'from helpers import join\n\n\ndef main():\n    return join("a")\n', encoding="utf-8"
+    )
+    (tmp_path / "app.ts").write_text(
+        'import express from "express";\n'
+        'import path from "path";\n'
+        'import { execSync } from "child_process";\n'
+        "\n"
+        "const app = express();\n"
+        "\n"
+        'app.get("/run", (req, res) => {\n'
+        '  const cmd = path.join("/opt/tools", req.query.tool);\n'
+        "  res.send(execSync(cmd).toString());\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules())
+    assert ("app.ts", 9, "http_input") in _got(result)

@@ -246,12 +246,16 @@ def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind
 
 
 def scan(
-    target: Path, ruleset: RuleSet, timeout: int = 600, sanitizers: list[dict] | None = None
+    target: Path,
+    ruleset: RuleSet,
+    timeout: int = 600,
+    sanitizers: dict[str, list[dict]] | None = None,
 ) -> ScanResult:
     """Scan a file or directory. Paths in the result are relative to the
-    directory (or to the file's parent) and use POSIX separators. `sanitizers` are
-    added to every rule (rowan2.crossfile uses them to stop calls into repo code
-    passing taint through); the rules version is that of the specs alone."""
+    directory (or to the file's parent) and use POSIX separators. `sanitizers` maps a
+    class language to patterns added to that language's rules (rowan2.crossfile uses
+    them to stop calls into repo code passing taint through); the rules version is that
+    of the specs alone."""
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
@@ -269,10 +273,11 @@ def scan(
     stores = [s.model_dump() for s in ruleset.stores]
     versioned = rules_yaml + (yaml.safe_dump(stores, sort_keys=True) if stores else "")
     run_yaml = rules_yaml
-    if sanitizers:
+    if sanitizers and any(sanitizers.values()):
         doc = yaml.safe_load(rules_yaml)
         for rule in doc["rules"]:
-            rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *sanitizers]
+            extra = sanitizers.get(rules[rule["id"]][0].language, [])
+            rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *extra]
         run_yaml = yaml.dump(doc, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
     # One Opengrep run per batch of files, all within the one timeout.
     out: dict[str, list] = {"results": [], "errors": [], "scanned": [], "skipped": []}
