@@ -375,3 +375,58 @@ sanitizers:
             - metavariable-regex:
                 metavariable: $PART
                 regex: ^(pathname|search|hash)$
+
+  # Go. A url.Parse followed by a host allowlist check is a guard, not a
+  # sanitizer: Opengrep does not clear taint on a branch, and rowan2.guards is
+  # Python-only, so those are still reported. filepath.Clean and filepath.Join
+  # are not sanitizers either: both keep a leading `..`.
+
+  - id: go-filepath-base
+    language: go
+    clears: [path]
+    reason: >
+      filepath.Base and path.Base keep only the last path element, so `..`
+      and directory parts in the input are gone. Call form only: the
+      argument stays tainted.
+    opengrep:
+      pattern-either:
+        - pattern: filepath.Base(...)
+        - pattern: path.Base(...)
+
+  - id: go-strconv-number
+    language: go
+    clears: [sql, command]
+    reason: >
+      strconv.Atoi, ParseInt, ParseUint and ParseFloat return a number, and
+      a number formatted into SQL text or a shell string carries no quotes
+      or metacharacters. Call form only: the argument stays tainted.
+    opengrep:
+      pattern-either:
+        - pattern: strconv.Atoi(...)
+        - pattern: strconv.ParseInt(...)
+        - pattern: strconv.ParseUint(...)
+        - pattern: strconv.ParseFloat(...)
+
+  - id: go-url-fixed-host
+    language: go
+    clears: [ssrf]
+    reason: >
+      A URL built by appending input to a string that already holds the
+      scheme, host and a following /, ? or #, as in
+      "https://api.example.com/users/" + id or
+      fmt.Sprintf("https://api.example.com/users/%s", id), sends the request
+      to that fixed host whatever the input is. The separator matters:
+      "https://api.example.com" + "@evil.test" changes the host. Opengrep's
+      constant propagation lets $P be a constant.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $P + $X
+            - pattern: fmt.Sprintf($P, ...)
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: ^"?https?://[^/?#"@%]+[/?#]

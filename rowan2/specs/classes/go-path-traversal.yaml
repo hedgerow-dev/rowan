@@ -1,0 +1,79 @@
+# Go path traversal. A sink is a file path opened, written, created or
+# removed through the os package (and the deprecated ioutil forms), served by
+# http.ServeFile, or sent by a web framework's file response. filepath.Join
+# is not a sink of its own but carries the taint: Join(root, "../../etc")
+# leaves the root, and so does Clean. filepath.Base clears it
+# (go-filepath-base). A containment check such as
+# strings.HasPrefix(abs, root) before the open is a guard, which Opengrep
+# cannot see, so it is still reported.
+
+id: go-path-traversal
+language: go
+cwe: CWE-22
+base_severity: high
+sink_class: path
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as a file path. Keep only the file name
+  (filepath.Base), or resolve the joined path and check it stays inside the
+  intended directory (filepath.Rel, or os.Root on Go 1.24+) before using it.
+
+sinks:
+  - id: os-file-ops
+    reason: >
+      os.Open, OpenFile, ReadFile, WriteFile, Create, Remove and RemoveAll,
+      and ioutil.ReadFile and WriteFile, act on the path they are given, so
+      `..` segments or an absolute path in it reach files outside the
+      intended directory.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: os.$FUNC($PATH, ...)
+            - pattern: ioutil.$FUNC($PATH, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll)$
+        - focus-metavariable: $PATH
+
+  - id: http-serve-file
+    reason: >
+      http.ServeFile(w, r, name) serves the file at name. It refuses a `..`
+      in r.URL.Path, not in name, so a name built from other request input
+      can climb out of the served directory.
+    opengrep:
+      patterns:
+        - pattern: http.ServeFile($W, $R, $PATH)
+        - focus-metavariable: $PATH
+
+  - id: framework-file-response
+    reason: >
+      Gin's c.File and c.FileAttachment, Echo's c.File, c.Attachment and
+      c.Inline, and Fiber's c.SendFile and c.Download send the file at the
+      given path to the client. The receiver is tied to the framework's
+      context type.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($C : *gin.Context).File($PATH)'
+            - pattern: '($C : *gin.Context).FileAttachment($PATH, ...)'
+            - pattern: '($C : echo.Context).File($PATH)'
+            - pattern: '($C : echo.Context).Attachment($PATH, ...)'
+            - pattern: '($C : echo.Context).Inline($PATH, ...)'
+            - pattern: '($C : *fiber.Ctx).SendFile($PATH, ...)'
+            - pattern: '($C : *fiber.Ctx).Download($PATH, ...)'
+            - pattern: '($C : fiber.Ctx).SendFile($PATH, ...)'
+            - pattern: '($C : fiber.Ctx).Download($PATH, ...)'
+        - focus-metavariable: $PATH
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/path/http_net_http_open.go
+    - go/path/http_gin_echo_fiber_file.go
+    - go/path/tool_mcp_go_readfile.go
+    - go/path/tool_mcp_sdk_writefile.go
+    - go/path/llm_openai_readfile.go
+  safe:
+    - go/path/safe_filepath_base.go
+    - go/path/safe_constant_path.go

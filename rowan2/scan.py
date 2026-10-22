@@ -6,7 +6,7 @@ import importlib.metadata
 import subprocess
 from pathlib import Path
 
-from rowan2 import crossfile, models, opengrep, resolve_ts
+from rowan2 import agents, crossfile, models, opengrep, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, resolve_calls
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
@@ -27,7 +27,12 @@ def scan(
     into, so it gets the in-file scan only."""
     target = Path(path).resolve()
     if target.is_file():
-        return _without_guarded(opengrep.scan(path, ruleset, timeout), target.parent)
+        result = opengrep.scan(path, ruleset, timeout)
+        kept = filter_guarded(target.parent, result.findings)[0]
+        kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
+        # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
+        coverage = _with_bounds(dict(result.coverage), bounds)
+        return ScanResult(**{**dict(result), "findings": kept, "coverage": coverage})
 
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
@@ -103,13 +108,27 @@ def scan(
     model_findings, model_coverage = models.scan_models(target)
     if model_coverage.files_parsed or model_coverage.files_failed:
         coverage["models"] = model_coverage
+    findings = filter_guarded(target, [*result.findings, *new])[0]
+    # Prompt flows become findings only when joined to what the model can do.
+    findings, bounds = agents.link(
+        target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
+    )
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
         input_hash=result.input_hash,
-        coverage=coverage,
-        findings=[*filter_guarded(target, [*result.findings, *new])[0], *model_findings],
+        coverage=_with_bounds(coverage, bounds),
+        findings=[*findings, *model_findings],
     )
+
+
+def _with_bounds(coverage: dict, bounds: int) -> dict:
+    """Python's coverage with the bounds the tools' privilege walk hit added."""
+    if bounds and "python" in coverage:
+        data = coverage["python"].model_dump()
+        data["bounds_hit"] += bounds
+        coverage = {**coverage, "python": LanguageCoverage(**data)}
+    return coverage
 
 
 def _resolver_version(python: Path | None) -> str:
@@ -130,10 +149,3 @@ def _resolver_version(python: Path | None) -> str:
         except (OSError, subprocess.TimeoutExpired):
             interpreter = "unknown"
     return f"basedpyright {pyright}; python {interpreter}"
-
-
-def _without_guarded(result: ScanResult, root: Path) -> ScanResult:
-    """Drop findings an early-exit guard protects. Rebuilt, not copied, so finding
-    ids are renumbered if a guarded duplicate drops out."""
-    kept = filter_guarded(root, result.findings)[0]
-    return ScanResult(**{**dict(result), "findings": kept})

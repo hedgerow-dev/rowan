@@ -245,13 +245,13 @@ def _neg_counts(findings: list) -> dict:
 
 
 def score_vuln_cases(engine: str) -> list[dict]:
-    """benchmark.run_vuln_cases on the Python and JavaScript cases: basename,
+    """benchmark.run_vuln_cases on the Python, JavaScript and Go cases: basename,
     then expected rule id or category, then the CWE-class fallback
     (`_score_vuln_cases`). v1 is scanned regex-only (the gated run) and
     taint-on; an entry counts as found by v1 if either run credits it."""
     manifest = json.loads((GT / "vuln_cases" / "manifest.json").read_text(encoding="utf-8"))
     rows = []
-    for language in ("python", "javascript"):
+    for language in ("python", "javascript", "go"):
         cases = [c for c in manifest["cases"] if c["language"] == language]
         rows += _score_vuln_language(engine, cases, GT / "vuln_cases" / language)
     return rows
@@ -424,11 +424,15 @@ def score_ts_agent_cases(engine: str) -> list[dict]:
 
 
 def score_ai_apps(engine: str) -> list[dict]:
-    """benchmark.run_ai_apps on the Python app: a vuln is hit when a finding
+    """benchmark.run_ai_apps on the Python and Go apps: a vuln is hit when a finding
     with one of its expected rule ids lands in its sink file within
     AI_APPS_SINK_WINDOW lines of line_hint; a decoy is an FP when one lands
     inside the decoy's symbol (file-wide when the symbol is not a function)."""
-    app_dir = GT / "ai_apps" / "python"
+    return [row for language in ("python", "go") for row in _score_ai_app(engine, language)]
+
+
+def _score_ai_app(engine: str, language: str) -> list[dict]:
+    app_dir = GT / "ai_apps" / language
     gt = yaml.safe_load((app_dir / "ground_truth.yaml").read_text(encoding="utf-8"))
     scan = scan_v1 if engine == "v1" else scan_v2
     findings = scan(app_dir)
@@ -460,7 +464,7 @@ def score_ai_apps(engine: str) -> list[dict]:
     for d in gt.get("decoys", []):
         loc = d.get("location", {})
         expected = d.get("expected_rule_ids", []) or []
-        resembled = re.match(r"(PY-\d+)", str(d.get("resembles", "")))
+        resembled = re.match(r"((?:PY|GO)-\d+)", str(d.get("resembles", "")))
         cwe = cwe_by_id.get(resembled.group(1)) if resembled else None
         fp = v1bench._ai_app_decoy_fp(
             index(expected, cwe), app_dir, loc.get("file", ""), loc.get("symbol"), expected

@@ -28,11 +28,15 @@ sinks:
 
   - id: pathlib-file-io
     reason: >
-      A pathlib.Path built from input reads or writes the file it names. The
-      receiver is the sink. For .open() the call must look like Path.open,
-      with no argument, a mode string first, or only Path.open's own keyword
-      arguments (such as encoding= and errors=), because ZipFile.open(name)
-      takes a member name and an uploaded zip is not a path.
+      A pathlib.Path built from input reads, writes, creates or deletes the
+      file it names, as in vulpy's Path(keyfile).touch() with the user name
+      in keyfile. The receiver is the sink. For .open() the call must look
+      like Path.open, with no argument, a mode string first, or only
+      Path.open's own keyword arguments (such as encoding= and errors=),
+      because ZipFile.open(name) takes a member name and an uploaded zip is
+      not a path. rename and replace must have exactly one argument, the
+      target, as Path's do: str.replace takes two and pandas'
+      DataFrame.rename takes keywords.
     opengrep:
       patterns:
         - pattern-either:
@@ -40,7 +44,12 @@ sinks:
                 - pattern: $PATH.$METHOD(...)
                 - metavariable-regex:
                     metavariable: $METHOD
-                    regex: ^(read_text|read_bytes|write_text|write_bytes)$
+                    regex: ^(read_text|read_bytes|write_text|write_bytes|touch|unlink|mkdir|rmdir)$
+            - patterns:
+                - pattern: $PATH.$METHOD($TARGET)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(rename|replace)$
             - pattern: $PATH.open()
             - patterns:
                 - pattern: $PATH.open($KW=$VALUE, ...)
@@ -53,6 +62,22 @@ sinks:
                     metavariable: $MODE
                     regex: ^[rwxabt+U]+$
         - focus-metavariable: $PATH
+
+  - id: glob-pattern
+    reason: >
+      Path.glob, Path.rglob, glob.glob and glob.iglob list the files that
+      match a pattern. Input in the pattern can add `..` segments or an
+      absolute path (glob.glob) to list files outside the directory, or
+      wildcards that match other users' files: vulpy looks up an API key
+      file with Path('/tmp/').glob('vulpy.apikey.*.' + key), so a key of `*`
+      matches any user's key. Only the pattern is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $DIR.glob($PATTERN, ...)
+            - pattern: $DIR.rglob($PATTERN, ...)
+            - pattern: glob.iglob($PATTERN, ...)
+        - focus-metavariable: $PATTERN
 
   - id: os-remove
     reason: os.remove and os.unlink delete the file at the given path.
@@ -154,6 +179,10 @@ fixtures:
     - path/llm_openai_write_file.py
     - path/tool_mcp_server_files.py
     - path/tool_mcp_helper_unchecked.py
+    - path/http_server_handler.py
+    - path/http_server_simple_handler.py
+    - path/http_flask_pathlib_ops.py
+    - path/http_flask_request_helper.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_basename.py
@@ -163,3 +192,5 @@ fixtures:
     - path/safe_tool_injected_context.py
     - path/safe_pathlib_name.py
     - path/safe_helper_guard.py
+    - path/safe_unrelated_self_path.py
+    - path/safe_pathlib_ops.py

@@ -238,6 +238,195 @@ sources:
             regex: ^(UploadFile|Optional\[UploadFile\]|UploadFile \| None|list\[UploadFile\]|List\[UploadFile\])$
         - pattern: $PARAM
 
+  - id: py-http-server-handler
+    kind: http_input
+    language: python
+    reason: >
+      The standard library's http.server hands each request to a method of a
+      BaseHTTPRequestHandler subclass, which reads the request line from
+      self.path, the headers from self.headers and the body from self.rfile.
+      Small apps and test servers parse the query out of self.path with
+      urlparse and parse_qs, which taint passes through. The class must
+      subclass an http.server handler (or Python 2's BaseHTTPServer and
+      SimpleHTTPServer ones), so a `self.path` on any other class is not a
+      source.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            class $CLS(..., $BASE, ...):
+              ...
+        - metavariable-pattern:
+            metavariable: $BASE
+            pattern-either:
+              - patterns:
+                  - pattern: http.server.$HANDLER
+                  - metavariable-regex:
+                      metavariable: $HANDLER
+                      regex: ^\w*Handler$
+              - pattern: BaseHTTPServer.BaseHTTPRequestHandler
+              - pattern: SimpleHTTPServer.SimpleHTTPRequestHandler
+        - pattern-either:
+            - pattern: self.path
+            - pattern: self.headers
+            - pattern: self.rfile
+
+  - id: py-fastapi-body-model
+    kind: http_input
+    language: python
+    reason: >
+      FastAPI fills a route handler argument annotated with a class (in
+      practice a Pydantic model, as in `async def put_user(user: User)`) from
+      the JSON request body, so its string fields hold whatever the client
+      sent. Injected types are excluded: Request, Response, WebSocket,
+      BackgroundTasks, a database Session, UploadFile (its own source),
+      SecurityScopes and the security credential classes, and any argument
+      whose default is Depends(...) or Security(...). An argument whose
+      default is Query, Path, Header or Cookie is not in the body, and with
+      a class annotation it is in practice an Enum, which FastAPI has
+      already checked against the enum's values (chainlit's
+      `theme: Optional[Theme] = Query(Theme.light)`). Primitive annotations
+      such as str are py-fastapi-route-param's. A field the model declares
+      in the same module as int, float or bool is not a source, because
+      Pydantic has already rejected a body whose value is not a number; the
+      whole model, and fields of a model defined elsewhere, are. The
+      false-positive risk is moderate: the annotation is matched by its
+      capitalised name, not resolved to a BaseModel subclass, so a custom
+      injected class without a Depends default would match, as would a
+      numeric field of a model imported from another module.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.$METHOD(...)
+                async def $HANDLER(..., $PARAM: $TYPE, ...):
+                  ...
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(get|post|put|patch|delete|api_route)$
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Depends(...), ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Security(...), ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Query(...), ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Path(...), ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Header(...), ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: $TYPE = Cookie(...), ...):
+              ...
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(Optional\[[A-Z]\w*\]|[A-Z]\w*( \| None)?)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(?!(Optional\[)?(Request|Response|WebSocket|BackgroundTasks|Session|AsyncSession|UploadFile|SecurityScopes|HTTPAuthorizationCredentials|HTTPBasicCredentials|OAuth2PasswordRequestForm)\b)
+        # Opengrep evaluates a nested `patterns` on its own, so each branch
+        # binds $PARAM and $TYPE again for its negative patterns.
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern: $PARAM
+                - pattern-not-inside: $PARAM.$FIELD
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern: $PARAM.$FIELD
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: int
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: int = ...
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: float
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: float = ...
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: bool
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: bool = ...
+                      ...
+                    ...
+
+  - id: py-flask-request-param
+    kind: http_input
+    language: python
+    reason: >
+      Flask apps pass the request on to helpers, as in vulpy's
+      `def authenticate(request)` reading request.headers['X-APIKEY'], and
+      inside the helper the name is a parameter, not flask.request, so
+      py-flask-request does not match. A parameter named request or req in a
+      module that imports flask or werkzeug, typed or not, is taken to be the
+      Flask (werkzeug) request, and its query, form, JSON, raw body, header
+      and cookie reads are sources. request.method, .path and .url_rule are
+      left out: the method is one of a few fixed verbs, the path has already
+      matched a route, and url_rule is the app's own rule object, so none of
+      them can carry a payload to these sinks.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $MOD
+                ...
+            - pattern-inside: |
+                from $MOD import $NAME
+                ...
+            - pattern-inside: |
+                from $MOD.$SUB import $NAME
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(flask|werkzeug)$
+        - pattern-inside: |
+            def $FUNC(..., $REQ, ...):
+              ...
+        - metavariable-regex:
+            metavariable: $REQ
+            regex: ^(request|req)$
+        - pattern-either:
+            - pattern: $REQ.args
+            - pattern: $REQ.form
+            - pattern: $REQ.values
+            - pattern: $REQ.json
+            - pattern: $REQ.get_json(...)
+            - pattern: $REQ.data
+            - pattern: $REQ.headers
+            - pattern: $REQ.cookies
+
   - id: py-hf-hub-download
     kind: file
     language: python
@@ -689,3 +878,235 @@ sources:
         - pattern: ai.generateText(...)
         - pattern: ai.generateObject(...)
         - pattern: ai.streamText(...)
+
+  # Go. Every receiver is tied to its type with a typed metavariable such as
+  # ($R : *http.Request), which Opengrep resolves from the parameter or variable
+  # declaration in the same function. A method name alone is not enough: v1
+  # matched Cobra's cmd.Flags().GetString as an MCP tool argument that way.
+  # Opengrep does not carry taint through json.Unmarshal or Decode into the
+  # value they fill, so the decoding forms are by-side-effect sources of their own.
+
+  - id: go-net-http-request
+    kind: http_input
+    language: go
+    reason: >
+      A net/http handler's *http.Request carries the query string, form and
+      multipart fields, headers, cookies, body and Go 1.22 path wildcards
+      (PathValue). chi.URLParam and gorilla's mux.Vars read route parameters
+      from the same request. URL.Path is left out: ServeMux cleans it of `..`
+      before the handler runs, and http.ServeFile refuses one that has it.
+    opengrep:
+      pattern-either:
+        - pattern: '($R : *http.Request).URL.Query()'
+        - pattern: '($R : *http.Request).URL.RawQuery'
+        - pattern: '($R : *http.Request).Form'
+        - pattern: '($R : *http.Request).PostForm'
+        - pattern: '($R : *http.Request).MultipartForm'
+        - pattern: '($R : *http.Request).FormValue(...)'
+        - pattern: '($R : *http.Request).PostFormValue(...)'
+        - pattern: '($R : *http.Request).FormFile(...)'
+        - pattern: '($R : *http.Request).PathValue(...)'
+        - pattern: '($R : *http.Request).Header'
+        - pattern: '($R : *http.Request).Cookie(...)'
+        - pattern: '($R : *http.Request).Body'
+        - pattern: chi.URLParam(...)
+        - pattern: mux.Vars(...)
+
+  - id: go-net-http-decode
+    kind: http_input
+    language: go
+    reason: >
+      A JSON request body decoded into a struct, with
+      json.NewDecoder(r.Body).Decode(&v) (inline or through a decoder
+      variable) or io.ReadAll(r.Body) then json.Unmarshal(body, &v). The
+      filled value is tainted from that call on.
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern-either:
+            - pattern: 'json.NewDecoder(($R : *http.Request).Body).Decode(&$X)'
+            - patterns:
+                - pattern-inside: |
+                    $D := json.NewDecoder(($R : *http.Request).Body)
+                    ...
+                - pattern: $D.Decode(&$X)
+            - patterns:
+                - pattern-inside: |
+                    $B, $E := io.ReadAll(($R : *http.Request).Body)
+                    ...
+                - pattern: json.Unmarshal($B, &$X)
+        - focus-metavariable: $X
+
+  - id: go-gin-context
+    kind: http_input
+    language: go
+    reason: >
+      Gin's *gin.Context reads the query string, route parameters, form
+      fields, headers, cookies, uploaded files and raw body of the request
+      it wraps. The type keeps out other Query and Param methods (a
+      database's Query, a macaron or Cobra context).
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: '($C : *gin.Context).$M(...)'
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^(?:Query|DefaultQuery|GetQuery|QueryArray|GetQueryArray|QueryMap|GetQueryMap|Param|PostForm|DefaultPostForm|GetPostForm|PostFormArray|GetPostFormArray|PostFormMap|GetPostFormMap|GetHeader|Cookie|FormFile|GetRawData)$
+        - pattern: '($C : *gin.Context).Request.URL.Query()'
+        - pattern: '($C : *gin.Context).Request.Body'
+
+  - id: go-echo-context
+    kind: http_input
+    language: go
+    reason: >
+      Echo's echo.Context (an interface, so never a pointer) reads the
+      query string, route parameters, form fields, uploaded files and
+      cookies of the request.
+    opengrep:
+      patterns:
+        - pattern: '($C : echo.Context).$M(...)'
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:QueryParam|QueryParams|QueryString|Param|ParamValues|FormValue|FormParams|FormFile|MultipartForm|Cookie|Cookies)$
+
+  - id: go-fiber-ctx
+    kind: http_input
+    language: go
+    reason: >
+      Fiber's context (*fiber.Ctx in v2, the fiber.Ctx interface in v3)
+      reads route parameters, the query string, form fields, headers,
+      cookies, uploaded files and the raw body.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($C : *fiber.Ctx).$M(...)'
+            - pattern: '($C : fiber.Ctx).$M(...)'
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:Params|AllParams|Query|Queries|FormValue|FormFile|MultipartForm|Get|GetReqHeaders|Cookies|Body|BodyRaw)$
+
+  - id: go-web-bind
+    kind: http_input
+    language: go
+    reason: >
+      Gin's ShouldBind and Bind families, Echo's Bind and Fiber's
+      BodyParser and QueryParser decode the request into the struct they
+      are handed, which is tainted from that call on. The receiver is tied
+      to the framework's context type.
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: '($C : *gin.Context).$M(&$X)'
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(?:ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindXML|ShouldBindYAML|Bind|BindJSON|BindQuery|BindUri)$
+            - pattern: '($C : echo.Context).Bind(&$X)'
+            - patterns:
+                - pattern-either:
+                    - pattern: '($C : *fiber.Ctx).$M(&$X)'
+                    - pattern: '($C : fiber.Ctx).$M(&$X)'
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(?:BodyParser|QueryParser|ParamsParser)$
+        - focus-metavariable: $X
+
+  - id: go-mcp-go-tool
+    kind: tool_param
+    language: go
+    reason: >
+      An MCP tool's arguments are chosen by the client, in practice by the
+      model driving it. mcp-go (github.com/mark3labs/mcp-go) hands a tool
+      handler an mcp.CallToolRequest, whose string accessors, argument map
+      and Params.Arguments, and the mcp.ParseString family, return them.
+      The numeric and boolean accessors (GetInt, GetBool) are left out: a
+      number or bool cannot carry a payload. The request type is required,
+      so Cobra's cmd.Flags().GetString is not a tool argument.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: '($REQ : mcp.CallToolRequest).$M(...)'
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^(?:GetArguments|GetRawArguments|GetString|RequireString|GetStringSlice|RequireStringSlice)$
+        - pattern: '($REQ : mcp.CallToolRequest).Params.Arguments'
+        - patterns:
+            - pattern: 'mcp.$PARSE(($REQ : mcp.CallToolRequest), ...)'
+            - metavariable-regex:
+                metavariable: $PARSE
+                regex: ^(?:ParseString|ParseArgument|ParseStringMap)$
+
+  - id: go-mcp-go-bind
+    kind: tool_param
+    language: go
+    reason: >
+      mcp-go's request.BindArguments(&args) decodes the tool arguments into
+      a struct, which is tainted from that call on.
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern: '($REQ : mcp.CallToolRequest).BindArguments(&$X)'
+        - focus-metavariable: $X
+
+  - id: go-mcp-sdk-tool
+    kind: tool_param
+    language: go
+    reason: >
+      The official Go MCP SDK (github.com/modelcontextprotocol/go-sdk)
+      registers a typed tool with mcp.AddTool, whose handler takes the
+      context, a *mcp.CallToolRequest and the decoded arguments, and returns
+      three values. The third parameter of that signature is the source, in
+      a named function, a method or a function literal.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                func $F($CTX $CT, $REQ *mcp.CallToolRequest, $ARGS $T) ($A, $B, $E) {...}
+            - pattern-inside: |
+                func ($RECV $RT) $F($CTX $CT, $REQ *mcp.CallToolRequest, $ARGS $T) ($A, $B, $E) {...}
+            - pattern-inside: |
+                func($CTX $CT, $REQ *mcp.CallToolRequest, $ARGS $T) ($A, $B, $E) {...}
+        - pattern: $ARGS
+
+  - id: go-mcp-sdk-raw-arguments
+    kind: tool_param
+    language: go
+    reason: >
+      A tool registered on the official Go MCP SDK's low-level
+      Server.AddTool gets the raw JSON arguments in req.Params.Arguments and
+      decodes them itself with json.Unmarshal; the value filled is tainted
+      from that call on.
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern: 'json.Unmarshal(($REQ : *mcp.CallToolRequest).Params.Arguments, &$X)'
+        - focus-metavariable: $X
+
+  - id: go-openai-completion
+    kind: llm_output
+    language: go
+    reason: >
+      The official openai-go SDK's Chat.Completions.New and Responses.New,
+      and the older sashabaranov/go-openai client's CreateChatCompletion
+      and CreateCompletion, return the model's reply, which an attacker can
+      steer through anything that reached the prompt. The SDK method paths
+      are specific enough that the receiver is not constrained.
+    opengrep:
+      pattern-either:
+        - pattern: $CLIENT.Chat.Completions.New($CTX, ...)
+        - pattern: $CLIENT.Responses.New($CTX, ...)
+        - pattern: $CLIENT.CreateChatCompletion($CTX, ...)
+        - pattern: $CLIENT.CreateCompletion($CTX, ...)
+
+  - id: go-anthropic-messages
+    kind: llm_output
+    language: go
+    reason: >
+      anthropic-sdk-go's client.Messages.New returns the model's reply. It
+      takes a context and anthropic.MessageNewParams; the params type keeps
+      out other Messages.New methods.
+    opengrep:
+      pattern-either:
+        - pattern: '$CLIENT.Messages.New($CTX, anthropic.MessageNewParams{...}, ...)'
+        - pattern: '$CLIENT.Messages.New($CTX, ($P : anthropic.MessageNewParams), ...)'

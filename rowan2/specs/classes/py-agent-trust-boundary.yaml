@@ -1,0 +1,139 @@
+# The agent trust boundary: content an attacker controls reaches the prompt of
+# a model that can drive a privileged action. The taint rules generated from
+# this spec find the first half only, a flow from an untrusted source into the
+# prompt or messages argument of a model call. rowan2.agents then keeps a
+# prompt flow only when it can show the second half with evidence of its own:
+# the model call's agent registers a tool whose parameter reaches a sink of
+# another class (the cross-file layer's parameter-to-sink chains, not a list
+# of tool names), or the same call's reply flows to such a sink. Every finding
+# of this class carries the "model-follows-injection" assumption, because the
+# model obeying the injected text is the one hop no static analysis can prove.
+#
+# The sinks below are the prompt arguments of the model and agent entry points
+# the llm_output sources know, so a reply can be paired with the call it came
+# from. Rowan reports nothing from them on its own.
+
+id: py-agent-trust-boundary
+language: python
+cwe: CWE-1427
+base_severity: critical
+sink_class: prompt
+source_kinds: [http_input, tool_param, file, store]
+message: >
+  Content an attacker can control reaches the prompt of a model that can run
+  a privileged tool, so injected instructions can make the model run it. Keep
+  untrusted content out of the instructions, give this agent a less
+  privileged tool, or require approval before the tool runs.
+
+sinks:
+  - id: langchain-invoke
+    reason: >
+      LangChain runnables, chains, agent executors and compiled LangGraph
+      graphs take the prompt (a string, a messages list or an input dict) as
+      the first argument of invoke, ainvoke, stream and astream. The receiver
+      must look like a model, chain, agent or graph, as the matching
+      llm_output source requires, because boto3's Lambda client has an
+      invoke too.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $LLM.invoke($IN, ...)
+            - pattern: $LLM.ainvoke($IN, ...)
+            - pattern: $LLM.stream($IN, ...)
+            - pattern: $LLM.astream($IN, ...)
+        - metavariable-regex:
+            metavariable: $LLM
+            regex: (?i)(llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude)
+        - focus-metavariable: $IN
+
+  - id: openai-messages
+    reason: >
+      The OpenAI SDK takes the conversation as messages= (chat completions,
+      beta parse) or input= (responses). The `model=` requirement of the
+      llm_output source is not repeated: these method chains are specific
+      enough on their own.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $CLIENT.chat.completions.create(..., messages=$IN, ...)
+            - pattern: $CLIENT.chat.completions.parse(..., messages=$IN, ...)
+            - pattern: $CLIENT.beta.chat.completions.parse(..., messages=$IN, ...)
+            - pattern: $CLIENT.responses.create(..., input=$IN, ...)
+        - focus-metavariable: $IN
+
+  - id: anthropic-messages
+    reason: >
+      The Anthropic SDK's messages.create takes the conversation as messages=.
+      `max_tokens=` is required by that API and separates it from Twilio's
+      client.messages.create, as the llm_output source does.
+    opengrep:
+      patterns:
+        - pattern: $CLIENT.messages.create(..., messages=$IN, ...)
+        - pattern: $CLIENT.messages.create(..., max_tokens=$MAX, ...)
+        - focus-metavariable: $IN
+
+  - id: agent-run
+    reason: >
+      Agent SDK entry points that take the task text: the OpenAI Agents SDK's
+      Runner.run family (import-qualified), an agent's run, run_sync, run_stream
+      or arun when the receiver is named like an agent (pydantic-ai,
+      smolagents, LangChain's AgentExecutor.run), CrewAI's kickoff inputs and
+      Task description, Google ADK's new_message, and the Claude Agent SDK's
+      query prompt.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: agents.Runner.run($AGENT, $IN, ...)
+                - pattern: agents.Runner.run_sync($AGENT, $IN, ...)
+                - pattern: agents.Runner.run_streamed($AGENT, $IN, ...)
+                - pattern: agents.Runner.run(..., input=$IN, ...)
+                - pattern: agents.Runner.run_sync(..., input=$IN, ...)
+                - pattern: agents.Runner.run_streamed(..., input=$IN, ...)
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern-either:
+                - pattern: $AGENT.run($IN, ...)
+                - pattern: $AGENT.run_sync($IN, ...)
+                - pattern: $AGENT.run_stream($IN, ...)
+                - pattern: $AGENT.arun($IN, ...)
+            - metavariable-regex:
+                metavariable: $AGENT
+                regex: (?i)(agent|executor|crew)
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern-either:
+                - pattern: $CREW.kickoff(..., inputs=$IN, ...)
+                - pattern: $CREW.kickoff_async(..., inputs=$IN, ...)
+                - pattern: $CREW.kickoff_for_each(..., inputs=$IN, ...)
+                - pattern: crewai.Task(..., description=$IN, ...)
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern-either:
+                - pattern: $RUNNER.run_async(..., new_message=$IN, ...)
+                - pattern: $RUNNER.run(..., new_message=$IN, ...)
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern-either:
+                - pattern: claude_agent_sdk.query(..., prompt=$IN, ...)
+                - pattern: claude_agent_sdk.query($IN, ...)
+            - focus-metavariable: $IN
+
+# Paths are relative to tests/v2/fixtures/rules. The sink marked `# expect:`
+# is the privileged tool's own sink (or the sink the reply reaches), since
+# that is where a finding of this class ends; its source kind is the kind
+# that reached the prompt. Every vulnerable case is a directory under
+# cross_file/, because the tool's privilege is established through the call
+# resolver's edges. The store-sourced case (a poisoned vector store read into
+# a LangGraph agent's prompt) lives under tests/v2/fixtures/agent and runs
+# from tests/v2/test_agents.py, as the store cases do.
+fixtures:
+  vulnerable:
+    - agent/cross_file/langchain_fetch_and_shell
+    - agent/cross_file/openai_tool_loop
+    - agent/cross_file/pydantic_ai_decorator_tool
+  safe:
+    - agent/cross_file/safe_no_privileged_tool
+    - agent/cross_file/safe_constant_prompt
+    - agent/cross_file/safe_sanitized_tool
+    - agent/safe_prompt_without_agent.py

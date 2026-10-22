@@ -20,7 +20,11 @@ RULES_DIR = Path(__file__).resolve().parent / "specs"
 # Spec language -> the Opengrep languages a rule in it runs as. TypeScript specs run on
 # JavaScript too: the sources and sinks are the same libraries, and Opengrep parses
 # both with one grammar. (A rule listing only `typescript` is not run on .js files.)
-OPENGREP_LANGUAGES = {"python": ("python",), "typescript": ("typescript", "javascript")}
+OPENGREP_LANGUAGES = {
+    "python": ("python",),
+    "typescript": ("typescript", "javascript"),
+    "go": ("go",),
+}
 
 Text = Annotated[str, Field(min_length=1)]
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]

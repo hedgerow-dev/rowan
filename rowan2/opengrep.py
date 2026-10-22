@@ -27,6 +27,7 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -53,10 +54,14 @@ EXTENSIONS = {
     "python": (".py",),
     "typescript": (".ts", ".tsx", ".mts", ".cts"),
     "javascript": (".js", ".jsx", ".mjs", ".cjs"),
+    "go": (".go",),
 }
 _JS_TS = EXTENSIONS["typescript"] + EXTENSIONS["javascript"]
 # A JS or TS file whose lines average more than this many bytes is a minified bundle.
 MINIFIED_LINE_BYTES = 1000
+# Go's marker for a generated file (go help generate), on a line of its own before the
+# package clause.
+_GO_GENERATED = re.compile(rb"^// Code generated .* DO NOT EDIT\.\r?$", re.MULTILINE)
 SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
 # Build output, skipped at the scan root only: a source package may be named build.
 ROOT_SKIP_DIRS = frozenset({"build", "dist"})
@@ -90,7 +95,8 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     """Return the scan root and the sorted repo-relative POSIX paths to scan.
 
     Symlinks, dot-directories (.git, .venv), virtualenvs under any name (a directory
-    holding pyvenv.cfg), top-level build output and vendored trees are skipped.
+    holding pyvenv.cfg), top-level build output and vendored trees are skipped. A Go
+    vendor/ directory is skipped only beside a go.mod, which is what makes it one.
     """
     exts = tuple(ext for lang in sorted(languages) for ext in EXTENSIONS[lang])
     if target.is_file():
@@ -102,7 +108,12 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
         dirnames[:] = [
             d
             for d in dirnames
-            if not (d.startswith(".") or d in skip or (here / d / "pyvenv.cfg").exists())
+            if not (
+                d.startswith(".")
+                or d in skip
+                or (here / d / "pyvenv.cfg").exists()
+                or (d == "vendor" and (here / "go.mod").is_file())
+            )
         ]
         for name in filenames:
             path = here / name
@@ -120,6 +131,13 @@ def _minified(path: Path) -> bool:
         return True
     data = path.read_bytes()
     return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
+
+
+def _generated_go(path: Path) -> bool:
+    """A Go file marked `// Code generated ... DO NOT EDIT.` before its package clause.
+    Machine output, so not analyzed, and reported as such."""
+    head = (b"\n" + path.read_bytes()).split(b"\npackage ", 1)[0]
+    return _GO_GENERATED.search(head) is not None
 
 
 def _batches(files: list[str]) -> list[list[str]]:
@@ -265,8 +283,10 @@ def scan(
     languages = {lang for cls in ruleset.classes for lang in OPENGREP_LANGUAGES[cls.language]}
 
     root, files = discover(Path(target).resolve(), languages)
-    # Minified bundles are left out of the runs; they end up listed as not analyzed.
-    minified = {p for p in files if p.endswith(_JS_TS) and _minified(root / p)}
+    # Minified bundles and generated Go files are left out of the runs; they end up
+    # listed as not analyzed.
+    not_source = {p for p in files if p.endswith(_JS_TS) and _minified(root / p)}
+    not_source |= {p for p in files if p.endswith(".go") and _generated_go(root / p)}
     rules = ruleset.rules()
     rules_yaml = generate(ruleset)
     # The store specs change what the cross-file layer reports, so they version it too.
@@ -286,7 +306,7 @@ def scan(
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches([p for p in files if p not in minified]):
+        for batch in _batches([p for p in files if p not in not_source]):
             left = deadline - time.monotonic()
             try:
                 part = _run(binary, rules_file, root, batch, left) if left > 0 else None

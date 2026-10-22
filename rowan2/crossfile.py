@@ -1075,9 +1075,10 @@ class _Walk:
     def findings(self) -> list[Finding]:
         return [self.finding(src, *chain) for src, _, *chain in self.chains()]
 
-    def chains(self):
-        """(source node, sink node, flow steps, assumptions) for each chain found."""
-        for src in sorted(self.sources):
+    def chains(self, starts: set[tuple] | None = None):
+        """(start node, sink node, flow steps, assumptions) for each chain found from
+        the real sources, or from `starts`."""
+        for src in sorted(self.sources if starts is None else starts):
             pred: dict[tuple, tuple | None] = {src: None}
             queue = deque([src])
             while queue:
@@ -1327,6 +1328,70 @@ def _second_order(
             )
         )
     return out, unresolved, bounded
+
+
+# ---------------------------------------------------------------------------
+# Tool privilege: parameters that reach a sink
+# ---------------------------------------------------------------------------
+
+
+class _PrivilegeWalk(_Walk):
+    """Which parameters of some functions reach a sink of any class, through the
+    calls they make. No real source is involved: the functions are an agent's tools
+    and the model chooses their arguments (rowan2.agents). A parameter travels down
+    through arguments, so only the functions and their callees, at any depth, can
+    hold it, and the walk follows nothing else."""
+
+    def __init__(self, *args, funcs: set[tuple[str, str]], **kw):
+        super().__init__(*args, **kw)
+        self.funcs = funcs
+
+    def run(self) -> None:
+        self.near = _closure(set(self.funcs), self.down)
+        near = [e for e in self.edges if (e.file, e.caller) in self.near]
+        followed = [e for e in near if e.callee_file or e.how == "unresolved"]
+        self.call_names = _call_names(self.root, followed, self.syntax)
+        files = sorted({path for path, _ in self.near})
+        if files:
+            self.walk(files, real=False)
+
+    def params(self) -> set[tuple]:
+        """The parameter nodes of the functions asked about, as entered directly."""
+        return {
+            node
+            for node in self.out
+            if node[1] == "param" and (node[2], node[3]) in self.funcs and node[5] == ()
+        }
+
+
+def privileged(
+    root: Path,
+    ruleset: RuleSet,
+    edges: list[CallEdge],
+    opaque: set[str],
+    timeout: int,
+    funcs: set[tuple[str, str]],
+    classes: list[BugClass],
+) -> tuple[dict[tuple[str, str], tuple[BugClass, list[FlowStep], list]], int]:
+    """For each (file, qualname) in `funcs` whose parameter reaches a sink of one of
+    `classes`: that class, the flow steps from the parameter to the sink, and the
+    assumptions made. One chain per function: the most severe class, then the
+    first chain found. With it, the resource bounds the walk hit (for coverage)."""
+    if not funcs:
+        return {}, 0
+    root = Path(root).resolve()
+    walk = _PrivilegeWalk(root, ruleset, edges, opaque, timeout, classes, funcs=funcs)
+    walk.run()
+    out: dict[tuple[str, str], tuple[BugClass, list[FlowStep], list]] = {}
+    chains = sorted(
+        walk.chains(walk.params()),
+        key=lambda c: (-walk.classes[c[0][0]].base_severity.rank, c[0], c[1]),
+    )
+    for start, _, steps, assumptions in chains:
+        key = (start[2], start[3])
+        if key not in out:
+            out[key] = (walk.classes[start[0]], steps, assumptions)
+    return out, len(walk.bounded)
 
 
 def _closure(start: set, graph: dict) -> set:

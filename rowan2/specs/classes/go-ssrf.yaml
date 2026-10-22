@@ -1,0 +1,82 @@
+# Go server-side request forgery. A sink is the URL of an outgoing request:
+# net/http's package-level Get, Head, Post and PostForm, the same methods on
+# an *http.Client, http.NewRequest and NewRequestWithContext, and resty's
+# request methods. client.Do(req) is not a sink of its own: the request's
+# URL already passed through NewRequest, which is reported, and listing Do as
+# well would report each flow twice. A url.Parse followed by a host allowlist
+# check is a guard, which Opengrep cannot see, so it is still reported.
+
+id: go-ssrf
+language: go
+cwe: CWE-918
+base_severity: high
+sink_class: ssrf
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses the URL of a server-side request. Parse the URL and
+  allowlist its scheme and host (and refuse private and link-local
+  addresses), or keep the host fixed and put the input in the path or query.
+
+sinks:
+  - id: net-http-url
+    reason: >
+      http.Get, Head, Post and PostForm, and those methods on an
+      *http.Client (or http.DefaultClient), fetch the URL they are given.
+      http.NewRequest and NewRequestWithContext build the request that
+      client.Do sends.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: http.Get($URL)
+            - pattern: http.Head($URL)
+            - pattern: http.Post($URL, ...)
+            - pattern: http.PostForm($URL, ...)
+            - pattern: http.NewRequest($METHOD, $URL, ...)
+            - pattern: http.NewRequestWithContext($CTX, $METHOD, $URL, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: $CLIENT.Get($URL)
+                    - pattern: $CLIENT.Head($URL)
+                    - pattern: $CLIENT.Post($URL, ...)
+                    - pattern: $CLIENT.PostForm($URL, ...)
+                - pattern-either:
+                    - pattern: http.DefaultClient.$VERB(...)
+                    - patterns:
+                        - pattern: $CLIENT.$VERB(...)
+                        - metavariable-type:
+                            metavariable: $CLIENT
+                            types: ['*http.Client', 'http.Client']
+                    - patterns:
+                        - pattern: $CLIENT.$VERB(...)
+                        - metavariable-regex:
+                            metavariable: $CLIENT
+                            regex: (?i)^(?:.*\.)?(?:http_?client)$
+        - focus-metavariable: $URL
+
+  - id: resty-request
+    reason: >
+      go-resty builds a request with client.R() and sends it with the verb
+      method named last in the chain, client.R().SetHeader(...).Get(url),
+      or Execute(method, url).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $C.R(). ... .$VERB($URL)
+                - metavariable-regex:
+                    metavariable: $VERB
+                    regex: ^(?:Get|Head|Post|Put|Patch|Delete|Options)$
+            - pattern: $C.R(). ... .Execute($METHOD, $URL)
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/ssrf/http_net_http_get.go
+    - go/ssrf/http_echo_resty.go
+    - go/ssrf/tool_mcp_go_fetch.go
+    - go/ssrf/llm_anthropic_fetch.go
+  safe:
+    - go/ssrf/safe_fixed_host.go
+    - go/ssrf/safe_unrelated_get.go

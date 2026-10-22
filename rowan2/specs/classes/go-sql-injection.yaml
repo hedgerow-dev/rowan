@@ -1,0 +1,103 @@
+# Go SQL injection. A sink is the query text handed to database/sql (Query,
+# QueryRow, Exec, Prepare and their Context forms), sqlx (the x methods,
+# Select, Get, MustExec, the Named family), gorm's Raw and Exec, and pgx (the
+# context comes first). Only the text argument is the sink: values passed as
+# placeholder arguments (db.Query("... WHERE id = $1", id)) are bound and are
+# the fix. The receiver must be a database handle, by its declared type or by
+# a database-like name, because gin's c.Query, url.Values and caches have
+# Query, Get and Exec methods too.
+
+id: go-sql-injection
+language: go
+cwe: CWE-89
+base_severity: high
+sink_class: sql
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is built into SQL query text. Pass values as placeholder
+  arguments (db.Query("... WHERE id = $1", id)) and map identifiers such as
+  column names through a fixed allowlist.
+
+sinks:
+  - id: database-sql-text
+    reason: >
+      database/sql's DB, Tx and Conn, sqlx and gorm run the first argument of
+      these methods as SQL (sqlx's Select and Get take the destination first,
+      so the text is second). The Context forms, and pgx, whose Query, Exec
+      and QueryRow always take a context first, have the text after the
+      context. A receiver counts as a database handle when its declared type
+      is one, or when its name is (db, s.db, sqlDB, tx, conn, pool, querier),
+      since a struct field's type is not visible to Opengrep.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $DB.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:Query|QueryRow|Exec|Prepare|Queryx|QueryRowx|Preparex|MustExec|NamedQuery|NamedExec|Raw)$
+            - patterns:
+                - pattern: $DB.$METHOD($CTX, $SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:QueryContext|QueryRowContext|ExecContext|PrepareContext|QueryxContext|QueryRowxContext|PreparexContext|MustExecContext|NamedQueryContext|NamedExecContext)$
+            - patterns:
+                - pattern: $DB.$METHOD($CTX, $SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:Query|QueryRow|Exec)$
+                - metavariable-regex:
+                    metavariable: $CTX
+                    regex: (?i)(?:ctx|context)
+            - patterns:
+                - pattern-either:
+                    - pattern: $DB.Select(&$DEST, $SQL, ...)
+                    - pattern: $DB.Get(&$DEST, $SQL, ...)
+                    - pattern: $DB.SelectContext($CTX, &$DEST, $SQL, ...)
+                    - pattern: $DB.GetContext($CTX, &$DEST, $SQL, ...)
+        - pattern-either:
+            - patterns:
+                - pattern: $DB.$METHOD(...)
+                - metavariable-regex:
+                    metavariable: $DB
+                    regex: (?i)^(?:.*\.)?(?:[a-z]*db|database|[a-z]*conn|connection|tx|txn|dbtx|sqltx|[a-z]*pool|querier)$
+            - patterns:
+                - pattern: $DB.$METHOD(...)
+                - metavariable-type:
+                    metavariable: $DB
+                    types:
+                      - '*sql.DB'
+                      - '*sql.Tx'
+                      - '*sql.Conn'
+                      - '*sqlx.DB'
+                      - '*sqlx.Tx'
+                      - '*gorm.DB'
+                      - '*pgx.Conn'
+                      - 'pgx.Tx'
+                      - '*pgxpool.Pool'
+        - focus-metavariable: $SQL
+
+  - id: gorm-with-context
+    reason: >
+      gorm's usual call shape is db.WithContext(ctx).Raw(sql) or .Exec(sql),
+      which run the first argument as SQL just as db.Raw does.
+    opengrep:
+      patterns:
+        - pattern: $DB.WithContext($CTX).$METHOD($SQL, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:Raw|Exec)$
+        - focus-metavariable: $SQL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/sql/http_net_http_database_sql.go
+    - go/sql/http_gin_fiber_sqlx_gorm.go
+    - go/sql/tool_mcp_go_query.go
+    - go/sql/llm_openai_text_to_sql.go
+  safe:
+    - go/sql/safe_placeholders.go
+    - go/sql/safe_strconv_number.go
+    - go/sql/safe_unrelated_receivers.go

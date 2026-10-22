@@ -1,0 +1,65 @@
+# Go OS command injection. os/exec never starts a shell on its own:
+# exec.Command(name, args...) passes each argument as one argv item. So the
+# sinks are the command text handed to a shell with `sh -c` (or cmd /c,
+# powershell -Command), and the program name itself, since whoever picks it
+# picks what runs. Input as a later argument of a fixed program is argument
+# injection (CWE-88), a different class, and is not reported here.
+
+id: go-command-injection
+language: go
+cwe: CWE-78
+base_severity: critical
+sink_class: command
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches a shell command or chooses the program to run. Call
+  exec.Command with a fixed program and the input as separate arguments, with
+  no shell, and allowlist anything that selects behaviour.
+
+sinks:
+  - id: exec-shell-script
+    reason: >
+      exec.Command("sh", "-c", script) and its CommandContext form run the
+      argument after the flag as shell script text, so shell
+      metacharacters in it are executed. Later arguments only become $0, $1
+      and so on.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: exec.Command($SHELL, $FLAG, $CMD, ...)
+            - pattern: exec.CommandContext($CTX, $SHELL, $FLAG, $CMD, ...)
+        - metavariable-regex:
+            metavariable: $SHELL
+            regex: ^"(?:(?:/usr)?/bin/)?(?:sh|bash|zsh|dash|ash|ksh|cmd|cmd\.exe|powershell|powershell\.exe|pwsh)"$
+        - metavariable-regex:
+            metavariable: $FLAG
+            regex: ^"(?:-[a-z]*c|/c|/C|-Command)"$
+        - focus-metavariable: $CMD
+
+  - id: exec-program-name
+    reason: >
+      The first argument of exec.Command (the second of CommandContext),
+      syscall.Exec and os.StartProcess is the program to run, so input there
+      chooses what executes.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: exec.Command($BIN, ...)
+            - pattern: exec.CommandContext($CTX, $BIN, ...)
+            - pattern: syscall.Exec($BIN, ...)
+            - pattern: os.StartProcess($BIN, ...)
+        - focus-metavariable: $BIN
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/command/http_net_http_shell.go
+    - go/command/http_gin_echo_program.go
+    - go/command/tool_mcp_go_shell.go
+    - go/command/tool_mcp_sdk_shell.go
+    - go/command/llm_openai_anthropic_shell.go
+  safe:
+    - go/command/safe_fixed_program_args.go
+    - go/command/safe_strconv_number.go
+    - go/command/safe_cobra_flags.go

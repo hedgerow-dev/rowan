@@ -106,9 +106,12 @@ fixtures:
     - sql/tool_pydantic_ai_query.py
     - sql/llm_openai_agents_sql.py
     - sql/http_sqlalchemy_built_text.py
+    - sql/http_fastapi_body_model.py
   safe:
     - sql/safe_parameterized.py
     - sql/safe_constant_query.py
     - sql/safe_allowlisted_identifier.py
     - sql/safe_orm_query.py
     - sql/safe_sqlalchemy_built_statement.py
+    - sql/safe_fastapi_injected_params.py
+    - sql/safe_flask_request_metadata.py
