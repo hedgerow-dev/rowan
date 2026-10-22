@@ -311,6 +311,16 @@ def test_coverage_lists_failed_files_by_name(tmp_path):
 
 
 @needs_opengrep
+def test_a_syntax_error_opengrep_recovers_from_is_not_counted_as_parsed(tmp_path):
+    _write(tmp_path, "ok.py", "import os\nos.system('uptime')\n")
+    _write(tmp_path, "broken.py", "import os\ndef (:\n    pass\nos.system('uptime')\n")
+    cov = opengrep.scan(tmp_path, load_rules()).coverage["python"]
+    assert cov.failed_files == ["broken.py"]
+    assert cov.files_parsed == 1
+    assert cov.bounds_hit == 0
+
+
+@needs_opengrep
 def test_scan_result_is_byte_identical_across_runs(fixture_scan):
     rules, first = fixture_scan
     second = scan(FIXTURES_DIR, rules)

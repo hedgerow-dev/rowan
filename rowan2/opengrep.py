@@ -24,6 +24,7 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
   functions are followed by rowan2.crossfile instead, same file included.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -334,6 +335,15 @@ def scan(
     for path in files:
         if path not in scanned:
             failed.setdefault(path, path in timed_out)
+    # Opengrep's Python parser recovers from many syntax errors without reporting them,
+    # so the file looks parsed while part of it was skipped. Check with Python's own
+    # parser and count such files as not fully analyzed.
+    for path in files:
+        if path.endswith(EXTENSIONS["python"]) and path not in failed:
+            try:
+                ast.parse((root / path).read_bytes(), filename=path)
+            except (SyntaxError, ValueError):
+                failed[path] = False
     # A result without a dataflow trace has no evidence to report. Its file counts as
     # not fully analyzed, as if a bound was hit there, rather than silently losing it.
     findings = []
