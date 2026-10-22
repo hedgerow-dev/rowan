@@ -1,0 +1,336 @@
+"""MCP oracle server for Rowan v2: answers an agent's own questions about a repo.
+
+An A/B test found that an agent handed the full finding list anchored on it and
+missed bugs. So no tool here returns the finding list. `scan` returns counts and
+coverage gaps; the agent then asks `check_flow(file, line)` about code it already
+suspects, and `explain(finding_id)` for one finding's evidence. Only taint-flow
+findings are offered as positive answers.
+
+Every reply is JSON text with sorted keys, so the same question about the same scan
+gets the same bytes.
+
+Requires the optional `mcp` dependency: pip install "rowan[mcp]".
+Run with: rowan2-mcp
+"""
+
+import ast
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from rowan2 import opengrep
+from rowan2.rules import load_rules
+from rowan2.scan import scan as run_scan
+from rowan2.schema import EvidenceTier, Finding, ScanResult, Severity
+
+UNPROVEN_NOTE = "Pattern match only: no flow from untrusted input was computed. Not a proven bug."
+
+
+@dataclass(frozen=True)
+class _Cached:
+    result: ScanResult
+    file_hashes: dict[str, str]  # repo-relative path -> sha256, taken before the scan
+    python: str | None
+
+
+# Resolved repo root -> its latest scan. A rescan replaces the entry when any scanned
+# file (so the input hash) or the interpreter changed.
+_CACHE: dict[Path, _Cached] = {}
+
+
+def _json(doc: dict) -> str:
+    return json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def _error(message: str) -> str:
+    return _json({"error": message})
+
+
+def _under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _within(path: Path, root: Path) -> bool:
+    """True if `path`, with every symlink resolved, is `root` or under it."""
+    try:
+        return _under(path.resolve(), root.resolve())
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13
+        return False
+
+
+def _allowed_roots() -> list[Path]:
+    """`ROWAN_MCP_ROOTS` (os.pathsep-separated), else the server's cwd, as in v1.
+
+    A prompt-injected agent must not be able to scan `~` or a sibling repository and
+    read its source lines back through explain or check_flow.
+    """
+    raw = os.environ.get("ROWAN_MCP_ROOTS", "")
+    roots = [Path(r).expanduser() for r in raw.split(os.pathsep) if r.strip()]
+    return [r.resolve() for r in roots] or [Path.cwd().resolve()]
+
+
+def _hash_files(root: Path, languages: set[str]) -> dict[str, str]:
+    """sha256 of every file the scan reads. Equal maps mean an equal input hash."""
+    files = opengrep.discover(root, languages)[1]
+    return {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in files}
+
+
+def _summary(root: Path, result: ScanResult) -> dict:
+    by_severity = {s.value: 0 for s in Severity}
+    by_tier = {t.value: 0 for t in EvidenceTier}
+    for f in result.findings:
+        by_severity[f.severity.value] += 1
+        by_tier[f.evidence_tier.value] += 1
+    gaps = {
+        lang: cov.model_dump(mode="json", exclude={"failed_files"})
+        for lang, cov in result.coverage.items()
+    }
+    return {
+        "root": str(root),
+        "input_hash": result.input_hash,
+        "engine_version": result.engine_version,
+        "rules_version": result.rules_version,
+        "finding_count": len(result.findings),
+        "by_severity": by_severity,
+        "by_evidence_tier": by_tier,
+        "coverage_gaps": gaps,
+        "next": (
+            "This scan does not list findings. Ask check_flow(file, line) about code you "
+            "suspect, explain(finding_id) for one finding's evidence, and coverage() for "
+            "what the scan could not see."
+        ),
+    }
+
+
+def scan(path: str, python: str | None = None) -> str:
+    """Scan a repository directory once and keep the result for the other tools.
+
+    `path` must be an ABSOLUTE directory path inside the server's allowed roots.
+    `python` is optionally the project's interpreter, so calls into installed
+    dependencies resolve; it is run, so one inside the scanned repo is refused.
+
+    Returns only a summary: finding counts by severity and evidence tier, and
+    coverage gaps (files failed, calls unresolved, resource bounds hit). It never
+    lists findings. Calling it again on an unchanged repo returns the cached scan.
+    """
+    target = Path(path).expanduser()
+    roots = _allowed_roots()
+    if not any(_within(target, r) for r in roots):
+        allowed = os.pathsep.join(map(str, roots))
+        return _error(
+            f"{path} is outside the allowed roots: {allowed} (set ROWAN_MCP_ROOTS to change)"
+        )
+    root = target.resolve()
+    if not root.is_dir():
+        return _error(
+            f"{path} is not a directory; pass the repository directory, as an absolute path"
+        )
+    interpreter = None
+    if python:
+        interpreter = Path(python).expanduser().absolute()
+        if not interpreter.is_file():
+            return _error(f"python interpreter not found: {python}")
+        # As named (directories resolved) and as finally resolved: a repo's own .venv
+        # python can be a symlink out of the repo yet still load the repo's .pth files.
+        named = interpreter.parent.resolve() / interpreter.name
+        if _under(named, root) or _within(interpreter, root):
+            return _error(
+                f"refusing python {python}: it is inside the scanned repo, which controls it, "
+                "and the resolver runs it. Pass an interpreter from outside the repo."
+            )
+    key = str(interpreter) if interpreter else None
+    try:
+        ruleset = load_rules()
+        hashes = _hash_files(root, {c.language for c in ruleset.classes})
+        cached = _CACHE.get(root)
+        if cached is None or cached.file_hashes != hashes or cached.python != key:
+            _CACHE[root] = _Cached(run_scan(root, ruleset, interpreter), hashes, key)
+    except (opengrep.OpengrepError, ValueError, OSError) as exc:
+        return _error(f"scan failed: {type(exc).__name__}: {exc}")
+    return _json(_summary(root, _CACHE[root].result))
+
+
+def _locate(file: str) -> tuple[Path, _Cached, str] | str:
+    """The cached scan and repo-relative path for `file`, or an error message.
+
+    The resolved path must stay inside the scanned root, so `..` and symlinks that
+    point out of the repo are refused.
+    """
+    path = Path(file).expanduser()
+    if path.is_absolute():
+        named = Path(os.path.normpath(path))
+        roots = [r for r in _CACHE if _under(named, r) or _within(path, r)]
+        if not roots:
+            return f"no scan cached for a repo containing {file}; call scan on the repo first"
+        root = max(roots, key=lambda r: len(r.parts))
+    elif not _CACHE:
+        return "no scan cached; call scan on the repo first"
+    elif len(_CACHE) > 1:
+        return "several repos are scanned; pass an absolute path"
+    else:
+        root = next(iter(_CACHE))
+        path = root / path
+    if not _within(path, root):
+        return f"refused: {file} resolves outside the scanned root {root}"
+    resolved = path.resolve()
+    if not resolved.is_file():
+        return f"no such file: {file}"
+    return root, _CACHE[root], resolved.relative_to(root).as_posix()
+
+
+def _statement_lines(source: str, line: int) -> tuple[int, int]:
+    """The line span of the innermost statement holding `line`. A compound statement
+    (def, if, with...) counts only its header lines. Falls back to the line itself."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return line, line
+    best = (line, line)
+    best_size = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        body = getattr(node, "body", None)
+        if isinstance(node, ast.Match):
+            first = node.cases[0].pattern.lineno
+        elif isinstance(body, list) and body:
+            first = body[0].lineno
+        else:
+            first = None
+        end = node.end_lineno or node.lineno
+        if first is not None:
+            end = max(node.lineno, first - 1)
+        if node.lineno <= line <= end and (best_size is None or end - node.lineno < best_size):
+            best, best_size = (node.lineno, end), end - node.lineno
+    return best
+
+
+def _fully_analyzed(cached: _Cached, rel: str) -> bool:
+    if rel not in cached.file_hashes:
+        return False
+    return not any(rel in cov.failed_files for cov in cached.result.coverage.values())
+
+
+def _unproven(f: Finding) -> dict:
+    return {
+        "id": f.id,
+        "rule": f.rule,
+        "evidence_tier": f.evidence_tier.value,
+        "severity": f.severity.value,
+        "note": UNPROVEN_NOTE,
+    }
+
+
+def check_flow(file: str, line: int) -> str:
+    """Does untrusted input reach a sink at this line, or in the same statement?
+
+    `file` is an absolute path or a path relative to the scanned repo. Answers from
+    the cached scan; call scan first. A "yes" is always a computed taint flow, with
+    its full flow, evidence tier, assumptions and severity. Pattern-only matches are
+    listed separately as unproven. `file_fully_analyzed` false means "no flow found"
+    is not evidence of safety for this file.
+    """
+    if line < 1:
+        return _error("line must be 1 or more")
+    located = _locate(file)
+    if isinstance(located, str):
+        return _error(located)
+    root, cached, rel = located
+    data = (root / rel).read_bytes()
+    if rel in cached.file_hashes and hashlib.sha256(data).hexdigest() != cached.file_hashes[rel]:
+        return _error(f"{rel} changed since the scan; call scan again")
+    lo, hi = line, line
+    if rel.endswith(".py"):
+        lo, hi = _statement_lines(data.decode("utf-8", errors="replace"), line)
+    matches = [f for f in cached.result.findings if f.sink.file == rel and lo <= f.sink.line <= hi]
+    proven = [f for f in matches if f.evidence_tier == EvidenceTier.taint_flow]
+    full = _fully_analyzed(cached, rel)
+    unresolved = sum(cov.calls_unresolved for cov in cached.result.coverage.values())
+    where = f"{rel} lines {lo}-{hi}" if lo != hi else f"{rel} line {lo}"
+    if proven:
+        answer = f"Untrusted input reaches a sink at {where}: {len(proven)} computed flow(s)."
+    else:
+        answer = f"No flow found from untrusted input to a sink at {where}."
+        if not full:
+            answer += " This file was not fully analyzed, so this is not evidence of safety."
+        if unresolved:
+            answer += (
+                f" {unresolved} calls in the repo were not followed; flows through them are unseen."
+            )
+    return _json(
+        {
+            "file": rel,
+            "line": line,
+            "statement_lines": [lo, hi],
+            "flow_found": bool(proven),
+            "flows": [f.model_dump(mode="json") for f in proven],
+            "unproven": [_unproven(f) for f in matches if f not in proven],
+            "file_fully_analyzed": full,
+            "repo_calls_unresolved": unresolved,
+            "answer": answer,
+        }
+    )
+
+
+def explain(finding_id: str) -> str:
+    """One finding's full evidence: flow steps, evidence tier, assumptions, severity.
+
+    `proven` is true only for a taint-flow finding. Ids come from check_flow.
+    """
+    for root in sorted(_CACHE):
+        for f in _CACHE[root].result.findings:
+            if f.id == finding_id:
+                doc = {"root": str(root), "proven": f.evidence_tier == EvidenceTier.taint_flow}
+                if not doc["proven"]:
+                    doc["note"] = UNPROVEN_NOTE
+                return _json({**doc, "finding": f.model_dump(mode="json")})
+    return _error(f"no finding {finding_id} in any cached scan; ids come from check_flow")
+
+
+def coverage() -> str:
+    """What each cached scan could not see: files that failed or hit a resource
+    bound (listed by path), and calls the cross-file layer could not follow
+    (calls_unresolved). Absence of a flow there is not evidence of safety."""
+    if not _CACHE:
+        return _error("no scan cached; call scan on the repo first")
+    skipped = ", ".join(sorted(opengrep.SKIP_DIRS))
+    top = ", ".join(sorted(opengrep.ROOT_SKIP_DIRS))
+    scans = {}
+    for root, cached in sorted(_CACHE.items()):
+        langs = cached.result.coverage
+        exts = ", ".join(ext for lang in langs for ext in opengrep.EXTENSIONS[lang])
+        scans[str(root)] = {
+            "input_hash": cached.result.input_hash,
+            "languages": {lang: cov.model_dump(mode="json") for lang, cov in langs.items()},
+            "not_analyzed": (
+                f"Files other than {exts}, symlinks, dot-directories, virtualenvs, "
+                f"{skipped}, and top-level {top}."
+            ),
+        }
+    return _json({"scans": scans})
+
+
+def build_server():
+    """A FastMCP server with the four tools. Raises ImportError without mcp."""
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("rowan2")
+    for tool in (scan, check_flow, explain, coverage):
+        server.tool()(tool)
+    return server
+
+
+def main() -> None:
+    try:
+        server = build_server()
+    except ImportError as exc:
+        raise SystemExit(
+            'The MCP server needs the optional mcp dependency: pip install "rowan[mcp]"'
+        ) from exc
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
