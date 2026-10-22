@@ -68,6 +68,7 @@ def test_text_on_safe_file_reports_coverage_and_no_findings():
     assert result.exit_code == 0, result.stderr
     assert "Coverage" in result.stdout
     assert "Not analyzed" in result.stdout
+    assert "calls not followed across files" in result.stdout
     assert result.stdout.rstrip().endswith("No findings")
 
 

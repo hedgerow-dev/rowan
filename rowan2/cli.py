@@ -51,7 +51,8 @@ def _text(result: ScanResult) -> str:
     for lang, cov in result.coverage.items():
         lines.append(
             f"  {lang}: {cov.files_parsed} parsed, {cov.files_failed} failed or skipped, "
-            f"{cov.bounds_hit} hit a resource bound"
+            f"{cov.bounds_hit} hit a resource bound, "
+            f"{cov.calls_unresolved} calls not followed across files"
         )
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
     # Coverage keys that are not source languages (models) have no extension list.
