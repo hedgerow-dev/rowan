@@ -1,15 +1,18 @@
-"""One scan: Opengrep's in-file findings, then the cross-file layer when the Python
-call resolver can run, merged into one ScanResult."""
+"""One scan: Opengrep's in-file findings, then the cross-file layer for each language
+whose call resolver can run (Python on basedpyright, TypeScript and JavaScript on the
+TypeScript compiler), merged into one ScanResult."""
 
 import importlib.metadata
 import subprocess
 from pathlib import Path
 
-from rowan2 import crossfile, opengrep
+from rowan2 import crossfile, opengrep, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, resolve_calls
-from rowan2.rules import RuleSet
+from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
 from rowan2.schema import LanguageCoverage, ScanResult
+
+TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
 
 
 def scan(
@@ -25,31 +28,81 @@ def scan(
     target = Path(path).resolve()
     if target.is_file():
         return _without_guarded(opengrep.scan(path, ruleset, timeout), target.parent)
+
+    # Each language's resolver, or the gap it leaves. The schema has no field for a
+    # note, so a resolver that cannot run shows as every call in its files counted
+    # unresolved and no call followed.
+    versions = []
+    gaps: dict[str, int] = {}  # language -> calls unresolved
+    files = opengrep.discover(target, {"python", *TS_LANGUAGES})[1]
+    by_lang = {
+        lang: [f for f in files if f.endswith(opengrep.EXTENSIONS[lang])]
+        for lang in ("python", *TS_LANGUAGES)
+    }
     try:
-        edges = resolve_calls(target, python, cache=cache)
+        py_edges = resolve_calls(target, python, cache=cache)
     except LangserverError:
-        # No call is followed. The schema has no field for a note, so the gap shows as
-        # every call in the repo counted unresolved.
-        result = opengrep.scan(path, ruleset, timeout)
-        files = opengrep.discover(target, {"python"})[1]
-        new, stats = [], crossfile.Stats(calls_unresolved=crossfile.count_calls(target, files))
-        version = result.engine_version
+        py_edges = None
+        gaps["python"] = crossfile.count_calls(target, by_lang["python"])
     else:
-        # Calls into repo code are followed by the cross-file layer, in-file scan included.
-        opaque = crossfile.opaque_calls(target, edges)
-        result = opengrep.scan(path, ruleset, timeout, crossfile.opaque_sanitizers(opaque))
-        new, stats = crossfile.analyze(target, ruleset, edges, result.findings, opaque, timeout)
-        version = f"{result.engine_version}; {_resolver_version(python)}"
-    if "python" not in result.coverage:
-        return _without_guarded(result, target)
-    cov = result.coverage["python"].model_dump()
-    cov["calls_unresolved"] += stats.calls_unresolved
-    cov["bounds_hit"] += stats.bounds_hit
+        if by_lang["python"]:
+            versions.append(_resolver_version(python))
+    ts_tables: dict[str, dict] = {}
+    ts_edges = None
+    if any(by_lang[lang] for lang in TS_LANGUAGES):
+        try:
+            ts_edges, ts_tables = resolve_ts.resolve_calls(target, cache=cache)
+        except resolve_ts.ResolverError:
+            for lang in TS_LANGUAGES:
+                gaps[lang] = crossfile.count_calls(target, by_lang[lang])
+        else:
+            versions.append(f"typescript {resolve_ts.version()}")
+
+    # Calls into repo code are followed by the cross-file layer, in-file scan included.
+    # Every rule gets both languages' opaque calls as sanitizers: Opengrep takes one
+    # list for all rules, and a name used in both languages is rare.
+    py_opaque = crossfile.opaque_calls(target, py_edges) if py_edges is not None else set()
+    ts_opaque = set()
+    if ts_edges is not None:
+        ts_opaque = crossfile.opaque_calls(target, ts_edges, "typescript")
+    sanitizers = crossfile.opaque_sanitizers(py_opaque)
+    sanitizers += crossfile.opaque_sanitizers(ts_opaque, "typescript")
+    result = opengrep.scan(path, ruleset, timeout, sanitizers)
+    version = "; ".join([result.engine_version, *versions])
+
+    new = []
+    stats: dict[str, crossfile.Stats] = {}
+    if py_edges is not None:
+        found, stats["python"] = crossfile.analyze(
+            target, ruleset, py_edges, result.findings, py_opaque, timeout
+        )
+        new += found
+    if ts_edges is not None:
+        found, ts_stats = crossfile.analyze(
+            target, ruleset, ts_edges, result.findings, ts_opaque, timeout, "typescript", ts_tables
+        )
+        new += found
+        # One walk covers both languages; each count goes to its file's language.
+        for lang in TS_LANGUAGES:
+            exts = opengrep.EXTENSIONS[lang]
+            stats[lang] = crossfile.Stats(
+                sum(file.endswith(exts) for file, _, _ in ts_stats.unresolved),
+                sum(file.endswith(exts) for file in ts_stats.bounded),
+            )
+
+    coverage = {}
+    for lang, cov in result.coverage.items():
+        data = cov.model_dump()
+        data["calls_unresolved"] += gaps.get(lang, 0)
+        if lang in stats:
+            data["calls_unresolved"] += stats[lang].calls_unresolved
+            data["bounds_hit"] += stats[lang].bounds_hit
+        coverage[lang] = LanguageCoverage(**data)
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
         input_hash=result.input_hash,
-        coverage={**result.coverage, "python": LanguageCoverage(**cov)},
+        coverage=coverage,
         findings=filter_guarded(target, [*result.findings, *new])[0],
     )
 

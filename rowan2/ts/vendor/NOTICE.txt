@@ -1,0 +1,4 @@
+typescript 5.9.3 (Apache-2.0), from https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz
+sha256 of the tarball: 10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3
+Files: lib/typescript.js (sha256 3ae902c92cc44dace175c0e69e13a4b0899f6983c6121d76b9ab8dd5795e7675)
+and lib/lib.*.d.ts, unmodified. LICENSE.txt is the package's own.

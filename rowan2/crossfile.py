@@ -28,6 +28,11 @@ to the matching argument of that same call (pass-through); a call result recurse
 Locations are matched by byte offset: Opengrep reports them, and Python's ast gives
 UTF-8 byte columns. Each file is parsed once, only when the walk reaches it, and only
 offset tables are kept.
+
+The walk is the same for TypeScript and JavaScript: the resolver (rowan2.resolve_ts)
+hands over the edges and the offset tables together, and `_Syntax` holds the few
+Opengrep shapes that differ per language (how a parameter, a function body and a call
+are written). Each language gets a walk of its own.
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ import yaml
 from rowan2 import opengrep, stores
 from rowan2.guards import Repo, guarded
 from rowan2.resolve_py import CallEdge, _module_name
-from rowan2.rules import BugClass, RuleSet, _NoAliasDumper
+from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, _NoAliasDumper
 from rowan2.schema import Assumption, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
 
 # A round is one Opengrep run and one step across a call, into a callee or back out to
@@ -60,18 +65,6 @@ MAX_ROUNDS = 6
 # that hand a value back through more than two levels are rare. Deeper ones count in
 # bounds_hit.
 MAX_NEST = 2
-
-_PARAMS = {
-    "patterns": [
-        {
-            "pattern-either": [
-                {"pattern": "def $F(..., $P, ...):\n  ...\n"},
-                {"pattern": "async def $F(..., $P, ...):\n  ...\n"},
-            ]
-        },
-        {"focus-metavariable": "$P"},
-    ]
-}
 
 # Database and ORM reads, as sanitizers for the question "what reaches this function's
 # return value?". A record fetched by an attacker-supplied key, as in
@@ -142,9 +135,162 @@ _BUILTIN_METHODS = frozenset(
     for name in dir(t)
     if not name.startswith("_")
 )
+# String, Array, Object, Map, Set, Promise and Function prototype methods: what an
+# untyped value, such as parsed JSON, is often one of.
+_JS_BUILTIN_METHODS = frozenset(
+    (
+        "at",
+        "charAt",
+        "charCodeAt",
+        "codePointAt",
+        "concat",
+        "endsWith",
+        "includes",
+        "indexOf",
+        "lastIndexOf",
+        "localeCompare",
+        "match",
+        "matchAll",
+        "normalize",
+        "padEnd",
+        "padStart",
+        "repeat",
+        "replace",
+        "replaceAll",
+        "search",
+        "slice",
+        "split",
+        "startsWith",
+        "substring",
+        "substr",
+        "toLowerCase",
+        "toUpperCase",
+        "toString",
+        "trim",
+        "trimEnd",
+        "trimStart",
+        "valueOf",
+        "copyWithin",
+        "entries",
+        "every",
+        "fill",
+        "filter",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "forEach",
+        "join",
+        "keys",
+        "map",
+        "pop",
+        "push",
+        "reduce",
+        "reduceRight",
+        "reverse",
+        "shift",
+        "some",
+        "sort",
+        "splice",
+        "unshift",
+        "values",
+        "toSorted",
+        "toReversed",
+        "toSpliced",
+        "with",
+        "has",
+        "get",
+        "set",
+        "delete",
+        "clear",
+        "add",
+        "then",
+        "catch",
+        "finally",
+        "hasOwnProperty",
+        "toJSON",
+        "toFixed",
+        "toPrecision",
+        "call",
+        "apply",
+        "bind",
+    )
+)
 
 Span = tuple[int, int]  # byte offsets, end exclusive
-_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class _Syntax:
+    """The Opengrep shapes and names that differ between languages."""
+
+    languages: tuple[str, ...]  # the Opengrep languages the generated rules run as
+    params: dict  # a function parameter, as a source
+    defs: tuple[str, ...]  # pattern-inside shapes for "inside a function body"
+    args: tuple[str, ...]  # call shapes with an argument $A, callee $N (receiver $O)
+    # Call shapes with callee $N (receiver $O), for call results as sources and for the
+    # opaque-call sanitizers. The in-file scan adds those sanitizers to every rule of
+    # every language, so these must parse as Python too: no `new $N(...)`. Nothing is
+    # lost, since a constructor is never opaque and its result is never followed.
+    calls: tuple[str, ...]
+    ident: re.Pattern  # a name token, as written at a call site
+    ctor: str  # the constructor's name
+    builtin_methods: frozenset[str]
+
+
+_SYNTAX = {
+    "python": _Syntax(
+        languages=OPENGREP_LANGUAGES["python"],
+        params={
+            "patterns": [
+                {
+                    "pattern-either": [
+                        {"pattern": "def $F(..., $P, ...):\n  ...\n"},
+                        {"pattern": "async def $F(..., $P, ...):\n  ...\n"},
+                    ]
+                },
+                {"focus-metavariable": "$P"},
+            ]
+        },
+        defs=("def $H(...):\n  ...\n", "async def $H(...):\n  ...\n"),
+        args=(
+            "$N(..., $A, ...)",
+            "$O.$N(..., $A, ...)",
+            "$N(..., $K=$A, ...)",
+            "$O.$N(..., $K=$A, ...)",
+        ),
+        calls=("$N(...)", "$O.$N(...)"),
+        ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
+        ctor="__init__",
+        builtin_methods=_BUILTIN_METHODS,
+    ),
+    # Opengrep matches `function $F(...) { ... }` against methods, constructors and
+    # arrow functions bound to a name too, and `return $X` against an arrow's expression
+    # body; only an arrow passed straight as an argument needs the `=>` shape.
+    "typescript": _Syntax(
+        languages=OPENGREP_LANGUAGES["typescript"],
+        params={
+            "patterns": [
+                {
+                    "pattern-either": [
+                        {"pattern": "function $F(..., $P, ...) { ... }"},
+                        {"pattern": "(..., $P, ...) => { ... }"},
+                    ]
+                },
+                {"focus-metavariable": "$P"},
+            ]
+        },
+        defs=("function $H(...) { ... }",),
+        args=("$N(..., $A, ...)", "$O.$N(..., $A, ...)", "new $N(..., $A, ...)"),
+        calls=("$N(...)", "$O.$N(...)"),
+        ident=re.compile(r"#?[A-Za-z_$][A-Za-z0-9_$]*"),
+        ctor="constructor",
+        builtin_methods=_JS_BUILTIN_METHODS,
+    ),
+}
+_SYNTAX["javascript"] = _SYNTAX["typescript"]
 
 
 @dataclass(frozen=True)
@@ -153,6 +299,8 @@ class Stats:
 
     calls_unresolved: int = 0
     bounds_hit: int = 0
+    unresolved: frozenset[tuple[str, int, int]] = frozenset()  # (file, line, col)
+    bounded: tuple[str, ...] = ()  # the file of each bound hit ("" for a whole round)
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +318,7 @@ def _by_name(names: set[str], var: str, head: list[dict], tail: list[dict]) -> l
     ordered = sorted(names)
     out = []
     for i in range(0, len(ordered), CHUNK):
-        regex = "^(" + "|".join(ordered[i : i + CHUNK]) + ")$"
+        regex = "^(" + "|".join(re.escape(n) for n in ordered[i : i + CHUNK]) + ")$"
         out.append(
             {
                 "patterns": [
@@ -183,22 +331,19 @@ def _by_name(names: set[str], var: str, head: list[dict], tail: list[dict]) -> l
     return out
 
 
-def _arg_sinks(names: set[str]) -> list[dict]:
-    calls = ["$N(..., $A, ...)", "$O.$N(..., $A, ...)", "$N(..., $K=$A, ...)"]
-    calls.append("$O.$N(..., $K=$A, ...)")
-    head = [{"pattern-either": [{"pattern": c} for c in calls]}]
+def _arg_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
+    head = [{"pattern-either": [{"pattern": c} for c in syntax.args]}]
     return _by_name(names, "$N", head, [{"focus-metavariable": "$A"}])
 
 
-def _return_sinks(names: set[str]) -> list[dict]:
-    defs = ["def $H(...):\n  ...\n", "async def $H(...):\n  ...\n"]
-    head = [{"pattern-either": [{"pattern-inside": d} for d in defs]}]
+def _return_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
+    head = [{"pattern-either": [{"pattern-inside": d} for d in syntax.defs]}]
     return _by_name(names, "$H", head, [{"pattern": "return $X"}, {"focus-metavariable": "$X"}])
 
 
-def _calls(names: set[str]) -> list[dict]:
+def _calls(names: set[str], syntax: _Syntax) -> list[dict]:
     """Results of calls by these names, as sources."""
-    head = [{"pattern-either": [{"pattern": "$N(...)"}, {"pattern": "$O.$N(...)"}]}]
+    head = [{"pattern-either": [{"pattern": c} for c in syntax.calls]}]
     return _by_name(names, "$N", head, [])
 
 
@@ -211,6 +356,7 @@ def _rule(
     opaque: set[str],
     extra: tuple[dict, ...] = (),
 ) -> dict:
+    syntax = _SYNTAX[cls.language]
     sanitizers = sorted(
         (
             s
@@ -222,7 +368,7 @@ def _rule(
     rule = {
         "id": rule_id,
         "mode": "taint",
-        "languages": [cls.language],
+        "languages": list(syntax.languages),
         "severity": "INFO",
         # Opengrep keeps one result per sink and message, so the message names the
         # parameter or call: one result each. Unbound names stay as written.
@@ -231,7 +377,8 @@ def _rule(
         "pattern-sources": sources,
         "pattern-sinks": sinks,
     }
-    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque), *extra]
+    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, cls.language)]
+    patterns += extra
     if patterns:
         rule["pattern-sanitizers"] = patterns
     return rule
@@ -245,19 +392,19 @@ def _real_sources(ruleset: RuleSet, cls: BugClass) -> list[dict]:
     ]
 
 
-def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
+def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind], language: str) -> list[dict]:
     """Search rules that mark where each real source of a kind is."""
     out = []
     for kind in sorted(kinds):
         patterns = [
             s.opengrep
             for s in sorted(ruleset.sources, key=lambda s: s.id)
-            if s.language == "python" and s.kind == kind
+            if s.language == language and s.kind == kind
         ]
         out.append(
             {
                 "id": f"xf-kind.{kind.value}",
-                "languages": ["python"],
+                "languages": list(_SYNTAX[language].languages),
                 "severity": "INFO",
                 "message": kind.value,
                 "metadata": {"rowan_kind": kind.value},
@@ -424,6 +571,32 @@ def _bind(fn: _Func, call: _Call, name: str) -> Span | None:
     return call.keywords.get(name)
 
 
+def _index_ts(rel: str, data: dict | None) -> _File:
+    """A TypeScript or JavaScript file's tables, as rowan2.resolve_ts hands them over."""
+    out = _File(rel)
+    if not data:
+        return out
+    for qualname, name, line, cls, params in data["funcs"]:
+        # static=True: a method's receiver is not a parameter, so nothing is shifted
+        fn = _Func(qualname, name, line, cls, True, list(params), [])
+        out.funcs[qualname] = fn
+        out.by_line.setdefault(line, fn)  # the outermost of any sharing a line
+    for start, qualname, name in data["params"]:
+        out.params[start] = (qualname, name)
+    for start, end, line, col, token, receiver, args, star in data["calls"]:
+        spans = [None if a is None else (a[0], a[1]) for a in args]
+        call = _Call((start, end), (line, col), token, receiver, spans, {}, star)
+        out.calls[call.span] = call
+        out.by_key.setdefault(call.key, call)
+        for a in spans:
+            if a is not None:
+                out.owners[a] = call
+    for start, end, qualname in data["returns"]:
+        out.returns[(start, end)] = qualname
+    out.spans = [(start, end, qualname) for start, end, qualname in data["spans"]]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Opengrep results
 # ---------------------------------------------------------------------------
@@ -495,18 +668,18 @@ class _Lines:
         return lines[line - 1] if 0 < line <= len(lines) else ""
 
 
-def _token(lines: _Lines, e: CallEdge) -> str | None:
-    m = _IDENT.match(lines(e.file, e.line), e.col)
+def _token(lines: _Lines, e: CallEdge, syntax: _Syntax) -> str | None:
+    m = syntax.ident.match(lines(e.file, e.line), e.col)
     return m.group() if m else None
 
 
-def _call_names(root: Path, edges: list[CallEdge]) -> set[str]:
+def _call_names(root: Path, edges: list[CallEdge], syntax: _Syntax) -> set[str]:
     """The callee name tokens at these calls."""
     lines = _Lines(root)
-    return {t for e in edges if (t := _token(lines, e))}
+    return {t for e in edges if (t := _token(lines, e, syntax))}
 
 
-def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
+def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") -> set[str]:
     """Names of calls into repo functions, whose pass-through the walk works out from the
     callee instead of assuming it. Left out: names that also call a library somewhere,
     and constructors (an object keeps what it was built from).
@@ -520,13 +693,14 @@ def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
     and counts it in calls_unresolved instead of guessing. Names of str, bytes, dict,
     list, set and tuple methods are the exception: an untyped value, such as parsed
     JSON, is often one of those, so `data.get(k)` may well be dict.get."""
+    syntax = _SYNTAX[language]
     lines = _Lines(Path(root).resolve())
     repo, other = set(), set()
     for e in edges:
-        token = _token(lines, e)
-        if e.how == "unresolved" and token not in _BUILTIN_METHODS:
+        token = _token(lines, e, syntax)
+        if e.how == "unresolved" and token not in syntax.builtin_methods:
             continue
-        ctor = e.callee is not None and e.callee.endswith(".__init__")
+        ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
         if e.callee_file and e.callee_line and not ctor:
             ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
         if token:
@@ -534,12 +708,12 @@ def opaque_calls(root: Path, edges: list[CallEdge]) -> set[str]:
     return repo - other
 
 
-def opaque_sanitizers(opaque: set[str]) -> list[dict]:
+def opaque_sanitizers(opaque: set[str], language: str = "python") -> list[dict]:
     """Sanitizer patterns that stop these calls passing taint from their arguments to
     their result. `exact` clears the call's result only: without it Opengrep clears
     everything inside the call too, so a sink in its arguments, such as the argument
     an argument question asks about or `log(cursor.execute(sql))`, would go unseen."""
-    return [{**p, "exact": True} for p in _calls(opaque)]
+    return [{**p, "exact": True} for p in _calls(opaque, _SYNTAX[language])]
 
 
 # ---------------------------------------------------------------------------
@@ -568,10 +742,13 @@ class _Walk:
         opaque: set[str],
         timeout: int,
         classes: list[BugClass] | None = None,
+        language: str = "python",
+        tables: dict[str, dict] | None = None,
     ):
         self.root, self.ruleset, self.opaque, self.timeout = root, ruleset, opaque, timeout
+        self.language, self.syntax, self.tables = language, _SYNTAX[language], tables or {}
         if classes is None:
-            classes = [c for c in ruleset.classes if c.language == "python"]
+            classes = [c for c in ruleset.classes if c.language == language]
         self.classes = {c.id: c for c in classes}
         self.binary = opengrep.find_opengrep()
         if self.binary is None:
@@ -608,7 +785,10 @@ class _Walk:
 
     def file(self, rel: str) -> _File:
         if rel not in self.files:
-            self.files[rel] = _index(self.root, rel)
+            if self.language == "python":
+                self.files[rel] = _index(self.root, rel)
+            else:
+                self.files[rel] = _index_ts(rel, self.tables.get(rel))
         return self.files[rel]
 
     def link(self, origin: tuple, target: tuple, steps: tuple, edge: CallEdge | None) -> None:
@@ -688,7 +868,7 @@ class _Walk:
         """Rules for one class: parameters, call results, and (when asked) real sources
         each in a rule of their own. In one rule, a source that is the whole sink
         expression (`run_it(foo(x))`) hides the other sources inside it."""
-        groups = {"params": [_PARAMS], "calls": _calls(self.call_names)}
+        groups = {"params": [self.syntax.params], "calls": _calls(self.call_names, self.syntax)}
         if real:
             groups["src"] = self.src(cls)
         # Repo calls do not pass taint through on their own: the walk follows the
@@ -731,11 +911,11 @@ class _Walk:
         return [(hit.cls, "sink", *hit.sink)]
 
     def run(self) -> None:
-        files = opengrep.discover(self.root, {"python"})[1]
+        files = opengrep.discover(self.root, set(self.syntax.languages))[1]
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
         if not files:
             return
-        if self.ask(files, _kind_rules(self.ruleset, kinds)) is None:
+        if self.ask(files, _kind_rules(self.ruleset, kinds, self.language)) is None:
             self.bounded.add(("source search",))
             return
         if not self.kinds:
@@ -783,7 +963,8 @@ class _Walk:
         # an argument through), and so are unresolved calls, to be counted when reached.
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
         repo = [e for e in near if e.callee_file]
-        self.call_names = _call_names(self.root, repo + [e for e in near if e.how == "unresolved"])
+        unresolved = [e for e in near if e.how == "unresolved"]
+        self.call_names = _call_names(self.root, repo + unresolved, self.syntax)
 
     def batches(self, asked: dict[str, set[tuple[str, str]]]) -> list[set[str]]:
         """Split the call names asked about into groups that each get a rule of their
@@ -826,7 +1007,7 @@ class _Walk:
                     self.unresolved.add((e.file, e.line, e.col))
                 elif e.callee_file and e.callee_line:
                     fn = self.file(e.callee_file).by_line.get(e.callee_line)
-                    if fn is not None and fn.name != "__init__":
+                    if fn is not None and fn.name != self.syntax.ctor:
                         returns.setdefault((cls, e.callee_file, fn.qualname), []).append((node, e))
         # Opengrep answers each question once; a node met again in another context
         # reuses the answer.
@@ -852,12 +1033,12 @@ class _Walk:
             for cls_id, (arg_names, ret_names) in sorted(names.items()):
                 cls = self.classes[cls_id]
                 for i, batch in enumerate(self.batches(arg_names)):
-                    sinks = _arg_sinks(batch)
+                    sinks = _arg_sinks(batch, self.syntax)
                     rules += self.rules(f"xf-flow{i}", cls, sinks, real=True, asked=batch)
                 if ret_names:
                     # Return values get rules of their own, with database reads as
                     # sanitizers (_DB_READS).
-                    sinks = _return_sinks(ret_names)
+                    sinks = _return_sinks(ret_names, self.syntax)
                     rules += self.rules("xf-ret", cls, sinks, real=True, extra=_DB_READS)
             hits = self.ask(sorted(files), rules)
             if hits is None:
@@ -1169,29 +1350,54 @@ def analyze(
     in_file: list[Finding],
     opaque: set[str],
     timeout: int = 600,
+    language: str = "python",
+    tables: dict[str, dict] | None = None,
 ) -> tuple[list[Finding], Stats]:
     """Findings through calls for the repo at root, leaving out any chain an in-file
     finding already reports (same rule, source and sink). `opaque` is opaque_calls()
-    for these edges, and the in-file scan must have run with opaque_sanitizers(opaque)."""
+    for these edges, and the in-file scan must have run with opaque_sanitizers(opaque).
+    `tables` are the resolver's offset tables, for a language other than Python."""
     root = Path(root).resolve()
-    walk = _Walk(root, ruleset, edges, opaque, timeout)
+    walk = _Walk(root, ruleset, edges, opaque, timeout, language=language, tables=tables)
     walk.run()
-    stored, unresolved, bounded = _second_order(root, ruleset, edges, opaque, timeout, walk.kinds)
+    stored, unresolved, bounded = [], set(), 0
+    if language == "python":  # the store specs are Python's
+        stored, unresolved, bounded = _second_order(
+            root, ruleset, edges, opaque, timeout, walk.kinds
+        )
     known = {_ends(f) for f in in_file}
     findings = []
     for f in [*walk.findings(), *stored]:
         if _ends(f) not in known:
             known.add(_ends(f))
             findings.append(f)
-    return findings, Stats(len(walk.unresolved | unresolved), len(walk.bounded) + bounded)
+    unresolved |= walk.unresolved
+    files = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.bounded, key=str))
+    stats = Stats(len(unresolved), len(files) + bounded, frozenset(unresolved), files)
+    return findings, stats
+
+
+_JS_CALL = re.compile(rb"[A-Za-z_$][A-Za-z0-9_$]*\s*\(")
+_JS_KEYWORDS = frozenset(
+    b"if for while switch catch return function typeof await yield new else do with".split()
+)
 
 
 def count_calls(root: Path, files: list[str]) -> int:
-    """Every call in the files: what goes unfollowed when the resolver cannot run."""
+    """Every call in the files: what goes unfollowed when the resolver cannot run.
+    A TypeScript or JavaScript file is counted without a parser, so by its name
+    tokens followed by a parenthesis: close, not exact. Minified bundles are left
+    out, as the in-file scan leaves them out."""
     n = 0
     for rel in files:
+        data = (root / rel).read_bytes()
+        if not rel.endswith(".py"):
+            if not opengrep._minified(root / rel):
+                names = (m.split()[0].rstrip(b"(") for m in _JS_CALL.findall(data))
+                n += sum(name not in _JS_KEYWORDS for name in names)
+            continue
         try:
-            tree = ast.parse((root / rel).read_bytes())
+            tree = ast.parse(data)
         except (SyntaxError, ValueError):
             continue
         n += sum(isinstance(node, ast.Call) for node in ast.walk(tree))

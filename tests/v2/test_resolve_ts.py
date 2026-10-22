@@ -1,0 +1,225 @@
+"""rowan2.resolve_ts: call edges from the TypeScript compiler, checked against hand-read
+cases under fixtures/resolve_ts/hard. Needs the Node that basedpyright brings (or
+ROWAN2_NODE); without one, everything that runs the extractor skips.
+"""
+
+from dataclasses import astuple
+from pathlib import Path
+
+import pytest
+
+from rowan2 import resolve_ts
+from rowan2.resolve_py import CallEdge
+from rowan2.resolve_ts import ResolverError, find_node, resolve_calls
+
+FIXTURES = Path(__file__).parent / "fixtures" / "resolve_ts"
+
+
+def _have_node() -> bool:
+    try:
+        find_node()
+    except ResolverError:
+        return False
+    return True
+
+
+needs_node = pytest.mark.skipif(not _have_node(), reason="no Node runtime (set ROWAN2_NODE)")
+
+_cache: dict[str, tuple[list[CallEdge], dict]] = {}
+
+
+def resolved(case: str) -> tuple[list[CallEdge], dict]:
+    if case not in _cache:
+        _cache[case] = resolve_calls(FIXTURES / case)
+    return _cache[case]
+
+
+def at(case: str, file: str, line: int) -> list[tuple]:
+    return [
+        (e.callee, e.callee_file, e.callee_line, e.how)
+        for e in resolved(case)[0]
+        if (e.file, e.line) == (file, line)
+    ]
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (8, [("lib.helpers.plain", "lib/helpers.ts", 1, "type-resolved")]),  # named import
+        (9, [("lib.helpers.dflt", "lib/helpers.ts", 5, "type-resolved")]),  # default import
+        (10, [("lib.helpers.arrow", "lib/helpers.ts", 9, "type-resolved")]),  # const arrow
+        (11, [("lib.helpers.plain", "lib/helpers.ts", 1, "type-resolved")]),  # namespace import
+        (12, [("lib.helpers.plain", "lib/helpers.ts", 1, "type-resolved")]),  # renaming re-export
+        (13, [("lib.helpers.Box.constructor", "lib/helpers.ts", 12, "type-resolved")]),
+        (14, [("lib.helpers.Box.get", "lib/helpers.ts", 14, "type-resolved")]),  # typed receiver
+        (15, [("lib.helpers.Box.make", "lib/helpers.ts", 18, "type-resolved")]),  # static
+        (16, [("lib.helpers.NoCtor.constructor", "lib/helpers.ts", 29, "type-resolved")]),
+        (17, [("lib.helpers.run", "lib/helpers.ts", 34, "type-resolved")]),  # object literal
+        (18, [("lib.helpers.overloaded", "lib/helpers.ts", 41, "type-resolved")]),  # the body
+        (
+            19,  # a union receiver gets an edge per member
+            [
+                ("lib.helpers.Box.ping", "lib/helpers.ts", 22, "type-resolved"),
+                ("lib.helpers.Other.ping", "lib/helpers.ts", 26, "type-resolved"),
+            ],
+        ),
+        (20, [(None, None, None, "unresolved")]),  # a callback parameter is an answer
+        (21, [(None, None, None, "unresolved")]),  # `any` receiver, no such repo name
+        (22, [("lib.helpers.Box.get", "lib/helpers.ts", 14, "name-match")]),  # one `get`
+        (23, [(None, None, None, "unresolved")]),  # import of a missing module
+        (24, [("unique.unique", "unique.ts", 1, "name-match")]),  # unresolvable alias
+        (25, [(None, None, None, "unresolved")]),  # a[0](): no name to look up
+        (36, [("app.App.helper", "app.ts", 40, "type-resolved")]),  # this.method()
+        (46, [("app.App.constructor", "app.ts", 34, "type-resolved")]),
+        (52, [("lib.helpers.plain", "lib/helpers.ts", 1, "type-resolved")]),
+    ],
+)
+def test_hard_cases_exact(line, expected):
+    assert at("hard", "app.ts", line) == expected
+
+
+@needs_node
+def test_callers_are_named_like_python_qualnames():
+    callers = {e.caller for e in resolved("hard")[0] if e.file == "app.ts"}
+    # a method, an arrow bound to a name, the default export, and an anonymous callback
+    assert {"app.main", "app.App.run", "app.handle", "app.default", "app.fn@55:24"} <= callers
+    # a call at module level, outside any function, is no edge
+    assert not any(e.line == 55 and e.col == 20 for e in resolved("hard")[0])
+
+
+@needs_node
+def test_tables_carry_the_offsets_the_walk_needs():
+    tables = resolved("hard")[1]
+    helpers = tables["lib/helpers.ts"]
+    text = (FIXTURES / "hard" / "lib" / "helpers.ts").read_bytes()
+    funcs = {name: (line, params) for _, name, line, _, params in helpers["funcs"]}
+    assert funcs["plain"] == (1, ["x"])
+    assert funcs["constructor"] == (12, ["v"])
+    # a parameter's offset points at its name
+    starts = {name: start for start, _, name in helpers["params"]}
+    assert text[starts["k"] : starts["k"] + 1] == b"k"
+    # an arrow's expression body is its return value
+    assert any(text[s:e] == b"x" and q == "lib.helpers.arrow" for s, e, q in helpers["returns"])
+    # a call's span and its argument spans
+    (call,) = [c for c in tables["app.ts"]["calls"] if c[2] == 13]
+    app = (FIXTURES / "hard" / "app.ts").read_bytes()
+    assert app[call[0] : call[1]] == b"new Box(a)"
+    assert [app[s:e] for s, e in call[6]] == [b"a"]
+
+
+@needs_node
+def test_deterministic():
+    first = resolved("hard")
+    again = resolve_calls(FIXTURES / "hard", cache=False)
+    assert again == first
+    assert first[0] == sorted(first[0], key=lambda e: (e.file, e.line, e.col))
+
+
+@needs_node
+def test_non_ascii_positions_are_bytes_and_code_points(tmp_path):
+    (tmp_path / "a.ts").write_text(
+        'import { f } from "./b.js";\nexport function g() {\n  const s = "é€😀"; f(s);\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "b.ts").write_text("export function f(x: string) {\n  return x;\n}\n")
+    edges, tables = resolve_calls(tmp_path, cache=False)
+    (edge,) = [e for e in edges if e.file == "a.ts"]
+    line = 'const s = "é€😀"; f(s);'
+    assert (edge.line, edge.col) == (3, 2 + line.index("f(s)"))
+    text = (tmp_path / "a.ts").read_bytes()
+    (call,) = [c for c in tables["a.ts"]["calls"] if c[4] == "f"]
+    assert text[call[0] : call[1]] == b"f(s)"
+
+
+def test_missing_node_is_a_clear_error(monkeypatch, tmp_path):
+    (tmp_path / "a.ts").write_text("export function f() {}\n")
+    monkeypatch.setenv("ROWAN2_NODE", str(tmp_path / "nope"))
+    with pytest.raises(ResolverError, match="ROWAN2_NODE"):
+        resolve_calls(tmp_path)
+
+
+def test_no_files_means_no_edges_and_no_node(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROWAN2_NODE", str(tmp_path / "nope"))
+    (tmp_path / "a.py").write_text("x = 1\n")
+    assert resolve_calls(tmp_path) == ([], {})
+
+
+@needs_node
+def test_extractor_failure_is_a_resolver_error(monkeypatch, tmp_path):
+    (tmp_path / "a.ts").write_text("export function f() {}\n")
+    monkeypatch.setenv("ROWAN2_TYPESCRIPT", str(tmp_path / "a.ts"))  # not the compiler
+    with pytest.raises(ResolverError, match="exited"):
+        resolve_calls(tmp_path, cache=False)
+
+
+# ── Cache ─────────────────────────────────────────────────────────────────
+
+
+def _dump(result: tuple[list[CallEdge], dict]) -> str:
+    return repr(([astuple(e) for e in result[0]], result[1]))
+
+
+class _Spy:
+    def __init__(self, monkeypatch):
+        self.runs = 0
+        real = resolve_ts._extract
+
+        def extract(root, files):
+            self.runs += 1
+            return real(root, files)
+
+        monkeypatch.setattr(resolve_ts, "_extract", extract)
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.ts").write_text('import { f } from "./b.js";\nexport function g() {\n  f();\n}\n')
+    (repo / "b.ts").write_text("export function f() {}\n")
+    return repo
+
+
+@needs_node
+def test_unchanged_repo_runs_no_extractor(monkeypatch, tmp_path):
+    repo = _repo(tmp_path)
+    spy = _Spy(monkeypatch)
+    first = resolve_calls(repo)
+    assert spy.runs == 1
+    assert _dump(resolve_calls(repo)) == _dump(first)
+    assert spy.runs == 1
+    assert _dump(resolve_calls(repo, cache=False)) == _dump(first)
+    assert spy.runs == 2
+
+
+@needs_node
+def test_any_changed_source_or_config_is_a_miss(monkeypatch, tmp_path):
+    repo = _repo(tmp_path)
+    spy = _Spy(monkeypatch)
+    resolve_calls(repo)
+    (repo / "b.ts").write_text("export function f(x = 1) {}\n")
+    resolve_calls(repo)
+    assert spy.runs == 2
+    (repo / "tsconfig.json").write_text("{}")
+    resolve_calls(repo)
+    assert spy.runs == 3
+    resolve_calls(repo)
+    assert spy.runs == 3
+
+
+@needs_node
+def test_corrupt_cache_is_a_miss(monkeypatch, tmp_path):
+    repo = _repo(tmp_path)
+    spy = _Spy(monkeypatch)
+    first = resolve_calls(repo)
+    store = resolve_ts._store(repo)
+    assert store is not None and store.is_file()
+    store.write_text("{not json")
+    assert _dump(resolve_calls(repo)) == _dump(first)
+    assert spy.runs == 2
+
+
+def test_cache_dir_is_never_inside_the_scanned_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
+    assert resolve_ts._store(tmp_path) is None
+    assert resolve_ts._store(tmp_path / "elsewhere") is not None
