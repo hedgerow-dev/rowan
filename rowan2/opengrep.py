@@ -13,6 +13,11 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
 * Its default per-rule timeouts are wall-clock based and make results vary
   with machine load, so they are turned off; the subprocess timeout is the
   safety net.
+* Its built-in ignore list (tests/, test/ and more) and a repo's own .semgrepignore
+  list files under `paths.skipped` even when they were named on the command line,
+  and it analyzes them anyway. That made a third of langflow look unscanned.
+  discover() alone picks the files, so ignore files are turned off; the flag is
+  marked internal, and if a release drops it the run fails loudly.
 * Rule files are read in the locale's encoding, so the child gets C.UTF-8.
 * --taint-intrafile is off: on `self.m(a, b)` it binds argument i to parameter i
   counting `self`, so every argument lands one parameter off. Calls between
@@ -141,6 +146,7 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
         "--verbose",
         "--dataflow-traces",
         "--no-git-ignore",
+        "--x-ignore-semgrepignore-files",
         "--timeout",
         "0",
         "--timeout-threshold",

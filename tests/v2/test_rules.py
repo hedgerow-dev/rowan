@@ -401,6 +401,23 @@ def test_minified_bundles_are_reported_not_analyzed(tmp_path):
     assert [f.sink.file for f in result.findings] == ["app.js"]
 
 
+@needs_opengrep
+@pytest.mark.parametrize("ignore_file", [None, ".semgrepignore"])
+def test_ignore_lists_do_not_drop_or_misreport_files(tmp_path, ignore_file):
+    # Opengrep's built-in ignore list (tests/, test/, ...) and a repo's .semgrepignore
+    # must not decide what is scanned: discovery does. Opengrep 1.31 lists such files as
+    # skipped yet still analyzes them, which used to show up here as false coverage gaps.
+    source = "import os\nfrom flask import request\nos.system(request.args.get('x'))\n"
+    _write(tmp_path, "tests/test_app.py", source)
+    _write(tmp_path, "app.py", source)
+    if ignore_file:
+        _write(tmp_path, ignore_file, "app.py\n")
+    result = opengrep.scan(tmp_path, load_rules())
+    cov = result.coverage["python"]
+    assert (cov.files_parsed, cov.failed_files) == (2, [])
+    assert sorted({f.sink.file for f in result.findings}) == ["app.py", "tests/test_app.py"]
+
+
 def test_result_without_a_trace_is_a_coverage_gap(monkeypatch, tmp_path):
     rules = load_rules()
     _write(tmp_path, "a.py", "x = 1\n")
