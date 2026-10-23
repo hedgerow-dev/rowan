@@ -66,9 +66,9 @@ rowan2 scan . --diff origin/main --fail-on high
 `--diff BASE` reports only findings whose flow (source, any step, or sink) is on a
 line changed since BASE, or in a new file. Changed means commits since the branch
 left BASE, staged and unstaged edits, and untracked files. A renamed file counts
-only for the lines that changed in it. Deleting lines counts too: a deletion
-inside a function marks that whole function, so removing a sanitizer or a check
-still reports the flow it protected. The whole repo is still scanned, since flows
+only for the lines that changed in it, and a changed model file for every line.
+Deleting lines counts too: a deletion inside a function marks that whole function,
+so removing a sanitizer or a check still reports the flow it protected. The whole repo is still scanned, since flows
 need context, so coverage stays repo-wide. The text output says so:
 
 ```text
@@ -81,8 +81,10 @@ coverage is for the whole repo; findings filtered to 1 changed files
 `--fail-on` applies to the filtered findings. If PATH is not in a git repo, or BASE
 is unknown, the scan exits 2 (`rowan2: error: unknown git ref 'nope'`). In CI, fetch
 BASE first (for example `git fetch origin main`, with enough history to find where
-the branch started). `--diff` runs `git`, which reads the repo's own `.git/config`,
-so use it on checkouts you made yourself.
+the branch started). `--diff` asks `git` only about commits, the index and stored
+files, and reads the working tree itself, so programs named in the repo's own
+`.git/config` (filters, textconv, an fsmonitor hook) never run. In a partial
+clone, a base-version file that is not downloaded is an error, not a fetch.
 
 ## 3. Reading a finding
 

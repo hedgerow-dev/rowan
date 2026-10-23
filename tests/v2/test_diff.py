@@ -253,3 +253,68 @@ def test_deletion_at_module_level_marks_the_lines_around_it(repo):
     _git(repo, "branch", "-f", "main")
     (repo / "m.py").write_text("a = 1\nb = 2\nd = 4\n", encoding="utf-8")
     assert changed_lines(repo, "main") == {"m.py": {2, 3}}
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_diff_attribute_cannot_hide_a_change(repo, committed):
+    # `-diff` makes git print "Binary files differ" with no hunks.
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+    (repo / "ping.py").write_text(TAINTED_PING, encoding="utf-8")
+    if committed:
+        _commit(repo)
+    assert changed_lines(repo, "main") == {".gitattributes": None, "ping.py": {7}}
+
+
+# Protocol 0 pickle of os.system("echo pwned"): text, so it would diff line by line,
+# but the model scanner reports its findings on line 1.
+PICKLE = b"cos\nsystem\n(S'echo {}'\ntR.\n"
+
+
+def test_changed_model_file_counts_as_fully_changed(repo):
+    (repo / "model.pkl").write_bytes(PICKLE.replace(b"{}", b"hi"))
+    _commit(repo, "model")
+    _git(repo, "branch", "-f", "main")
+    (repo / "model.pkl").write_bytes(PICKLE.replace(b"{}", b"pwned"))
+    assert changed_lines(repo, "main") == {"model.pkl": None}
+
+
+def test_change_with_no_line_hunks_counts_as_fully_changed(repo):
+    (repo / "ping.py").write_bytes(SAFE_PING.replace("\n", "\r").encode())
+    assert changed_lines(repo, "main") == {"ping.py": None}
+
+
+def test_crlf_working_copy_of_an_lf_file_is_unchanged(repo):
+    # What core.autocrlf checks out on Windows.
+    (repo / "ping.py").write_bytes(SAFE_PING.replace("\n", "\r\n").encode())
+    assert changed_lines(repo, "main") == {}
+
+
+def test_file_replaced_by_a_symlink_is_not_followed(repo):
+    (repo / "ping.py").unlink()
+    (repo / "ping.py").symlink_to("/dev/zero")
+    assert changed_lines(repo, "main") == {"ping.py": None}
+
+
+def test_repo_configured_programs_never_run(repo, tmp_path):
+    """A filter or fsmonitor hook in an untrusted .git/config must not run."""
+    marker = tmp_path / "RAN"
+    hook = f"sh -c 'touch {marker}; cat'"
+    (repo / ".gitattributes").write_text("*.py filter=evil diff=evil\n", encoding="utf-8")
+    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    _commit(repo, "attributes")
+    for key, value in [
+        ("filter.evil.clean", hook),
+        ("filter.evil.smudge", hook),
+        ("filter.evil.process", hook),
+        ("diff.evil.textconv", hook),
+        ("diff.evil.command", hook),
+        ("core.fsmonitor", f"sh -c 'touch {marker}'"),
+    ]:
+        _git(repo, "config", key, value)
+    (repo / "ping.py").write_text(TAINTED_PING, encoding="utf-8")
+    old = repo / "old.py"
+    old.touch()  # stat no longer matches the index, so git would re-read it
+
+    changes = changed_lines(repo, "main")
+    assert not marker.exists()
+    assert changes == {".gitattributes": None, "ping.py": {7}, "new.py": None}
