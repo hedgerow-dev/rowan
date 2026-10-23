@@ -49,6 +49,21 @@ def scan(
             }
         )
 
+    # The cross-file layer's Opengrep runs reuse an earlier scan's answers when nothing
+    # they depend on changed (crossfile.Answers).
+    with crossfile.saved_answers(target, cache):
+        return _scan_dir(path, target, ruleset, python, timeout, cache, sca)
+
+
+def _scan_dir(
+    path: Path,
+    target: Path,
+    ruleset: RuleSet,
+    python: Path | None,
+    timeout: int,
+    cache: bool,
+    sca: bool,
+) -> ScanResult:
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
     # unresolved and no call followed.

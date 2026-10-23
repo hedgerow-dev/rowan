@@ -43,6 +43,10 @@ are written). Each language gets a walk of its own.
 from __future__ import annotations
 
 import ast
+import contextlib
+import hashlib
+import json
+import os
 import re
 import subprocess
 import tempfile
@@ -57,7 +61,7 @@ import yaml
 
 from rowan2 import opengrep, stores
 from rowan2.guards import Repo, guarded
-from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _module_name
+from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _cache_dir, _module_name
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
 from rowan2.schema import (
     Assumption,
@@ -644,8 +648,19 @@ class _Hit:
 def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
     """(taint hits, real source spans -> kinds) for these rules, or None on a timeout.
     The files go in batches that fit on a command line (opengrep._batches), all within
-    the one timeout."""
+    the one timeout. An answer saved by an earlier scan (Answers) is taken instead."""
     text = yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
+    saved = _ANSWERS.get(root)
+    key = saved.key(binary, files, text) if saved else None
+    if saved and key and (got := saved.get(key)) is not None:
+        return got
+    got = _run_opengrep(binary, root, files, text, timeout)
+    if saved and key and got is not None:
+        saved.put(key, got)
+    return got
+
+
+def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout: int):
     results = []
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="rowan2_xf_") as tmp:
@@ -688,6 +703,136 @@ def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: 
     return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
 
 
+# ---------------------------------------------------------------------------
+# Saved answers
+#
+# A rescan of an unchanged repo asks Opengrep the same questions again, and those runs
+# are most of a warm scan. An answer depends only on the rules, the files run over (path
+# and bytes) and the code running: this module and rowan2.opengrep, which build the
+# command line and read the output, and the Opengrep binary. All of them make the key,
+# so an answer is reused only for the very same run. A file Opengrep skips (over
+# MAX_TARGET_BYTES, or not a regular file) is keyed as skipped. The answers a scan used
+# are saved after it, one per line, outside the repo; the rest are dropped, so the
+# file holds about one scan's worth.
+# ---------------------------------------------------------------------------
+
+ANSWERS_FORMAT = 1
+_CODE = hashlib.sha256(
+    Path(__file__).read_bytes() + b"\0" + Path(opengrep.__file__).read_bytes()
+).hexdigest()
+_ANSWERS: dict[Path, Answers] = {}  # by scan root, while a scan of it saves answers
+
+
+class Answers:
+    def __init__(self, root: Path, store: Path):
+        self.root, self.store = root, store
+        self.lock = threading.Lock()
+        self.old: dict[str, str] = {}  # key -> answer as a JSON line, parsed when used
+        self.used: dict[str, str] = {}
+        self.hashes: dict[str, str] = {}  # rel -> sha256, or "-" for a skipped file
+        try:
+            with store.open(encoding="utf-8") as f:
+                for line in f:
+                    key, _, answer = line.rstrip("\n").partition("\t")
+                    self.old[key] = answer
+        except (OSError, ValueError):
+            self.old = {}
+
+    def key(self, binary: str, files: list[str], rules: str) -> str | None:
+        try:
+            st = os.stat(binary)
+        except OSError:
+            return None
+        h = hashlib.sha256(f"{ANSWERS_FORMAT}\0{_CODE}\0{binary}\0{st.st_size}\0".encode())
+        h.update(f"{st.st_mtime_ns}\0{len(rules)}\0".encode() + rules.encode())
+        for rel in files:
+            with self.lock:
+                digest = self.hashes.get(rel)
+            if digest is None:
+                data = opengrep.read_source(self.root / rel, self.root)
+                digest = "-" if data is None else hashlib.sha256(data).hexdigest()
+                with self.lock:
+                    self.hashes[rel] = digest
+            h.update(f"\0{rel}\0{digest}".encode())
+        return h.hexdigest()
+
+    def get(self, key: str):
+        with self.lock:
+            line = self.used.get(key) or self.old.get(key)
+        if line is None:
+            return None
+        try:
+            raw_hits, raw_kinds = json.loads(line)
+            hits = [
+                _Hit(cls, tuple(o), tuple(s), tuple(FlowStep(**step) for step in steps))
+                for cls, o, s, steps in raw_hits
+            ]
+            kinds = {tuple(at): {SourceKind(k) for k in ks} for at, ks in raw_kinds}
+        except (ValueError, TypeError):  # a malformed line is a miss
+            return None
+        with self.lock:
+            self.used[key] = line
+        return hits, kinds
+
+    def put(self, key: str, answer) -> None:
+        hits, kinds = answer
+        line = json.dumps(
+            [
+                [
+                    [h.cls, h.origin, h.sink, [s.model_dump(mode="json") for s in h.steps]]
+                    for h in hits
+                ],
+                [[at, sorted(k.value for k in ks)] for at, ks in sorted(kinds.items())],
+            ],
+            separators=(",", ":"),
+        )
+        with self.lock:
+            self.used[key] = line
+
+    def save(self) -> None:
+        """Write the answers this scan used, atomically; a failed write is skipped."""
+        tmp = self.store.with_name(f"{self.store.name}.{os.getpid()}.tmp")
+        try:
+            self.store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with tmp.open("w", encoding="utf-8") as f:
+                for key, line in sorted(self.used.items()):
+                    f.write(f"{key}\t{line}\n")
+            os.replace(tmp, self.store)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def saved_answers(root: Path, enabled: bool = True):
+    """Within this, Opengrep runs over root reuse and save answers (Answers)."""
+    root = Path(root).resolve()
+    store = None
+    if enabled and root not in _ANSWERS:
+        try:
+            cache = _cache_dir().resolve()
+        except (OSError, RuntimeError):  # RuntimeError: no home directory
+            cache = None
+        if cache is not None and not cache.is_relative_to(root):
+            name = hashlib.sha256(str(root).encode()).hexdigest()[:32]
+            store = cache / f"opengrep-{name}.jsonl"
+    if store is None:
+        yield
+        return
+    _ANSWERS[root] = answers = Answers(root, store)
+    try:
+        yield
+    finally:
+        del _ANSWERS[root]
+        answers.save()
+
+
+# Line ends as the resolvers count lines: Python's tokenizer at \r\n, \r or \n (not \f
+# or the other breaks str.splitlines knows), the TypeScript compiler at U+2028 and
+# U+2029 too.
+_PY_LINES = re.compile(r"\r\n|\r|\n")
+_TS_LINES = re.compile(r"\r\n|[\r\n\u2028\u2029]")
+
+
 class _Lines:
     """Source lines of repo files, read once each."""
 
@@ -697,7 +842,8 @@ class _Lines:
     def __call__(self, rel: str, line: int) -> str:
         if rel not in self.cache:
             data = opengrep.read_source(self.root / rel, self.root) or b""
-            self.cache[rel] = data.decode("utf-8", errors="replace").splitlines()
+            breaks = _PY_LINES if rel.endswith(opengrep.EXTENSIONS["python"]) else _TS_LINES
+            self.cache[rel] = breaks.split(data.decode("utf-8", errors="replace"))
         lines = self.cache[rel]
         return lines[line - 1] if 0 < line <= len(lines) else ""
 

@@ -1206,6 +1206,8 @@ def _clean(root: Path, old: dict, tree: dict[str, str]) -> set[str]:
     before: dict[str, str] = old["tree"]
     paths = before.keys() | tree.keys()
     changed = {p for p in paths if before.get(p) != tree.get(p)}
+    if not changed:  # an unparsable file's imports are unknown, but nothing they reach changed
+        return set(tree)
     # Every dotted suffix of a file's module name, and of its package's, maps to the file.
     as_module: dict[str, set[str]] = {}
     as_child: dict[str, set[str]] = {}

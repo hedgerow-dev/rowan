@@ -549,6 +549,29 @@ def test_demand_reuses_and_extends_the_cache(monkeypatch, tmp_path):
     assert _dump(got) == _dump(resolve_calls(repo, cache=False))
 
 
+def test_demand_on_an_unchanged_repo_starts_no_langserver(monkeypatch, tmp_path):
+    # An unparsable file's imports are unknown, so a change anywhere makes its importers
+    # ask again; with nothing changed nothing is asked.
+    repo = _cache_repo(monkeypatch, tmp_path)
+    (repo / "bad.py").write_text("def (:\n", encoding="utf-8")
+    (repo / "top.py").write_text("import bad\nimport mid\n\n\ndef g():\n    return mid.f()\n")
+    spy = _Spy(monkeypatch)
+    first = resolve_py.Resolver(repo)
+    got = _dump(first.calls_in({("top.py", "top.g")}))
+    first.close()
+    assert spy.starts == 1
+    spy.reset()
+    second = resolve_py.Resolver(repo)
+    assert _dump(second.calls_in({("top.py", "top.g")})) == got
+    second.close()
+    assert spy.starts == 0
+    (repo / "lone.py").write_text("def h():\n    return len([1])\n", encoding="utf-8")
+    third = resolve_py.Resolver(repo)
+    third.calls_in({("top.py", "top.g")})
+    third.close()
+    assert spy.asked == {"top.py"}
+
+
 def test_cache_tree_never_reads_a_symlink_or_fifo(tmp_path):
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "zero.py").symlink_to("/dev/zero")  # reading it would never end

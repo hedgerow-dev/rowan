@@ -8,6 +8,7 @@ basedpyright-langserver; without one (or without Opengrep) everything skips.
 
 import re
 import subprocess
+import sys
 from functools import cache
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from rowan2 import crossfile, opengrep
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
 from rowan2.scan import scan
-from rowan2.schema import ScanResult, Severity, StepKind, to_canonical_json
+from rowan2.schema import FlowStep, ScanResult, Severity, StepKind, to_canonical_json
 
 FIXTURES = Path(__file__).parent / "fixtures" / "crossfile"
 EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
@@ -147,6 +148,51 @@ def test_cross_file_scan_is_byte_identical_across_runs():
     first = to_canonical_json(scan(FIXTURES / "two_hop", rules))
     second = to_canonical_json(scan(FIXTURES / "two_hop", rules))
     assert first == second
+
+
+@needs_engines
+def test_rescan_reuses_saved_opengrep_answers(monkeypatch):
+    rules = load_rules()
+    cold = to_canonical_json(scan(FIXTURES / "two_hop", rules))
+
+    def no_run(*args):
+        raise AssertionError("Opengrep ran for a saved answer")
+
+    real = crossfile._run_opengrep
+    monkeypatch.setattr(crossfile, "_run_opengrep", no_run)
+    assert to_canonical_json(scan(FIXTURES / "two_hop", rules)) == cold
+    # Without the cache the runs happen, with the same result.
+    monkeypatch.setattr(crossfile, "_run_opengrep", real)
+    assert to_canonical_json(scan(FIXTURES / "two_hop", rules, cache=False)) == cold
+
+
+def test_saved_answers_are_keyed_by_file_content(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    answers = crossfile.Answers(tmp_path, tmp_path / "store.jsonl")
+    before = answers.key(sys.executable, ["a.py"], "rules")
+    assert before == crossfile.Answers(tmp_path, tmp_path / "s").key(
+        sys.executable, ["a.py"], "rules"
+    )
+    assert before != answers.key(sys.executable, ["a.py"], "other rules")
+    (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
+    assert before != crossfile.Answers(tmp_path, tmp_path / "s").key(
+        sys.executable, ["a.py"], "rules"
+    )
+    # A round trip through the store gives the same answer back.
+    step = FlowStep(file="a.py", line=1, column=1, snippet="x", kind=StepKind.source)
+    answer = ([crossfile._Hit("c", ("a.py", 0, 1), ("a.py", 2, 3), (step,))], {})
+    answers.put(before, answer)
+    answers.save()
+    assert crossfile.Answers(tmp_path, tmp_path / "store.jsonl").get(before) == answer
+
+
+def test_lines_are_counted_as_the_resolvers_count_them(tmp_path):
+    # str.splitlines also ends a line at \f, \v, \x1c-\x1e and \x85; Python does not.
+    (tmp_path / "a.py").write_bytes(b"# a\x0cb\x0bc\r\ndef f(x):\n    run_it(x)\n")
+    (tmp_path / "a.ts").write_text("// a\fb\u2028c\nrunIt(x);\n", encoding="utf-8")
+    lines = crossfile._Lines(tmp_path)
+    assert lines("a.py", 3) == "    run_it(x)"
+    assert lines("a.ts", 3) == "runIt(x);"
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")

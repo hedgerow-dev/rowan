@@ -361,16 +361,7 @@ class _Indexer:
                 bases = [q for b in node.bases if (q := self.repo.qualify(mod, b))]
                 declared[f"{mod.name}.{node.name}"] = (names, bases)
 
-        def fields(qn: str, seen: frozenset = frozenset()) -> set[str]:
-            names, bases = declared.get(qn, (set(), []))
-            out = set(names)
-            for base in bases:
-                found = self._class_name(base, declared)
-                if found and found not in seen:
-                    out |= fields(found, seen | {qn})
-            return out
-
-        models = {qn: f for qn in declared if (f := fields(qn))}
+        models = {qn: f for qn in declared if (f := self._fields(declared, qn))}
         if not models:
             return
         bare: dict[str, list[str]] = {}
@@ -379,6 +370,18 @@ class _Indexer:
         for mod in self.repo.mods.values():
             for func, _ in _functions(mod.tree):
                 _OrmFunction(self, mod, func, store, models, bare).run()
+
+    def _fields(self, declared: dict, qn: str, seen: frozenset = frozenset()) -> set[str]:
+        """A model class's fields, its bases' included. A method, not a closure: a
+        closure calling itself is a reference cycle, which kept every syntax tree of the
+        repo alive until the garbage collector ran."""
+        names, bases = declared.get(qn, (set(), []))
+        out = set(names)
+        for base in bases:
+            found = self._class_name(base, declared)
+            if found and found not in seen:
+                out |= self._fields(declared, found, seen | {qn})
+        return out
 
     def _class_name(self, qualified: str, classes) -> str | None:
         """The repo class a qualified name means, allowing a src/ layout prefix."""
@@ -412,20 +415,23 @@ class _Indexer:
         shared: dict[str, str | None] = {}
 
         def receiver(mod: _Module, expr: ast.AST) -> tuple[bool, str | None]:
-            """Whether expr is a known store, and its collection."""
-            text = _dotted(expr)
-            if text in local[mod.name]:
-                return True, local[mod.name][text]
-            qualified = self.repo.canonical(self.repo.qualify(mod, expr))
-            if qualified in shared:
-                return True, shared[qualified]
-            if (
-                isinstance(expr, ast.Call)
-                and isinstance(expr.func, ast.Attribute)
-                and expr.func.attr in s["derive"]
-            ):
-                return receiver(mod, expr.func.value)
-            return False, None
+            """Whether expr is a known store, and its collection. A loop, not a call to
+            itself: that would make the closure a reference cycle, keeping every syntax
+            tree alive until the garbage collector ran."""
+            while True:
+                text = _dotted(expr)
+                if text in local[mod.name]:
+                    return True, local[mod.name][text]
+                qualified = self.repo.canonical(self.repo.qualify(mod, expr))
+                if qualified in shared:
+                    return True, shared[qualified]
+                if not (
+                    isinstance(expr, ast.Call)
+                    and isinstance(expr.func, ast.Attribute)
+                    and expr.func.attr in s["derive"]
+                ):
+                    return False, None
+                expr = expr.func.value
 
         for _ in range(2):  # a derived receiver may be assigned before its store
             for mod in self.repo.mods.values():
