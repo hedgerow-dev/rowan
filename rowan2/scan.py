@@ -1,13 +1,13 @@
 """One scan: Opengrep's in-file findings, then the cross-file layer for each language
 whose call resolver can run (Python on basedpyright, TypeScript and JavaScript on the
-TypeScript compiler), merged into one ScanResult."""
+TypeScript compiler, Go on its syntax tree), merged into one ScanResult."""
 
 import functools
 import importlib.metadata
 import subprocess
 from pathlib import Path
 
-from rowan2 import agents, crossfile, deps, models, opengrep, resolve_ts
+from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
@@ -98,6 +98,9 @@ def _scan_dir(
                 gaps[lang] = crossfile.count_calls(target, by_lang[lang])
         else:
             versions.append(f"typescript {resolve_ts.version()}")
+    go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
+    if go_edges:
+        versions.append(f"tree-sitter-go {resolve_go.version()}")
 
     # Calls into repo code are followed by the cross-file layer, in-file scan included.
     # Each language's rules get that language's opaque calls as sanitizers.
@@ -105,11 +108,13 @@ def _scan_dir(
     ts_opaque = set()
     if ts_edges is not None:
         ts_opaque = crossfile.opaque_calls(target, ts_edges, "typescript")
+    go_opaque = crossfile.opaque_calls(target, go_edges, "go")
     sanitizers = {
         "python": crossfile.opaque_sanitizers(py_opaque),
         "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript"),
+        "go": crossfile.opaque_sanitizers(go_opaque, "go"),
     }
-    result = opengrep.scan(path, ruleset, timeout, sanitizers)
+    result = opengrep.scan(path, ruleset, timeout, sanitizers, cache=cache)
     version = "; ".join([result.engine_version, *versions, models.RULES_VERSION])
 
     new = []
@@ -138,6 +143,11 @@ def _scan_dir(
                 sum(file.endswith(exts) for file, _, _ in ts_stats.unresolved),
                 tied[lang] + (whole if by_lang[lang] else 0),
             )
+    if go_edges:
+        found, stats["go"] = crossfile.analyze(
+            target, ruleset, go_edges, result.findings, go_opaque, timeout, "go", go_tables
+        )
+        new += found
 
     coverage = {}
     for lang, cov in result.coverage.items():

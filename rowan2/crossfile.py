@@ -34,10 +34,11 @@ Python calls are resolved on demand: only the calls these walks can follow, foun
 the source search before anything is resolved (`demand`). The others are on no path the
 walks follow, so they are not coverage gaps.
 
-The walk is the same for TypeScript and JavaScript: the resolver (rowan2.resolve_ts)
-hands over the edges and the offset tables together, and `_Syntax` holds the few
-Opengrep shapes that differ per language (how a parameter, a function body and a call
-are written). Each language gets a walk of its own.
+The walk is the same for TypeScript and JavaScript, and for Go: the resolver
+(rowan2.resolve_ts, rowan2.resolve_go) hands over the edges and the offset tables
+together, and `_Syntax` holds the few Opengrep shapes that differ per language (how a
+parameter, a function body, a return and a call are written). Each language gets a walk
+of its own.
 """
 
 from __future__ import annotations
@@ -266,6 +267,14 @@ class _Syntax:
     words: tuple[re.Pattern, ...]
     ctor: str  # the constructor's name
     builtin_methods: frozenset[str]
+    # Return value shapes for "what reaches this function's return?", each a sink of its
+    # own: Opengrep reports only the outermost of overlapping matches of one sink.
+    returns: tuple[tuple[dict, ...], ...] = (({"pattern": "return $X"},),)
+    # Whether an unresolved call counts against its name in opaque_calls: so for Go,
+    # whose resolver has no type checker and leaves library method calls on values of
+    # unknown type unresolved.
+    strict_opaque: bool = False
+    name_match: str = "resolved by import name, not by type"  # the assumption's wording
 
 
 _SYNTAX = {
@@ -321,6 +330,40 @@ _SYNTAX = {
     ),
 }
 _SYNTAX["javascript"] = _SYNTAX["typescript"]
+# Go: functions, methods (with a receiver) and function literals, each with a variadic
+# last parameter as a shape of its own. A multi-value return is asked about one value
+# at a time, so an error value quoting an argument is not taken for the result
+# (rowan2.resolve_go leaves error positions out of the return table); `return $X` alone
+# would match the whole list. Go has no constructors.
+_GO_FUNCS = ("func $F(%s) { ... }", "func ($R $RT) $F(%s) { ... }", "func(%s) { ... }")
+_SYNTAX["go"] = _Syntax(
+    languages=OPENGREP_LANGUAGES["go"],
+    params={
+        "patterns": [
+            {
+                "pattern-either": [
+                    {"pattern": shape % params}
+                    for params in ("..., $P $T, ...", "..., $P ...$T")
+                    for shape in _GO_FUNCS
+                ]
+            },
+            {"focus-metavariable": "$P"},
+        ]
+    },
+    defs=("func $H(...) { ... }", "func ($R $RT) $H(...) { ... }"),
+    args=("$N(..., $A, ...)", "$O.$N(..., $A, ...)"),
+    calls=("$N(...)", "$O.$N(...)"),
+    ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
+    words=(re.compile(rb"[A-Za-z0-9_]+"),),
+    ctor="",
+    builtin_methods=frozenset(),
+    returns=(
+        ({"pattern": "return $X"}, {"pattern-not": "return $A, $B, ..."}),
+        ({"pattern": "return ..., $X, ..."},),
+    ),
+    strict_opaque=True,
+    name_match="matched by method name, not by receiver type",
+)
 
 
 @dataclass(frozen=True)
@@ -368,7 +411,10 @@ def _arg_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
 
 def _return_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
     head = [{"pattern-either": [{"pattern-inside": d} for d in syntax.defs]}]
-    return _by_name(names, "$H", head, [{"pattern": "return $X"}, {"focus-metavariable": "$X"}])
+    out = []
+    for shape in syntax.returns:
+        out += _by_name(names, "$H", head, [*shape, {"focus-metavariable": "$X"}])
+    return out
 
 
 def _calls(names: set[str], syntax: _Syntax) -> list[dict]:
@@ -426,8 +472,9 @@ def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind], language: str) -> list
     """Search rules that mark where each real source of a kind is."""
     out = []
     for kind in sorted(kinds):
+        # A search rule takes no by-side-effect (a taint option Go's decoding sources set).
         patterns = [
-            s.opengrep
+            {k: v for k, v in s.opengrep.items() if k != "by-side-effect"}
             for s in sorted(ruleset.sources, key=lambda s: s.id)
             if s.language == language and s.kind == kind
         ]
@@ -458,6 +505,7 @@ class _Func:
     static: bool
     positional: list[str]
     kwonly: list[str]
+    variadic: bool = False  # the last positional parameter takes every argument from there on
 
 
 @dataclass
@@ -600,14 +648,25 @@ def _bind(fn: _Func, call: _Call, name: str) -> Span | None:
     return call.keywords.get(name)
 
 
+def _binds(fn: _Func, call: _Call, name: str) -> list[Span]:
+    """The arguments at `call` that bind parameter `name` of `fn`: _bind's, or for a
+    variadic last parameter (Go's `args ...string`) each argument from its position on."""
+    if fn.variadic and fn.positional and name == fn.positional[-1]:
+        return [a for a in call.args[len(fn.positional) - 1 :] if a is not None]
+    span = _bind(fn, call, name)
+    return [] if span is None else [span]
+
+
 def _index_ts(rel: str, data: dict | None) -> _File:
-    """A TypeScript or JavaScript file's tables, as rowan2.resolve_ts hands them over."""
+    """A TypeScript, JavaScript or Go file's tables, as rowan2.resolve_ts and
+    rowan2.resolve_go hand them over."""
     out = _File(rel)
     if not data:
         return out
+    variadic = set(data.get("variadic", ()))
     for qualname, name, line, cls, params in data["funcs"]:
         # static=True: a method's receiver is not a parameter, so nothing is shifted
-        fn = _Func(qualname, name, line, cls, True, list(params), [])
+        fn = _Func(qualname, name, line, cls, True, list(params), [], qualname in variadic)
         out.funcs[qualname] = fn
         out.by_line.setdefault(line, fn)  # the outermost of any sharing a line
     for start, qualname, name in data["params"]:
@@ -828,9 +887,10 @@ def saved_answers(root: Path, enabled: bool = True):
 
 # Line ends as the resolvers count lines: Python's tokenizer at \r\n, \r or \n (not \f
 # or the other breaks str.splitlines knows), the TypeScript compiler at U+2028 and
-# U+2029 too.
+# U+2029 too, tree-sitter (for Go) at \n only.
 _PY_LINES = re.compile(r"\r\n|\r|\n")
 _TS_LINES = re.compile(r"\r\n|[\r\n\u2028\u2029]")
+_GO_LINES = re.compile(r"\n")
 
 
 class _Lines:
@@ -843,6 +903,7 @@ class _Lines:
         if rel not in self.cache:
             data = opengrep.read_source(self.root / rel, self.root) or b""
             breaks = _PY_LINES if rel.endswith(opengrep.EXTENSIONS["python"]) else _TS_LINES
+            breaks = _GO_LINES if rel.endswith(opengrep.EXTENSIONS["go"]) else breaks
             self.cache[rel] = breaks.split(data.decode("utf-8", errors="replace"))
         lines = self.cache[rel]
         return lines[line - 1] if 0 < line <= len(lines) else ""
@@ -872,13 +933,16 @@ def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") ->
     taint to the record it returns. At the unresolved call itself the walk then stops
     and counts it in calls_unresolved instead of guessing. Names of str, bytes, dict,
     list, set and tuple methods are the exception: an untyped value, such as parsed
-    JSON, is often one of those, so `data.get(k)` may well be dict.get."""
+    JSON, is often one of those, so `data.get(k)` may well be dict.get. In Go
+    (strict_opaque) every unresolved call counts against its name."""
     syntax = _SYNTAX[language]
     lines = _Lines(Path(root).resolve())
     repo, other = set(), set()
     for e in edges:
         token = _token(lines, e, syntax)
         if e.how == "unresolved" and token not in syntax.builtin_methods:
+            if syntax.strict_opaque and token:
+                other.add(token)
             continue
         ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
         if e.callee_file and e.callee_line and not ctor:
@@ -1031,14 +1095,13 @@ class _Walk:
                 call = self.file(e.file).by_key.get((e.line, e.col))
                 if call is None:
                     continue
-                span = _bind(fn, call, name)
-                if span is None:
-                    if call.star:  # *args or **kwargs may carry it; cannot tell
-                        self.unresolved.add((e.file, e.line, e.col))
-                    continue
-                arg = (cls, "arg", e.file, *span, ctx[:-1])
-                self.link(arg, node, (), e)
-                self.reach(arg)
+                spans = _binds(fn, call, name)
+                if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
+                    self.unresolved.add((e.file, e.line, e.col))
+                for span in spans:
+                    arg = (cls, "arg", e.file, *span, ctx[:-1])
+                    self.link(arg, node, (), e)
+                    self.reach(arg)
 
     def present(self, files: list[str]) -> set[str]:
         """The names written anywhere in these files. The call names in a rule are only
@@ -1367,7 +1430,7 @@ class _Walk:
                             kind="name-match-call",
                             file=edge.file,
                             line=edge.line,
-                            detail=f"call to {edge.callee} resolved by import name, not by type",
+                            detail=f"call to {edge.callee} {self.syntax.name_match}",
                         )
                     )
             for s in seg:

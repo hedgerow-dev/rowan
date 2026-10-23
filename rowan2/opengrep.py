@@ -396,17 +396,155 @@ def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind
     )
 
 
+# ---------------------------------------------------------------------------
+# Saved runs
+#
+# A rescan of an unchanged repo runs the same batches again. A batch's answer depends
+# only on the rules as run (opaque-call sanitizers included), the files in it (path and
+# bytes) and the code running: this module, rowan2.rules, and the Opengrep binary. All
+# of them make the key. A file Opengrep skips unread (over MAX_TARGET_BYTES) is keyed as
+# skipped, since its bytes cannot change the answer. What is saved is the part of the
+# run's JSON that scan() reads (_reduce), so a cached batch replays its findings,
+# failed files and bounds exactly; a run that timed out is never saved. The answers a
+# scan used are saved after it, as plain JSON outside the repo. An answer that does not
+# check out (_parse) is a miss.
+# ---------------------------------------------------------------------------
+
+RUNS_FORMAT = 1
+_CODE = hashlib.sha256(
+    Path(__file__).read_bytes() + b"\0" + (Path(__file__).parent / "rules.py").read_bytes()
+).hexdigest()
+
+
+class _Runs:
+    def __init__(self, root: Path, store: Path):
+        self.root, self.store = root, store
+        self.old: dict[str, Any] = {}
+        self.used: dict[str, Any] = {}
+        try:
+            data = json.loads(store.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("format") == RUNS_FORMAT:
+            answers = data.get("answers")
+            if isinstance(answers, dict):
+                self.old = answers
+
+    @classmethod
+    def open(cls, root: Path) -> "_Runs | None":
+        """The saved runs for a scan of root, or None when the cache directory would
+        be inside root or cannot be found."""
+        from rowan2.resolve_py import _cache_dir  # here: resolve_py imports this module
+
+        try:
+            cache = _cache_dir().resolve()
+        except (OSError, RuntimeError):  # RuntimeError: no home directory
+            return None
+        if cache.is_relative_to(root):
+            return None
+        name = hashlib.sha256(str(root).encode()).hexdigest()[:32]
+        return cls(root, cache / f"opengrep-infile-{name}.json")
+
+    def key(self, binary: str, rules: str, batch: list[str]) -> str | None:
+        try:
+            st = os.stat(binary)
+        except OSError:
+            return None
+        h = hashlib.sha256(f"{RUNS_FORMAT}\0{_CODE}\0{binary}\0{st.st_size}\0".encode())
+        h.update(f"{st.st_mtime_ns}\0{len(rules)}\0".encode() + rules.encode())
+        for rel in batch:
+            data = read_source(self.root / rel, self.root)
+            digest = "-" if data is None else hashlib.sha256(data).hexdigest()
+            h.update(f"\0{rel}\0{digest}".encode())
+        return h.hexdigest()
+
+    def get(self, key: str, rules: dict) -> tuple | None:
+        part = self.old.get(key)
+        if part is None:
+            return None
+        try:
+            parsed = _parse(part, rules)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
+            return None
+        self.used[key] = part
+        return parsed
+
+    def put(self, key: str, part: dict) -> None:
+        self.used[key] = part
+
+    def save(self) -> None:
+        """Write the answers this scan used, atomically; a failed write is skipped."""
+        tmp = self.store.with_name(f"{self.store.name}.{os.getpid()}.tmp")
+        data = {"format": RUNS_FORMAT, "answers": self.used}
+        try:
+            self.store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp.write_text(json.dumps(data, separators=(",", ":"), sort_keys=True), "utf-8")
+            os.replace(tmp, self.store)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+
+
+def _reduce(out: dict) -> dict:
+    """The part of one run's JSON that scan() reads, as saved."""
+    results = []
+    for r in out.get("results", []):
+        extra = {}
+        if "dataflow_trace" in r["extra"]:
+            extra = {
+                "metadata": {"rowan_rule": r["extra"]["metadata"]["rowan_rule"]},
+                "dataflow_trace": r["extra"]["dataflow_trace"],
+            }
+        results.append({"path": r["path"], "extra": extra})
+    paths = out.get("paths", {})
+    return {
+        "results": results,
+        "errors": [{"path": e["path"], "type": e.get("type")} for e in out.get("errors", [])],
+        "scanned": list(paths.get("scanned", [])),
+        "skipped": [
+            {"path": s["path"], "reason": s.get("reason")} for s in paths.get("skipped", [])
+        ],
+    }
+
+
+def _parse(part: dict, rules: dict) -> tuple:
+    """(findings, paths of results without a trace, errors and skips as (path, a bound
+    was hit), paths scanned) of a _reduce()d run. Raises on any other shape."""
+    findings, untraced, errors, skipped = [], [], [], []
+    for r in part["results"]:
+        if not isinstance(r["path"], str):
+            raise TypeError("path")
+        if "dataflow_trace" in r["extra"]:
+            findings.append(_finding(r, rules))
+        else:
+            untraced.append(r["path"])
+    for err in part["errors"]:
+        kind = err["type"]
+        kind = kind[0] if isinstance(kind, list) else kind
+        if not isinstance(err["path"], str) or not isinstance(kind, (str, type(None))):
+            raise TypeError("error")
+        errors.append((err["path"], kind in BOUND_ERRORS))
+    for skip in part["skipped"]:
+        if not isinstance(skip["path"], str) or not isinstance(skip["reason"], (str, type(None))):
+            raise TypeError("skip")
+        skipped.append((skip["path"], skip["reason"] in BOUND_SKIPS))
+    scanned = part["scanned"]
+    if not all(isinstance(p, str) for p in scanned):
+        raise TypeError("scanned")
+    return findings, untraced, errors, skipped, scanned
+
+
 def scan(
     target: Path,
     ruleset: RuleSet,
     timeout: int = 600,
     sanitizers: dict[str, list[dict]] | None = None,
+    cache: bool = False,
 ) -> ScanResult:
     """Scan a file or directory. Paths in the result are relative to the
     directory (or to the file's parent) and use POSIX separators. `sanitizers` maps a
     class language to patterns added to that language's rules (rowan2.crossfile uses
     them to stop calls into repo code passing taint through); the rules version is that
-    of the specs alone."""
+    of the specs alone. `cache` reuses and saves batch answers (_Runs)."""
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
@@ -431,38 +569,49 @@ def scan(
             rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *extra]
         run_yaml = yaml.dump(doc, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
     # One Opengrep run per batch of files, all within the one timeout.
-    out: dict[str, list] = {"results": [], "errors": [], "scanned": [], "skipped": []}
+    findings: list[Finding] = []
+    untraced: list[str] = []
+    errors: list[tuple[str, bool]] = []
+    skipped: list[tuple[str, bool]] = []
+    scanned: set[str] = set()
     timed_out: set[str] = set()
+    runs = _Runs.open(root) if cache else None
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
         for batch in _batches([p for p in files if p not in left_out]):
-            left = deadline - time.monotonic()
-            try:
-                part = _run(binary, rules_file, root, batch, left) if left > 0 else None
-            except subprocess.TimeoutExpired:
-                part = None
-            if part is None:
-                timed_out.update(batch)
-                continue
-            out["results"] += part.get("results", [])
-            out["errors"] += part.get("errors", [])
-            out["scanned"] += part.get("paths", {}).get("scanned", [])
-            out["skipped"] += part.get("paths", {}).get("skipped", [])
+            key = runs.key(binary, run_yaml, batch) if runs else None
+            parsed = runs.get(key, rules) if runs and key else None
+            if parsed is None:
+                left = deadline - time.monotonic()
+                try:
+                    out = _run(binary, rules_file, root, batch, left) if left > 0 else None
+                except subprocess.TimeoutExpired:
+                    out = None
+                if out is None:
+                    timed_out.update(batch)
+                    continue
+                part = _reduce(out)
+                parsed = _parse(part, rules)
+                if runs and key:
+                    runs.put(key, part)
+            findings += parsed[0]
+            untraced += parsed[1]
+            errors += parsed[2]
+            skipped += parsed[3]
+            scanned.update(parsed[4])
+    if runs:
+        runs.save()
 
     # Every file handed to Opengrep is either parsed or listed as failed.
     failed: dict[str, bool] = {}  # path -> failed because a bound was hit
-    for err in out["errors"]:
-        kind = err.get("type")
-        kind = kind[0] if isinstance(kind, list) else kind
-        failed[err["path"]] = failed.get(err["path"], False) or kind in BOUND_ERRORS
-    for skip in out["skipped"]:
-        if skip["path"] in files:
-            bound = skip.get("reason") in BOUND_SKIPS
-            failed[skip["path"]] = failed.get(skip["path"], False) or bound
+    for path, bound in errors:
+        failed[path] = failed.get(path, False) or bound
+    for path, bound in skipped:
+        if path in files:
+            failed[path] = failed.get(path, False) or bound
     failed.update(left_out)
-    scanned = set(out["scanned"])
     for path in files:
         if path not in scanned:
             failed.setdefault(path, path in timed_out)
@@ -488,12 +637,8 @@ def scan(
             failed[path] = True
     # A result without a dataflow trace has no evidence to report. Its file counts as
     # not fully analyzed, as if a bound was hit there, rather than silently losing it.
-    findings = []
-    for r in out["results"]:
-        if "dataflow_trace" in r["extra"]:
-            findings.append(_finding(r, rules))
-        else:
-            failed[r["path"]] = True
+    for path in untraced:
+        failed[path] = True
 
     coverage = {}
     for lang in sorted(languages):

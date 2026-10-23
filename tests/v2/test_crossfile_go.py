@@ -1,0 +1,251 @@
+"""The cross-file layer on Go (rowan2.crossfile through rowan2.scan, edges from
+rowan2.resolve_go).
+
+Each case under fixtures/crossfile_go/ is scanned as its own repo. A vulnerable case
+marks each expected sink line with `// expect: <source_kind>`; a case without markers
+must stay clean. The scan tests skip without Opengrep; the resolver tests need only
+tree-sitter-go, a core dependency.
+"""
+
+import re
+from functools import cache
+from pathlib import Path
+
+import pytest
+
+from rowan2 import opengrep, resolve_go
+from rowan2.rules import load_rules
+from rowan2.scan import scan
+from rowan2.schema import ScanResult, Severity, to_canonical_json
+
+FIXTURES = Path(__file__).parent / "fixtures" / "crossfile_go"
+EXPECT = re.compile(r"//\s*expect:\s*(\w+)")
+CASES = ["two_package", "variadic_returns", "struct_method", "iface_fanout", "safe_twin"]
+
+needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
+@cache
+def _scan(case: str) -> ScanResult:
+    return scan(FIXTURES / case, load_rules())
+
+
+def _expected(case: str) -> set[tuple[str, int, str]]:
+    marks = set()
+    for f in sorted((FIXTURES / case).rglob("*.go")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            m = EXPECT.search(line)
+            if m:
+                marks.add((f.relative_to(FIXTURES / case).as_posix(), n, m.group(1)))
+    return marks
+
+
+def _got(result: ScanResult) -> set[tuple[str, int, str]]:
+    return {(f.sink.file, f.sink.line, f.source_kind.value) for f in result.findings}
+
+
+def _notes(finding) -> list[str]:
+    return [s.note for s in finding.flow if s.note]
+
+
+@needs_opengrep
+@pytest.mark.parametrize("case", [*CASES, "name_match"])
+def test_case_finds_exactly_the_marked_sinks(case):
+    assert _got(_scan(case)) == _expected(case)
+
+
+@needs_opengrep
+def test_two_package_chain_crosses_the_package_import():
+    by_line = {f.flow[0].line: f for f in _scan("two_package").findings}
+    ping, trace = by_line[15], by_line[26]  # a query parameter, a decoded JSON body
+    assert ping.rule == "go-command-injection.http_input"
+    assert [s.file for s in (ping.flow[0], ping.flow[-1])] == ["api/handler.go", "runner/run.go"]
+    assert _notes(ping) == ["argument to example.com/app/runner.Ping"]
+    assert _notes(trace) == ["argument to example.com/app/runner.Trace"]
+    assert ping.assumptions == [] and ping.severity == Severity.critical
+
+
+@needs_opengrep
+def test_receiver_type_picks_the_method_of_that_struct():
+    # Logger.Exec only logs; the field's and the constructor's type pick Runner.Exec.
+    findings = _scan("struct_method").findings
+    assert sorted(f.flow[0].line for f in findings) == [15, 22]
+    for f in findings:
+        assert _notes(f) == ["argument to example.com/app/runner.Runner.Exec"]
+        assert f.assumptions == []
+
+
+@needs_opengrep
+def test_variadic_argument_and_return_values():
+    by_sink = {(f.sink.file, f.sink.line): f for f in _scan("variadic_returns").findings}
+    assert _notes(by_sink[("runner/run.go", 12)]) == ["argument to example.com/app/runner.Shell"]
+    # Build's error result is not the value; Lookup quotes the input only in its error.
+    assert _notes(by_sink[("api/handler.go", 16)]) == [
+        "argument to example.com/app/runner.Build",
+        "returned by example.com/app/runner.Build",
+    ]
+    assert _notes(by_sink[("api/handler.go", 30)]) == [
+        "argument to example.com/app/runner.Echo",
+        "returned by example.com/app/runner.Echo",
+    ]
+
+
+@needs_opengrep
+@pytest.mark.parametrize("case", ["iface_fanout", "name_match"])
+def test_interface_and_name_match_edges_are_assumptions_that_lower_severity(case):
+    (f,) = _scan(case).findings
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [
+        ("name-match-call", "api/handler.go", 11)
+    ]
+    assert "matched by method name" in f.assumptions[0].detail
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+@needs_opengrep
+def test_go_cross_file_scan_is_byte_identical_across_runs():
+    rules = load_rules()
+    first = to_canonical_json(scan(FIXTURES / "struct_method", rules))
+    second = to_canonical_json(scan(FIXTURES / "struct_method", rules, cache=False))
+    assert first == second
+
+
+# ---------------------------------------------------------------------------
+# The resolver alone
+# ---------------------------------------------------------------------------
+
+
+def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    return tmp_path
+
+
+def _edges(root: Path) -> dict[tuple[str, int], list[tuple]]:
+    out: dict[tuple[str, int], list[tuple]] = {}
+    for e in resolve_go.resolve_calls(root, cache=False)[0]:
+        out.setdefault((e.file, e.line), []).append((e.callee, e.callee_file, e.how))
+    return out
+
+
+def test_imports_map_through_nested_modules_and_replace_directives(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\nreplace example.com/lib => ./third/lib\n",
+            "third/lib/go.mod": "module example.com/lib\n",
+            "third/lib/x/x.go": "package x\n\nfunc Do() {}\n",
+            "tools/go.mod": "module example.com/app/tools\n",
+            "tools/t/t.go": "package t\n\nfunc Use() {}\n",
+            "main.go": (
+                "package main\n\nimport (\n"
+                '\t"example.com/app/tools/t"\n\t"example.com/lib/x"\n\t"os"\n)\n\n'
+                "func main() {\n\tx.Do()\n\tt.Use()\n\tos.Exit(1)\n}\n"
+            ),
+        },
+    )
+    edges = _edges(root)
+    assert edges[("main.go", 10)] == [("example.com/lib/x.Do", "third/lib/x/x.go", "type-resolved")]
+    assert edges[("main.go", 11)] == [
+        ("example.com/app/tools/t.Use", "tools/t/t.go", "type-resolved")
+    ]
+    assert edges[("main.go", 12)] == [("os.Exit", None, "type-resolved")]
+
+
+def test_build_tagged_twins_both_get_an_edge(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "run_unix.go": "//go:build unix\n\npackage m\n\nfunc run() {}\n",
+            "run_windows.go": "//go:build windows\n\npackage m\n\nfunc run() {}\n",
+            "main.go": "package m\n\nfunc Main() {\n\trun()\n}\n",
+        },
+    )
+    assert _edges(root)[("main.go", 4)] == [
+        ("m.run", "run_unix.go", "type-resolved"),
+        ("m.run", "run_windows.go", "type-resolved"),
+    ]
+
+
+def test_unknown_receivers_match_one_owner_or_stay_unresolved(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "a.go": (
+                "package m\n\ntype A struct{}\n\nfunc (A) Only(s string) {}\n\n"
+                "func (A) Both() {}\n\ntype B struct{}\n\nfunc (B) Both() {}\n"
+            ),
+            "use.go": (
+                "package m\n\nfunc Use(xs []A, ys map[string]B) {\n"
+                '\tfor _, x := range xs {\n\t\tx.Only("a")\n\t\tx.Both()\n\t\tx.Missing()\n\t}\n}\n'
+            ),
+        },
+    )
+    edges = _edges(root)
+    assert edges[("use.go", 5)] == [("m.A.Only", "a.go", "name-match")]
+    assert edges[("use.go", 6)] == [(None, None, "unresolved")]
+    assert edges[("use.go", 7)] == [(None, None, "type-resolved")]  # no repo method: a library
+
+
+def test_vendor_and_generated_files_are_left_out(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "vendor/v/v.go": "package v\n\nfunc V() {}\n",
+            "gen.go": "// Code generated by x. DO NOT EDIT.\n\npackage m\n\nfunc G() {}\n",
+            "main.go": "package m\n\nfunc Main() {\n\tG()\n}\n",
+        },
+    )
+    edges, tables = resolve_go.resolve_calls(root, cache=False)
+    assert sorted(tables) == ["main.go"]
+    assert [(e.callee, e.how) for e in edges] == [(None, "unresolved")]
+
+
+def test_resolver_cache_returns_what_a_fresh_run_does(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
+    root = FIXTURES / "struct_method"
+    fresh = resolve_go.resolve_calls(root, cache=False)
+    assert resolve_go.resolve_calls(root) == fresh  # written
+    assert resolve_go.resolve_calls(root) == fresh  # read back
+
+
+def test_imports_are_known_by_their_package_name_not_a_method_name(tmp_path):
+    # yaml.v3 binds `yaml` and go-openai `openai`: library calls, not the repo's
+    # one Unmarshal or NewClient method matched by name.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "t.go": (
+                "package m\n\ntype T struct{}\n\nfunc (T) Unmarshal(a, b any) error { return nil }\n"
+                "\nfunc (T) NewClient(k string) {}\n"
+            ),
+            "use.go": (
+                'package m\n\nimport (\n\t"github.com/sashabaranov/go-openai"\n'
+                '\t"gopkg.in/yaml.v3"\n)\n\nfunc Use(b []byte, v any) {\n'
+                '\tyaml.Unmarshal(b, v)\n\topenai.NewClient("k")\n}\n'
+            ),
+        },
+    )
+    edges = _edges(root)
+    assert edges[("use.go", 9)] == [("gopkg.in/yaml.v3.Unmarshal", None, "type-resolved")]
+    assert edges[("use.go", 10)] == [
+        ("github.com/sashabaranov/go-openai.NewClient", None, "type-resolved")
+    ]
+
+
+def test_deep_nesting_in_a_hostile_file_is_no_crash(tmp_path):
+    chain, parens, unary = "x" + ".a()" * 3000, "(" * 3000 + "y" + ")" * 3000, "-" * 3000 + "1"
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "a.go": f"package m\n\nvar z = {unary}\n\nfunc F(x T) {{\n\t{chain}.M()\n\t{parens}.N()\n}}\n",
+        },
+    )
+    edges, tables = resolve_go.resolve_calls(root, cache=False)
+    assert len(edges) == 3002 and sorted(tables) == ["a.go"]

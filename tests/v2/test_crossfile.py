@@ -6,6 +6,7 @@ markers must stay clean. Run with ROWAN2_PYRIGHT pointing at a
 basedpyright-langserver; without one (or without Opengrep) everything skips.
 """
 
+import json
 import re
 import subprocess
 import sys
@@ -158,12 +159,52 @@ def test_rescan_reuses_saved_opengrep_answers(monkeypatch):
     def no_run(*args):
         raise AssertionError("Opengrep ran for a saved answer")
 
-    real = crossfile._run_opengrep
+    real, real_infile = crossfile._run_opengrep, opengrep._run
     monkeypatch.setattr(crossfile, "_run_opengrep", no_run)
+    monkeypatch.setattr(opengrep, "_run", no_run)
     assert to_canonical_json(scan(FIXTURES / "two_hop", rules)) == cold
     # Without the cache the runs happen, with the same result.
     monkeypatch.setattr(crossfile, "_run_opengrep", real)
+    monkeypatch.setattr(opengrep, "_run", real_infile)
     assert to_canonical_json(scan(FIXTURES / "two_hop", rules, cache=False)) == cold
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_saved_in_file_runs_replay_coverage_gaps(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ok.py").write_text("import os\n\n\ndef f(x):\n    os.system(x)\n")
+    (repo / "bad.py").write_text("def f(:\n    pass\n")  # Opengrep reports a parse error
+    (repo / "big.py").write_text("x = 1\n" * (opengrep.MAX_TARGET_BYTES // 6 + 1))
+    rules = load_rules()
+    cold = opengrep.scan(repo, rules, cache=True)
+    assert {"bad.py", "big.py"} <= set(cold.coverage["python"].failed_files)
+    assert cold.coverage["python"].bounds_hit >= 1  # big.py: over the size bound
+
+    calls = []
+    real = opengrep._run
+
+    def counting(*args):
+        calls.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(opengrep, "_run", counting)
+    assert to_canonical_json(opengrep.scan(repo, rules, cache=True)) == to_canonical_json(cold)
+    assert calls == []
+    # A corrupt answer is a miss: Opengrep runs again, with the same result.
+    (store,) = (tmp_path / "rowan2-cache").glob("opengrep-infile-*.json")
+    data = json.loads(store.read_text())
+    for part in data["answers"].values():
+        part["errors"] = [{"path": 1, "type": None}]
+    store.write_text(json.dumps(data))
+    assert to_canonical_json(opengrep.scan(repo, rules, cache=True)) == to_canonical_json(cold)
+    assert len(calls) == 1
+    store.write_text("not json")
+    assert to_canonical_json(opengrep.scan(repo, rules, cache=True)) == to_canonical_json(cold)
+    assert len(calls) == 2
+    # Without the cache every run happens.
+    opengrep.scan(repo, rules)
+    assert len(calls) == 3
 
 
 def test_saved_answers_are_keyed_by_file_content(tmp_path):
