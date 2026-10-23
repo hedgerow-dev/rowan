@@ -14,13 +14,12 @@ Run with: rowan2-mcp
 """
 
 import ast
-import hashlib
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from rowan2 import opengrep
+from rowan2 import models, opengrep, resolve_py, resolve_ts
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import EvidenceTier, Finding, ScanResult, Severity
@@ -31,12 +30,15 @@ UNPROVEN_NOTE = "Pattern match only: no flow from untrusted input was computed. 
 @dataclass(frozen=True)
 class _Cached:
     result: ScanResult
-    file_hashes: dict[str, str]  # repo-relative path -> sha256, taken before the scan
+    file_hashes: dict[str, str]  # repo-relative path -> state, taken before the scan
     python: str | None
+    languages: dict[str, str]  # each analyzed file -> its coverage key
+    deps: dict[str, str]  # what the TypeScript resolver read outside the repo's sources
 
 
-# Resolved repo root -> its latest scan. A rescan replaces the entry when any scanned
-# file (so the input hash) or the interpreter changed.
+# Resolved repo root -> its latest scan. A rescan replaces the entry when anything the
+# scan read (source, model and config files, and the TypeScript compiler's other
+# inputs) or the interpreter changed.
 _CACHE: dict[Path, _Cached] = {}
 
 
@@ -71,10 +73,24 @@ def _allowed_roots() -> list[Path]:
     return [r.resolve() for r in roots] or [Path.cwd().resolve()]
 
 
-def _hash_files(root: Path, languages: set[str]) -> dict[str, str]:
-    """sha256 of every file the scan reads. Equal maps mean an equal input hash."""
-    files = opengrep.discover(root, languages)[1]
-    return {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in files}
+# Read by the resolvers at the repo root. Each resolver's deeper reads are its own: the
+# TypeScript resolver reports them (resolve_ts.dependencies).
+_ROOT_CONFIGS = (*resolve_py.CONFIG_FILES, "tsconfig.json", "jsconfig.json")
+
+
+def _inputs(root: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """(states, languages): the state of every file a scan of root reads (source in
+    every language, model files, the resolvers' root configs), and the coverage key of
+    each analyzed one. Equal states mean an equal scan."""
+    languages = {}
+    for rel in opengrep.discover(root, set(opengrep.EXTENSIONS))[1]:
+        languages[rel] = next(
+            lang for lang, exts in opengrep.EXTENSIONS.items() if rel.endswith(exts)
+        )
+    for rel in models.discover_models(root):
+        languages.setdefault(rel, "models")
+    states = {rel: resolve_ts.path_state(root / rel) for rel in [*languages, *_ROOT_CONFIGS]}
+    return states, languages
 
 
 def _summary(root: Path, result: ScanResult) -> dict:
@@ -109,7 +125,8 @@ def scan(path: str, python: str | None = None) -> str:
 
     `path` must be an ABSOLUTE directory path inside the server's allowed roots.
     `python` is optionally the project's interpreter, so calls into installed
-    dependencies resolve; it is run, so one inside the scanned repo is refused.
+    dependencies resolve; it is run, so one inside an allowed root or a scanned repo
+    is refused.
 
     Returns only a summary: finding counts by severity and evidence tier, and
     coverage gaps (files failed, calls unresolved, resource bounds hit). It never
@@ -132,21 +149,34 @@ def scan(path: str, python: str | None = None) -> str:
         interpreter = Path(python).expanduser().absolute()
         if not interpreter.is_file():
             return _error(f"python interpreter not found: {python}")
-        # As named (directories resolved) and as finally resolved: a repo's own .venv
-        # python can be a symlink out of the repo yet still load the repo's .pth files.
+        # Anything under an allowed root may be a repo's, or written by the agent, and
+        # an interpreter loads the .pth files beside it. Checked as named (directories
+        # resolved) and as finally resolved: a repo's own .venv python can be a symlink
+        # out of the repo yet still load the repo's .pth files.
         named = interpreter.parent.resolve() / interpreter.name
-        if _under(named, root) or _within(interpreter, root):
-            return _error(
-                f"refusing python {python}: it is inside the scanned repo, which controls it, "
-                "and the resolver runs it. Pass an interpreter from outside the repo."
-            )
+        for trusted in [*roots, *_CACHE]:
+            if _under(named, trusted) or _within(interpreter, trusted):
+                return _error(
+                    f"refusing python {python}: it is inside {trusted}, an allowed root or a "
+                    "scanned repo, whose contents a repo or agent controls, and the resolver "
+                    "runs it. Pass an interpreter from outside every allowed root and "
+                    "scanned repo."
+                )
     key = str(interpreter) if interpreter else None
     try:
         ruleset = load_rules()
-        hashes = _hash_files(root, {c.language for c in ruleset.classes})
+        states, languages = _inputs(root)
         cached = _CACHE.get(root)
-        if cached is None or cached.file_hashes != hashes or cached.python != key:
-            _CACHE[root] = _Cached(run_scan(root, ruleset, interpreter), hashes, key)
+        if (
+            cached is None
+            or cached.file_hashes != states
+            or cached.deps != resolve_ts.dependencies(root)
+            or cached.python != key
+        ):
+            result = run_scan(root, ruleset, interpreter)
+            # Taken after the scan: only then does the resolver know what it read.
+            deps = resolve_ts.dependencies(root)
+            _CACHE[root] = _Cached(result, states, key, languages, deps)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
         return _error(f"scan failed: {type(exc).__name__}: {exc}")
     return _json(_summary(root, _CACHE[root].result))
@@ -185,7 +215,7 @@ def _statement_lines(source: str, line: int) -> tuple[int, int]:
     (def, if, with...) counts only its header lines. Falls back to the line itself."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):  # nested past its limits
         return line, line
     best = (line, line)
     best_size = None
@@ -208,9 +238,9 @@ def _statement_lines(source: str, line: int) -> tuple[int, int]:
 
 
 def _fully_analyzed(cached: _Cached, rel: str) -> bool:
-    if rel not in cached.file_hashes:
-        return False
-    return not any(rel in cov.failed_files for cov in cached.result.coverage.values())
+    """Analyzed, and not listed as failed in its own language's coverage."""
+    cov = cached.result.coverage.get(cached.languages.get(rel, ""))
+    return cov is not None and rel not in cov.failed_files
 
 
 def _unproven(f: Finding) -> dict:
@@ -238,12 +268,12 @@ def check_flow(file: str, line: int) -> str:
     if isinstance(located, str):
         return _error(located)
     root, cached, rel = located
-    data = (root / rel).read_bytes()
-    if rel in cached.file_hashes and hashlib.sha256(data).hexdigest() != cached.file_hashes[rel]:
+    if rel in cached.file_hashes and resolve_ts.path_state(root / rel) != cached.file_hashes[rel]:
         return _error(f"{rel} changed since the scan; call scan again")
     lo, hi = line, line
     if rel.endswith(".py"):
-        lo, hi = _statement_lines(data.decode("utf-8", errors="replace"), line)
+        source = (root / rel).read_bytes().decode("utf-8", errors="replace")
+        lo, hi = _statement_lines(source, line)
     matches = [f for f in cached.result.findings if f.sink.file == rel and lo <= f.sink.line <= hi]
     proven = [f for f in matches if f.evidence_tier == EvidenceTier.taint_flow]
     full = _fully_analyzed(cached, rel)

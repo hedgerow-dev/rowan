@@ -11,12 +11,31 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import mcp_server, opengrep
-from rowan2.schema import EvidenceTier, Finding, FlowStep, ScanResult, SourceKind, StepKind
+from rowan2 import mcp_server, opengrep, resolve_ts
+from rowan2.schema import (
+    EvidenceTier,
+    Finding,
+    FlowStep,
+    LanguageCoverage,
+    ScanResult,
+    SourceKind,
+    StepKind,
+)
 
 COMMAND_DIR = Path(__file__).parent / "fixtures" / "rules" / "command"
 
 needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
+def _have_node() -> bool:
+    try:
+        resolve_ts.find_node()
+    except resolve_ts.ResolverError:
+        return False
+    return True
+
+
+needs_node = pytest.mark.skipif(not _have_node(), reason="no Node runtime (set ROWAN2_NODE)")
 
 MULTILINE = """\
 import os
@@ -212,11 +231,126 @@ def test_scan_refuses_targets_outside_the_allowed_roots(layout, monkeypatch):
     assert mcp_server._CACHE == {}
 
 
-def test_scan_refuses_an_interpreter_inside_the_repo(layout):
+class _FakeScan:
+    """Stands in for rowan2.scan.scan: counts runs, runs the TypeScript resolver (so its
+    dependencies are recorded as a real scan's are), and returns `coverage`."""
+
+    def __init__(self, monkeypatch, coverage=None, resolve=False):
+        self.runs = 0
+        self.coverage = coverage or {}
+        self.resolve = resolve
+        monkeypatch.setattr(mcp_server, "run_scan", self)
+
+    def __call__(self, root, ruleset, python=None):
+        self.runs += 1
+        if self.resolve:
+            resolve_ts.resolve_calls(root)
+        return ScanResult(
+            engine_version="test",
+            rules_version="test",
+            input_hash=f"{self.runs:064x}",
+            coverage=self.coverage,
+        )
+
+
+def test_scan_refuses_an_interpreter_inside_the_repo(layout, monkeypatch):
     repo, _ = layout
+    _FakeScan(monkeypatch)
     fake = repo / "python"
     fake.write_text("#!/bin/sh\n", encoding="utf-8")
-    assert "inside the scanned repo" in _call(mcp_server.scan, str(repo), str(fake))["error"]
+    assert "allowed root" in _call(mcp_server.scan, str(repo), str(fake))["error"]
+
+
+def test_scan_refuses_an_interpreter_in_any_allowed_root_or_scanned_repo(tmp_path, monkeypatch):
+    allowed, elsewhere = tmp_path / "allowed", tmp_path / "elsewhere"
+    repo, sibling, cached = allowed / "repo", allowed / "sibling", elsewhere / "cached"
+    for d in (repo, sibling / "bin", cached / "bin", elsewhere / "bin"):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(allowed))
+    fake = _FakeScan(monkeypatch)
+    for python in (sibling / "bin" / "python", cached / "bin" / "python"):
+        python.write_text("#!/bin/sh\n", encoding="utf-8")
+    # A link from outside every root to a sibling repo's interpreter.
+    (elsewhere / "bin" / "python").symlink_to(sibling / "bin" / "python")
+    mcp_server._CACHE[cached.resolve()] = mcp_server._Cached(
+        ScanResult(engine_version="t", rules_version="t", input_hash="0" * 64), {}, None, {}, {}
+    )
+    for python in (
+        sibling / "bin" / "python",  # another repo under the allowed root
+        cached / "bin" / "python",  # a repo scanned earlier
+        elsewhere / "bin" / "python",
+    ):
+        answer = _call(mcp_server.scan, str(repo), str(python))
+        assert "allowed root or a scanned repo" in answer["error"], python
+    assert fake.runs == 0
+    outside = tmp_path / "python"
+    outside.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert "error" not in _call(mcp_server.scan, str(repo), str(outside))
+    assert fake.runs == 1
+
+
+@needs_node
+def test_scan_rescans_when_anything_the_scan_read_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared = tmp_path / "shared.json"  # a config outside the repo, reached by extends
+    shared.write_text("{}")
+    (repo / "tsconfig.json").write_text('{"extends": "../shared.json"}')
+    (repo / "app.js").write_text("function f() {}\n")
+    (repo / "weights.pkl").write_bytes(b"(S'a'\n.")
+    (repo / "pyproject.toml").write_text("")
+    fake = _FakeScan(monkeypatch, resolve=True)
+    _call(mcp_server.scan, str(repo))
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 1
+    edits = [
+        (repo / "app.js", "function g() {}\n"),  # JavaScript source
+        (repo / "weights.pkl", "(S'b'\n."),  # a model file
+        (repo / "pyproject.toml", "[tool.x]\n"),  # the Python resolver's config
+        (shared, '{"compilerOptions": {}}'),  # a TypeScript config outside the repo
+    ]
+    for runs, (path, text) in enumerate(edits, start=2):
+        path.write_text(text)
+        _call(mcp_server.scan, str(repo))
+        assert fake.runs == runs, path.name
+        _call(mcp_server.scan, str(repo))
+        assert fake.runs == runs, path.name
+
+
+def test_check_flow_reads_the_file_s_own_language_coverage(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    (tmp_path / "app.js").write_text("exec(x);\n")
+    (tmp_path / "bad.ts").write_text("exec(x);\n")
+    (tmp_path / "app.go").write_text("package main\n")
+    clean = LanguageCoverage(files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=0)
+    failed = LanguageCoverage(
+        files_parsed=0, files_failed=1, calls_unresolved=0, bounds_hit=0, failed_files=["bad.ts"]
+    )
+    _FakeScan(monkeypatch, {"javascript": clean, "typescript": failed})
+    _call(mcp_server.scan, str(tmp_path))
+    full = {
+        f: _call(mcp_server.check_flow, f, 1)["file_fully_analyzed"] for f in tmp_path.iterdir()
+    }
+    # app.go: its language has no coverage entry, so it was not analyzed
+    assert {f.name: v for f, v in full.items()} == {
+        "app.js": True,
+        "bad.ts": False,
+        "app.go": False,
+    }
+    (tmp_path / "app.js").write_text("exec(y);\n")
+    assert "changed since the scan" in _call(mcp_server.check_flow, "app.js", 1)["error"]
+
+
+def test_check_flow_survives_a_file_nested_past_the_parser_s_limits(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    (tmp_path / "deep.py").write_text("x = " + " + ".join(["1"] * 100_000) + "\n")
+    (tmp_path / "stack.py").write_text("x = " + "-" * 200_000 + "1\n")
+    _FakeScan(monkeypatch)
+    _call(mcp_server.scan, str(tmp_path))
+    for name in ("deep.py", "stack.py"):
+        answer = _call(mcp_server.check_flow, name, 1)
+        assert answer["statement_lines"] == [1, 1], name
 
 
 def _finding(tier: EvidenceTier, line: int) -> Finding:
@@ -243,9 +377,8 @@ def test_check_flow_labels_pattern_only_findings_unproven(tmp_path, monkeypatch)
         input_hash="0" * 64,
         findings=[_finding(EvidenceTier.pattern_only, 2), _finding(EvidenceTier.taint_flow, 3)],
     )
-    mcp_server._CACHE[tmp_path.resolve()] = mcp_server._Cached(
-        result, mcp_server._hash_files(tmp_path.resolve(), {"python"}), None
-    )
+    hashes, languages = mcp_server._inputs(tmp_path.resolve())
+    mcp_server._CACHE[tmp_path.resolve()] = mcp_server._Cached(result, hashes, None, languages, {})
     answer = _call(mcp_server.check_flow, "app.py", 2)
     assert answer["flow_found"] is False
     assert answer["flows"] == []
@@ -273,3 +406,24 @@ def test_coverage_with_a_model_file_in_the_repo(layout):
     doc = _call(mcp_server.coverage)
     entry = doc["scans"][str(repo.resolve())]
     assert entry["languages"]["models"]["files_parsed"] == 1
+
+
+@needs_opengrep
+def test_a_changed_javascript_file_is_never_served_from_the_old_scan(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    app = tmp_path / "app.js"
+    app.write_text(
+        'const { exec } = require("child_process");\n'
+        'const express = require("express");\n'
+        "const app = express();\n"
+        'app.get("/x", (req, res) => {\n'
+        "  exec(req.query.cmd);\n"
+        "});\n"
+    )
+    first = _call(mcp_server.scan, str(tmp_path))
+    answer = _call(mcp_server.check_flow, str(app), 5)
+    assert (answer["flow_found"], answer["file_fully_analyzed"]) == (True, True)
+    app.write_text(app.read_text().replace("exec(req.query.cmd);", "exec('ls');"))
+    assert "changed since the scan" in _call(mcp_server.check_flow, str(app), 5)["error"]
+    assert _call(mcp_server.scan, str(tmp_path))["input_hash"] != first["input_hash"]
+    assert _call(mcp_server.check_flow, str(app), 5)["flow_found"] is False

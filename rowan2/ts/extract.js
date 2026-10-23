@@ -1,7 +1,8 @@
 // Call edges and per-file offset tables for TypeScript and JavaScript, from the
 // TypeScript compiler API. Run on Node by rowan2.resolve_ts, which feeds it JSON on
 // stdin: {"root": dir, "files": [repo-relative POSIX paths], "typescript": typescript.js}.
-// It prints one JSON document: {"version", "files": [per-file tables], "edges": [...]}.
+// It prints one JSON document: {"version", "files": [per-file tables], "edges": [...],
+// "touched": [paths read or probed], "listed": [directories listed]}.
 //
 // The compiler resolves imports, class members and typed receivers; this file only walks
 // the syntax tree, asks the checker where each call's name is declared, and reports
@@ -462,6 +463,38 @@ if (input.mode === "guards") {
   return;
 }
 
+// Every path the compiler touches, reported so rowan2.resolve_ts can tell when a cached
+// result is stale: files it read or probed (each config in an extends chain, package.json
+// files, type declarations wherever module resolution finds them, and probes that found
+// nothing), and directories it listed. All of it goes through ts.sys, which the compiler
+// host and config parser call late, so wrapping it here sees every access. Only regular
+// files are read: a config that is a FIFO or a link to /dev/zero reads as missing.
+const touched = new Set();
+const listed = new Set();
+for (const name of ["fileExists", "directoryExists", "realpath"]) {
+  const real = ts.sys[name];
+  ts.sys[name] = (p) => {
+    touched.add(path.resolve(p));
+    return real.call(ts.sys, p);
+  };
+}
+const realReadFile = ts.sys.readFile;
+ts.sys.readFile = (p, encoding) => {
+  touched.add(path.resolve(p));
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return undefined;
+  }
+  return st.isFile() ? realReadFile.call(ts.sys, p, encoding) : undefined;
+};
+const realGetDirectories = ts.sys.getDirectories;
+ts.sys.getDirectories = (p) => {
+  listed.add(path.resolve(p));
+  return realGetDirectories.call(ts.sys, p);
+};
+
 // Compiler options: the repo's root tsconfig.json or jsconfig.json for path aliases and
 // module settings when there is one, otherwise permissive defaults. A few settings are
 // forced so that nothing is emitted or written and JavaScript is included.
@@ -477,7 +510,7 @@ function compilerOptions() {
   };
   for (const name of ["tsconfig.json", "jsconfig.json"]) {
     const file = path.join(root, name);
-    if (!fs.existsSync(file)) continue;
+    if (!ts.sys.fileExists(file)) continue;
     const read = ts.readConfigFile(file, ts.sys.readFile);
     if (read.config === undefined) break;
     const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, root, undefined, file);
@@ -827,4 +860,6 @@ edges.sort((a, b) =>
   (a[7] < b[7] ? -1 : a[7] > b[7] ? 1 : 0)
 );
 
-process.stdout.write(JSON.stringify({ version: ts.version, files, edges }));
+process.stdout.write(JSON.stringify({
+  version: ts.version, files, edges, touched: [...touched].sort(), listed: [...listed].sort(),
+}));

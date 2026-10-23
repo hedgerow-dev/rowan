@@ -12,8 +12,8 @@ type-resolved.
 
 The compiler (typescript 5.9.3, Apache-2.0) ships inside the wheel under ts/vendor, so
 a scan needs no network and no Node or npm install of the user's own. Results are
-cached outside the repo, keyed on every source and config file's content: a rescan of
-an unchanged repo starts no Node.
+cached outside the repo, keyed on every source file's content and on every other path
+the compiler read or probed: a rescan of an unchanged repo starts no Node.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import astuple
@@ -34,9 +35,8 @@ TS_DIR = Path(__file__).resolve().parent / "ts"
 EXTRACTOR = TS_DIR / "extract.js"
 TYPESCRIPT = TS_DIR / "vendor" / "typescript.js"
 LANGUAGES = {"typescript", "javascript"}
-CONFIG_FILES = ("tsconfig.json", "jsconfig.json", "package.json")
 TIMEOUT = 900  # seconds for one extractor run; a repo past this is reported, not waited on
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
 
 
 class ResolverError(RuntimeError):
@@ -93,13 +93,24 @@ def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[
     rowan2.crossfile._index_ts reads. Every failure is raised as ResolverError.
     """
     root = Path(root).resolve()
+    _DEPS.pop(root, None)
     files = opengrep.discover(root, LANGUAGES)[1]
     if not files:
         return [], {}
     try:
-        return _cached(root, files) if cache else _extract(root, files)
+        edges, tables, deps = _cached(root, files) if cache else _extract(root, files)
     except (OSError, ValueError, LookupError, TypeError) as exc:
         raise ResolverError(f"call resolution failed: {type(exc).__name__}: {exc}") from exc
+    _DEPS[root] = deps
+    return edges, tables
+
+
+def dependencies(root: Path) -> dict[str, str]:
+    """Everything outside its source files that the last resolve_calls(root) in this
+    process depended on, each with its state now (see _deps). Equal maps mean the
+    compiler would read the same configs, package.json files and declarations. Empty
+    when it has not run, or failed."""
+    return _current(_DEPS.get(Path(root).resolve(), {}))
 
 
 def guard_facts(root: Path, files: list[str]) -> dict[str, dict | None]:
@@ -141,13 +152,13 @@ def _run(request: dict) -> bytes:
     return proc.stdout
 
 
-def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict]]:
+def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict], dict]:
     out = json.loads(_run({"root": str(root), "files": files}))
     edges = _edges(out["edges"], set(files))
     tables = {t["file"]: t for t in out["files"]}
     if not _well_formed(tables, set(files)):
         raise ValueError("malformed tables")
-    return edges, tables
+    return edges, tables, _deps(root, files, out["touched"], out["listed"])
 
 
 def _edges(rows: list, files: set[str]) -> list[CallEdge]:
@@ -211,16 +222,21 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
 
 # ---------------------------------------------------------------------------
 # Cache: the whole repo's edges and tables, reused only when nothing they depend on
-# changed. Inside the repo that is every source file and every tsconfig, jsconfig and
-# package.json; outside it, the extractor, the compiler, Node, and this module.
-# Type declarations under node_modules change what resolves too, so they are
-# fingerprinted by size and mtime. Any difference is a full miss.
+# changed: every source file, the extractor, the compiler, Node and this module (the
+# env), and every other path the compiler touched last time (the deps). The deps are
+# what the extractor saw it read or probe, so they follow tsconfig extends chains,
+# package configs, package.json files and type declarations in node_modules at any
+# depth or above the repo, and a probe that found nothing is kept as "missing" so a
+# file appearing there is seen. That set is bounded by what one compile reads, where
+# fingerprinting all of node_modules is not. Any difference is a full miss.
 # ---------------------------------------------------------------------------
 
 RESOLVER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
+_DEPS: dict[Path, dict[str, str]] = {}  # root -> deps of its last resolve_calls
 
-def _cached(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict]]:
+
+def _cached(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict], dict]:
     store = _store(root)
     if store is None:
         return _extract(root, files)
@@ -228,10 +244,10 @@ def _cached(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dic
     old = _load(store, env, set(files))
     if old is not None:
         return old
-    edges, tables = _extract(root, files)
+    edges, tables, deps = _extract(root, files)
     rows = [list(astuple(e)) for e in edges]
-    _save(store, {"env": env, "edges": rows, "tables": tables})
-    return edges, tables
+    _save(store, {"env": env, "deps": deps, "edges": rows, "tables": tables})
+    return edges, tables, deps
 
 
 def _store(root: Path) -> Path | None:
@@ -246,35 +262,63 @@ def _store(root: Path) -> Path | None:
 
 def _env(root: Path, files: list[str]) -> dict:
     node, typescript = find_node(), find_typescript()
-    tree = {rel: _sha256(root / rel) for rel in files}
-    for dirpath, dirnames, filenames in os.walk(root):
-        here = Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "node_modules")
-        for name in filenames:
-            if name in CONFIG_FILES:
-                tree[(here / name).relative_to(root).as_posix()] = _sha256(here / name)
-    h = hashlib.sha256()
-    modules = root / "node_modules"
-    if modules.is_dir():
-        for dirpath, dirnames, filenames in os.walk(modules):
-            dirnames.sort()
-            for name in sorted(filenames):
-                if name.endswith((".ts", ".js", ".cts", ".mts", ".json")):
-                    path = os.path.join(dirpath, name)
-                    try:
-                        st = os.stat(path)
-                    except OSError:
-                        continue
-                    h.update(f"{path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
     return {
         "format": CACHE_FORMAT,
         "resolver": RESOLVER,
         "extractor": _sha256(EXTRACTOR),
         "typescript": [str(typescript), _sha256(typescript)],
         "node": [str(node), _node_version(node)],
-        "tree": dict(sorted(tree.items())),
-        "node_modules": h.hexdigest(),
+        "tree": {rel: _sha256(root / rel) for rel in files},
     }
+
+
+def _deps(root: Path, files: list[str], touched: list, listed: list) -> dict[str, str]:
+    """{key: state} for what the compiler touched, source files left out (the env has
+    them): an absolute path for each file or directory it read or probed, and
+    "ls <dir>" for each directory it listed (automatic @types discovery does)."""
+    if not all(isinstance(p, str) for p in [*touched, *listed]):
+        raise ValueError("malformed paths")
+    sources = {str(root / rel) for rel in files}
+    return _current([p for p in touched if p not in sources] + [f"ls {d}" for d in listed])
+
+
+def _current(keys) -> dict[str, str]:
+    return {k: _listing(k[3:]) if k.startswith("ls ") else path_state(k) for k in keys}
+
+
+def _listing(directory: str) -> str:
+    """The subdirectory names in `directory`, as the compiler's getDirectories sees them."""
+    try:
+        with os.scandir(directory) as it:
+            return "\n".join(sorted(e.name for e in it if e.is_dir()))
+    except OSError:
+        return "missing"
+
+
+def path_state(path: str | Path) -> str:
+    """One path as a reader would find it: missing, a directory, a special file, or a
+    regular file's real path and sha256. A special file is never read: a FIFO would
+    block and /dev/zero never ends. The file is opened once, without blocking, and
+    checked on the open descriptor, so it cannot be swapped between check and read."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    try:
+        fd = os.open(path, flags)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError as exc:
+        return f"unreadable {exc.errno}"
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            return f"dir {os.path.realpath(path)}"
+        if not stat.S_ISREG(mode):
+            return "special"
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    return f"file {os.path.realpath(path)} {h.hexdigest()}"
 
 
 def _node_version(node: Path) -> str:
@@ -287,20 +331,20 @@ def _node_version(node: Path) -> str:
     return proc.stdout.strip() or "unknown"
 
 
-def _load(store: Path, env: dict, files: set[str]) -> tuple[list[CallEdge], dict[str, dict]] | None:
+def _load(store: Path, env: dict, files: set[str]) -> tuple[list[CallEdge], dict, dict] | None:
     try:
         data = json.loads(store.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("env") != env:
         return None
-    rows, tables = data.get("edges"), data.get("tables")
-    if not (isinstance(rows, list) and isinstance(tables, dict)):
+    rows, tables, deps = data.get("edges"), data.get("tables"), data.get("deps")
+    if not (isinstance(rows, list) and isinstance(tables, dict) and isinstance(deps, dict)):
         return None
-    if not _well_formed(tables, files):
+    if _current(deps) != deps or not _well_formed(tables, files):
         return None
     try:
-        return _edges(rows, files), tables
+        return _edges(rows, files), tables, deps
     except ValueError:
         return None
 

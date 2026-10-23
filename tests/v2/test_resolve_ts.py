@@ -3,6 +3,9 @@ cases under fixtures/resolve_ts/hard. Needs the Node that basedpyright brings (o
 ROWAN2_NODE); without one, everything that runs the extractor skips.
 """
 
+import json
+import os
+import threading
 from dataclasses import astuple
 from pathlib import Path
 
@@ -223,3 +226,79 @@ def test_cache_dir_is_never_inside_the_scanned_root(monkeypatch, tmp_path):
     monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
     assert resolve_ts._store(tmp_path) is None
     assert resolve_ts._store(tmp_path / "elsewhere") is not None
+
+
+def _fresh(repo: Path) -> tuple[list[CallEdge], dict]:
+    """The cached answer, checked against a run with no cache."""
+    cached = resolve_calls(repo)
+    assert _dump(cached) == _dump(resolve_calls(repo, cache=False))
+    return cached
+
+
+def _paths(target: str) -> str:
+    return json.dumps({"compilerOptions": {"paths": {"@lib/*": [target]}}})
+
+
+@needs_node
+def test_every_config_in_an_extends_chain_is_in_the_key(tmp_path):
+    repo = tmp_path / "repo"
+    for d in ("a", "b"):
+        (repo / "src" / d).mkdir(parents=True)
+        (repo / "src" / d / "util.ts").write_text("export function run(x: string) { return x; }\n")
+    (repo / "src" / "main.ts").write_text(
+        'import { run } from "@lib/util";\nexport function handler(q: string) { return run(q); }\n'
+    )
+    # tsconfig.json -> tsconfig.base.json (in the repo) -> a package config above it
+    (repo / "tsconfig.json").write_text('{"extends": "./tsconfig.base.json"}')
+    base = repo / "tsconfig.base.json"
+    base.write_text('{"extends": "cfg/tsconfig.json"}')
+    pkg = tmp_path / "node_modules" / "cfg"
+    pkg.mkdir(parents=True)
+    (pkg / "package.json").write_text('{"name": "cfg", "version": "1.0.0"}')
+    (pkg / "tsconfig.json").write_text(_paths("${configDir}/src/a/*"))
+    first = _fresh(repo)
+    assert any(e.callee_file == "src/a/util.ts" for e in first[0])
+    (pkg / "tsconfig.json").write_text(_paths("${configDir}/src/b/*"))
+    second = _fresh(repo)
+    assert any(e.callee_file == "src/b/util.ts" for e in second[0])
+    base.write_text(_paths("${configDir}/src/a/*"))
+    assert _dump(_fresh(repo)) == _dump(first)
+
+
+@needs_node
+def test_type_declarations_wherever_the_compiler_finds_them_are_in_the_key(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.ts").write_text(
+        'import { Box } from "pkg";\nexport function g(b: Box) {\n  b.get();\n}\n'
+    )
+    (repo / "b.ts").write_text("export class Real {\n  get() {}\n}\n")
+    first = _fresh(repo)  # no pkg yet: a name-match guess
+    pkg = tmp_path / "node_modules" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "index.d.ts").write_text("export declare class Box {\n  get(): void;\n}\n")
+    second = _fresh(repo)  # a path the compiler probed and found missing now exists
+    assert _dump(second) != _dump(first)
+    (pkg / "index.d.ts").write_text("export type Box = any;\n")
+    assert _dump(_fresh(repo)) != _dump(second)
+
+
+@needs_node
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_special_config_files_are_never_read(tmp_path):
+    (tmp_path / "fifo").mkdir()
+    (tmp_path / "zero").mkdir()
+    fifo = _repo(tmp_path / "fifo")
+    os.mkfifo(fifo / "tsconfig.json")  # reading it would block forever
+    (fifo / "sub").mkdir()
+    os.mkfifo(fifo / "sub" / "package.json")
+    zero = _repo(tmp_path / "zero")
+    (zero / "tsconfig.json").write_text('{"extends": "./zero.json"}')
+    (zero / "zero.json").symlink_to("/dev/zero")  # reading it would never end
+    for repo in (fifo, zero):
+        done: list = []
+        worker = threading.Thread(target=lambda r=repo, d=done: d.append(_fresh(r)), daemon=True)
+        worker.start()
+        worker.join(60)
+        assert done, f"resolve_calls did not return for {repo.parent.name}"
+        assert any(e.callee == "b.f" for e in done[0][0])
