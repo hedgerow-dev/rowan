@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from rowan2 import models, opengrep, resolve_py, resolve_ts
+from rowan2 import models, opengrep, resolve_go, resolve_py, resolve_ts
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import EvidenceTier, Finding, ScanResult, Severity
@@ -73,14 +73,16 @@ def _allowed_roots() -> list[Path]:
     return [r.resolve() for r in roots] or [Path.cwd().resolve()]
 
 
-# Read by the resolvers at the repo root. Each resolver's deeper reads are its own: the
-# TypeScript resolver reports them (resolve_ts.dependencies).
-_ROOT_CONFIGS = (*resolve_py.CONFIG_FILES, "tsconfig.json", "jsconfig.json")
+# Read by the resolvers at the repo root, and go.work, which picks a Go workspace's
+# modules. Each resolver's deeper reads are its own: the TypeScript resolver reports
+# them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files are
+# resolve_go.module_files.
+_ROOT_CONFIGS = (*resolve_py.CONFIG_FILES, "tsconfig.json", "jsconfig.json", "go.work")
 
 
 def _inputs(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     """(states, languages): the state of every file a scan of root reads (source in
-    every language, model files, the resolvers' root configs), and the coverage key of
+    every language, model files, the resolvers' configs), and the coverage key of
     each analyzed one. Equal states mean an equal scan."""
     languages = {}
     for rel in opengrep.discover(root, set(opengrep.EXTENSIONS))[1]:
@@ -89,7 +91,9 @@ def _inputs(root: Path) -> tuple[dict[str, str], dict[str, str]]:
         )
     for rel in models.discover_models(root):
         languages.setdefault(rel, "models")
-    states = {rel: resolve_ts.path_state(root / rel) for rel in [*languages, *_ROOT_CONFIGS]}
+    go = [rel for rel, lang in languages.items() if lang == "go"]
+    configs = [*_ROOT_CONFIGS, *resolve_go.module_files(root, go)]
+    states = {rel: resolve_ts.path_state(root / rel) for rel in [*languages, *configs]}
     return states, languages
 
 

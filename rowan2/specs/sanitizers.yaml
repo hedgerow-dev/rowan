@@ -431,6 +431,52 @@ sanitizers:
                   metavariable: $S
                   regex: ^"?https?://[^/?#"@%]+[/?#]
 
+  - id: go-url-input-after-base
+    language: go
+    clears: [ssrf]
+    reason: >
+      Input appended after a string starting with /, ? or #, as in
+      registryURL + "/v2/" + name, lands after the authority of whatever base
+      URL comes before it: in the path, query or fragment. The base's host
+      stands, so only the input is cleared, and a base that is itself
+      untrusted is still reported. A string starting with // is not one, nor
+      one that follows a string ending in / or a colon: "https:" + "//" + host
+      and "https:" + "/" + "/" + host build the authority.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $B + $SEP + $X
+        - metavariable-regex:
+            metavariable: $SEP
+            regex: ^"(/[^/"]|/"|[?#])
+        - metavariable-regex:
+            metavariable: $B
+            regex: ^(?![\s\S]*[/:]"\s*$)
+        - focus-metavariable: $X
+
+  - id: go-url-resolve-relative-reference
+    language: go
+    clears: [ssrf]
+    reason: >
+      base.ResolveReference(&url.URL{Path: p, RawQuery: q}) keeps the base's
+      scheme and host when the reference sets no Scheme, Host, User or Opaque
+      (net/url follows RFC 3986 section 5.2), so input in the reference's path
+      or query does not choose the host. Only that reference is cleared: an
+      untrusted base, or a reference parsed from input, is still reported.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $BASE.ResolveReference($REF)
+        - metavariable-pattern:
+            metavariable: $REF
+            patterns:
+              - pattern: '&url.URL{...}'
+              - pattern-not: '&url.URL{..., Scheme: $V, ...}'
+              - pattern-not: '&url.URL{..., Host: $V, ...}'
+              - pattern-not: '&url.URL{..., User: $V, ...}'
+              - pattern-not: '&url.URL{..., Opaque: $V, ...}'
+        - focus-metavariable: $REF
+
   # MongoDB operator injection (py-nosql-injection) needs a value that is an
   # object, so anything known to be a string or number is safe for it. These
   # clear only that class: a string is still enough for SQL, a shell, a path

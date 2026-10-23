@@ -65,7 +65,7 @@ def _files(finding) -> list[str]:
 
 @needs_engines
 @pytest.mark.parametrize(
-    "case", ["two_file", "typed_receiver", "reexport", "safe_twin", "name_match"]
+    "case", ["two_file", "typed_receiver", "reexport", "safe_twin", "name_match", "lookup_result"]
 )
 def test_case_finds_exactly_the_marked_sinks(case):
     assert _got(_scan(case)) == _expected(case)

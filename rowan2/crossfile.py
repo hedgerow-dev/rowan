@@ -431,6 +431,7 @@ def _rule(
     ruleset: RuleSet,
     opaque: set[str],
     extra: tuple[dict, ...] = (),
+    opaque_args: set[str] = frozenset(),
 ) -> dict:
     syntax = _SYNTAX[cls.language]
     sanitizers = sorted(
@@ -454,6 +455,7 @@ def _rule(
         "pattern-sinks": sinks,
     }
     patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, cls.language)]
+    patterns += _opaque_arg_sanitizers(opaque_args, syntax)
     patterns += extra
     if patterns:
         rule["pattern-sanitizers"] = patterns
@@ -960,6 +962,34 @@ def opaque_sanitizers(opaque: set[str], language: str = "python") -> list[dict]:
     return [{**p, "exact": True} for p in _calls(opaque, _SYNTAX[language])]
 
 
+def _opaque_arg_sanitizers(names: set[str], syntax: _Syntax) -> list[dict]:
+    """For calls into repo functions whose results are sources of the same rule: their
+    arguments and receiver are clean where they are passed, so the result carries
+    none of their taint, only its own as a source (a sanitizer on the call itself
+    would erase that source). Without this, a call result tainted further up passed
+    through every other repo call, such as a lookup `get_model(name)` that returns a
+    stored record.
+
+    `exact` keeps a sink nested deeper inside an argument, but Opengrep checks no
+    direct argument of a sanitized call, so an argument that is itself a call with
+    arguments, which may be a sink's (`get_model(open(path))`, `save(build(name))`
+    with build asked about), is left as it was: there the call still passes taint
+    through. A call without arguments, as in `get_model(name.String())`, is cleared."""
+    head = [{"pattern-either": [{"pattern": c} for c in (*syntax.args, "$A.$N(...)")]}]
+    tail = [{"focus-metavariable": "$A"}, _NOT_A_CALL_WITH_ARGS]
+    return [{**p, "exact": True} for p in _by_name(names, "$N", head, tail)]
+
+
+# Text that is not a call with an argument: no "(" followed, after any space, by
+# something other than ")", or a last character other than ")".
+_NOT_A_CALL_WITH_ARGS = {
+    "metavariable-regex": {
+        "metavariable": "$A",
+        "regex": r"^(?:(?![\s\S]*\(\s*[^\s)])|[\s\S]*[^\s)]\s*$)",
+    }
+}
+
+
 # ---------------------------------------------------------------------------
 # The backward walk
 # ---------------------------------------------------------------------------
@@ -1137,8 +1167,9 @@ class _Walk:
         # Repo calls do not pass taint through on their own: the walk follows the
         # callee instead. Except calls asked about (Opengrep checks no sink that is a
         # direct argument of a sanitized call, exact or not; `exact` only keeps sinks
-        # nested deeper), and in the calls rule the source calls (a sanitizer would
-        # erase the source).
+        # nested deeper). In the calls rule the source calls clear their arguments
+        # instead of their result, which is a source there (_opaque_arg_sanitizers).
+        opaque = (self.opaque & present) - asked
         return [
             _rule(
                 f"{prefix}-{name}.{cls.id}",
@@ -1146,8 +1177,9 @@ class _Walk:
                 sources,
                 sinks,
                 self.ruleset,
-                (self.opaque & present) - asked - (call_names if name == "calls" else set()),
+                opaque - call_names if name == "calls" else opaque,
                 extra,
+                opaque & call_names if name == "calls" else set(),
             )
             for name, sources in groups.items()
             if sources

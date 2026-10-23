@@ -77,6 +77,8 @@ fixtures:
     - go/ssrf/http_echo_resty.go
     - go/ssrf/tool_mcp_go_fetch.go
     - go/ssrf/llm_anthropic_fetch.go
+    - go/ssrf/http_base_url_input.go
   safe:
     - go/ssrf/safe_fixed_host.go
     - go/ssrf/safe_unrelated_get.go
+    - go/ssrf/safe_base_url_path.go

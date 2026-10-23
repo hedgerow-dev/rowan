@@ -20,7 +20,14 @@ from rowan2.schema import ScanResult, Severity, to_canonical_json
 
 FIXTURES = Path(__file__).parent / "fixtures" / "crossfile_go"
 EXPECT = re.compile(r"//\s*expect:\s*(\w+)")
-CASES = ["two_package", "variadic_returns", "struct_method", "iface_fanout", "safe_twin"]
+CASES = [
+    "two_package",
+    "variadic_returns",
+    "struct_method",
+    "iface_fanout",
+    "safe_twin",
+    "lookup_result",
+]
 
 needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 
@@ -249,3 +256,31 @@ def test_deep_nesting_in_a_hostile_file_is_no_crash(tmp_path):
     )
     edges, tables = resolve_go.resolve_calls(root, cache=False)
     assert len(edges) == 3002 and sorted(tables) == ["a.go"]
+
+
+def test_a_variable_named_after_a_package_is_declared_after_the_call(tmp_path):
+    # In `manifest, err := manifest.Load(name)` the new variable's scope starts after
+    # the statement, so the call is still the package's; one declared in an earlier
+    # block has ended by then.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "manifest/manifest.go": (
+                "package manifest\n\ntype M struct{}\n\n"
+                "func Load(name string) (*M, error) { return nil, nil }\n\n"
+                "func (m *M) Read() {}\n"
+            ),
+            "use.go": (
+                'package m\n\nimport "m/manifest"\n\nfunc Use(name string) {\n'
+                "\tmanifest, err := manifest.Load(name)\n\t_ = err\n\tmanifest.Read()\n}\n\n"
+                'func Again(name string) {\n\tif name == "" {\n\t\tmanifest := 0\n'
+                "\t\t_ = manifest\n\t}\n\tmanifest, _ := manifest.Load(name)\n\t_ = manifest\n}\n"
+            ),
+        },
+    )
+    edges = _edges(root)
+    load = [("m/manifest.Load", "manifest/manifest.go", "type-resolved")]
+    assert edges[("use.go", 6)] == load
+    assert edges[("use.go", 8)] == [("m/manifest.M.Read", "manifest/manifest.go", "type-resolved")]
+    assert edges[("use.go", 16)] == load

@@ -82,6 +82,7 @@ def _files(finding) -> list[str]:
         "db_lookup",
         "asked_together",
         "sink_in_helper_args",
+        "lookup_result",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):

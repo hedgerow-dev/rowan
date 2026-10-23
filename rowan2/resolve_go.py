@@ -108,6 +108,21 @@ BUILTIN_TYPES = frozenset(
 EXTERNAL = ("", "")  # the type of a library value whose type is not known
 _MAJOR = re.compile(r"v[0-9]+")  # a major version path element, as in example.com/x/v2
 _FUNCS = ("function_declaration", "method_declaration", "func_literal")
+# The nodes whose end ends the scope of a name declared in them: Go's blocks, explicit
+# and implicit.
+_BLOCKS = (
+    *_FUNCS,
+    "block",
+    "if_statement",
+    "for_statement",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
+    "expression_case",
+    "type_case",
+    "communication_case",
+    "default_case",
+)
 
 TypeRef = tuple[str, str]  # (package path, type name); "builtin" for builtin types
 
@@ -595,6 +610,7 @@ class _Scope:
     def __init__(self, repo: _Repo, ctx: _Ctx, node):
         self.repo, self.ctx = repo, ctx
         self.binders: dict[str, list] = {}  # name -> [("type", node) | ("value", node, i) | None]
+        self.scopes: dict[str, list[tuple[int, int]]] = {}  # name -> where each declaration is
         self.memo: dict[str, TypeRef | None] = {}
         self.busy: set[str] = set()
         self.calls: dict[tuple[int, int], tuple[list, str]] = {}  # resolved call memo
@@ -605,9 +621,16 @@ class _Scope:
             self.declare(n)
             stack.extend(n.named_children)
 
-    def add(self, name: str, how) -> None:
+    def add(self, name: str, how, decl, start: int) -> None:
+        """A declaration of `name` by node `decl`, in scope from byte `start` to the end
+        of the block around it."""
         if name != "_":
             self.binders.setdefault(name, []).append(how)
+            block = decl if decl.type in _FUNCS else decl.parent
+            while block is not None and block.type not in _BLOCKS:
+                block = block.parent
+            end = block.end_byte if block is not None else decl.end_byte
+            self.scopes.setdefault(name, []).append((start, end))
 
     def declare(self, n) -> None:
         t = n.type
@@ -618,31 +641,34 @@ class _Scope:
                     continue
                 for names, type_node, variadic in _params(plist):
                     for name in names:
-                        self.add(name, None if variadic else ("type", type_node))
+                        self.add(name, None if variadic else ("type", type_node), n, n.start_byte)
         elif t == "var_spec":
             type_node = n.child_by_field_name("type")
             values = n.child_by_field_name("value")
             vals = values.named_children if values is not None else []
             names = [_text(x) for x in n.children_by_field_name("name")]
             for i, name in enumerate(names):
-                self.add(name, _binder(type_node, vals, len(names), i))
+                self.add(name, _binder(type_node, vals, len(names), i), n, n.end_byte)
         elif t == "short_var_declaration":
             left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
             vals = right.named_children if right is not None else []
             names = left.named_children if left is not None else []
             for i, x in enumerate(names):
                 if x.type == "identifier":
-                    self.add(_text(x), _binder(None, vals, len(names), i))
+                    self.add(_text(x), _binder(None, vals, len(names), i), n, n.end_byte)
         elif t in ("range_clause", "receive_statement", "type_switch_statement"):
             left = n.child_by_field_name("left") or n.child_by_field_name("alias")
+            decl, start = n, n.end_byte
+            if t == "type_switch_statement" and left is not None:
+                decl, start = left, left.end_byte  # the alias is in scope in the clauses
             for x in left.named_children if left is not None else []:
                 if x.type == "identifier":
-                    self.add(_text(x), None)
+                    self.add(_text(x), None, decl, start)
             if left is not None and left.type == "identifier":
-                self.add(_text(left), None)
+                self.add(_text(left), None, decl, start)
         elif t == "const_spec":
             for x in n.children_by_field_name("name"):
-                self.add(_text(x), None)
+                self.add(_text(x), None, n, n.end_byte)
 
     def local(self, name: str) -> TypeRef | None:
         if name in self.memo:
@@ -712,7 +738,7 @@ class _Scope:
             if operand is None or name is None:
                 return None
             alias = _text(operand) if operand.type == "identifier" else None
-            if alias is not None and self.imported(alias):
+            if alias is not None and self.imported(alias, operand.start_byte):
                 target = self.repo.pkg_of_import(self.ctx.imports.get(alias, alias))
                 return EXTERNAL if target is None else self.repo.var_type(target, _text(name))
             base = self.type_of(operand)
@@ -723,10 +749,12 @@ class _Scope:
             return self.repo.field_type(base, _text(name))
         return None
 
-    def imported(self, name: str) -> bool:
-        """Whether a name is a package. Go declares every name, so one that is not a
-        local or package-level name here is an import, named or not."""
-        if name in self.binders:
+    def imported(self, name: str, at: int) -> bool:
+        """Whether a name at byte `at` is a package. Go declares every name, so one
+        that is not a local or package-level name here is an import, named or not. A
+        local is in scope from after its declaration to the end of its block, so in
+        `manifest, err := manifest.Load(name)` the call is still the package's."""
+        if any(start <= at < end for start, end in self.scopes.get(name, ())):
             return False
         if name in self.ctx.imports:
             return True
@@ -762,7 +790,7 @@ class _Scope:
             return [], "unresolved"
         name = _text(field_node)
         alias = _text(operand) if operand.type == "identifier" else None
-        if alias is not None and self.imported(alias):
+        if alias is not None and self.imported(alias, operand.start_byte):
             path = ctx.imports.get(alias, alias)
             target = repo.pkg_of_import(path)
             if target is None:
@@ -1057,10 +1085,15 @@ def _digest(root: Path, rel: str) -> str:
     return "-" if data is None else hashlib.sha256(data).hexdigest()
 
 
+def module_files(root: Path, files: list[str]) -> list[str]:
+    """The go.mod and go.sum files governing these .go files, which the edges depend on."""
+    return _modules(root, {str(PurePosixPath(f).parent) for f in files}).files
+
+
 def _env(root: Path, files: list[str]) -> dict:
     """Everything the edges and tables depend on: the code, the grammar, every .go
     file, and the go.mod and go.sum files governing them."""
-    mods = _modules(root, {str(PurePosixPath(f).parent) for f in files}).files
+    mods = module_files(root, files)
     try:
         sitter = importlib.metadata.version("tree-sitter")
     except importlib.metadata.PackageNotFoundError:

@@ -318,6 +318,26 @@ def test_scan_rescans_when_anything_the_scan_read_changes(tmp_path, monkeypatch)
         assert fake.runs == runs, path.name
 
 
+def test_scan_rescans_when_a_go_module_file_changes(tmp_path, monkeypatch):
+    # The Go resolver maps imports through every governing go.mod, nested ones too.
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "main.go").write_text("package main\n")
+    (repo / "tools" / "t.go").write_text("package t\n")
+    names = ["go.mod", "go.sum", "go.work", "tools/go.mod"]
+    for name in names:
+        (repo / name).write_text("module example.com/m\n")
+    fake = _FakeScan(monkeypatch)
+    _call(mcp_server.scan, str(repo))
+    for runs, name in enumerate(names, start=2):
+        (repo / name).write_text(f"module example.com/m{runs}\n")
+        _call(mcp_server.scan, str(repo))
+        assert fake.runs == runs, name
+        _call(mcp_server.scan, str(repo))
+        assert fake.runs == runs, name
+
+
 def test_check_flow_reads_the_file_s_own_language_coverage(tmp_path, monkeypatch):
     monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
     (tmp_path / "app.js").write_text("exec(x);\n")
