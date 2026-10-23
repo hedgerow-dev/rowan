@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import opengrep
+from rowan2 import crossfile, opengrep
 from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -151,3 +151,23 @@ def test_python_opaque_name_does_not_sanitize_typescript(tmp_path):
     )
     result = scan(tmp_path, load_rules())
     assert ("app.ts", 9, "http_input") in _got(result)
+
+
+@needs_engines
+def test_a_timed_out_source_search_counts_as_a_bound(tmp_path, monkeypatch):
+    (tmp_path / "app.js").write_text(
+        'const { exec } = require("child_process");\n'
+        'const app = require("express")();\n'
+        "app.get('/x', (req, res) => { exec('ls'); });\n",
+        encoding="utf-8",
+    )
+    real = crossfile._run
+
+    def run(binary, root, files, rules, timeout):
+        if any(r["id"].startswith("xf-kind.") for r in rules):
+            return None  # the source search hit its timeout
+        return real(binary, root, files, rules, timeout)
+
+    monkeypatch.setattr(crossfile, "_run", run)
+    coverage = scan(tmp_path, load_rules()).coverage
+    assert (coverage["javascript"].bounds_hit, coverage["typescript"].bounds_hit) == (1, 0)

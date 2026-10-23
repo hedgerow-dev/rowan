@@ -6,6 +6,7 @@ Run with ROWAN2_PYRIGHT pointing at a basedpyright-langserver; without one, ever
 """
 
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -553,3 +554,23 @@ def test_demand_reuses_and_extends_the_cache(monkeypatch, tmp_path):
     got = resolve_calls(repo)
     assert spy.asked == {"base.py", "mid.py", "top.py"}
     assert _dump(got) == _dump(resolve_calls(repo, cache=False))
+
+
+def test_cache_tree_never_reads_a_symlink_or_fifo(tmp_path):
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "zero.py").symlink_to("/dev/zero")  # reading it would never end
+    (tmp_path / "zero.pyi").symlink_to("/dev/zero")
+    os.mkfifo(tmp_path / "pipe.py")  # opening it would block
+    assert list(resolve_py._tree(tmp_path)) == ["app.py"]
+
+
+def test_deeply_nested_files_are_left_unparsed_not_a_crash(tmp_path):
+    (tmp_path / "app.py").write_text("def f():\n    return g()\n", encoding="utf-8")
+    deep = "x = " + " + ".join(["1"] * 120_000) + "\n"  # ast.parse: RecursionError
+    (tmp_path / "deep.py").write_text(deep, encoding="utf-8")
+    # Parses, but a recursive visitor would pass Python's recursion limit.
+    chain = "def h():\n    return f()" + "()" * 400 + "\n"
+    (tmp_path / "chain.py").write_text(chain, encoding="utf-8")
+    repo = resolve_py._Repo(tmp_path)
+    assert repo.files[tmp_path / "deep.py"].tree is None
+    assert [s.src.path.name for s in repo.sites] == ["app.py"]

@@ -183,10 +183,11 @@ class _Module:
 
 
 def _parse(root: Path, rel: str) -> _Module | None:
-    data = (root / rel).read_bytes()
-    try:
-        tree = ast.parse(data)
-    except (SyntaxError, ValueError):
+    from rowan2 import opengrep  # here: opengrep imports rules, which imports this module
+
+    data = opengrep.read_source(root / rel, root)
+    tree = None if data is None else opengrep.parse_python(data)
+    if tree is None:
         return None
     starts = [0]
     for line in data.split(b"\n")[:-1]:
@@ -711,10 +712,12 @@ class _OrmFunction:
     def annotated(self, ann: ast.AST | None) -> str | None:
         """The model a parameter annotation names: M, Optional[M], M | None, "M"."""
         if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
-            try:
-                ann = ast.parse(ann.value, mode="eval").body
-            except SyntaxError:
+            from rowan2 import opengrep  # here: see _parse
+
+            parsed = opengrep.parse_python(ann.value, mode="eval")
+            if parsed is None:
                 return None
+            ann = parsed.body
         if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
             return self.annotated(ann.left) or self.annotated(ann.right)
         if isinstance(ann, ast.Subscript) and (_dotted(ann.value) or "").endswith("Optional"):
@@ -836,8 +839,14 @@ def index(root: Path, files: list[str], stores: list[Store]) -> tuple[list[Acces
 # ---------------------------------------------------------------------------
 
 
-def _names_regex(names) -> str:
-    return "^(" + "|".join(sorted(re.escape(n) for n in names)) + ")$"
+# Opengrep rejects a regex much past 60 KB, so a long name list is split into chunks
+# of this many names, one pattern each (as rowan2.crossfile.CHUNK).
+CHUNK = 300
+
+
+def _names_regexes(names) -> list[str]:
+    ordered = sorted(re.escape(n) for n in names)
+    return ["^(" + "|".join(ordered[i : i + CHUNK]) + ")$" for i in range(0, len(ordered), CHUNK)]
 
 
 def sink_patterns(writes: list[Access]) -> list[dict]:
@@ -849,13 +858,11 @@ def sink_patterns(writes: list[Access]) -> list[dict]:
     out = []
 
     def add(patterns: list[str], var: str | None = None, names=None) -> None:
-        either = {"pattern-either": [{"pattern": p} for p in patterns]}
-        parts = [either]
-        if var:
-            parts.append(
-                {"metavariable-regex": {"metavariable": var, "regex": _names_regex(names)}}
-            )
-        out.append({"patterns": [*parts, {"focus-metavariable": "$V"}]})
+        for regex in _names_regexes(names) if var else [None]:
+            parts = [{"pattern-either": [{"pattern": p} for p in patterns]}]
+            if regex:
+                parts.append({"metavariable-regex": {"metavariable": var, "regex": regex}})
+            out.append({"patterns": [*parts, {"focus-metavariable": "$V"}]})
 
     if "kwarg" in by_shape:
         add(["$F(..., $K=$V, ...)"], "$K", by_shape["kwarg"])
@@ -879,46 +886,12 @@ def source_patterns(reads: list[Access]) -> list[dict]:
     for r in reads:
         by_shape.setdefault(r.shape, set()).add(r.name)
     out = []
-    if "attr" in by_shape:
-        out.append(
-            {
-                "patterns": [
-                    {"pattern": "$O.$N"},
-                    {
-                        "metavariable-regex": {
-                            "metavariable": "$N",
-                            "regex": _names_regex(by_shape["attr"]),
-                        }
-                    },
-                ]
-            }
-        )
-    if "call" in by_shape:
-        out.append(
-            {
-                "patterns": [
-                    {"pattern": "$O.$N(...)"},
-                    {
-                        "metavariable-regex": {
-                            "metavariable": "$N",
-                            "regex": _names_regex(by_shape["call"]),
-                        }
-                    },
-                ]
-            }
-        )
-    if "item" in by_shape:
-        out.append(
-            {
-                "patterns": [
-                    {"pattern": "$O[$N]"},
-                    {
-                        "metavariable-regex": {
-                            "metavariable": "$O",
-                            "regex": _names_regex(by_shape["item"]),
-                        }
-                    },
-                ]
-            }
-        )
+    for shape, pattern, var in (
+        ("attr", "$O.$N", "$N"),
+        ("call", "$O.$N(...)", "$N"),
+        ("item", "$O[$N]", "$O"),
+    ):
+        for regex in _names_regexes(by_shape.get(shape, ())):
+            regex_part = {"metavariable-regex": {"metavariable": var, "regex": regex}}
+            out.append({"patterns": [{"pattern": pattern}, regex_part]})
     return out

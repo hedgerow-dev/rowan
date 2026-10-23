@@ -187,3 +187,37 @@ def test_match_needs_the_same_kind_scope_and_name():
 def test_store_spec_must_name_exactly_its_kinds_roles():
     with pytest.raises(ValidationError):
         stores.Store(id="x", kind="queue", reason="r", shapes={"tasks": [], "sends": []})
+
+
+def test_long_name_lists_are_chunked_under_the_regex_limit():
+    # Opengrep rejects a regex much past 60 KB, which a large repo's names reach.
+    names = [f"field_{i:04d}_{'x' * 150}" for i in range(700)]
+    key = stores.Key("orm", "app.models.M", frozenset())
+
+    def accesses(shapes):
+        return [stores.Access("a.py", 0, 1, 1, key, "django", s, n) for s in shapes for n in names]
+
+    sinks = stores.sink_patterns(accesses(["kwarg", "attr"]))
+    sources = stores.source_patterns(accesses(["attr", "call"]))
+    assert len(sinks) == len(sources) == 2 * 3  # 700 names: chunks of 300, 300, 100
+    for patterns in (sinks[:3], sinks[3:], sources[:3], sources[3:]):
+        regexes = [p["patterns"][1]["metavariable-regex"]["regex"] for p in patterns]
+        assert all(len(r) < 60_000 for r in regexes)
+        assert sorted(n for r in regexes for n in r[2:-2].split("|")) == names
+
+
+def test_deep_or_odd_files_are_left_out_not_a_crash(tmp_path):
+    ann = '"' + "-" * 100_000 + '1"'  # a string annotation that overflows the parser
+    union = '"' + " | ".join(["int"] * 3000) + '"'  # parses; too deep to walk
+    writes, _ = _index(
+        tmp_path,
+        {
+            "app/models.py": MODEL,
+            "app/deep.py": "x = " + " + ".join(["1"] * 120_000) + "\n",  # RecursionError
+            "app/views.py": (
+                "from app.models import Invoice\n\n"
+                f"def make(request, inv: {ann}, other: {union}):\n    Invoice(notes=request.POST['memo']).save()\n"
+            ),
+        },
+    )
+    assert [w.file for w in writes] == ["app/views.py"]

@@ -1,6 +1,7 @@
 """Tests for the v2 rule specs (rules2/), the Opengrep rule generator
 (rowan2.rules) and the Opengrep runner (rowan2.opengrep)."""
 
+import os
 import re
 from pathlib import Path
 
@@ -479,3 +480,45 @@ def test_class_pairs_only_with_its_source_kinds():
     pairs = load_rules().rules()
     assert "py-unsafe-deserialization.file" in pairs
     assert "py-path-traversal.file" not in pairs
+
+
+def test_only_regular_files_inside_the_root_are_read(tmp_path):
+    _write(tmp_path, "repo/app.py", "x = 1\n")
+    _write(tmp_path, "outside.py", "x = 1\n")
+    repo = tmp_path / "repo"
+    (repo / "zero.py").symlink_to("/dev/zero")  # reading it would never end
+    (repo / "linked.py").symlink_to(repo / "app.py")
+    (repo / "out").symlink_to(tmp_path, target_is_directory=True)
+    os.mkfifo(repo / "pipe.py")  # opening it would block
+    assert opengrep.regular_file(repo / "app.py", repo)
+    assert opengrep.read_source(repo / "app.py", repo) == b"x = 1\n"
+    for rel in ["zero.py", "linked.py", "pipe.py", "out/outside.py", "../outside.py"]:
+        assert not opengrep.regular_file(repo / rel, repo), rel
+        assert opengrep.read_source(repo / rel, repo) is None, rel
+    assert not opengrep.regular_file(repo / "zero.py")
+    _write(repo, "big.py", "x = 1\n" * (opengrep.MAX_TARGET_BYTES // 6 + 1))
+    assert opengrep.read_source(repo / "big.py", repo) is None
+
+
+DEEP_SUM = "x = " + " + ".join(["1"] * 120_000) + "\n"  # 480 KB; ast.parse: RecursionError
+
+
+def test_parse_python_returns_none_past_the_parser_limits():
+    assert opengrep.parse_python("x = 1\n") is not None
+    assert opengrep.parse_python(DEEP_SUM) is None
+    assert opengrep.parse_python("x = " + "-" * 100_000 + "1\n") is None  # MemoryError
+    assert opengrep.parse_python("x = " + " + ".join(["1"] * 150) + "\n") is not None
+    too_deep = "x = " + " + ".join(["1"] * (opengrep.MAX_AST_DEPTH + 1)) + "\n"
+    assert opengrep.parse_python(too_deep) is None
+
+
+def test_deeply_nested_file_is_a_bound_not_a_crash(monkeypatch, tmp_path):
+    _write(tmp_path, "a.py", "x = 1\n")
+    _write(tmp_path, "deep.py", DEEP_SUM)
+    _write(tmp_path, "nested.py", "x = " + " + ".join(["1"] * 300) + "\n")  # parses
+    out = {"results": [], "errors": [], "paths": {"scanned": ["a.py", "deep.py", "nested.py"]}}
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    monkeypatch.setattr(opengrep, "_version", lambda binary: "test")
+    monkeypatch.setattr(opengrep, "_run", lambda *args: out)
+    cov = opengrep.scan(tmp_path, load_rules()).coverage["python"]
+    assert (cov.files_parsed, cov.failed_files, cov.bounds_hit) == (1, ["deep.py", "nested.py"], 2)

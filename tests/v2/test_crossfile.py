@@ -7,6 +7,7 @@ basedpyright-langserver; without one (or without Opengrep) everything skips.
 """
 
 import re
+import subprocess
 from functools import cache
 from pathlib import Path
 
@@ -183,3 +184,42 @@ def test_a_walk_over_no_files_runs_no_opengrep(tmp_path, monkeypatch):
     monkeypatch.setattr(crossfile, "_run", lambda *a: pytest.fail("Opengrep ran"))
     walk.walk([], real=True)
     assert walk.out == {}
+
+
+def test_opengrep_runs_split_the_file_list_under_the_argv_budget(tmp_path, monkeypatch):
+    # Thousands of long paths in one command line fail with E2BIG.
+    files = [f"{'d' * 40}/m{i}.py" for i in range(30)]
+    batches = []
+
+    def run(binary, rules_file, root, batch, timeout):
+        batches.append(batch)
+        hit = {"path": batch[0], "start": {"offset": 0}, "end": {"offset": 1}}
+        return {"results": [{**hit, "extra": {"metadata": {"rowan_kind": "http_input"}}}]}
+
+    monkeypatch.setattr(opengrep, "ARGV_BYTES", 200)
+    monkeypatch.setattr(opengrep, "_run", run)
+    _, kinds = crossfile._run("opengrep", tmp_path, files, [], 60)
+    assert len(batches) > 1
+    assert all(sum(len(f) + 1 for f in b) <= 200 for b in batches)
+    assert [f for b in batches for f in b] == files
+    assert sorted(path for path, _, _ in kinds) == sorted(b[0] for b in batches)
+
+    def slow(binary, rules_file, root, batch, timeout):
+        if len(batches) > 1:
+            raise subprocess.TimeoutExpired("opengrep", timeout)
+        batches.append(batch)
+        return {"results": []}
+
+    batches.clear()
+    monkeypatch.setattr(opengrep, "_run", slow)
+    assert crossfile._run("opengrep", tmp_path, files, [], 60) is None  # a late batch timed out
+
+
+def test_deep_or_odd_files_are_left_out_not_a_crash(tmp_path):
+    deep = "x = " + " + ".join(["1"] * 120_000) + "\n"  # ast.parse: RecursionError
+    (tmp_path / "deep.py").write_text(deep, encoding="utf-8")
+    (tmp_path / "chain.py").write_text("x = f()" + "()" * 400 + "\n", encoding="utf-8")
+    (tmp_path / "zero.py").symlink_to("/dev/zero")  # reading it would never end
+    for rel in ["deep.py", "chain.py", "zero.py"]:
+        assert crossfile._index(tmp_path, rel).calls == {}
+    assert crossfile.count_calls(tmp_path, ["deep.py", "chain.py", "zero.py"]) == 0

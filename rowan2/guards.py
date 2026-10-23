@@ -110,10 +110,11 @@ def filter_guarded(
     return kept, suppressed
 
 
-def _parse(path: Path) -> ast.Module | None:
+def _parse(root: Path, rel: str) -> ast.Module | None:
+    data = opengrep.read_source(root / rel, root)
     try:
-        return ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return None if data is None else opengrep.parse_python(data.decode("utf-8"))
+    except UnicodeDecodeError:
         return None
 
 
@@ -134,7 +135,7 @@ class Repo:
     def tree(self, rel: str) -> ast.Module | None:
         """The parsed module, or None for a file that is not Python source."""
         if rel not in self.trees:
-            self.trees[rel] = _parse(self.root / rel) if rel.endswith(".py") else None
+            self.trees[rel] = _parse(self.root, rel) if rel.endswith(".py") else None
         return self.trees[rel]
 
     def predicate(self, rel: str, name: str, cwe: str) -> int | None:
@@ -335,9 +336,10 @@ class Repo:
             self.scanned = opengrep.discover(self.root, {"python"})[1]
         for rel in self.scanned:
             if rel not in self.texts:
+                data = opengrep.read_source(self.root / rel, self.root)
                 try:
-                    self.texts[rel] = (self.root / rel).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
+                    self.texts[rel] = None if data is None else data.decode("utf-8")
+                except UnicodeDecodeError:
                     self.texts[rel] = None
             text = self.texts[rel]
             if text is not None and name not in text:
@@ -584,7 +586,7 @@ def _sink_var(func: ast.AST, flow: list[FlowStep]) -> str | None:
     sink = flow[-1]
     try:
         expr = ast.parse(sink.snippet.strip(), mode="eval")
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     local = _locals(func)
     in_sink = {n.id for n in ast.walk(expr) if isinstance(n, ast.Name) and n.id in local}
@@ -813,7 +815,8 @@ def _membership(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
 
 def _commonpath(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
     """`commonpath([base, x]) != base`, or `not (... == base)`. commonpath does
-    not collapse `..`, so for a path x must have been collapsed."""
+    not collapse `..`, so for a path x must have been collapsed. commonprefix is no
+    guard: it compares characters, so "/srv/data2" passes for base "/srv/data"."""
     if not (len(test.ops) == 1 and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
         return None
     if isinstance(test.ops[0], ast.NotEq) == negated:
@@ -821,7 +824,7 @@ def _commonpath(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
     for side in (test.left, test.comparators[0]):
         if (
             isinstance(side, ast.Call)
-            and _call_name(side) in ("commonpath", "commonprefix")
+            and _call_name(side) == "commonpath"
             and any(
                 _is_subject(e, ctx.names) and _is_collapsed(e, ctx)
                 for arg in side.args
@@ -1116,7 +1119,7 @@ class _Foreign:
 
     def go_tree(self, path: Path):
         if path not in self.go_trees:
-            self.go_trees[path] = _go_parse(path)
+            self.go_trees[path] = _go_parse(path, self.root)
         return self.go_trees[path]
 
     def facts(self, rel: str) -> dict | None:
@@ -1416,20 +1419,19 @@ _GO_CASES = ("expression_case", "default_case", "type_case", "communication_case
 _GO_COLL_READERS = frozenset({("slices", "Contains"), ("slices", "Index"), (None, "len")})
 
 
-def _go_parse(path: Path):
-    """The file's syntax tree, or None when it does not parse, cannot be read, or
-    tree-sitter-go is not installed."""
+def _go_parse(path: Path, root: Path):
+    """The file's syntax tree, or None when it does not parse, is not a file to read
+    (opengrep.read_source), or tree-sitter-go is not installed."""
     try:
         import tree_sitter_go
         from tree_sitter import Language, Parser
     except ImportError:
         return None
-    try:
-        source = path.read_bytes()
-    except OSError:
+    source = opengrep.read_source(path, root)
+    if source is None:
         return None
-    root = Parser(Language(tree_sitter_go.language())).parse(source).root_node
-    return None if root.has_error else root
+    tree = Parser(Language(tree_sitter_go.language())).parse(source).root_node
+    return None if tree.has_error else tree
 
 
 def _walk(node):

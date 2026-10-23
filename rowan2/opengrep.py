@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -71,6 +72,8 @@ ROOT_SKIP_DIRS = frozenset({"build", "dist"})
 # analysis), so splitting the list does not change the results.
 ARGV_BYTES = 100_000
 MAX_TARGET_BYTES = 1_000_000
+# A Python file whose syntax tree nests deeper is not analyzed (_too_deep).
+MAX_AST_DEPTH = 200
 MAX_MEMORY_MIB = 4096
 # Error types and skip reasons that mean a resource bound, not bad input.
 BOUND_ERRORS = frozenset({"Timeout", "OutOfMemory", "Out of memory"})
@@ -123,6 +126,57 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
             if path.is_file() and not path.is_symlink():
                 files.append(path.relative_to(target).as_posix())
     return target, sorted(files)
+
+
+def regular_file(path: Path, root: Path | None = None) -> bool:
+    """True for a regular file that is no symlink and, given root, lies inside root
+    with no symlink on the way. Rowan reads no other file from a scanned repo: one can
+    hold a symlink to /dev/zero, a FIFO that blocks the read, or a link out of the repo."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        if root is None:
+            return True
+        return Path(os.path.realpath(path)) == Path(os.path.realpath(root)) / path.relative_to(root)
+    except (OSError, ValueError):  # ValueError: path is not under root
+        return False
+
+
+def read_source(path: Path, root: Path | None = None) -> bytes | None:
+    """The bytes of a file to analyze, or None when it is not a regular_file() or is
+    over MAX_TARGET_BYTES. Opengrep skips such a file too, so it is already listed as
+    not analyzed."""
+    if not regular_file(path, root):
+        return None
+    try:
+        if path.stat().st_size > MAX_TARGET_BYTES:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def parse_python(source: str | bytes, mode: str = "exec") -> ast.AST | None:
+    """The syntax tree, or None when it does not parse (bad syntax, a null byte) or
+    nests too deep: past what CPython's parser holds (RecursionError, or MemoryError
+    when its parser stack overflows), or past MAX_AST_DEPTH."""
+    try:
+        tree = ast.parse(source, mode=mode)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return tree if not _too_deep(tree) else None
+
+
+def _too_deep(tree: ast.AST) -> bool:
+    """Nested past MAX_AST_DEPTH: the cross-file layer and the guard check walk syntax
+    trees recursively, and Python's recursion limit would stop that walk midway."""
+    stack = [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_AST_DEPTH:
+            return True
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    return False
 
 
 def _minified(path: Path) -> bool:
@@ -339,11 +393,22 @@ def scan(
     # so the file looks parsed while part of it was skipped. Check with Python's own
     # parser and count such files as not fully analyzed.
     for path in files:
-        if path.endswith(EXTENSIONS["python"]) and path not in failed:
-            try:
-                ast.parse((root / path).read_bytes(), filename=path)
-            except (SyntaxError, ValueError):
-                failed[path] = False
+        if not path.endswith(EXTENSIONS["python"]) or path in failed:
+            continue
+        data = read_source(root / path, root)
+        if data is None:
+            failed[path] = False
+            continue
+        try:
+            tree = ast.parse(data, filename=path)
+        except (SyntaxError, ValueError):
+            failed[path] = False
+            continue
+        except (RecursionError, MemoryError):  # nested past the parser's limits
+            failed[path] = True
+            continue
+        if _too_deep(tree):
+            failed[path] = True
     # A result without a dataflow trace has no evidence to report. Its file counts as
     # not fully analyzed, as if a bound was hit there, rather than silently losing it.
     findings = []

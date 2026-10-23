@@ -372,6 +372,14 @@ def kept_path_commonpath_unresolved(path):
     return open(path)  # sink: path
 
 
+def kept_path_commonprefix(path):
+    # commonprefix compares characters: "/srv/data2" passes for BASE_DIR "/srv/data".
+    full = os.path.realpath(os.path.join(BASE_DIR, path))
+    if os.path.commonprefix([BASE_DIR, full]) != BASE_DIR:
+        raise PermissionError(path)
+    return open(full)  # sink: full
+
+
 # Predicate helpers: a function that returns a closed-shape check of a parameter.
 
 

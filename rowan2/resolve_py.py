@@ -136,14 +136,13 @@ def _external_module(path: Path) -> str | None:
 class _Source:
     """One parsed file: def/class/alias name tokens, and module-level name bindings."""
 
-    def __init__(self, path: Path, module: str, is_package: bool):
+    def __init__(self, path: Path, module: str, is_package: bool, data: bytes | None):
+        """data: the file's bytes, or None when it is not to be read (see
+        opengrep.read_source); such a file has no tree, as if it did not parse."""
         self.path, self.module, self.is_package = path, module, is_package
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = "" if data is None else data.decode("utf-8", errors="replace")
         self.lines = _lines(text)
-        try:
-            self.tree: ast.Module | None = ast.parse(text)
-        except (SyntaxError, ValueError):
-            self.tree = None
+        self.tree: ast.Module | None = None if data is None else opengrep.parse_python(text)
         # (line, utf16 col) of a name token -> ("def", qualname, line), or for `x = y`
         # ("alias", line, col16, name) of y
         self.tokens: dict[tuple[int, int], tuple] = {}
@@ -314,7 +313,9 @@ class _Repo:
         self.sites: list[_Site] = []  # every call inside a function, file by file
         for p in _py_files(root):
             rel = p.relative_to(root)
-            src = _Source(p, _module_name(rel), p.name == "__init__.py")
+            src = _Source(
+                p, _module_name(rel), p.name == "__init__.py", opengrep.read_source(p, root)
+            )
             self.files[p] = src
             self.modules.setdefault(src.module, src)
             if src.tree is not None:
@@ -335,8 +336,8 @@ class _Repo:
             return self.files[path], True
         if path not in self.external:
             module = _external_module(path)
-            ok = module is not None and path.is_file()
-            self.external[path] = _Source(path, module, False) if ok else None
+            ok = module is not None and opengrep.regular_file(path)
+            self.external[path] = _Source(path, module, False, path.read_bytes()) if ok else None
         return self.external[path], False
 
     def name_match(
@@ -538,7 +539,8 @@ class _Lsp:
         still_open: list[tuple[Path, list[int]]] = []
         for path, indexes in by_file.items():
             if path not in self.open:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                ok = opengrep.regular_file(path)
+                text = path.read_text(encoding="utf-8", errors="replace") if ok else ""
                 doc = {"uri": path.as_uri(), "languageId": "python", "version": 1, "text": text}
                 self.notify("textDocument/didOpen", {"textDocument": doc})
                 self.open.add(path)
@@ -1058,7 +1060,7 @@ def _env(root: Path, exe: Path, python: Path | None) -> dict | None:
     config = {}
     for name in CONFIG_FILES:
         path = root / name
-        config[name] = _sha256(path) if path.is_file() else None
+        config[name] = _sha256(path) if opengrep.regular_file(path, root) else None
     return {
         "format": CACHE_FORMAT,
         "resolver": RESOLVER,
@@ -1108,7 +1110,8 @@ def _libraries(root: Path, paths: list[str]) -> str:
 
 def _tree(root: Path) -> dict[str, str]:
     """sha256 of every .py and .pyi file Pyright could import from the repo, by
-    repo-relative POSIX path."""
+    repo-relative POSIX path. A symlink, device or FIFO is never read (/dev/zero would
+    never end), so it is left out, as discover() leaves it out of the scan."""
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not _unimportable(Path(dirpath), d)]
@@ -1116,9 +1119,11 @@ def _tree(root: Path) -> dict[str, str]:
         for name in filenames:
             if name.endswith((".py", ".pyi")):
                 path = here / name
+                if not opengrep.regular_file(path):
+                    continue
                 try:
                     out[path.relative_to(root).as_posix()] = _sha256(path)
-                except OSError:  # a broken symlink
+                except OSError:  # unreadable
                     continue
     return dict(sorted(out.items()))
 
@@ -1245,7 +1250,8 @@ def _imports(root: Path, rel: str) -> tuple[set[str], set[str]] | None:
     package whose submodules it can reach) from imports at any depth, or None if the
     file does not parse. Both over-approximate what Pyright follows."""
     path = Path(rel)
-    src = _Source(root / path, _module_name(path), path.stem == "__init__")
+    data = opengrep.read_source(root / path, root)
+    src = _Source(root / path, _module_name(path), path.stem == "__init__", data)
     if src.tree is None:
         return None
     names: set[str] = set()

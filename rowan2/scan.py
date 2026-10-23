@@ -98,12 +98,19 @@ def scan(
             target, ruleset, ts_edges, result.findings, ts_opaque, timeout, "typescript", ts_tables
         )
         new += found
-        # One walk covers both languages; each count goes to its file's language.
+        # One walk covers both languages; each count goes to its file's language. A
+        # bound tied to no file (a timed-out source search or round) counts in each
+        # language the scan has files in, as Python counts all of its bounds.
+        tied = {
+            lang: sum(file.endswith(opengrep.EXTENSIONS[lang]) for file in ts_stats.bounded)
+            for lang in TS_LANGUAGES
+        }
+        whole = ts_stats.bounds_hit - sum(tied.values())
         for lang in TS_LANGUAGES:
             exts = opengrep.EXTENSIONS[lang]
             stats[lang] = crossfile.Stats(
                 sum(file.endswith(exts) for file, _, _ in ts_stats.unresolved),
-                sum(file.endswith(exts) for file in ts_stats.bounded),
+                tied[lang] + (whole if by_lang[lang] else 0),
             )
 
     coverage = {}

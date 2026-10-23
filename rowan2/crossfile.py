@@ -48,6 +48,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -488,11 +489,10 @@ class _File:
 
 
 def _index(root: Path, rel: str) -> _File:
-    data = (root / rel).read_bytes()
+    data = opengrep.read_source(root / rel, root)
     out = _File(rel)
-    try:
-        tree = ast.parse(data)
-    except (SyntaxError, ValueError):
+    tree = None if data is None else opengrep.parse_python(data)
+    if tree is None:
         return out
     lines = data.split(b"\n")
     starts = [0]
@@ -635,17 +635,26 @@ class _Hit:
 
 
 def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
-    """(taint hits, real source spans -> kinds) for these rules, or None on a timeout."""
+    """(taint hits, real source spans -> kinds) for these rules, or None on a timeout.
+    The files go in batches that fit on a command line (opengrep._batches), all within
+    the one timeout."""
     text = yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
+    results = []
+    deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="rowan2_xf_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(text, encoding="utf-8")
-        try:
-            out = opengrep._run(binary, rules_file, root, files, timeout)
-        except subprocess.TimeoutExpired:
-            return None
+        for batch in opengrep._batches(files):
+            left = deadline - time.monotonic()
+            try:
+                out = opengrep._run(binary, rules_file, root, batch, left) if left > 0 else None
+            except subprocess.TimeoutExpired:
+                out = None
+            if out is None:
+                return None
+            results += out.get("results", [])
     hits, kinds = [], {}
-    for r in out.get("results", []):
+    for r in results:
         meta = r["extra"]["metadata"]
         if "rowan_kind" in meta:
             at = (r["path"], r["start"]["offset"], r["end"]["offset"])
@@ -680,8 +689,8 @@ class _Lines:
 
     def __call__(self, rel: str, line: int) -> str:
         if rel not in self.cache:
-            text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
-            self.cache[rel] = text.splitlines()
+            data = opengrep.read_source(self.root / rel, self.root) or b""
+            self.cache[rel] = data.decode("utf-8", errors="replace").splitlines()
         lines = self.cache[rel]
         return lines[line - 1] if 0 < line <= len(lines) else ""
 
@@ -882,7 +891,7 @@ class _Walk:
         out = set()
         for rel in files:
             if rel not in self.words:
-                data = (self.root / rel).read_bytes()
+                data = opengrep.read_source(self.root / rel, self.root) or b""
                 found = (w.decode() for p in self.syntax.words for w in p.findall(data))
                 self.words[rel] = set(found)
             out |= self.words[rel]
@@ -1635,15 +1644,16 @@ def count_calls(root: Path, files: list[str]) -> int:
     out, as the in-file scan leaves them out."""
     n = 0
     for rel in files:
-        data = (root / rel).read_bytes()
+        data = opengrep.read_source(root / rel, root)
+        if data is None:
+            continue
         if not rel.endswith(".py"):
             if not opengrep._minified(root / rel):
                 names = (m.split()[0].rstrip(b"(") for m in _JS_CALL.findall(data))
                 n += sum(name not in _JS_KEYWORDS for name in names)
             continue
-        try:
-            tree = ast.parse(data)
-        except (SyntaxError, ValueError):
+        tree = opengrep.parse_python(data)
+        if tree is None:
             continue
         n += sum(isinstance(node, ast.Call) for node in ast.walk(tree))
     return n
