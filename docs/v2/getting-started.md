@@ -57,6 +57,31 @@ one you trust. Without `--python`, Rowan uses its own interpreter.
 on macOS, `~/.cache/rowan2` on Linux. `ROWAN2_CACHE_DIR` moves it.
 A single file gets in-file analysis only; scan the directory for cross-file flows.
 
+### In a pull request
+
+```bash
+rowan2 scan . --diff origin/main --fail-on high
+```
+
+`--diff BASE` reports only findings whose flow (source, any step, or sink) is on a
+line changed since BASE, or in a new file. Changed means commits since the branch
+left BASE, staged and unstaged edits, and untracked files. A renamed file counts
+only for the lines that changed in it. The whole repo is still scanned, since flows
+need context, so coverage stays repo-wide. The text output says so:
+
+```text
+CRITICAL py-command-injection.http_input  new.py:7  source=http_input  assumptions=0
+...
+coverage is for the whole repo; findings filtered to 1 changed files
+1 findings
+```
+
+`--fail-on` applies to the filtered findings. If PATH is not in a git repo, or BASE
+is unknown, the scan exits 2 (`rowan2: error: unknown git ref 'nope'`). In CI, fetch
+BASE first (for example `git fetch origin main`, with enough history to find where
+the branch started). `--diff` runs `git`, which reads the repo's own `.git/config`,
+so use it on checkouts you made yourself.
+
 ## 3. Reading a finding
 
 From the checkout, run `rowan2 scan tests/v2/fixtures/rules/command -f text`.

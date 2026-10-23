@@ -9,7 +9,7 @@ from typing import NoReturn
 
 import click
 
-from rowan2 import __version__, models, opengrep
+from rowan2 import __version__, diff, models, opengrep
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
@@ -37,7 +37,7 @@ def _fail(message: str) -> NoReturn:
     sys.exit(2)
 
 
-def _text(result: ScanResult) -> str:
+def _text(result: ScanResult, note: str | None = None) -> str:
     lines = []
     for f in result.findings:
         source = f.source_kind.value if f.source_kind else "none"
@@ -64,16 +64,18 @@ def _text(result: ScanResult) -> str:
             f"Not analyzed: files other than {exts}, symlinks, dot-directories, virtualenvs,"
             f" {skipped}, and top-level {top}."
         )
+    if note:
+        lines.append(note)
     lines.append(f"{len(result.findings)} findings" if result.findings else "No findings")
     return "\n".join(lines) + "\n"
 
 
-def _render(result: ScanResult, fmt: str) -> str:
+def _render(result: ScanResult, fmt: str, note: str | None = None) -> str:
     if fmt == "json":
         return to_canonical_json(result)
     if fmt == "sarif":
         return json.dumps(to_sarif(result), sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-    return _text(result)
+    return _text(result, note)
 
 
 @click.group()
@@ -97,6 +99,12 @@ def main():
     ),
 )
 @click.option("--no-cache", is_flag=True, help="Resolve every call again; ignore the cache.")
+@click.option(
+    "--diff",
+    "base",
+    metavar="BASE",
+    help="Report only findings whose flow touches a line changed since git ref BASE.",
+)
 def scan(
     path: Path,
     fmt: str,
@@ -104,14 +112,27 @@ def scan(
     fail_on: str | None,
     python: Path | None,
     no_cache: bool,
+    base: str | None,
 ):
     """Scan PATH (a file or directory)."""
+    changes = None
+    if base is not None:
+        try:
+            changes = diff.changed_lines(path, base)
+        except diff.DiffError as exc:
+            _fail(str(exc))
     try:
         result = run_scan(path, load_rules(), python, cache=not no_cache)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 
-    text = _render(result, fmt)
+    note = None
+    if changes is not None:
+        # The whole repo is scanned, since flows need context; only findings are filtered.
+        kept = [f for f in result.findings if diff.touches(f, changes)]
+        result = ScanResult(**{**dict(result), "findings": kept})
+        note = f"coverage is for the whole repo; findings filtered to {len(changes)} changed files"
+    text = _render(result, fmt, note)
     if output is None:
         click.echo(text, nl=False)
     else:

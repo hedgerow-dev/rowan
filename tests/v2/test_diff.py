@@ -1,0 +1,201 @@
+"""Tests for PR mode: `rowan2 scan PATH --diff BASE` (rowan2.diff and the CLI)."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from rowan2 import opengrep
+from rowan2.cli import main
+from rowan2.diff import DiffError, changed_lines
+
+needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+VULNERABLE = """\
+import os
+
+from flask import request
+
+
+def run():
+    os.system("ls " + request.args.get("dir"))
+"""
+
+# Line 7 is the source, line 9 the sink.
+PING = """\
+import os
+
+from flask import request
+
+
+def ping():
+    host = {host}
+    print("pinging")
+    os.system("ping -c 1 " + host)
+"""
+SAFE_PING = PING.format(host='"localhost"')
+TAINTED_PING = PING.format(host='request.args.get("host")')
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A repo whose main branch has one pre-existing finding (old.py) and a safe
+    ping.py, checked out on a new branch `feature`."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "old.py").write_text(VULNERABLE, encoding="utf-8")
+    (root / "ping.py").write_text(SAFE_PING, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "checkout", "-q", "-b", "feature")
+    return root
+
+
+def _commit(repo: Path, message: str = "change") -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+
+
+def _run(*args: str):
+    return CliRunner().invoke(main, list(args))
+
+
+def _finding_files(repo: Path, *extra: str) -> set[str]:
+    result = _run("scan", str(repo), "-f", "json", "--diff", "main", *extra)
+    assert result.exit_code == 0, result.stderr
+    return {f["sink"]["file"] for f in _findings(result.stdout)}
+
+
+def _findings(stdout: str) -> list[dict]:
+    findings = json.loads(stdout)["findings"]
+    return [{**f, "sink": f["flow"][-1]} for f in findings]
+
+
+@needs_opengrep
+def test_only_the_new_flow_is_reported(repo):
+    (repo / "new.py").write_text(VULNERABLE, encoding="utf-8")
+    _commit(repo)
+    assert _finding_files(repo) == {"new.py"}
+
+
+@needs_opengrep
+def test_unchanged_pre_existing_finding_is_filtered_out(repo):
+    (repo / "README").write_text("docs only\n", encoding="utf-8")
+    _commit(repo)
+    full = _run("scan", str(repo), "-f", "json")
+    assert {f["sink"]["file"] for f in _findings(full.stdout)} == {"old.py"}
+    assert _finding_files(repo) == set()
+
+
+@needs_opengrep
+@pytest.mark.parametrize("committed", [True, False])
+def test_flow_whose_source_changed_but_sink_did_not_is_reported(repo, committed):
+    (repo / "ping.py").write_text(TAINTED_PING, encoding="utf-8")
+    if committed:
+        _commit(repo)
+    result = _run("scan", str(repo), "-f", "json", "--diff", "main")
+    assert result.exit_code == 0, result.stderr
+    [finding] = _findings(result.stdout)
+    steps = {(s["kind"], s["line"]) for s in finding["flow"]}
+    assert ("source", 7) in steps
+    assert ("sink", 9) in steps
+
+
+@needs_opengrep
+def test_untracked_new_file_counts(repo):
+    (repo / "new.py").write_text(VULNERABLE, encoding="utf-8")
+    assert _finding_files(repo) == {"new.py"}
+
+
+@needs_opengrep
+def test_pure_rename_is_not_a_new_file(repo):
+    _git(repo, "mv", "old.py", "moved.py")
+    _commit(repo)
+    assert _finding_files(repo) == set()
+
+
+@needs_opengrep
+def test_fail_on_applies_to_the_filtered_findings(repo):
+    assert _run("scan", str(repo), "--fail-on", "high").exit_code == 1
+    assert _run("scan", str(repo), "--diff", "main", "--fail-on", "high").exit_code == 0
+    (repo / "new.py").write_text(VULNERABLE, encoding="utf-8")
+    assert _run("scan", str(repo), "--diff", "main", "--fail-on", "high").exit_code == 1
+
+
+@needs_opengrep
+def test_output_is_byte_identical_and_text_says_what_was_filtered(repo):
+    (repo / "new.py").write_text(VULNERABLE, encoding="utf-8")
+    first = _run("scan", str(repo), "-f", "json", "--diff", "main")
+    second = _run("scan", str(repo), "-f", "json", "--diff", "main")
+    assert first.exit_code == 0, first.stderr
+    assert first.stdout_bytes == second.stdout_bytes
+    text = _run("scan", str(repo), "--diff", "main").stdout
+    assert "coverage is for the whole repo; findings filtered to 1 changed files" in text
+
+
+def test_unknown_base_exits_2(repo):
+    result = _run("scan", str(repo), "--diff", "no-such-branch")
+    assert result.exit_code == 2
+    assert "no-such-branch" in result.stderr
+    assert len(result.stderr.strip().splitlines()) == 1
+
+
+def test_base_starting_with_dash_is_refused(repo):
+    result = _run("scan", str(repo), "--diff=--output=/tmp/x")
+    assert result.exit_code == 2
+    assert "starts with '-'" in result.stderr
+
+
+def test_not_a_git_repo_exits_2(tmp_path):
+    (tmp_path / "app.py").write_text(VULNERABLE, encoding="utf-8")
+    result = _run("scan", str(tmp_path), "--diff", "main")
+    assert result.exit_code == 2
+    assert "not in a git repository" in result.stderr
+
+
+def test_changed_lines_handles_odd_names_renames_and_subdirectories(repo):
+    sub = repo / "pkg"
+    sub.mkdir()
+    for name in ("sp ace.py", 'q"uote.py', "üni.py"):
+        (sub / name).write_text("a\nb\nc\n", encoding="utf-8")
+    (repo / "outside.py").write_text("x\n", encoding="utf-8")
+    _commit(repo, "files")
+    _git(repo, "branch", "-f", "main")  # these are now the base
+    (sub / "sp ace.py").write_text("a\nB\nc\n", encoding="utf-8")
+    (sub / 'q"uote.py').write_text("a\nb\nc\nd\n", encoding="utf-8")
+    _git(repo, "mv", "pkg/üni.py", "pkg/renamed.py")
+    (repo / "outside.py").write_text("y\n", encoding="utf-8")
+    (sub / "untracked.py").write_text("u\n", encoding="utf-8")
+
+    assert changed_lines(sub, "main") == {
+        "sp ace.py": {2},
+        'q"uote.py': {4},
+        "untracked.py": None,
+    }
+    assert changed_lines(sub / "sp ace.py", "main") == {"sp ace.py": {2}}
+
+
+def test_changed_lines_refuses_option_like_refs(repo):
+    with pytest.raises(DiffError):
+        changed_lines(repo, "-p")
