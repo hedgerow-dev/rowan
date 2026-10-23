@@ -13,7 +13,8 @@ joins their results backward from the sinks:
   functions connected that way to a source are followed (`_Walk.prune`).
 * Round 0 runs over the whole repo: which parameters and call results reach a sink of
   each class (`xf-sink`).
-* Each later round runs one Opengrep pass over only the files involved. A parameter
+* Each later round runs Opengrep over only the files involved, one run per group of
+  rules, side by side, each over the files of its own questions. A parameter
   that reaches a sink makes every call site of its function a question: what reaches
   the argument bound to it? A call result that reaches a sink asks what the callee
   returns. `xf-flow` rules answer with parameters, call results and real sources.
@@ -41,7 +42,9 @@ import ast
 import re
 import subprocess
 import tempfile
+import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,6 +68,11 @@ MAX_ROUNDS = 6
 # that hand a value back through more than two levels are rare. Deeper ones count in
 # bounds_hit.
 MAX_NEST = 2
+# Opengrep runs going at once, across the walks running side by side (analyze) and the
+# rule groups of a round (_Walk.ask_all). Each can take about a gigabyte on a large
+# repo, which bounds this more than the cores do.
+PARALLEL_RUNS = 6
+_SLOTS = threading.BoundedSemaphore(PARALLEL_RUNS)
 
 # Database and ORM reads, as sanitizers for the question "what reaches this function's
 # return value?". A record fetched by an attacker-supplied key, as in
@@ -236,6 +244,9 @@ class _Syntax:
     # lost, since a constructor is never opaque and its result is never followed.
     calls: tuple[str, ...]
     ident: re.Pattern  # a name token, as written at a call site
+    # Runs of name characters in a file's bytes. A name bound at a call in the file is
+    # one of them (`_Walk.present`); TypeScript's private names with and without `#`.
+    words: tuple[re.Pattern, ...]
     ctor: str  # the constructor's name
     builtin_methods: frozenset[str]
 
@@ -263,6 +274,7 @@ _SYNTAX = {
         ),
         calls=("$N(...)", "$O.$N(...)"),
         ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
+        words=(re.compile(rb"[A-Za-z0-9_]+"),),
         ctor="__init__",
         builtin_methods=_BUILTIN_METHODS,
     ),
@@ -286,6 +298,7 @@ _SYNTAX = {
         args=("$N(..., $A, ...)", "$O.$N(..., $A, ...)", "new $N(..., $A, ...)"),
         calls=("$N(...)", "$O.$N(...)"),
         ident=re.compile(r"#?[A-Za-z_$][A-Za-z0-9_$]*"),
+        words=(re.compile(rb"[A-Za-z0-9_$]+"), re.compile(rb"#[A-Za-z0-9_$]+")),
         ctor="constructor",
         builtin_methods=_JS_BUILTIN_METHODS,
     ),
@@ -772,6 +785,7 @@ class _Walk:
         self.near: set[tuple[str, str]] = set()  # may hold a value from a real source
         self.kinds: dict[tuple[str, int, int], set[SourceKind]] = {}  # real source spans
         self.files: dict[str, _File] = {}
+        self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
         self.seen: set[tuple] = set()
@@ -856,11 +870,25 @@ class _Walk:
                 self.link(arg, node, (), e)
                 self.reach(arg)
 
+    def present(self, files: list[str]) -> set[str]:
+        """The names written anywhere in these files. The call names in a rule are only
+        matched against calls in the files it runs over, so names not among these
+        are left out: the same matches from rules a fraction of the size."""
+        out = set()
+        for rel in files:
+            if rel not in self.words:
+                data = (self.root / rel).read_bytes()
+                found = (w.decode() for p in self.syntax.words for w in p.findall(data))
+                self.words[rel] = set(found)
+            out |= self.words[rel]
+        return out
+
     def rules(
         self,
         prefix: str,
         cls: BugClass,
         sinks: list,
+        files: list[str],
         real: bool,
         asked: set[str] = frozenset(),
         extra: tuple[dict, ...] = (),
@@ -868,7 +896,9 @@ class _Walk:
         """Rules for one class: parameters, call results, and (when asked) real sources
         each in a rule of their own. In one rule, a source that is the whole sink
         expression (`run_it(foo(x))`) hides the other sources inside it."""
-        groups = {"params": [self.syntax.params], "calls": _calls(self.call_names, self.syntax)}
+        present = self.present(files)
+        call_names = self.call_names & present
+        groups = {"params": [self.syntax.params], "calls": _calls(call_names, self.syntax)}
         if real:
             groups["src"] = self.src(cls)
         # Repo calls do not pass taint through on their own: the walk follows the
@@ -883,7 +913,7 @@ class _Walk:
                 sources,
                 sinks,
                 self.ruleset,
-                self.opaque - asked - (self.call_names if name == "calls" else set()),
+                (self.opaque & present) - asked - (call_names if name == "calls" else set()),
                 extra,
             )
             for name, sources in groups.items()
@@ -891,13 +921,33 @@ class _Walk:
         ]
 
     def ask(self, files: list[str], rules: list[dict]) -> list[_Hit] | None:
-        got = _run(self.binary, self.root, files, rules, self.timeout)
+        got = self.ask_one(files, rules)
         if got is None:
             return None
         hits, kinds = got
         for at, k in kinds.items():
             self.kinds.setdefault(at, set()).update(k)
         return hits
+
+    def ask_one(self, files: list[str], rules: list[dict]):
+        """_run, once a slot is free."""
+        with _SLOTS:
+            return _run(self.binary, self.root, files, rules, self.timeout)
+
+    def ask_all(self, groups: list[tuple[list[str], list[dict]]]) -> list[_Hit] | None:
+        """ask() for each (files, rules) group, as Opengrep runs side by side. One run
+        applies a file's rules one after another, so a large file asked many questions
+        held up a whole round; separate runs spread those rules over the cores."""
+        with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
+            got = list(pool.map(lambda g: self.ask_one(*g), groups))
+        if any(g is None for g in got):
+            return None
+        hits = []
+        for group_hits, kinds in got:
+            hits += group_hits
+            for at, k in kinds.items():
+                self.kinds.setdefault(at, set()).update(k)
+        return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin))
 
     def src(self, cls: BugClass) -> list[dict]:
         """The source patterns of a class's rules."""
@@ -911,24 +961,44 @@ class _Walk:
         return [(hit.cls, "sink", *hit.sink)]
 
     def run(self) -> None:
+        self.follow(self.search())
+
+    def search(self) -> list[str]:
+        """Find every real source (self.kinds). The files to follow, or none when no
+        chain can start."""
         files = opengrep.discover(self.root, set(self.syntax.languages))[1]
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
         if not files:
-            return
+            return []
         if self.ask(files, _kind_rules(self.ruleset, kinds, self.language)) is None:
             self.bounded.add(("source search",))
-            return
+            return []
         if not self.kinds:
-            return  # no real source anywhere, so no chain can start
+            return []  # no real source anywhere, so no chain can start
+        return files
+
+    def follow(self, files: list[str]) -> None:
+        """The walk from the sinks, after search()."""
+        if not files:
+            return
         self.prune()
-        self.walk(files, real=False)
+        # A round 0 hit leads somewhere only from the functions the walk follows, the
+        # callees of their calls, or a real source; hits in other files are never
+        # followed, so round 0 skips those files.
+        keep = {path for path, _ in self.near} | {path for path, _, _ in self.kinds}
+        keep |= {
+            e.callee_file for e in self.edges if e.callee_file and (e.file, e.caller) in self.near
+        }
+        self.walk([f for f in files if f in keep], real=False)
 
     def walk(self, files: list[str], real: bool) -> None:
         """Round 0 over these files, then the rounds it leads to. `real` puts the
         sources in round 0 too, for sinks the in-file scan does not report."""
+        if not files:
+            return  # Opengrep given no files would scan the whole directory
         rules = []
         for cls in self.classes.values():
-            rules += self.rules("xf-sink", cls, self.sinks(cls), real=real)
+            rules += self.rules("xf-sink", cls, self.sinks(cls), files, real=real)
         hits = self.ask(files, rules)
         if hits is None:
             self.bounded.add(("round 0",))
@@ -1013,13 +1083,12 @@ class _Walk:
         # reuses the answer.
         new = [*sorted(set(args) - self.asked), *sorted(set(returns) - self.asked)]
         if new:
-            # cls -> (call name -> functions it is asked in, def names)
-            names: dict[str, tuple[dict[str, set[tuple[str, str]]], set[str]]] = {}
-            files = set()
+            # cls -> (call name -> functions it is asked in, def names, their files)
+            names: dict[str, tuple[dict[str, set[tuple[str, str]]], set[str], set[str]]] = {}
             wanted = set()  # the sinks asked about: only their answers are kept
             for key in new:
                 cls, path = key[0], key[1]
-                arg_names, ret_names = names.setdefault(cls, ({}, set()))
+                arg_names, ret_names, ret_files = names.setdefault(cls, ({}, set(), set()))
                 f = self.file(path)
                 if len(key) == 4:
                     func = (path, f.enclosing(key[2]) or "")
@@ -1027,20 +1096,27 @@ class _Walk:
                     wanted.add(key)
                 else:
                     ret_names.add(f.funcs[key[2]].name)
+                    ret_files.add(path)
                     wanted.update((cls, path, *sp) for sp, q in f.returns.items() if q == key[2])
-                files.add(path)
-            rules = []
-            for cls_id, (arg_names, ret_names) in sorted(names.items()):
+            # Each group of rules runs only over the files its own questions are in: a
+            # sink asked about is the argument of one call, or a return value, so only
+            # the rules for that call's name, or for returns, can answer it.
+            groups = []  # (files, rules)
+            for cls_id, (arg_names, ret_names, ret_files) in sorted(names.items()):
                 cls = self.classes[cls_id]
                 for i, batch in enumerate(self.batches(arg_names)):
                     sinks = _arg_sinks(batch, self.syntax)
-                    rules += self.rules(f"xf-flow{i}", cls, sinks, real=True, asked=batch)
+                    files = sorted({path for name in batch for path, _ in arg_names[name]})
+                    rules = self.rules(f"xf-flow{i}", cls, sinks, files, real=True, asked=batch)
+                    groups.append((files, rules))
                 if ret_names:
                     # Return values get rules of their own, with database reads as
                     # sanitizers (_DB_READS).
                     sinks = _return_sinks(ret_names, self.syntax)
-                    rules += self.rules("xf-ret", cls, sinks, real=True, extra=_DB_READS)
-            hits = self.ask(sorted(files), rules)
+                    files = sorted(ret_files)
+                    rules = self.rules("xf-ret", cls, sinks, files, real=True, extra=_DB_READS)
+                    groups.append((files, rules))
+            hits = self.ask_all(groups)
             if hits is None:
                 self.bounded.update(frontier)
                 return
@@ -1424,12 +1500,17 @@ def analyze(
     `tables` are the resolver's offset tables, for a language other than Python."""
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, edges, opaque, timeout, language=language, tables=tables)
-    walk.run()
+    files = walk.search()
     stored, unresolved, bounded = [], set(), 0
     if language == "python":  # the store specs are Python's
-        stored, unresolved, bounded = _second_order(
-            root, ruleset, edges, opaque, timeout, walk.kinds
-        )
+        # The store walks need only the source search, so they run beside the call walk.
+        kinds = {at: set(k) for at, k in walk.kinds.items()}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(_second_order, root, ruleset, edges, opaque, timeout, kinds)
+            walk.follow(files)
+            stored, unresolved, bounded = second.result()
+    else:
+        walk.follow(files)
     known = {_ends(f) for f in in_file}
     findings = []
     for f in [*walk.findings(), *stored]:

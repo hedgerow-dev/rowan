@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import opengrep
+from rowan2 import crossfile, opengrep
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -143,3 +143,24 @@ def test_missing_resolver_is_a_coverage_gap(monkeypatch):
     assert result.findings == []
     # Every call counts as unresolved: tools.py 2, service.py 1, shell.py 1.
     assert result.coverage["python"].calls_unresolved == 4
+
+
+def _bare_walk(monkeypatch, root: Path, language: str = "python") -> crossfile._Walk:
+    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    return crossfile._Walk(root, load_rules(), [], set(), 60, language=language)
+
+
+def test_rules_keep_only_names_written_in_their_files(tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("x = svc.run_job(arg)  # é\n", encoding="utf-8")
+    (tmp_path / "b.ts").write_text("this.#priv(a$b);\n", encoding="utf-8")
+    assert {"svc", "run_job", "arg"} <= _bare_walk(monkeypatch, tmp_path).present(["a.py"])
+    ts = _bare_walk(monkeypatch, tmp_path, "typescript")
+    assert {"#priv", "priv", "a$b"} <= ts.present(["b.ts"])
+
+
+def test_a_walk_over_no_files_runs_no_opengrep(tmp_path, monkeypatch):
+    walk = _bare_walk(monkeypatch, tmp_path)
+    # Opengrep given no files scans the whole directory instead.
+    monkeypatch.setattr(crossfile, "_run", lambda *a: pytest.fail("Opengrep ran"))
+    walk.walk([], real=True)
+    assert walk.out == {}
