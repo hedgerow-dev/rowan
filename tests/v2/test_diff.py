@@ -278,9 +278,10 @@ def test_changed_model_file_counts_as_fully_changed(repo):
     assert changed_lines(repo, "main") == {"model.pkl": None}
 
 
-def test_change_with_no_line_hunks_counts_as_fully_changed(repo):
+def test_line_ending_only_change_marks_every_line_findings_use(repo):
+    # Findings count lines by \n, so a file of lone \r endings is one changed line.
     (repo / "ping.py").write_bytes(SAFE_PING.replace("\n", "\r").encode())
-    assert changed_lines(repo, "main") == {"ping.py": None}
+    assert changed_lines(repo, "main") == {"ping.py": {1}}
 
 
 def test_crlf_working_copy_of_an_lf_file_is_unchanged(repo):
@@ -318,3 +319,23 @@ def test_repo_configured_programs_never_run(repo, tmp_path):
     changes = changed_lines(repo, "main")
     assert not marker.exists()
     assert changes == {".gitattributes": None, "ping.py": {7}, "new.py": None}
+
+
+def test_lone_cr_in_a_comment_cannot_shift_the_changed_lines(repo):
+    # Findings number lines by \n only; a lone \r must not be a line break here either.
+    (repo / "app.py").write_text('import os\n# note\n\ndef view():\n    return "ok"\n')
+    _commit(repo, "add")
+    _git(repo, "branch", "-f", "main")
+    (repo / "app.py").write_bytes(
+        b'import os\n# note\r# more\n\ndef view():\n    os.system(x)\n    return "ok"\n'
+    )
+    assert changed_lines(repo, "main") == {"app.py": {2, 5}}
+
+
+def test_deletion_in_a_file_too_deep_to_parse_marks_every_line(repo):
+    deep = "x = " + "+".join(["a"] * 120_000) + "\n"  # ast.parse: RecursionError
+    (repo / "deep.py").write_text("def f():\n    a = 1\n    b = 2\n    return a\n" + deep)
+    _commit(repo, "add")
+    _git(repo, "branch", "-f", "main")
+    (repo / "deep.py").write_text("def f():\n    a = 1\n    return a\n" + deep)
+    assert changed_lines(repo, "main") == {"deep.py": None}

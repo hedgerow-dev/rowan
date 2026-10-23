@@ -2,6 +2,7 @@
 whose call resolver can run (Python on basedpyright, TypeScript and JavaScript on the
 TypeScript compiler), merged into one ScanResult."""
 
+import functools
 import importlib.metadata
 import subprocess
 from pathlib import Path
@@ -141,9 +142,13 @@ def scan(
         findings, bounds = agents.link(
             target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
         )
-        # Dependency CVEs, reachable through the same resolver (rowan2.deps).
+        # Dependency CVEs, reachable through the same resolver and exploitable through
+        # the same walks (rowan2.deps).
         reach = resolver if py_edges is not None else None
-        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca)
+        flows = None
+        if reach is not None and search is not None:
+            flows = functools.partial(crossfile.dep_flows, target, ruleset, timeout, search)
+        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca, flows)
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
     finally:

@@ -36,8 +36,8 @@ def changed_lines(path: Path, base: str) -> Changes:
     """The lines under PATH changed since BASE: commits since BASE and HEAD's merge
     base, staged and unstaged edits, and untracked files. Each working file is
     compared with its merge-base version, so every line number is the one the scan
-    sees. A changed model file, a file replaced by a symlink, or a change with no
-    line-level difference (line endings only, say) counts as every line."""
+    sees. A changed model file, a file replaced by a symlink, or a file with a
+    deletion that does not parse counts as every line."""
     if base.startswith("-"):
         raise DiffError(f"refusing git ref {base!r}: it starts with '-'")
     target = Path(path).resolve()
@@ -99,12 +99,9 @@ def changed_lines(path: Path, base: str) -> Changes:
             changes[name] = None
             continue
         lines, deleted = _hunks(_git(root, "cat-file", "blob", blob), new)
-        if not (lines or deleted):
-            changes[name] = None
-        else:
-            changes[name] = lines
-            if deleted:
-                deletions[name] = deleted
+        changes[name] = lines
+        if deleted:
+            deletions[name] = deleted
 
     untracked = _text(root, "ls-files", "--others", "--exclude-standard", "-z", "--", spec)
     for name in untracked.split("\0"):
@@ -116,9 +113,12 @@ def changed_lines(path: Path, base: str) -> Changes:
     # either side. The deletion sits between new lines `after` and `after + 1`.
     spans = _function_spans(root, sorted(deletions))
     for name, points in deletions.items():
+        if name in spans and spans[name] is None:  # cannot tell which function
+            changes[name] = None
+            continue
         lines = changes[name]  # a set: only line-diffed files have deletions
         for after in points:
-            around = [(s, e) for s, e in spans.get(name, ()) if s <= after and after + 1 <= e]
+            around = [(s, e) for s, e in spans.get(name) or () if s <= after and after + 1 <= e]
             if around:
                 start, end = min(around, key=lambda span: span[1] - span[0])
                 lines.update(range(start, end + 1))
@@ -129,8 +129,10 @@ def changed_lines(path: Path, base: str) -> Changes:
 
 def _hunks(old: bytes, new: bytes) -> tuple[set[int], list[int]]:
     """The new-side lines added or replaced, and for each pure deletion the new-side
-    line it follows (0 at the top of the file)."""
-    matcher = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines())
+    line it follows (0 at the top of the file). Lines end at \n only, as findings
+    count them: bytes.splitlines also breaks at a lone \r, so one \r added in a
+    comment would shift every later line off the finding it belongs to."""
+    matcher = difflib.SequenceMatcher(None, old.split(b"\n"), new.split(b"\n"))
     lines: set[int] = set()
     deleted = []
     for op, _, _, start, end in matcher.get_opcodes():
@@ -159,16 +161,20 @@ def touches(finding: Finding, changes: Changes) -> bool:
     return False
 
 
-def _function_spans(root: Path, files: list[str]) -> dict[str, list[tuple[int, int]]]:
-    """The (first, last) line of each function, nested ones included, in the files that
-    parse. A file that does not parse, or is in another language, has none."""
-    spans: dict[str, list[tuple[int, int]]] = {}
+def _function_spans(root: Path, files: list[str]) -> dict[str, list[tuple[int, int]] | None]:
+    """The (first, last) line of each function, nested ones included. A Python file
+    that does not parse (bad syntax, or nested too deep) maps to None; a file in
+    another language that cannot be read has none."""
+    spans: dict[str, list[tuple[int, int]] | None] = {}
     js_ts = opengrep.EXTENSIONS["typescript"] + opengrep.EXTENSIONS["javascript"]
     for name in files:
         if name.endswith(".py"):
             try:
-                tree = ast.parse((root / name).read_bytes())
-            except (OSError, SyntaxError, ValueError):
+                tree = opengrep.parse_python((root / name).read_bytes())
+            except OSError:
+                tree = None
+            if tree is None:
+                spans[name] = None
                 continue
             spans[name] = [
                 (node.lineno, node.end_lineno or node.lineno)

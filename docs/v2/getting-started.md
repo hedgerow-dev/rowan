@@ -59,13 +59,21 @@ on macOS, `~/.cache/rowan2` on Linux. `ROWAN2_CACHE_DIR` moves it.
 A single file gets in-file analysis only; scan the directory for cross-file flows.
 
 **`--sca` sends your package names and versions to osv.dev.** Without it, nothing
-goes over the network: the manifests are listed under `dependencies` in the coverage
-as not analyzed. With it, a CVE is `artifact-verified` only when the advisory names
-its vulnerable function and your Python code calls it (as the call resolver sees
-it); the finding points at the call. A pin to a known-malicious package is
-`artifact-verified` and Critical. Any other CVE is `pattern-only`, so capped at
-Medium. If osv.dev cannot be reached, the manifests it could not check are listed as
-not analyzed; the scan still finishes.
+goes over the network and nothing is parsed: the manifests are listed under
+`dependencies` in the coverage as not analyzed. With it, each CVE gets the best tier
+its evidence earns:
+
+| Tier | When | Severity |
+|---|---|---|
+| `taint-flow` | Attacker input (a request, a tool parameter, model output, a file or a stored value) reaches a call to the advisory's vulnerable function, in one file or across files. The finding shows the whole path. | The advisory's, one level lower: the advisory rarely says which argument is the dangerous one. |
+| `artifact-verified` | Your Python code calls the vulnerable function (as the call resolver sees it), but no attacker input was found reaching it. The finding points at the call. | Medium at most: called is not exploitable. |
+| `pattern-only` | The function is not called, is unknown, the package is not Python, or the version is not pinned. | Capped at Medium. |
+
+A function named only in the advisory's prose, not its structured data, costs one
+more level. A pin to a known-malicious version is `artifact-verified` and Critical.
+Calls Rowan could not follow on these paths are counted in the `dependencies`
+coverage. If osv.dev cannot be reached, or a manifest cannot be parsed, it is listed
+as not analyzed; the scan still finishes.
 `--sca` results depend on osv.dev data at scan time, so two runs on the same input can differ as advisories change.
 
 ### In a pull request
@@ -121,7 +129,7 @@ Source kinds: `http_input`, `tool_param` (agent tool arguments), `llm_output`,
 
 | Tier | Meaning |
 |---|---|
-| `taint-flow` | Rowan computed the path from the source to the sink, step by step. |
+| `taint-flow` | Rowan computed the path from the source to the sink, step by step, including into a dependency's vulnerable function (`--sca`). |
 | `artifact-verified` | A model file's own structure shows the danger (section 5), or your code calls a dependency's vulnerable function (`--sca`). |
 | `pattern-only` | The shape matched, but nothing was proven. Capped at Medium. |
 

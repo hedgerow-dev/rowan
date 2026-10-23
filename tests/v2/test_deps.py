@@ -4,6 +4,8 @@ Offline: osv.dev is replaced by fakes of httpx.post (querybatch) and httpx.get (
 full advisory record). The advisory below is made up for the tests."""
 
 import hashlib
+import subprocess
+import sys
 
 import httpx
 import pytest
@@ -118,10 +120,18 @@ def _scan(repo):
 def test_called_vulnerable_function_is_artifact_verified(tmp_path, osv):
     findings, coverage = _scan(_repo(tmp_path, CALLS_LOAD))
     (f,) = findings
-    assert f.rule == "dep-pypi-vulnerable"
+    assert f.rule == "dep-pypi-vulnerable.CVE-2099-0001"
     assert f.cwe == "CWE-502"
     assert f.evidence_tier == EvidenceTier.artifact_verified
-    assert f.severity == Severity.critical
+    # Called is not exploitable: the base is capped at high, and no input was looked
+    # for. The function is named only by the advisory's text.
+    assert f.base_severity == Severity.high
+    assert [a.kind for a in f.assumptions] == [
+        "untrusted-input-not-shown",
+        "vulnerable-function-inferred",
+    ]
+    assert f.severity == Severity.low
+    assert "untrusted input not checked" in f.sink.note
     assert [s.kind for s in f.flow] == [StepKind.propagate, StepKind.sink]
     assert (f.flow[0].file, f.flow[0].line) == ("requirements.txt", 2)
     assert (f.sink.file, f.sink.line, f.sink.snippet) == (
@@ -178,6 +188,8 @@ def test_osv_symbols_are_per_cve_function_data(tmp_path, osv):
     (f,) = _scan(_repo(tmp_path, CALLS_LOAD))[0]
     assert f.evidence_tier == EvidenceTier.artifact_verified
     assert (f.sink.file, f.sink.line) == ("app.py", 5)
+    assert [a.kind for a in f.assumptions] == ["untrusted-input-not-shown"]
+    assert f.severity == Severity.medium
 
 
 def test_known_malicious_package_is_artifact_verified_critical(tmp_path, osv):
@@ -286,7 +298,7 @@ def test_output_is_deterministic(tmp_path, osv):
     assert first == canonical()
     assert '"sub/requirements.txt"' in first
     # The range pin is an assumption, so it costs a severity level.
-    assert '"version-range"' in first
+    assert '"version-unpinned"' in first
 
 
 @pytest.mark.parametrize(
@@ -299,7 +311,353 @@ def test_output_is_deterministic(tmp_path, osv):
         ("torch.serialization.load", "load", "torch", True),
         ("numpy.load", "load", "torch", False),
         ("jinja2.environment.Template.__init__", "Template", "jinja2", True),
+        ("fakevuln.core.Parser.feed", "fakevuln.Parser", "fakevuln", True),
+        ("fakevuln.core.Parser.__init__", "fakevuln.Parser.__init__", "fakevuln", True),
+        ("requests.api.get", "requests.api", "requests", False),
     ],
 )
 def test_callee_matching(callee, entry, package, expected):
     assert deps._matches(callee, entry, package) is expected
+
+
+@pytest.mark.parametrize(
+    ("callee", "entry", "expected"),
+    [
+        ("yaml.loader.Loader.__init__", "yaml.Loader", False),
+        ("yaml.loader.Loader.__init__", "yaml.Loader.__init__", True),
+        ("fakevuln.core.Parser.feed", "fakevuln.Parser", False),
+        ("fakevuln.core.Parser.feed", "fakevuln.Parser.feed", True),
+    ],
+)
+def test_a_class_named_in_prose_matches_only_what_it_names(callee, entry, expected):
+    assert deps._matches(callee, entry, "", classes=False) is expected
+
+
+def _structured(osv, symbols: list[str], path: str = "yaml"):
+    """The advisory names its functions in OSV's structured data only."""
+    affected = [
+        {
+            **ADVISORY["affected"][0],
+            "ecosystem_specific": {"imports": [{"path": path, "symbols": symbols}]},
+        }
+    ]
+    osv[ADVISORY["id"]] = {**ADVISORY, "details": "Unsafe loading.", "affected": affected}
+
+
+# Review fixes (spikes/review-3).
+
+
+@pytest.mark.parametrize("lock", ["[]", "[" * 100_000 + "]" * 100_000], ids=["empty", "deep"])
+def test_a_hostile_lockfile_is_not_read_without_sca(tmp_path, no_network, lock):
+    (tmp_path / "package.json").write_text('{"dependencies": {"a": "1.0.0"}}')
+    (tmp_path / "package-lock.json").write_text(lock)
+    findings, coverage = deps.scan_deps(tmp_path, None, network=False)
+    assert findings == []
+    assert coverage.failed_files == ["package-lock.json", "package.json"]
+
+
+@pytest.mark.parametrize("lock", ["[]", "[" * 100_000 + "]" * 100_000], ids=["empty", "deep"])
+def test_a_hostile_lockfile_is_a_gap_with_sca(tmp_path, osv, lock):
+    (tmp_path / "package.json").write_text('{"dependencies": {"a": "1.0.0"}}')
+    (tmp_path / "package-lock.json").write_text(lock)
+    findings, coverage = deps.scan_deps(tmp_path, None, network=True)
+    assert findings == []
+    assert "package-lock.json" in coverage.failed_files
+    assert "package.json" not in coverage.failed_files  # checked on its own
+
+
+@needs_langserver
+def test_an_unpinned_version_is_never_artifact_verified(tmp_path, osv):
+    _structured(osv, ["load"])
+    repo = _repo(tmp_path, CALLS_LOAD)
+    (repo / "requirements.txt").write_text("pyyaml>=5.0\n")
+    (f,) = _scan(repo)[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert [a.kind for a in f.assumptions] == ["version-unpinned"]
+    assert (f.sink.file, f.sink.line) == ("app.py", 5)
+    assert "not pinned" in f.sink.note
+
+
+LOADER = "import yaml\n\n\ndef read(path):\n    return yaml.Loader(open(path))\n"
+
+
+@needs_langserver
+def test_a_class_named_in_advisory_text_does_not_match_its_constructor(tmp_path, osv):
+    osv[ADVISORY["id"]] = {**ADVISORY, "details": "The `yaml.Loader` class is unsafe."}
+    (f,) = _scan(_repo(tmp_path, LOADER))[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+
+
+@needs_langserver
+def test_a_class_named_in_structured_data_matches_its_constructor(tmp_path, osv):
+    _structured(osv, ["Loader"])
+    (f,) = _scan(_repo(tmp_path, LOADER))[0]
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("app.py", 5)
+
+
+def test_a_malicious_advisory_that_leaves_out_the_pinned_version_is_no_finding(tmp_path, osv):
+    osv[MALWARE["id"]] = MALWARE  # lists 1.0.0 only
+    repo = _repo(tmp_path, SAFE_LOAD)
+    (repo / "requirements.txt").write_text("evilpkg==2.0.0\n")
+    assert deps.scan_deps(repo, None, network=True)[0] == []
+
+
+def test_a_malicious_package_with_an_unpinned_version_is_pattern_only(tmp_path, osv):
+    osv[MALWARE["id"]] = MALWARE
+    repo = _repo(tmp_path, SAFE_LOAD)
+    (repo / "requirements.txt").write_text("evilpkg>=0.1\n")
+    (f,) = deps.scan_deps(repo, None, network=True)[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+
+
+def test_the_advisory_is_in_the_finding_id(tmp_path, osv):
+    # A second vulnerability on the same pin: before, the two shared one id and told
+    # apart only by a -1 suffix that moves as OSV's data changes.
+    osv["GHSA-test-other"] = {
+        **ADVISORY,
+        "id": "GHSA-test-other",
+        "aliases": "CVE-2099-0002",  # not a list: ignored, not iterated by character
+    }
+    findings, _ = deps.scan_deps(_repo(tmp_path, SAFE_LOAD), None, network=True)
+    result = ScanResult(
+        engine_version="t", rules_version="t", input_hash="0" * 64, findings=findings
+    )
+    assert sorted(f.rule for f in result.findings) == [
+        "dep-pypi-vulnerable.CVE-2099-0001",
+        "dep-pypi-vulnerable.GHSA-test-other",
+    ]
+    assert all("-" not in f.id for f in result.findings)
+
+
+@needs_langserver
+def test_only_calls_in_files_importing_the_package_are_resolved(tmp_path, osv):
+    repo = _repo(tmp_path, CALLS_LOAD)
+    (repo / "other.py").write_text(
+        "import json\n\n\ndef f(s, d):\n    d.load()\n    return json.load(s)\n"
+    )
+    resolver = Resolver(repo, None, cache=False)
+    try:
+        deps.scan_deps(repo, resolver, network=True)
+        assert {e.file for e in resolver.edges()} == {"app.py"}
+    finally:
+        resolver.close()
+
+
+# Exploitable path: attacker input reaching a vulnerable library function. The
+# library is a fake installed into a venv of its own, outside the repo, so the
+# resolver sees it as a library, as it would a real dependency.
+
+FAKE_LIB = """\
+def parse(text):
+    return text
+
+
+def render(template):
+    return template
+
+
+def compile(source):
+    return source
+
+
+def other(value):
+    return value
+
+
+def evaluate(expr):
+    return expr
+"""
+
+VIEWS = """\
+from flask import Flask, request
+from sqlalchemy.orm import Session
+
+import localparse
+from helpers import handle
+from models import Rule
+
+app = Flask(__name__)
+
+
+@app.route("/parse")
+def parse_view():
+    return handle(request.args.get("q"))
+
+
+@app.route("/local")
+def local_view():
+    # the vulnerable function's name, but the repo's own function
+    return localparse.parse(request.args.get("z"))
+
+
+@app.post("/rules")
+def add_rule(session: Session):
+    session.add(Rule(expr=request.json["expr"]))
+    session.commit()
+"""
+
+LOCALPARSE = "def parse(text):\n    return text\n"
+
+MODELS = """\
+from sqlalchemy import String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Rule(Base):
+    __tablename__ = "rules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    expr: Mapped[str] = mapped_column(String(255))
+"""
+
+WORKER = """\
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+import fakevuln
+from models import Rule
+
+
+def run_rules(session: Session):
+    for rule in session.scalars(select(Rule)):
+        fakevuln.evaluate(rule.expr)
+"""
+
+HELPERS = """\
+import fakevuln
+
+
+def handle(text):
+    return fakevuln.parse(text)
+
+
+def banner():
+    return fakevuln.render("fixed")
+
+
+def misc(value):
+    return fakevuln.other(value)
+"""
+
+
+def _fake_advisory(osv_id: str, cve: str, symbol: str, cvss: str) -> dict:
+    return {
+        "id": osv_id,
+        "summary": f"{symbol} is unsafe",
+        "details": "Unsafe handling.",
+        "aliases": [cve],
+        "severity": [{"type": "CVSS_V3", "score": cvss}],
+        "database_specific": {"cwe_ids": ["CWE-94"]},
+        "affected": [
+            {
+                "package": {"name": "fakevuln", "ecosystem": "PyPI"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0"}]}
+                ],
+                "ecosystem_specific": {"imports": [{"path": "fakevuln", "symbols": [symbol]}]},
+            }
+        ],
+    }
+
+
+CRITICAL = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+
+@pytest.fixture(scope="module")
+def fake_app(tmp_path_factory):
+    """A repo calling fakevuln three ways, and a venv with fakevuln installed."""
+    base = tmp_path_factory.mktemp("exploitable")
+    env = base / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(env)], check=True)
+    (site,) = (env / "lib").glob("python*/site-packages")
+    (site / "fakevuln").mkdir()
+    (site / "fakevuln" / "__init__.py").write_text(FAKE_LIB)
+    repo = base / "repo"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("flask==3.0.0\nfakevuln==1.0.0\n")
+    (repo / "views.py").write_text(VIEWS)
+    (repo / "helpers.py").write_text(HELPERS)
+    (repo / "localparse.py").write_text(LOCALPARSE)
+    (repo / "models.py").write_text(MODELS)
+    (repo / "worker.py").write_text(WORKER)
+    return repo, env / "bin" / "python"
+
+
+@pytest.fixture
+def fake_osv(osv):
+    osv.clear()
+    for advisory in (
+        _fake_advisory("GHSA-fake-parse", "CVE-2099-1001", "parse", CRITICAL),
+        _fake_advisory("GHSA-fake-render", "CVE-2099-1002", "render", CRITICAL),
+        _fake_advisory("GHSA-fake-compile", "CVE-2099-1003", "compile", CRITICAL),
+        _fake_advisory("GHSA-fake-evaluate", "CVE-2099-1004", "evaluate", CRITICAL),
+    ):
+        osv[advisory["id"]] = advisory
+    return osv
+
+
+def _dep_scan(fake_app):
+    repo, python = fake_app
+    result = scan(repo, load_rules(), python=python, cache=False, sca=True)
+    by_cve = {}
+    for f in result.findings:
+        if f.rule.startswith("dep-"):
+            by_cve[f.rule.split(".")[1]] = f
+    return result, by_cve
+
+
+needs_engines = pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_langserver(),
+    reason="needs Opengrep and basedpyright-langserver",
+)
+
+
+@needs_engines
+def test_request_input_reaching_a_vulnerable_function_is_taint_flow(fake_app, fake_osv):
+    _, by_cve = _dep_scan(fake_app)
+
+    # (a) request input reaches fakevuln.parse, across files
+    f = by_cve["CVE-2099-1001"]
+    assert f.rule == "dep-taint.CVE-2099-1001.http_input"
+    assert f.evidence_tier == EvidenceTier.taint_flow
+    assert f.cwe == "CWE-94"
+    assert (f.flow[0].file, f.flow[0].kind) == ("views.py", StepKind.source)
+    assert (f.sink.file, f.sink.line) == ("helpers.py", 5)
+    assert "fakevuln.parse" in f.sink.note
+    # localparse.parse(request...) is written like the call but is not it
+    assert "more flows" not in f.sink.note
+    assert [a.kind for a in f.assumptions] == ["vulnerable-argument-unknown"]
+    assert (f.base_severity, f.severity) == (Severity.critical, Severity.high)
+
+    # (b) only a constant reaches fakevuln.render: called, not shown exploitable
+    f = by_cve["CVE-2099-1002"]
+    assert f.rule == "dep-pypi-vulnerable.CVE-2099-1002"
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("helpers.py", 9)
+    assert "called, no untrusted input found" in f.sink.note
+    assert [a.kind for a in f.assumptions] == ["untrusted-input-not-shown"]
+    assert (f.base_severity, f.severity) == (Severity.high, Severity.medium)
+
+    # (c) the package is in use, but not its vulnerable fakevuln.compile
+    f = by_cve["CVE-2099-1003"]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.sink.file == "requirements.txt"
+    assert "no resolved call reaches fakevuln.compile" in f.sink.note
+    assert f.severity == Severity.medium
+
+    # request input stored in a model column, read back into fakevuln.evaluate
+    f = by_cve["CVE-2099-1004"]
+    assert f.rule == "dep-taint.CVE-2099-1004.store"
+    assert (f.flow[0].file, f.sink.file, f.sink.line) == ("views.py", "worker.py", 10)
+
+
+@needs_engines
+def test_exploitable_path_output_is_deterministic(fake_app, fake_osv):
+    first, _ = _dep_scan(fake_app)
+    second, _ = _dep_scan(fake_app)
+    assert to_canonical_json(first) == to_canonical_json(second)

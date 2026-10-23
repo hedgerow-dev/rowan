@@ -3,6 +3,7 @@
 
 import os
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -456,6 +457,45 @@ def test_generated_java_files_are_reported_not_analyzed(tmp_path):
         "src/main/java/build/App.java",
         "src/main/java/target/Late.java",
     ]
+
+
+@pytest.mark.parametrize(
+    ("source", "generated"),
+    [
+        # A field-level @Generated in a hand-written entity is not the type's.
+        (
+            "@Entity public class User {\n    @Generated(GenerationTime.INSERT)\n"
+            "    private Long id;\n}\n",
+            False,
+        ),
+        ("@Entity\npublic class User {\n    @Generated\n    private Long id;\n}\n", False),
+        ('@Generated("x")\n@Entity public class User {}\n', True),
+        ("/** Doc. */\n@Entity @javax.annotation.Generated public final class User {}\n", True),
+        ("// @Generated\npublic class User {}\n", False),
+        ('@Generated(\n    value = "gen",\n    date = "2024")\nclass User {}\n', True),
+    ],
+)
+def test_only_a_generated_annotation_on_the_top_level_type_counts(tmp_path, source, generated):
+    _write(tmp_path, "User.java", "package a;\n\n" + source)
+    assert opengrep._generated_java(tmp_path, "User.java") is generated
+
+
+def test_generated_java_check_is_linear_on_blank_lines(tmp_path):
+    _write(tmp_path, "A.java", "\n" * 200_000)  # the old regex took ~25 s here
+    start = time.perf_counter()
+    assert opengrep._generated_java(tmp_path, "A.java") is False
+    assert time.perf_counter() - start < 2
+
+
+def test_oversized_java_is_too_large_and_never_read(tmp_path, monkeypatch):
+    text = "@Generated\npublic class A {}\n" + "//\n" * opengrep.MAX_TARGET_BYTES
+    _write(tmp_path, "A.java", text)
+
+    def no_read(self):
+        raise AssertionError(f"read {self}")
+
+    monkeypatch.setattr(Path, "read_bytes", no_read)
+    assert opengrep.excluded(tmp_path, ["A.java"]) == {"A.java": True}
 
 
 @needs_opengrep

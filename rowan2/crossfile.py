@@ -58,8 +58,16 @@ import yaml
 from rowan2 import opengrep, stores
 from rowan2.guards import Repo, guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _module_name
-from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, _NoAliasDumper
-from rowan2.schema import Assumption, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
+from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
+from rowan2.schema import (
+    Assumption,
+    EvidenceTier,
+    Finding,
+    FlowStep,
+    Severity,
+    SourceKind,
+    StepKind,
+)
 
 # A round is one Opengrep run and one step across a call, into a callee or back out to
 # a caller, so a chain through n functions needs about n rounds. Real chains from an
@@ -493,19 +501,19 @@ def _index(root: Path, rel: str) -> _File:
     tree = None if data is None else opengrep.parse_python(data)
     if tree is None:
         return out
-    lines = data.split(b"\n")
-    starts = [0]
-    for line in lines[:-1]:
-        starts.append(starts[-1] + len(line) + 1)
+    # Lines as ast (and resolve_py) number them: ended by \r\n, \r or \n, not \f.
+    lines = re.split(rb"\r\n|\r|\n", data)
+    starts = [0] + [m.end() for m in re.finditer(rb"\r\n|\r|\n", data)]
 
     def off(line: int, col: int) -> int:
-        return starts[line - 1] + col if line - 1 < len(starts) else -1
+        return starts[line - 1] + col if 0 < line <= len(starts) else -1
 
     def span(node: ast.AST) -> Span:
         return off(node.lineno, node.col_offset), off(node.end_lineno, node.end_col_offset)
 
     def char_col(line: int, col: int) -> int:
-        return len(lines[line - 1][:col].decode("utf-8", errors="replace"))
+        text = lines[line - 1] if 0 < line <= len(lines) else b""
+        return len(text[:col].decode("utf-8", errors="replace"))
 
     module = _module_name(Path(rel))
 
@@ -809,6 +817,9 @@ class _Walk:
         self.unresolved: set[tuple] = set()
         self.bounded: set[tuple] = set()
         self.round = 0
+        # class id -> file -> (line, col) of the calls whose arguments are its only
+        # sinks, or None for the class sink patterns as they are (dep_flows)
+        self.sites: dict[str, dict[str, list[tuple[int, int]]]] | None = None
 
     def file(self, rel: str) -> _File:
         if rel not in self.files:
@@ -970,8 +981,18 @@ class _Walk:
         return [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
 
     def sink_nodes(self, hit: _Hit) -> list[tuple]:
-        """The sink nodes a round 0 hit ends at."""
-        return [(hit.cls, "sink", *hit.sink)]
+        """The sink nodes a round 0 hit ends at. With `sites`, a hit counts only inside
+        an argument of one of its class's calls, and the call is the sink."""
+        if self.sites is None:
+            return [(hit.cls, "sink", *hit.sink)]
+        path, start, end = hit.sink
+        f = self.file(path)
+        for key in self.sites.get(hit.cls, {}).get(path, []):
+            call = f.by_key.get(key)
+            args = [a for a in [*call.args, *call.keywords.values()] if a] if call else []
+            if any(a[0] <= start and end <= a[1] for a in args):
+                return [(hit.cls, "sink", path, *call.span)]
+        return []
 
     def run(self) -> None:
         self.follow(self.search())
@@ -1320,20 +1341,26 @@ def _second_order(
     timeout: int,
     kinds: dict,
     accesses: tuple[list[stores.Access], list[stores.Access]] | None = None,
+    classes: list[BugClass] | None = None,
+    sites: dict[str, dict[str, list[tuple[int, int]]]] | None = None,
 ) -> tuple[list[Finding], set, int]:
     """Findings through stores, and the walks' unresolved calls and bounds hit.
 
     Backward, as the call walk is: first which reads of a store some write could have
     filled reach a sink of each class, then, for those reads only, whether a real
     source reaches a write of the same key under that class's sanitizers. A store
-    with no tainted write is no source, so most store reads never count."""
+    with no tainted write is no source, so most store reads never count. `classes`
+    and `sites` replace the ruleset's classes and their sinks (dep_flows)."""
     writes, reads = accesses or _accesses(root, ruleset)
     classes = [
-        c for c in ruleset.classes if c.language == "python" and SourceKind.store in c.source_kinds
+        c
+        for c in (ruleset.classes if classes is None else classes)
+        if c.language == "python" and SourceKind.store in c.source_kinds
     ]
     if not reads or not classes or not kinds:
         return [], set(), 0
     rwalk = _StoreWalk(root, ruleset, edges, opaque, timeout, classes, reads=reads)
+    rwalk.sites = sites
     rwalk.run()
     at = {(r.file, r.start, r.end): r for r in reads}
     found = [(at[src[2:5]], src, sink, steps, a) for src, sink, steps, a in rwalk.chains()]
@@ -1555,6 +1582,109 @@ def analyze(
     files = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.bounded, key=str))
     stats = Stats(len(unresolved), len(files) + bounded, frozenset(unresolved), files)
     return findings, stats
+
+
+# ---------------------------------------------------------------------------
+# Dependency CVEs: untrusted input reaching a vulnerable library function
+# ---------------------------------------------------------------------------
+
+# The source kinds an attacker drives, or stored where an attacker could have written.
+DEP_SOURCE_KINDS = (
+    SourceKind.http_input,
+    SourceKind.tool_param,
+    SourceKind.llm_output,
+    SourceKind.file,
+    SourceKind.store,
+)
+
+# (source kind, flow steps from the source to the argument, assumptions made)
+DepFlow = tuple[SourceKind, list[FlowStep], list[Assumption]]
+
+
+def dep_flows(
+    root: Path,
+    ruleset: RuleSet,
+    timeout: int,
+    search: Search,
+    edges: list[CallEdge],
+    targets: dict[str, list[CallEdge]],
+) -> tuple[dict[str, list[DepFlow]], Stats]:
+    """For each library function in `targets` (its qualified name -> the resolved calls
+    to it), the chains from a real source, in the same file or across files, or from a
+    store read some tainted write could have filled, to any argument of one of those
+    calls. The same walks as analyze(), each function a class whose only sinks are the
+    arguments of its calls: a parameter that reaches one asks what its callers pass,
+    and so on (rowan2.deps). `search` is demand()'s; `edges` every edge resolved since,
+    so the opaque calls are worked out again for them. A call whose name cannot be read
+    at its site counts in calls_unresolved."""
+    root = Path(root).resolve()
+    if not targets or not search.kinds:
+        return {}, Stats()
+    syntax, lines = _SYNTAX["python"], _Lines(root)
+    classes, sites, callee_of = [], {}, {}
+    unread = set()
+    for i, callee in enumerate(sorted(targets)):
+        tokens = {t for e in targets[callee] if (t := _token(lines, e, syntax))}
+        unread |= {(e.file, e.line, e.col) for e in targets[callee] if not _token(lines, e, syntax)}
+        if not tokens:
+            continue
+        cid = f"dep-call-{i}"
+        callee_of[cid] = callee
+        sites[cid] = {}
+        for e in sorted(targets[callee], key=lambda e: (e.file, e.line, e.col)):
+            sites[cid].setdefault(e.file, []).append((e.line, e.col))
+        sinks = [
+            Sink(id=f"arg-{j}", reason=f"an argument of a call to {callee}", opengrep=p)
+            for j, p in enumerate(_arg_sinks(tokens, syntax))
+        ]
+        # Built without validation: no fixtures, and no sanitizer clears this class.
+        classes.append(
+            BugClass.model_construct(
+                id=cid,
+                language="python",
+                cwe="CWE-1395",
+                base_severity=Severity.medium,
+                sink_class=cid,
+                source_kinds=list(DEP_SOURCE_KINDS),
+                message=f"untrusted input reaches {callee}",
+                sinks=sinks,
+            )
+        )
+    if not classes:
+        return {}, Stats(len(unread), 0, frozenset(unread))
+    opaque = opaque_calls(root, edges)
+    kinds = {at: set(k) for at, k in search.kinds.items()}
+    walk = _Walk(root, ruleset, edges, opaque, timeout, classes)
+    walk.sites = sites
+    walk.kinds = {at: set(k) for at, k in kinds.items()}
+    # The store walks need only the source search, so they run beside the call walk.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(
+            _second_order,
+            root,
+            ruleset,
+            edges,
+            opaque,
+            timeout,
+            kinds,
+            (search.writes, search.reads),
+            classes,
+            sites,
+        )
+        walk.prune()
+        # A source's functions, and the calls' own files for one at module level.
+        files = {path for path, _ in walk.near} | {f for s in sites.values() for f in s}
+        walk.walk(sorted(files), real=True)
+        stored, unresolved, bounded = second.result()
+    out: dict[str, list[DepFlow]] = {}
+    for src, _, steps, assumptions in walk.chains():
+        out.setdefault(callee_of[src[0]], []).append((SourceKind(src[5]), steps, assumptions))
+    for f in stored:
+        flow = (SourceKind.store, list(f.flow), list(f.assumptions))
+        out.setdefault(callee_of[f.rule.split(".")[0]], []).append(flow)
+    unresolved |= walk.unresolved | unread
+    stats = Stats(len(unresolved), len(walk.bounded) + bounded, frozenset(unresolved))
+    return out, stats
 
 
 # ---------------------------------------------------------------------------

@@ -216,3 +216,17 @@ def test_deep_or_odd_files_are_left_out_not_a_crash(tmp_path):
     for rel in ["deep.py", "chain.py", "zero.py"]:
         assert crossfile._index(tmp_path, rel).calls == {}
     assert crossfile.count_calls(tmp_path, ["deep.py", "chain.py", "zero.py"]) == 0
+
+
+def test_index_counts_lines_the_way_python_does(tmp_path):
+    # ast ends a line at \r\n, \r or \n (not \f); offsets and call keys must agree.
+    # Three lone CRs used to put ast's lines past _index's and crash with IndexError.
+    source = b"# a\r# b\r# c\rimport os\r\n\fdef f(x):\n    os.system(x)\n"
+    (tmp_path / "cr.py").write_bytes(source)
+    index = crossfile._index(tmp_path, "cr.py")
+    ((span, call),) = index.calls.items()
+    assert source[span[0] : span[1]] == b"os.system(x)"
+    assert call.key == (6, 7)  # tokenizer line of `system`, character column
+    assert index.funcs["cr.f"].line == 5
+    ((start, end, _),) = index.spans
+    assert source[start:end].startswith(b"def f(x):")

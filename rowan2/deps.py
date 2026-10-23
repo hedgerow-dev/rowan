@@ -1,39 +1,67 @@
 """Dependency CVEs: v1's SCA pass behind the v2 schema, with v2's call resolver for
-reachability.
+reachability and v2's walks for exploitability.
 
 v1 (rowan.passes.sca.SCAPass) parses the manifests and lockfiles, asks osv.dev about
 each package and matches versions; its CVE findings are mapped onto v2 findings here,
 and its EPSS, typosquat, install-hook and phantom-dependency checks are not used.
 
 Checking sends package names and versions to osv.dev, so it runs only when asked
-(`rowan2 scan --sca`). Without it the manifests are found and listed in the
-`dependencies` coverage entry as not analyzed, and nothing touches the network.
+(`rowan2 scan --sca`). Without it the manifests are found and listed by name in the
+`dependencies` coverage entry as not analyzed: nothing is parsed and nothing touches
+the network. With it, a manifest that cannot be parsed is a coverage gap.
 
-Evidence tier, per advisory: artifact-verified when the advisory's own vulnerable
-function (symbols OSV lists for the package, or qualified names in the advisory
-text) is the target of a call v2's resolver resolved; the call site is the sink. A
-known-malicious package (OSV's MAL- feed) is artifact-verified by the manifest pin
-alone. Every other advisory is pattern-only, which the schema caps at medium: no
-resolved call reaches the function, only v1's per-package map of risky APIs matched
-(the package is in use, but that says nothing about this CVE), no function is known,
-or the package is not Python.
+An advisory's vulnerable functions come from rowan2.vulndata when it is installed,
+else from what the OSV record holds (`_symbols`): the symbols it lists for the package
+(confidence high) and the qualified names in its text (confidence low). A call site
+counts only when v2's resolver resolved its callee to one of them, or to a method or
+the constructor of a class one of them names, and only a symbol from structured data
+may name a class: a class named in prose matches nothing but its `__init__`.
+
+Evidence tier, per advisory, best first:
+
+* taint-flow: a real source (http_input, tool_param, llm_output, file, or a store
+  some tainted write fills) reaches an argument of such a call, in the file or across
+  files (rowan2.crossfile.dep_flows, the walks the class rules use). Rule
+  `dep-taint.<advisory>.<source kind>`, the advisory's CWE and severity. Which
+  argument is the dangerous one is not known (assumption vulnerable-argument-unknown),
+  and a function named only by the advisory's text is vulnerable-function-inferred.
+* artifact-verified: such a call exists but no untrusted input was found reaching
+  it. Called is not exploitable, so the rule's base is the advisory's severity capped
+  at high, less one level for untrusted-input-not-shown: medium at most, which is
+  never below pattern-only for a high or critical advisory. A known-malicious package
+  (OSV's MAL- feed) pinned to a version the advisory lists is artifact-verified too.
+* pattern-only, which the schema caps at medium: no resolved call reaches the
+  function, only v1's per-package map of risky APIs matched (the package is in use,
+  but that says nothing about this CVE), no function is known, the package is not
+  Python, or the version is not pinned (version-unpinned: the installed version may
+  not be affected, so a call to the function is no proof). A taint flow into the
+  function keeps its tier with an unpinned version, since the flow is computed, but
+  version-unpinned costs it a level: medium at most.
+
+The canonical advisory id (its first CVE alias, else its own id) is in the rule, so a
+finding's id names the vulnerability and does not change with the rest of OSV's data.
 
 With --sca the output also depends on osv.dev's data at scan time, so the manifests
 are hashed into input_hash (input_hash below), but advisories can still change.
 """
 
+import ast
 import hashlib
 import os
 import re
-from pathlib import Path
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from rowan.artifacts import is_dependency_manifest
 from rowan.core.advisory_functions import extract_vulnerable_symbols
 from rowan.core.phantom_deps import _normalize, import_roots_for_distribution
-from rowan.core.version_ranges import is_exact_version
+from rowan.core.version_ranges import is_exact_version, spec_overlaps_vulnerable_intervals
 from rowan.core.vuln_functions import get_vulnerable_functions
 from rowan.passes.sca import SCAPass, _affected_for
 from rowan2 import opengrep
+from rowan2.crossfile import DepFlow, Stats
+from rowan2.guards import filter_guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver
 from rowan2.schema import (
     Assumption,
@@ -51,6 +79,29 @@ DEFAULT_CWE = "CWE-1395"
 _CWE = re.compile(r"^CWE-[0-9]+$")
 _MAX_SNIPPET = 200
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+try:  # per-CVE vulnerable functions from several sources, when it has landed
+    from rowan2.vulndata import VulnSymbol
+    from rowan2.vulndata import symbols as vulndata_symbols
+except ImportError:
+    vulndata_symbols = None
+
+    @dataclass(frozen=True)
+    class VulnSymbol:
+        """One vulnerable function of an advisory, in rowan2.vulndata's shape."""
+
+        advisory_id: str
+        qualname: str  # an importable dotted name
+        source: str  # "osv" | "fix-commit" | "curated"
+        confidence: str  # "high" | "low"
+
+
+# What answers whether untrusted input reaches the calls: (all resolved edges, library
+# function -> its resolved calls) -> (function -> flows, what the walks could not
+# follow). scan.py binds rowan2.crossfile.dep_flows to the scan's ruleset and search.
+Flows = Callable[
+    [list[CallEdge], dict[str, list[CallEdge]]], tuple[dict[str, list[DepFlow]], Stats]
+]
 
 
 def discover(target: Path) -> tuple[Path, list[str]]:
@@ -79,30 +130,28 @@ def discover(target: Path) -> tuple[Path, list[str]]:
 
 
 def scan_deps(
-    target: Path, resolver: Resolver | None, network: bool
+    target: Path, resolver: Resolver | None, network: bool, flows: Flows | None = None
 ) -> tuple[list[Finding], LanguageCoverage | None]:
     """Findings and the `dependencies` coverage entry (None when there are no
-    manifests). `network=False` checks nothing: every manifest is listed as not
+    manifests). `network=False` reads nothing: every manifest is listed as not
     analyzed. `resolver` answers the reachability questions; None means no call is
-    resolved."""
+    resolved. `flows` answers the exploitability question; None means it is not
+    asked."""
     root, files = discover(target)
     if not files:
         return [], None
+    if not network:
+        return [], _coverage(files, set(files))
     sca = SCAPass()
     sca._scan_root = root  # bounds v1's gradle.properties walk
-    # A manifest beside a lockfile that pins its packages is covered by the lockfile.
-    kept = sorted(
-        p.relative_to(root).as_posix() for p in sca._prefer_lockfiles([root / f for f in files])
-    )
-    if not network:
-        return [], _coverage(kept, set(kept))
+    kept = _prefer_lockfiles(sca, root, files)
 
     failed: set[str] = set()
     raw = []  # (manifest, v1 finding)
     for rel in kept:
         try:
             got = _check(sca, root / rel)
-        except Exception:  # OSV answers are untrusted input to v1 code: a gap, not a crash
+        except Exception:  # OSV answers and the files are untrusted input to v1 code
             got = None
         if got is None:
             failed.add(rel)
@@ -110,23 +159,49 @@ def scan_deps(
         found, complete = got
         if not complete:
             failed.add(rel)
-        raw += [(rel, f) for f in found]
+        raw += [(rel, f) for f in found if _affected(f, sca._vuln_cache)]
 
     raw = _one_per_vulnerability(raw)
-    # (this advisory's functions, v1's per-package functions) for each finding
-    functions = [
-        (
-            _cve_functions(f.metadata, sca._vuln_cache.get(f.metadata.get("cve_id"))),
-            _pypi(f, get_vulnerable_functions),
-        )
+    symbols = [_symbols(f.metadata, sca._vuln_cache.get(f.metadata.get("cve_id"))) for _, f in raw]
+    # v1's per-package map of risky APIs: curated, but not about any one CVE
+    package = [
+        [VulnSymbol("", fn, "curated", "high") for fn in _pypi(f, get_vulnerable_functions)]
         for _, f in raw
     ]
-    edges = _reaching_edges(resolver, {fn for pair in functions for fns in pair for fn in fns})
-    findings = [
-        _finding(root, rel, f, sca, edges, *fns)
-        for (rel, f), fns in zip(raw, functions, strict=True)
+    wanted: dict[str, set[str]] = {}  # name a call is written with -> import roots
+    classes = set()  # classes named by structured data: their methods count
+    for (_, f), syms in zip(
+        raw, [a + b for a, b in zip(symbols, package, strict=True)], strict=True
+    ):
+        for sym in syms:
+            name, roots = _called_as(sym.qualname), _roots(sym.qualname, str(f.metadata["package"]))
+            wanted.setdefault(name, set()).update(roots)
+            last = sym.qualname.rsplit(".", 1)[-1]
+            if "." in sym.qualname and last[:1].isupper() and sym.confidence == "high":
+                classes.add(sym.qualname)
+    edges = _reaching_edges(resolver, wanted, classes)
+
+    hits = [
+        _hits(edges, syms, str(f.metadata["package"]))
+        for (_, f), syms in zip(raw, symbols, strict=True)
     ]
-    return findings, _coverage(kept, failed)
+    taint, stats = None, Stats()
+    if flows is not None and edges is not None:
+        targets: dict[str, set[CallEdge]] = {}
+        for found in hits:
+            for e in found:
+                targets.setdefault(str(e.callee), set()).add(e)
+        taint = {}
+        if targets:
+            taint, stats = flows(
+                edges, {c: sorted(es, key=_at) for c, es in sorted(targets.items())}
+            )
+    partial = bool(stats.calls_unresolved or stats.bounds_hit)
+    findings = [
+        _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
+        for (rel, f), syms, pkg, found in zip(raw, symbols, package, hits, strict=True)
+    ]
+    return findings, _coverage(kept, failed, stats)
 
 
 def input_hash(base: str, target: Path) -> str:
@@ -155,7 +230,7 @@ def _one_per_vulnerability(raw: list) -> list:
     best = {}
     for rel, f in raw:
         meta = f.metadata
-        ids = {str(meta.get("cve_id", "")), *map(str, meta.get("aliases", []))}
+        ids = {str(meta.get("cve_id", "")), *_aliases(meta)}
         cves = sorted(i for i in ids if i.startswith("CVE-"))
         key = (rel, meta["package"], meta.get("version"), cves[0] if cves else min(ids))
         rank = (-Severity(f.severity.value).rank, str(meta.get("cve_id", "")))
@@ -164,14 +239,79 @@ def _one_per_vulnerability(raw: list) -> list:
     return [(rel, f) for _, (_, rel, f) in sorted(best.items(), key=lambda kv: str(kv[0]))]
 
 
-def _coverage(kept: list[str], failed: set[str]) -> LanguageCoverage:
+def _coverage(kept: list[str], failed: set[str], stats: Stats | None = None) -> LanguageCoverage:
+    """The manifests, and the calls and bounds the walks to the vulnerable calls could
+    not follow."""
+    stats = stats or Stats()
     return LanguageCoverage(
         files_parsed=len(kept) - len(failed),
         files_failed=len(failed),
-        calls_unresolved=0,
-        bounds_hit=0,
+        calls_unresolved=stats.calls_unresolved,
+        bounds_hit=stats.bounds_hit,
         failed_files=sorted(failed),
     )
+
+
+def _prefer_lockfiles(sca: SCAPass, root: Path, files: list[str]) -> list[str]:
+    """The manifests to check: one beside a lockfile that pins its packages is
+    covered by the lockfile (v1's rule). A lockfile that does not parse covers
+    nothing, and is checked, and fails, on its own."""
+    present = set(files)
+    kept = []
+    for rel in files:
+        here = PurePosixPath(rel)
+        locks = [(here.parent / n).as_posix() for n in sca._MANIFEST_LOCKFILES.get(here.name, ())]
+        if not any(lock in present and _parses(sca, root / lock) for lock in locks):
+            kept.append(rel)
+    return kept
+
+
+def _parses(sca: SCAPass, path: Path) -> bool:
+    try:
+        return bool(sca._extract_packages(path))
+    except Exception:  # a hostile lockfile (`[]`, nesting past the recursion limit)
+        return False
+
+
+def _aliases(meta: dict) -> list[str]:
+    aliases = meta.get("aliases")
+    return [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) else []
+
+
+def _canonical(meta: dict) -> str:
+    """The advisory's first CVE alias, else its own id, in rule-id characters."""
+    advisory = str(meta.get("cve_id", ""))
+    cves = sorted(a for a in {advisory, *_aliases(meta)} if a.startswith("CVE-"))
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", cves[0] if cves else advisory) or "unknown"
+
+
+def _affected(v1, records: dict) -> bool:
+    """False for a known-malicious advisory whose versions leave out the pinned one.
+    OSV is asked about pinned versions, but the answer is not trusted to have checked."""
+    meta = v1.metadata
+    version = str(meta.get("version", ""))
+    if not meta.get("malicious") or not is_exact_version(version):
+        return True
+    record = records.get(meta.get("cve_id"))
+    affected = record.get("affected") if isinstance(record, dict) else None
+    entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
+    pkg = {"name": str(meta.get("package", "")), "ecosystem": str(meta.get("ecosystem", ""))}
+    entries = _affected_for(pkg, entries) if entries else []
+    exact = version.removeprefix("==").strip().removeprefix("v")
+    listed = [
+        str(v).removeprefix("v")
+        for e in entries
+        if isinstance(e.get("versions"), list)
+        for v in e["versions"]
+    ]
+    if exact in listed:
+        return True
+    try:
+        overlap = spec_overlaps_vulnerable_intervals(f"=={exact}", entries)
+    except (AttributeError, KeyError, TypeError, ValueError):  # malformed ranges
+        overlap = None
+    # With no version data the advisory covers the package as a whole.
+    return bool(overlap) or (overlap is None and not listed)
 
 
 def _check(sca: SCAPass, path: Path) -> tuple[list, bool] | None:
@@ -201,15 +341,22 @@ def _pypi(v1, functions) -> list[str]:
     return functions(str(meta.get("package", "")))
 
 
-def _cve_functions(meta: dict, record) -> list[str]:
-    """This advisory's own vulnerable functions, for a Python package: the symbols
-    its OSV record lists for the package (affected[].ecosystem_specific or
-    database_specific, as `symbols` or `imports: [{path, symbols}]`), and the
-    qualified names in its text (v1's advisory_functions)."""
+def _symbols(meta: dict, record) -> list[VulnSymbol]:
+    """This advisory's own vulnerable functions, for a Python package, one per name:
+    the symbols its OSV record lists for the package (affected[].ecosystem_specific or
+    database_specific, as `symbols` or `imports: [{path, symbols}]`) with confidence
+    high, the qualified names in its text (v1's advisory_functions) with confidence
+    low, and rowan2.vulndata's offline pack, which knows only the advisories it was
+    built from. Where two name one function, high confidence wins."""
     if str(meta.get("ecosystem", "")).lower() != "pypi":
         return []
     name = str(meta.get("package", ""))
-    found = set(extract_vulnerable_symbols(str(meta.get("details", "")), name))
+    advisory = str(meta.get("cve_id", ""))
+    found = {
+        q: VulnSymbol(advisory, q, "osv", "low")
+        for q in extract_vulnerable_symbols(str(meta.get("details", "")), name)
+        if _SYMBOL.match(q)
+    }
     affected = record.get("affected") if isinstance(record, dict) else None
     entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
     pkg = {"name": name, "ecosystem": "PyPI"}
@@ -227,29 +374,103 @@ def _cve_functions(meta: dict, record) -> list[str]:
                 for symbol in symbols if isinstance(symbols, list) else []:
                     full = f"{path}.{symbol}" if path else str(symbol)
                     if _SYMBOL.match(full):
-                        found.add(full)
-    return sorted(found)
+                        found[full] = VulnSymbol(advisory, full, "osv", "high")
+    for sym in _packed(name, sorted({advisory, *_aliases(meta)} - {""})):
+        if _SYMBOL.match(sym.qualname) and (
+            sym.qualname not in found or found[sym.qualname].confidence != "high"
+        ):
+            found[sym.qualname] = sym
+    return [found[q] for q in sorted(found)]
 
 
-def _reaching_edges(resolver: Resolver | None, entries: set[str]) -> list[CallEdge] | None:
-    """Every resolved call edge once the calls that may land on one of these
-    functions are asked about, or None when calls could not be resolved."""
-    if resolver is None:
-        return None
-    if not entries:
+def _packed(package: str, ids: list[str]) -> list[VulnSymbol]:
+    """rowan2.vulndata's symbols, or none when it is not installed or its pack does not
+    load."""
+    if vulndata_symbols is None:
         return []
     try:
-        # calls_to asks every call written with one of these names. Its own result
-        # keeps exact (file, qualname) matches only, while a library function is
-        # often defined in a submodule of the name it is imported by (requests.get
-        # is requests.api.get), so the match is made on every edge resolved.
-        resolver.calls_to({(None, fn) for fn in entries})
+        return vulndata_symbols("PyPI", package, ids)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def _called_as(qualname: str) -> str:
+    """The name a call to this function is written with: a constructor's class name."""
+    parts = qualname.split(".")
+    return parts[-2] if parts[-1] == "__init__" and len(parts) > 1 else parts[-1]
+
+
+def _roots(qualname: str, package: str) -> set[str]:
+    """The import roots a file must import from to call this function of the package."""
+    if "." in qualname:
+        return {_normalize(qualname.split(".")[0])}
+    return import_roots_for_distribution(package)
+
+
+def _imported(root: Path, rel: str) -> set[str]:
+    """The normalized top-level modules a file imports from, in any scope."""
+    data = opengrep.read_source(root / rel, root)
+    tree = None if data is None else opengrep.parse_python(data)
+    out = set()
+    for node in ast.walk(tree) if tree is not None else ():
+        if isinstance(node, ast.Import):
+            out.update(_normalize(a.name.split(".")[0]) for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            out.add(_normalize(node.module.split(".")[0]))
+    return out
+
+
+def _at(e: CallEdge) -> tuple:
+    return (e.file, e.line, e.col, e.callee or "")
+
+
+def _reaching_edges(
+    resolver: Resolver | None, wanted: dict[str, set[str]], classes: set[str]
+) -> list[CallEdge] | None:
+    """Every resolved call edge once the calls that may land on one of the vulnerable
+    functions are asked about, or None when calls could not be resolved.
+
+    `wanted` maps the name a call to one is written with to the import roots of its
+    package. Only calls by such a name in a file that imports from one of those roots
+    are asked about, so a repo's every `.get(` is not resolved for `requests.get`; a
+    function reached only through a repo module that re-exports it is missed. Then,
+    for a class in `classes`, every call in the functions that construct it, so the
+    calls of its methods on the new object are resolved too. The match itself is made
+    on every edge resolved: a library function is often defined in a submodule of the
+    name it is imported by (requests.get is requests.api.get)."""
+    if resolver is None:
+        return None
+    if not wanted:
+        return []
+    try:
+        # The resolver's own index of calls by name (calls_to asks every one).
+        resolver._index()
+        imports: dict[str, set[str]] = {}  # by file
+        asked = []
+        for name, roots in sorted(wanted.items()):
+            for i in resolver.by_name.get(name, []):
+                rel = resolver.repo.rel(resolver.repo.sites[i].src)
+                if rel not in imports:
+                    imports[rel] = _imported(resolver.root, rel)
+                if imports[rel] & roots:
+                    asked.append(i)
+        resolver._ask(asked)
+        made = {
+            (e.file, e.caller)
+            for e in resolver.edges()
+            if e.callee
+            and e.callee_file is None
+            and e.callee.endswith(".__init__")
+            and any(_matches(e.callee, c, "") for c in classes)
+        }
+        if made:
+            resolver.calls_in(made)
     except LangserverError:
         return None
     return resolver.edges()
 
 
-def _matches(callee: str, entry: str, package: str) -> bool:
+def _matches(callee: str, entry: str, package: str, classes: bool = True) -> bool:
     """Whether a resolved callee is the vulnerable function `entry` of `package`.
 
     A bare entry ("from_pretrained") matches a callee in the package's import
@@ -257,15 +478,29 @@ def _matches(callee: str, entry: str, package: str) -> bool:
     ("requests.get") matches itself, or the same names re-exported from a submodule
     ("requests.api.get"): same head, same tail, and only module names (lowercase)
     between, so a method of a class ("yaml.loader.Loader.load") does not match.
+
+    With `classes`, an entry may name a class: its constructor ("Template" matches
+    "jinja2.environment.Template.__init__") and, for a qualified entry, its methods
+    ("fakevuln.Parser" matches "fakevuln.core.Parser.feed"). Without it a constructor
+    matches only an entry that names `__init__` itself.
     """
-    parts = callee.removesuffix(".__init__").split(".")  # a constructor names its class
+    ctor = callee.endswith(".__init__") and not entry.endswith(".__init__")
+    if ctor and not classes:
+        return False
+    parts = callee.removesuffix(".__init__").split(".") if ctor else callee.split(".")
     if "." not in entry:
         return (
             len(parts) > 1
             and parts[-1] == entry
             and (_normalize(parts[0]) in import_roots_for_distribution(package))
         )
-    want = entry.split(".")
+    if _qualified(parts, entry.split(".")):
+        return True
+    method = classes and not ctor and entry.rsplit(".", 1)[-1][:1].isupper()
+    return method and len(parts) > 2 and _qualified(parts[:-1], entry.split("."))
+
+
+def _qualified(parts: list[str], want: list[str]) -> bool:
     if parts[0] != want[0] or len(parts) < len(want):
         return False
     tail = len(parts) - (len(want) - 1)
@@ -273,18 +508,21 @@ def _matches(callee: str, entry: str, package: str) -> bool:
     return parts[tail:] == want[1:] and all(m[:1].islower() or m[:1] == "_" for m in middle)
 
 
-def _hits(edges: list[CallEdge] | None, functions: list[str], package: str) -> list[CallEdge]:
+def _matching(callee: str, symbols: list[VulnSymbol], package: str) -> list[VulnSymbol]:
+    """The symbols a resolved callee is. Only structured data may name a class."""
+    return [s for s in symbols if _matches(callee, s.qualname, package, s.confidence == "high")]
+
+
+def _hits(edges: list[CallEdge] | None, symbols: list[VulnSymbol], package: str) -> list[CallEdge]:
     """The calls that land on one of these functions of the package, in order. Library
     targets only: a repo module that shadows the package's name is not it."""
     return sorted(
         (
             e
             for e in edges or []
-            if e.callee
-            and e.callee_file is None
-            and any(_matches(e.callee, fn, package) for fn in functions)
+            if e.callee and e.callee_file is None and _matching(e.callee, symbols, package)
         ),
-        key=lambda e: (e.file, e.line, e.col, e.callee),
+        key=_at,
     )
 
 
@@ -294,48 +532,84 @@ def _finding(
     v1,
     sca: SCAPass,
     edges: list[CallEdge] | None,
-    cve_functions: list[str],
-    package_functions: list[str],
+    symbols: list[VulnSymbol],
+    package_symbols: list[VulnSymbol],
+    hits: list[CallEdge],
+    taint: dict[str, list[DepFlow]] | None,
+    partial: bool = False,
 ) -> Finding:
     meta = v1.metadata
     name, version = str(meta["package"]), str(meta.get("version", "*"))
     ecosystem = str(meta.get("ecosystem", ""))
+    canonical = _canonical(meta)
     advisory = str(meta.get("cve_id", "")) or "unknown advisory"
-    cves = sorted(a for a in meta.get("aliases", []) if str(a).startswith("CVE-"))
+    cves = sorted(a for a in _aliases(meta) if a.startswith("CVE-"))
     if cves and cves[0] != advisory:
         advisory += f" ({cves[0]})"
     line, text = _declared_at(root / rel, name)
     declared = FlowStep(
         file=rel, line=line, snippet=text or f"{name} {version}", kind=StepKind.sink
     )
+    base = Severity(v1.severity.value)
+    pinned = bool(version and is_exact_version(version))
     assumptions = []
-    if not (version and is_exact_version(version)):
+    if not pinned:
         assumptions.append(
             Assumption(
-                kind="version-range",
+                kind="version-unpinned",
                 file=rel,
                 line=line,
-                detail=f"{name} {version} is a range; it may resolve to an affected version",
+                detail=f"{name} {version} is not pinned; the installed version may not be affected",
             )
         )
 
-    hits = _hits(edges, cve_functions, name)
+    if hits and taint and not meta.get("malicious"):
+        where = f"{name} {version}, {rel}:{line}"
+        found = _taint_finding(
+            root, v1, sca, advisory, canonical, where, hits, symbols, taint, assumptions
+        )
+        if found is not None:
+            return found
+
     tier = EvidenceTier.pattern_only
     if meta.get("malicious"):
         # The pin to a known-malicious version is the evidence; no call is needed.
-        tier = EvidenceTier.artifact_verified
+        tier = EvidenceTier.artifact_verified if pinned else tier
         flow = [declared.model_copy(update={"note": f"{advisory}: known malicious package"})]
     elif hits:
-        tier = EvidenceTier.artifact_verified
         call = hits[0]
         note = f"{advisory}: calls {call.callee}, a vulnerable function of {name}"
+        if pinned:
+            # Called is not exploitable: at most medium (module docstring).
+            tier = EvidenceTier.artifact_verified
+            base = min(base, Severity.high)
+            checked = taint is not None
+            note += (
+                "; called, no untrusted input found" if checked else "; untrusted input not checked"
+            )
+            if checked and partial:
+                note += " (some calls could not be followed: see the dependencies coverage)"
+            note += f"; advisory severity {v1.severity.value.lower()}"
+            assumptions.append(
+                Assumption(
+                    kind="untrusted-input-not-shown",
+                    file=call.file,
+                    line=call.line,
+                    detail=f"no untrusted input was {'found reaching' if checked else 'looked for at'}"
+                    f" this call to {call.callee}",
+                )
+            )
+            if all(s.confidence != "high" for s in _matching(str(call.callee), symbols, name)):
+                assumptions.append(_inferred(call.file, call.line, str(call.callee)))
+        else:
+            note += "; the version is not pinned"
         if len(hits) > 1:
             note += f"; {len(hits) - 1} more call sites"
         sink = FlowStep(
             file=call.file,
             line=call.line,
             column=call.col + 1,
-            snippet=_line(root / call.file, call.line) or call.callee,
+            snippet=_line(root / call.file, call.line) or str(call.callee),
             kind=StepKind.sink,
             note=note,
         )
@@ -344,7 +618,8 @@ def _finding(
             sink,
         ]
     else:
-        package_hits = _hits(edges, package_functions, name)
+        package_hits = _hits(edges, package_symbols, name)
+        cve_functions = [s.qualname for s in symbols]
         if ecosystem.lower() != "pypi":
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
@@ -362,15 +637,94 @@ def _finding(
         flow = [declared.model_copy(update={"note": f"{advisory}; {why}"})]
 
     return Finding(
-        rule=f"dep-{re.sub(r'[^a-z0-9]+', '-', ecosystem.lower()).strip('-') or 'unknown'}-vulnerable",
+        rule=f"dep-{re.sub(r'[^a-z0-9]+', '-', ecosystem.lower()).strip('-') or 'unknown'}"
+        f"-vulnerable.{canonical}",
         cwe=_cwe(sca, str(meta.get("cve_id", ""))),
-        base_severity=Severity(v1.severity.value),
+        base_severity=base,
         evidence_tier=tier,
         source_kind=None,
         flow=flow,
         assumptions=assumptions,
         message=v1.message,
     )
+
+
+def _inferred(file: str, line: int, callee: str) -> Assumption:
+    return Assumption(
+        kind="vulnerable-function-inferred",
+        file=file,
+        line=line,
+        detail=f"{callee} is named only in the advisory's text, not in its structured data",
+    )
+
+
+def _taint_finding(
+    root: Path,
+    v1,
+    sca: SCAPass,
+    advisory: str,
+    canonical: str,
+    where: str,
+    hits: list[CallEdge],
+    symbols: list[VulnSymbol],
+    taint: dict[str, list[DepFlow]],
+    assumptions: list[Assumption],
+) -> Finding | None:
+    """The advisory's taint-flow finding: the most severe flow from a source to one of
+    its vulnerable calls that no guard on the value stops, or None when there is none.
+    `assumptions` are the advisory's own (an unpinned version)."""
+    meta = v1.metadata
+    name = str(meta["package"])
+    candidates = []
+    for callee in sorted({str(e.callee) for e in hits}):
+        inferred = all(s.confidence != "high" for s in _matching(callee, symbols, name))
+        for kind, steps, chain_assumptions in taint.get(callee, []):
+            sink = steps[-1]
+            extra = [
+                Assumption(
+                    kind="vulnerable-argument-unknown",
+                    file=sink.file,
+                    line=sink.line,
+                    detail=f"which argument of {callee} is dangerous is not known",
+                )
+            ]
+            if inferred:
+                extra.append(_inferred(sink.file, sink.line, callee))
+            note = f"{advisory}: untrusted input reaches {callee}, a vulnerable function of {where}"
+            candidates.append(
+                Finding(
+                    rule=f"dep-taint.{canonical}.{kind.value}",
+                    cwe=_cwe(sca, str(meta.get("cve_id", ""))),
+                    base_severity=Severity(v1.severity.value),
+                    evidence_tier=EvidenceTier.taint_flow,
+                    source_kind=kind,
+                    flow=[*steps[:-1], sink.model_copy(update={"note": note})],
+                    assumptions=[*assumptions, *chain_assumptions, *extra],
+                    message=v1.message,
+                )
+            )
+    kept = filter_guarded(root, candidates)[0]
+    if not kept:
+        return None
+    kept.sort(
+        key=lambda f: (
+            -f.severity.rank,
+            f.sink.file,
+            f.sink.line,
+            f.sink.column or 0,
+            f.flow[0].file,
+            f.flow[0].line,
+            f.flow[0].column or 0,
+            f.rule,
+        )
+    )
+    best = kept[0]
+    if len(kept) > 1:
+        note = f"{best.sink.note}; {len(kept) - 1} more flows"
+        best = best.model_copy(
+            update={"flow": [*best.flow[:-1], best.sink.model_copy(update={"note": note})]}
+        )
+    return best
 
 
 def _cwe(sca: SCAPass, vuln_id: str) -> str:

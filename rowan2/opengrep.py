@@ -68,14 +68,10 @@ _GO_GENERATED = re.compile(rb"^// Code generated .* DO NOT EDIT\.\r?$", re.MULTI
 # A Java type annotated @Generated (javax.annotation, its processing package, or
 # jakarta.annotation), as annotation processors and code generators mark their output.
 _JAVA_GENERATED = re.compile(
-    rb"^\s*@(?:(?:javax\.annotation\.(?:processing\.)?|jakarta\.annotation\.)?Generated)\b",
-    re.MULTILINE,
+    rb"@(?:(?:javax\.annotation\.(?:processing\.)?|jakarta\.annotation\.)?Generated)\b"
 )
-# The first top-level type declaration of a Java file, which a @Generated must precede.
-_JAVA_TYPE = re.compile(
-    rb"^(?:public |final |abstract |sealed |non-sealed )*(?:class|interface|enum|record|@interface) ",
-    re.MULTILINE,
-)
+# The keyword of a Java type declaration, which a @Generated must precede.
+_JAVA_TYPE = re.compile(rb"(?:^|\s)(?:class|interface|enum|record|@interface)(?:\s|$)")
 SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
 # Build output, skipped at the scan root only: a source package may be named build.
 ROOT_SKIP_DIRS = frozenset({"build", "dist"})
@@ -246,10 +242,28 @@ def _generated_java(root: Path, rel: str) -> bool:
             return True
         if part == "build" and parts[i + 1 : i + 2] == ["generated"]:
             return True
-    data = (root / rel).read_bytes()
-    first_type = _JAVA_TYPE.search(data)
-    head = data[: first_type.start()] if first_type else data
-    return _JAVA_GENERATED.search(head) is not None
+    path = root / rel
+    if path.stat().st_size > MAX_TARGET_BYTES:
+        return False  # excluded() reports it as too large, without reading it
+    # One pass over the lines up to the first type declaration: a @Generated counts
+    # only there, among the annotations and modifiers before its keyword.
+    generated = False
+    in_comment = False
+    for line in path.read_bytes().split(b"\n"):
+        line = line.strip()
+        if in_comment:
+            in_comment = b"*/" not in line
+            continue
+        if line.startswith(b"/*"):
+            in_comment = b"*/" not in line[2:]
+            continue
+        if not line or line.startswith(b"//"):
+            continue
+        keyword = _JAVA_TYPE.search(line)
+        if keyword:
+            return generated or _JAVA_GENERATED.search(line, 0, keyword.start()) is not None
+        generated = generated or _JAVA_GENERATED.search(line) is not None
+    return False
 
 
 def _batches(files: list[str]) -> list[list[str]]:
