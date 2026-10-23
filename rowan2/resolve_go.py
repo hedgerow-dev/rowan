@@ -16,9 +16,10 @@ How each call is resolved, and how sure that is:
 * `x.M(...)`: x's type where the function shows it (a parameter or receiver, `var x T`,
   `x := T{}` or `&T{}`, `new(T)`, a call whose declared result is T, a field of a known
   struct, a type assertion), then T's method or one promoted from an embedded field.
-  A Go variable's type never changes, so this is type-resolved too, provided every
-  declaration of the name in the function agrees: a name declared with two types, or
-  once with a type this cannot see, counts as unknown.
+  A Go variable's type never changes, so this is type-resolved too, provided the
+  declarations of the name in scope at the call agree (those of the innermost block
+  that declares it): a name declared there with two types, or once with a type this
+  cannot see, counts as unknown.
 * x of a repo interface type: the method on every repo type that has all of the
   interface's methods, how="name-match" (an assumption: matched by method names).
 * x of unknown type: the method of the one repo type that has a method of that name
@@ -57,6 +58,10 @@ MAX_EMBED = 3  # levels of embedded fields searched for a promoted method or fie
 # Nested type questions (a call chain, a name declared from another name) asked at once;
 # past it a type is unknown, so a hostile file's deep nesting cannot overflow the stack.
 MAX_DEPTH = 64
+# Replace directives read from one go.mod. Real ones have tens; a hostile one with tens of
+# thousands would cost a filesystem lookup each. Past it the rest are left out and the
+# go.mod is noted in coverage (skipped_modules).
+MAX_REPLACES = 1000
 BUILTIN_FUNCS = frozenset(
     [
         "append",
@@ -182,6 +187,7 @@ class _Modules:
     roots: dict[str, str] = field(default_factory=dict)  # rel dir of a go.mod -> module path
     prefixes: dict[str, str] = field(default_factory=dict)  # import prefix -> rel dir
     files: list[str] = field(default_factory=list)  # go.mod and go.sum, for the cache key
+    skipped: list[str] = field(default_factory=list)  # go.mod files with a replace left out
 
     def import_path(self, rel_dir: str) -> str | None:
         """The import path of a directory, from its nearest go.mod; None without one."""
@@ -195,17 +201,12 @@ class _Modules:
 
     def directory(self, path: str) -> str | None:
         """The repo directory an import path names, by its longest known prefix."""
-        best = None
-        for prefix, d in self.prefixes.items():
-            if (path == prefix or path.startswith(prefix + "/")) and (
-                best is None or len(prefix) > len(best[0])
-            ):
-                best = (prefix, d)
-        if best is None:
-            return None
-        rest = path[len(best[0]) + 1 :]
-        joined = PurePosixPath(best[1]) / rest if rest else PurePosixPath(best[1])
-        return joined.as_posix()
+        parts = path.split("/")
+        for n in range(len(parts), 0, -1):
+            d = self.prefixes.get("/".join(parts[:n]))
+            if d is not None:
+                return PurePosixPath(d, *parts[n:]).as_posix()
+        return None
 
 
 def _modules(root: Path, dirs: set[str]) -> _Modules:
@@ -228,13 +229,24 @@ def _modules(root: Path, dirs: set[str]) -> _Modules:
             if module:
                 out.roots[rel] = module
                 out.prefixes.setdefault(module, rel)
-            for old, new in replaces:
+            gomod = (PurePosixPath(rel) / "go.mod").as_posix()
+            for i, (old, new) in enumerate(replaces):
+                if i == MAX_REPLACES:
+                    out.skipped.append(gomod)
+                    break
                 if not new.startswith(("./", "../")):
                     continue  # a module version, not a directory
-                target = (root / rel / new).resolve()
-                if target.is_relative_to(root) and target.is_dir():
+                try:
+                    target = (root / rel / new).resolve()
+                    found = target.is_relative_to(root) and target.is_dir()
+                except (OSError, ValueError):  # a NUL byte, a name too long for the OS
+                    if gomod not in out.skipped:
+                        out.skipped.append(gomod)
+                    continue
+                if found:
                     out.prefixes[old] = target.relative_to(root).as_posix()
     out.files.sort()
+    out.skipped.sort()
     return out
 
 
@@ -611,8 +623,8 @@ class _Scope:
         self.repo, self.ctx = repo, ctx
         self.binders: dict[str, list] = {}  # name -> [("type", node) | ("value", node, i) | None]
         self.scopes: dict[str, list[tuple[int, int]]] = {}  # name -> where each declaration is
-        self.memo: dict[str, TypeRef | None] = {}
-        self.busy: set[str] = set()
+        self.memo: dict[tuple, TypeRef | None] = {}  # by (name, declarations in scope)
+        self.busy: set[tuple] = set()
         self.calls: dict[tuple[int, int], tuple[list, str]] = {}  # resolved call memo
         self.depth = 0  # type_of calls under way (MAX_DEPTH)
         stack = [node]
@@ -670,22 +682,31 @@ class _Scope:
             for x in n.children_by_field_name("name"):
                 self.add(_text(x), None, n, n.end_byte)
 
-    def local(self, name: str) -> TypeRef | None:
-        if name in self.memo:
-            return self.memo[name]
-        if name in self.busy:
+    def live(self, name: str, at: int) -> tuple[int, ...]:
+        """The declarations of `name` in scope at byte `at`, as indexes into its
+        binders: those of the innermost block that has one, since an inner `s, ok :=`
+        hides the receiver s only until its block ends."""
+        spans = [(e, i) for i, (s, e) in enumerate(self.scopes.get(name, ())) if s <= at < e]
+        inner = min((e for e, _ in spans), default=None)
+        return tuple(i for e, i in spans if e == inner)
+
+    def local(self, name: str, live: tuple[int, ...]) -> TypeRef | None:
+        key = (name, live)
+        if key in self.memo:
+            return self.memo[key]
+        if key in self.busy:
             return None
-        self.busy.add(name)
+        self.busy.add(key)
         found = set()
-        for how in self.binders.get(name, [None]):
+        for how in [self.binders[name][i] for i in live]:
             if how is None:
                 found.add(None)
             elif how[0] == "type":
                 found.add(_typeref(how[1], self.ctx))
             else:
                 found.add(self.type_of(how[1], how[2]))
-        self.busy.discard(name)
-        self.memo[name] = out = found.pop() if len(found) == 1 else None
+        self.busy.discard(key)
+        self.memo[key] = out = found.pop() if len(found) == 1 else None
         return out
 
     def type_of(self, node, index: int = 0) -> TypeRef | None:
@@ -702,8 +723,9 @@ class _Scope:
         t = node.type
         if t == "identifier":
             name = _text(node)
-            if name in self.binders:
-                return self.local(name)
+            live = self.live(name, node.start_byte)
+            if live:
+                return self.local(name, live)
             return self.repo.var_type(self.ctx.pkg, name)
         if t == "parenthesized_expression":
             return self.type_of(node.named_children[0]) if node.named_children else None
@@ -1105,6 +1127,13 @@ def _store(root: Path) -> Path | None:
 def _digest(root: Path, rel: str) -> str:
     data = opengrep.read_source(root / rel, root)
     return "-" if data is None else hashlib.sha256(data).hexdigest()
+
+
+def skipped_modules(root: Path) -> list[str]:
+    """The go.mod files governing root's .go files that had a replace directive left
+    out: one past MAX_REPLACES, or one whose target is no path the OS takes."""
+    files = opengrep.sources(Path(root).resolve(), {"go"})
+    return _modules(Path(root).resolve(), {str(PurePosixPath(f).parent) for f in files}).skipped
 
 
 def module_files(root: Path, files: list[str]) -> list[str]:

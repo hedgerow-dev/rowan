@@ -154,6 +154,34 @@ def test_python_opaque_name_does_not_sanitize_typescript(tmp_path):
 
 
 @needs_engines
+def test_a_name_matched_call_does_not_hide_a_library_sink(tmp_path):
+    # db is untyped, so db.query is matched by name to Store.query, the one repo method
+    # of that name. That guess must not make `query` a repo call everywhere: here it is
+    # pg's, and its SQL argument is a sink.
+    (tmp_path / "app.js").write_text(
+        'const express = require("express");\n'
+        'const { Pool } = require("pg");\n'
+        "\n"
+        "const app = express();\n"
+        "const pools = [new Pool()];\n"
+        "\n"
+        'app.get("/q", (req, res) => {\n'
+        "  for (const db of pools) {\n"
+        '    db.query("SELECT * FROM t WHERE x = \'" + req.query.x + "\'");\n'
+        "  }\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "store.js").write_text(
+        "class Store {\n  query(q) {\n    return q.length;\n  }\n}\n\n"
+        'function use() {\n  return new Store().query("x");\n}\n\n'
+        "module.exports = { Store, use };\n",
+        encoding="utf-8",
+    )
+    assert ("app.js", 9, "http_input") in _got(scan(tmp_path, load_rules()))
+
+
+@needs_engines
 def test_a_timed_out_source_search_counts_as_a_bound(tmp_path, monkeypatch):
     (tmp_path / "app.js").write_text(
         'const { exec } = require("child_process");\n'

@@ -277,6 +277,11 @@ class _Syntax:
     # whose resolver has no type checker and leaves library method calls on values of
     # unknown type unresolved.
     strict_opaque: bool = False
+    # Whether a name-match edge counts against its name in opaque_calls, as a library
+    # call does. In TypeScript and Go it is a guess at a call on a receiver of unknown
+    # type, which may as well be a library's method of that name (database/sql's Exec,
+    # pg's query); in Python it follows an import of the name from repo code.
+    guessed_receivers: bool = False
     name_match: str = "resolved by import name, not by type"  # the assumption's wording
 
 
@@ -330,6 +335,7 @@ _SYNTAX = {
         words=(re.compile(rb"[A-Za-z0-9_$]+"), re.compile(rb"#[A-Za-z0-9_$]+")),
         ctor="constructor",
         builtin_methods=_JS_BUILTIN_METHODS,
+        guessed_receivers=True,
     ),
 }
 _SYNTAX["javascript"] = _SYNTAX["typescript"]
@@ -371,6 +377,7 @@ _SYNTAX["go"] = _Syntax(
         f"..., $P, ... {op} {call}" for op in (":=", "=") for call in ("$N(...)", "$O.$N(...)")
     ),
     strict_opaque=True,
+    guessed_receivers=True,
     name_match="matched by method name, not by receiver type",
 )
 
@@ -963,7 +970,12 @@ def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") ->
     and counts it in calls_unresolved instead of guessing. Names of str, bytes, dict,
     list, set and tuple methods are the exception: an untyped value, such as parsed
     JSON, is often one of those, so `data.get(k)` may well be dict.get. In Go
-    (strict_opaque) every unresolved call counts against its name."""
+    (strict_opaque) every unresolved call counts against its name.
+
+    A name-match edge in TypeScript or Go (guessed_receivers) counts against its name
+    too: it guesses the target of a call whose receiver's type is unknown, and making
+    the name opaque on that guess would hide a library sink of the same name, such as
+    `db.Exec(query)` on a *sql.DB."""
     syntax = _SYNTAX[language]
     lines = _Lines(Path(root).resolve())
     repo, other = set(), set()
@@ -976,8 +988,9 @@ def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") ->
         ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
         if e.callee_file and e.callee_line and not ctor:
             ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
+        guess = e.how == "name-match" and syntax.guessed_receivers
         if token:
-            (repo if e.callee_file and not ctor else other).add(token)
+            (repo if e.callee_file and not ctor and not guess else other).add(token)
     return repo - other
 
 

@@ -149,10 +149,15 @@ def _scan_dir(
         )
         new += found
 
+    # A go.mod with a replace directive left out is noted as not read whole.
+    go_skipped = resolve_go.skipped_modules(target)
     coverage = {}
     for lang, cov in result.coverage.items():
         data = cov.model_dump()
         data["calls_unresolved"] += gaps.get(lang, 0)
+        if lang == "go" and go_skipped:
+            data["files_failed"] += len(go_skipped)
+            data["failed_files"] = [*data["failed_files"], *go_skipped]
         if lang in stats:
             data["calls_unresolved"] += stats[lang].calls_unresolved
             data["bounds_hit"] += stats[lang].bounds_hit

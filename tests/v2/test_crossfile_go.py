@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import opengrep, resolve_go
+from rowan2 import mcp_server, opengrep, resolve_go
 from rowan2.rules import load_rules
 from rowan2.scan import scan
 from rowan2.schema import ScanResult, Severity, to_canonical_json
@@ -343,3 +343,113 @@ def test_multi_value_assignments_and_returns_record_each_position(tmp_path):
         ("c", "Fwd(s)", 0),
         ("err", "Two(s)", 2),
     ]
+
+
+@needs_opengrep
+def test_a_name_matched_call_does_not_hide_a_library_sink(tmp_path):
+    # db's type is not known (a range over a slice), so db.Exec is matched by name to
+    # Store.Exec, the one repo method of that name. That guess must not make `Exec` a
+    # repo call everywhere: here it is database/sql's, and its query is a sink.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\ngo 1.21\n",
+            "main.go": (
+                'package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\n'
+                "var dbs []*sql.DB\n\n"
+                "func handler(w http.ResponseWriter, r *http.Request) {\n"
+                '\tq := r.URL.Query().Get("q")\n\tfor _, db := range dbs {\n'
+                '\t\tdb.Exec("SELECT * FROM t WHERE x = \'" + q + "\'")\n\t}\n}\n'
+            ),
+            "store/store.go": (
+                "package store\n\ntype Store struct{}\n\n"
+                "func (s *Store) Exec(q string) error { return nil }\n\n"
+                'func Use() { s := &Store{}; s.Exec("x") }\n'
+            ),
+        },
+    )
+    assert ("main.go", 13, "http_input") in _got(scan(root, load_rules()))
+
+
+BAD_REPLACES = (
+    "module example.com/m\n\n"
+    "replace x.io/long => ./" + "a" * 300 + "\n"
+    "replace x.io/nul => ./a\x00b\n"
+    "replace x.io/ok => ./ok\n"
+)
+
+
+def test_a_replace_target_that_is_no_path_is_skipped_and_noted(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": BAD_REPLACES,
+            "main.go": 'package main\n\nimport "x.io/ok"\n\nfunc main() { ok.F() }\n',
+            "ok/ok.go": "package ok\n\nfunc F() {}\n",
+        },
+    )
+    edges = _edges(root)
+    assert edges[("main.go", 5)] == [("example.com/m/ok.F", "ok/ok.go", "type-resolved")]
+    assert resolve_go.skipped_modules(root) == ["go.mod"]
+    mcp_server._inputs(root.resolve())  # no crash
+
+
+@needs_opengrep
+def test_a_scan_notes_a_go_mod_it_could_not_read_whole(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": BAD_REPLACES,
+            "main.go": (
+                'package main\n\nimport (\n\t"net/http"\n\t"os/exec"\n)\n\n'
+                "func h(w http.ResponseWriter, r *http.Request) {\n"
+                '\texec.Command("sh", "-c", r.URL.Query().Get("q")).Run()\n}\n'
+            ),
+        },
+    )
+    result = scan(root, load_rules())
+    assert ("main.go", 9, "http_input") in _got(result)
+    assert result.coverage["go"].failed_files == ["go.mod"]
+
+
+def test_import_paths_map_by_their_longest_known_prefix():
+    mods = resolve_go._Modules(prefixes={"a.io/x": "x", "a.io/x/y": "lib/y", "a.io": "top"})
+    assert mods.directory("a.io/x/y/z") == "lib/y/z"
+    assert mods.directory("a.io/x/yy") == "x/yy"
+    assert mods.directory("a.io/x") == "x"
+    assert mods.directory("a.io") == "top"
+    assert mods.directory("b.io/x") is None
+
+
+def test_replace_directives_past_the_cap_are_skipped_and_noted(tmp_path):
+    lines = [f"replace x.io/p{i} => ./a\n" for i in range(resolve_go.MAX_REPLACES + 1)]
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/m\n\n" + "".join(lines),
+            "main.go": "package main\n\nfunc main() {}\n",
+            "a/a.go": "package a\n",
+        },
+    )
+    mods = resolve_go._modules(root, {"."})
+    assert len(mods.prefixes) == resolve_go.MAX_REPLACES + 1  # the module's own too
+    assert mods.skipped == ["go.mod"]
+
+
+def test_a_name_shadowed_in_an_inner_block_keeps_its_type_outside_it(tmp_path):
+    # Inside the if, s is a string; after it, s is the receiver again. A call there is
+    # the receiver's method, not a guess by method name.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "a.go": (
+                "package m\n\ntype Server struct{}\n\nfunc (s *Server) Run(x string) {}\n\n"
+                "type Other struct{}\n\nfunc (o *Other) Run(x string) {}\n\n"
+                "func (s *Server) Handle(v any) {\n"
+                "\tif s, ok := v.(string); ok {\n\t\t_ = s\n\t}\n"
+                '\ts.Run("x")\n}\n'
+            ),
+        },
+    )
+    assert _edges(root)[("a.go", 15)] == [("m.Server.Run", "a.go", "type-resolved")]
