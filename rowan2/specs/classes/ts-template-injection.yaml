@@ -1,0 +1,121 @@
+# TypeScript and JavaScript server-side template injection. A sink compiles
+# its argument as template SOURCE: EJS and Pug templates are JavaScript
+# (<% %> and `- code` lines), lodash's template compiles to a Function whose
+# <% %> blocks run as written, Nunjucks templates reach the Function
+# constructor through attribute chains, and Handlebars templates call
+# helpers and, before 4.6, walked the prototype chain to code. Only the
+# template source is the sink: render(fixedSource, data) with tainted data,
+# and res.render("view", data), are the normal, safe use.
+#
+# Opengrep resolves named imports and require() of these modules to the
+# module name, but not a default import under another local name
+# (import Handlebars from "handlebars", import _ from "lodash"), so those
+# forms are matched through the import statement.
+
+id: ts-template-injection
+language: typescript
+cwe: CWE-1336
+base_severity: critical
+sink_class: template
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is compiled as a server-side template, which runs code on
+  the server for EJS, Pug, lodash and Nunjucks. Compile fixed templates and
+  pass input as data.
+
+sinks:
+  - id: template-compile
+    reason: >
+      handlebars.compile, ejs.render and ejs.compile, pug.render and
+      pug.compile, lodash's _.template, and nunjucks.renderString and
+      nunjucks.compile take template source as their first argument, in the
+      named-import and require() forms Opengrep resolves. nunjucks.render
+      and the *File functions take a template name instead and are not
+      sinks here.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: handlebars.compile($SOURCE, ...)
+            - pattern: ejs.render($SOURCE, ...)
+            - pattern: ejs.compile($SOURCE, ...)
+            - pattern: pug.render($SOURCE, ...)
+            - pattern: pug.compile($SOURCE, ...)
+            - pattern: lodash.template($SOURCE, ...)
+            - pattern: nunjucks.renderString($SOURCE, ...)
+            - pattern: nunjucks.compile($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: template-compile-default-import
+    reason: >
+      The same functions called on a default or namespace import under any
+      local name (import Handlebars from "handlebars", import _ from
+      "lodash"). Only compile, render and template count, and only on these
+      modules, whose compile, render and template all take source (render
+      is EJS's and Pug's; Handlebars and lodash have none). Nunjucks is left
+      to the resolved form above, because its render takes a file name.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $LIB from "$MOD";
+                ...
+            - pattern-inside: |
+                import * as $LIB from "$MOD";
+                ...
+            - pattern-inside: |
+                const $LIB = require("$MOD");
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(handlebars|ejs|pug|lodash|lodash-es|underscore)$
+        - pattern: $LIB.$FUNC($SOURCE, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(compile|render|template)$
+        - focus-metavariable: $SOURCE
+
+  - id: lodash-template-package
+    reason: >
+      The standalone lodash.template package (and lodash/template) exports
+      the template function itself, called directly on the source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $FN from "$MOD";
+                ...
+            - pattern-inside: |
+                const $FN = require("$MOD");
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(lodash\.template|lodash/template)$
+        - pattern: $FN($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: nunjucks-environment
+    reason: >
+      A nunjucks Environment's renderString compiles its first argument the
+      same way as the module function. The receiver must be built with
+      new nunjucks.Environment (or configure) in the same scope or module.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                const $ENV = new nunjucks.Environment(...);
+                ...
+            - pattern-inside: |
+                const $ENV = nunjucks.configure(...);
+                ...
+        - pattern: $ENV.renderString($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/ssti/http_express_engines.ts
+    - ts/ssti/tool_mcp_handlebars.ts
+    - ts/ssti/llm_ai_sdk_lodash.js
+  safe:
+    - ts/ssti/safe_fixed_templates.ts

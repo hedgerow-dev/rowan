@@ -1,0 +1,140 @@
+# Python server-side template injection. A sink compiles its argument as
+# template SOURCE with an engine whose templates can reach Python objects:
+# Jinja2 (`{{ cycler.__init__.__globals__.os.popen('id').read() }}`), Mako
+# and Tornado (both run inline Python), and Django (reads any attribute of the
+# context objects). Only the template text is the sink. Rendering a fixed
+# template with tainted context, env.get_template("x.html").render(name=v) or
+# render_template_string("Hello {{ n }}", n=v), is the safe, normal use: the
+# engine treats context values as data.
+#
+# jinja2.sandbox.SandboxedEnvironment (and ImmutableSandboxedEnvironment) is
+# not a sink. Its from_string is Jinja's documented way to render untrusted
+# templates: it blocks the underscore attributes and unsafe callables the RCE
+# payloads walk through. Escapes have been found in it (CVE-2019-10906,
+# CVE-2024-56326, CVE-2025-27516), each fixed in a Jinja release, so it is a
+# mitigation whose remaining risk is the installed Jinja version, which is a
+# dependency check, not a dataflow one. The sink patterns name the
+# non-sandboxed classes, so a sandboxed environment never matches.
+#
+# The store source kind matters here: products that let a tenant author email
+# or notification templates save the text in a model field and render it
+# later in a worker, so no call joins the editor to the renderer.
+
+id: py-template-injection
+language: python
+cwe: CWE-1336
+base_severity: critical
+sink_class: template
+source_kinds: [http_input, tool_param, llm_output, file, store]
+message: >
+  Untrusted input is compiled as a server-side template, which lets it run
+  code on the server. Render fixed templates and pass input as context
+  values; if users must author templates, use
+  jinja2.sandbox.SandboxedEnvironment.
+
+sinks:
+  - id: jinja2-template
+    reason: >
+      jinja2.Template(source) compiles its first argument with a default,
+      non-sandboxed Environment, so template syntax in it can walk from any
+      object to os and run commands. Opengrep resolves
+      `from jinja2 import Template` to this name.
+    opengrep:
+      patterns:
+        - pattern: jinja2.Template($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: jinja2-environment-from-string
+    reason: >
+      Environment.from_string compiles template source. The receiver must be
+      a jinja2 Environment (or NativeEnvironment) built in the same scope or
+      at module level, inline, or Flask's app.jinja_env, which is a plain
+      Environment. A SandboxedEnvironment does not match, by design (see the
+      header). `from_string` alone is too common a method name to trust.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-inside: |
+                            $ENV = $CLS(...)
+                            ...
+                        - pattern: $ENV.from_string($SOURCE, ...)
+                    - pattern: $CLS(...).from_string($SOURCE, ...)
+                - metavariable-pattern:
+                    metavariable: $CLS
+                    pattern-either:
+                      - pattern: jinja2.Environment
+                      - pattern: jinja2.environment.Environment
+                      - pattern: jinja2.nativetypes.NativeEnvironment
+            - pattern: $APP.jinja_env.from_string($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: flask-render-template-string
+    reason: >
+      Flask's render_template_string compiles its first argument with the
+      app's Jinja environment, which is not sandboxed; the classic Flask SSTI
+      is an f-string or concatenation passed here. Keyword arguments are
+      context and are not sinks.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: flask.render_template_string($SOURCE, ...)
+            - pattern: flask.templating.render_template_string($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: mako-template
+    reason: >
+      mako.template.Template(text) compiles the text to Python, and Mako's
+      <% %> blocks and ${} expressions are arbitrary Python. The text is the
+      first positional argument or `text=`; `filename=` loads a file and is
+      the path traversal class's concern.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: mako.template.Template($SOURCE, ...)
+            - pattern: mako.template.Template(..., text=$SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: tornado-template
+    reason: >
+      tornado.template.Template(source) compiles the source to Python, and
+      {% import os %} and {{ }} expressions in it run as Python.
+    opengrep:
+      patterns:
+        - pattern: tornado.template.Template($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+  - id: django-template
+    reason: >
+      django.template.Template(source) and an engine's from_string compile
+      template source. Django templates cannot call arbitrary Python, but
+      they can read any attribute of the context objects, request and user
+      included (settings and secrets through related objects), so template
+      text from a user is the documented SSTI shape for Django.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: django.template.Template($SOURCE, ...)
+            - pattern: django.template.Engine(...).from_string($SOURCE, ...)
+            - pattern: django.template.Engine.get_default().from_string($SOURCE, ...)
+            - pattern: django.template.engines[$NAME].from_string($SOURCE, ...)
+        - focus-metavariable: $SOURCE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`. The store case (a
+# template saved by one request, rendered by a worker) is
+# tests/v2/fixtures/stores/orm_sqlalchemy_template.
+fixtures:
+  vulnerable:
+    - ssti/http_flask_render_template_string.py
+    - ssti/http_jinja2_environment.py
+    - ssti/http_django_mako.py
+    - ssti/tool_langchain_jinja2.py
+    - ssti/llm_openai_jinja2.py
+    - ssti/file_hub_chat_template.py
+  safe:
+    - ssti/safe_fixed_template_tainted_context.py
+    - ssti/safe_sandboxed_environment.py
+    - ssti/safe_unrelated_from_string.py

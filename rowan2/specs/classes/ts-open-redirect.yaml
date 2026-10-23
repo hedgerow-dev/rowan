@@ -1,0 +1,70 @@
+# TypeScript and JavaScript open redirect. A sink is the target URL of a
+# redirect response: Express's res.redirect and res.location, Fastify's
+# reply.redirect, Koa's ctx.redirect, the web-standard Response.redirect and
+# Next.js's NextResponse.redirect. Only the URL
+# is the sink, wherever the status code goes (Express takes it first,
+# Fastify 5 last). new URL(input, base) does not fix the host: an absolute
+# input replaces the base.
+#
+# A host or relative-path allowlist check that returns before the redirect is
+# a guard, which Opengrep cannot clear and rowan2.guards does not model for
+# URLs yet, so it is still reported.
+
+id: ts-open-redirect
+language: typescript
+cwe: CWE-601
+base_severity: medium
+sink_class: redirect
+source_kinds: [http_input]
+message: >
+  The redirect target comes from the request, so a crafted link can send
+  users to another site. Redirect to a fixed path, or parse the target and
+  check it is a relative path (not // or /\) or an allowlisted host.
+
+sinks:
+  - id: response-redirect
+    reason: >
+      Express, Fastify and Koa send the redirect URL as the Location header.
+      The receiver must carry a conventional response or context name
+      (res, response, reply, ctx, context), since `redirect` is a common
+      method name. When two arguments are given, the one that is not a
+      numeric status is the URL.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $RES.redirect($URL)
+            - patterns:
+                - pattern: $RES.redirect($STATUS, $URL)
+                - metavariable-regex:
+                    metavariable: $STATUS
+                    regex: ^\d{3}$
+            - patterns:
+                - pattern: $RES.redirect($URL, $STATUS)
+                - metavariable-regex:
+                    metavariable: $STATUS
+                    regex: ^\d{3}$
+            - pattern: $RES.location($URL)
+        - metavariable-regex:
+            metavariable: $RES
+            regex: ^(res|resp|response|reply|ctx|context)$
+        - focus-metavariable: $URL
+
+  - id: web-redirect
+    reason: >
+      Response.redirect(url, status) and Next.js's NextResponse.redirect
+      build a redirect response to their first argument.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Response.redirect($URL, ...)
+            - pattern: NextResponse.redirect($URL, ...)
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/redirect/http_express_next.ts
+    - ts/redirect/http_nextjs_route.ts
+  safe:
+    - ts/redirect/safe_fixed_targets.ts

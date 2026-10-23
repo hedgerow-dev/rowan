@@ -27,7 +27,7 @@ def test_v2_finding_stands_in_only_for_its_own_class():
     assert v2_score.entry_rule_ids(f, ["AGENT-TOOL-001"], "CWE-77") == {"AGENT-TOOL-001"}
     assert v2_score.entry_rule_ids(f, ["AGENT-TOOL-001"], 22) == {"py-x.78"}
     assert v2_score.entry_rule_ids(f, ["CF-SINK-001"], None) == {"CF-SINK-001"}
-    assert v2_score.cwe_class(1336) is None
+    assert v2_score.cwe_class(79) is None
 
 
 def test_v1_vuln_case_grader_credits_v2_by_cwe_class():
@@ -52,13 +52,13 @@ def test_ai_app_window_applies_to_v2_stand_ins():
 def test_merge_summarizes_and_tags_misses():
     v1_rows = [
         {"id": "a", "role": "positive", "cwe": 78, "found": True},
-        {"id": "b", "role": "positive", "cwe": 1336, "found": True},
+        {"id": "b", "role": "positive", "cwe": 79, "found": True},
         {"id": "c", "role": "positive", "cwe": 89, "found": False},
         {"id": "n", "role": "negative", "cwe": None, "found": False, "any": 0, "high": 0},
     ]
     v2_rows = [
         {"id": "a", "role": "positive", "cwe": 78, "found": True},
-        {"id": "b", "role": "positive", "cwe": 1336, "found": False},
+        {"id": "b", "role": "positive", "cwe": 79, "found": False},
         {"id": "c", "role": "positive", "cwe": 89, "found": True},
         {"id": "n", "role": "negative", "cwe": None, "found": True, "any": 2, "high": 1},
     ]

@@ -1,0 +1,66 @@
+# Python MongoDB server-side JavaScript injection. A $where clause, or the body
+# of a $function or $accumulator operator, is JavaScript the database runs
+# against every document, so a request string spliced into it, as in
+# {"$where": f"this.owner == '{name}'"}, is code injection on the database
+# server (a quote breaks out, then `|| true` or a sleep loop). Unlike operator
+# injection (py-nosql-injection) a plain string is enough here, so this class
+# has none of that class's string sanitizers. MongoDB deprecated server-side
+# JavaScript in 8.0 but still runs it.
+#
+# Same MongoDB gate as py-nosql-injection: the module imports pymongo, motor
+# or bson.
+
+id: py-nosql-where
+language: python
+cwe: CWE-943
+base_severity: high
+sink_class: nosql-javascript
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is spliced into JavaScript that MongoDB runs ($where,
+  $function or $accumulator). Express the condition with query operators
+  and pass the input as a value, never as code.
+
+sinks:
+  - id: mongo-javascript-operator
+    reason: >
+      The value of a "$where" key, or the "body" of a "$function" or the
+      "init", "accumulate", "merge" and "finalize" functions of an
+      "$accumulator", in any dict literal of a module that uses MongoDB,
+      whether written inline in the query call or built first in a variable
+      or pipeline. These keys are MongoDB syntax and their strings are
+      JavaScript source. The value is the sink whether it is a literal with
+      input in it or input outright.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $MOD
+                ...
+            - pattern-inside: |
+                from $MOD import $NAME
+                ...
+            - pattern-inside: |
+                from $MOD.$SUB import $NAME
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(pymongo|motor|bson)$
+        - pattern-either:
+            - pattern: '{..., "$where": $CODE, ...}'
+            - pattern: '{..., "$function": {..., "body": $CODE, ...}, ...}'
+            - patterns:
+                - pattern: '{..., "$accumulator": {..., $PART: $CODE, ...}, ...}'
+                - metavariable-regex:
+                    metavariable: $PART
+                    regex: ^["'](init|accumulate|merge|finalize)["']$
+        - focus-metavariable: $CODE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - nosql/http_flask_where.py
+    - nosql/tool_langchain_where.py
+  safe:
+    - nosql/safe_where_constant.py

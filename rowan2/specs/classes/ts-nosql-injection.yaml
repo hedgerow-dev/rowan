@@ -1,0 +1,94 @@
+# TypeScript and JavaScript MongoDB injection. Express parses JSON bodies and,
+# with its default (Express 4) qs query parser, `?password[$ne]=x` into
+# objects, so a request value placed in a Mongoose or MongoDB driver filter
+# can be an operator object: User.findOne({ email, password: req.body.password })
+# matches any password when it is {"$ne": ""}. A sink is the filter of a query
+# method, the pipeline of aggregate, or the JavaScript of $where.
+#
+# The receiver is tied to MongoDB in one of two ways: the module imports
+# mongoose or mongodb (driver code: db.collection("users").findOne(...)), or
+# the receiver is a capitalised identifier, the Mongoose model convention
+# (User.findOne), since route modules import models from a local file and not
+# mongoose itself. Filters with a `where` or `include` key are the
+# Sequelize, TypeORM and Prisma shapes, not MongoDB, and are left out, as is a
+# function argument (Array.prototype.find).
+#
+# Not seen: a global express-mongo-sanitize middleware or Mongoose's
+# sanitizeFilter option, both set up in another module, which strip $ keys
+# before the handler runs. A typeof check that rejects non-strings is a guard
+# for rowan2.guards, which does not model it yet.
+
+id: ts-nosql-injection
+language: typescript
+cwe: CWE-943
+base_severity: high
+sink_class: nosql
+source_kinds: [http_input]
+message: >
+  A MongoDB query filter is built from request data that can be an object,
+  so the client can inject query operators such as $ne, $gt or $where.
+  Convert each value to the expected type (String(), new ObjectId()) or use
+  mongo-sanitize, and never pass req.body or req.query as the filter.
+
+sinks:
+  - id: mongo-filter
+    reason: >
+      The first argument of find, findOne, the findOneAnd* family,
+      countDocuments, exists, updateOne, updateMany, replaceOne, deleteOne
+      and deleteMany, and the pipeline of aggregate, on a Mongoose model or a
+      driver collection. The whole argument is the sink, so a literal filter
+      with a request value in it is reported as well as a request object
+      passed whole.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                # Each pattern covers every import form of its kind: default,
+                # namespace and named imports, and require bound any way.
+                - pattern-either:
+                    - pattern-inside: |
+                        import "$MOD";
+                        ...
+                    - pattern-inside: |
+                        require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(mongoose|mongodb)$
+                - pattern: $COLL.$METHOD($FILTER, ...)
+            - patterns:
+                - pattern: $MODEL.$METHOD($FILTER, ...)
+                - metavariable-regex:
+                    metavariable: $MODEL
+                    regex: ^[A-Z][A-Za-z0-9]*$
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(find|findOne|findOneAndUpdate|findOneAndDelete|findOneAndReplace|findOneAndRemove|countDocuments|exists|updateOne|updateMany|replaceOne|deleteOne|deleteMany|aggregate)$
+        - metavariable-pattern:
+            metavariable: $FILTER
+            patterns:
+              - pattern-not: '{..., where: $W, ...}'
+              - pattern-not: '{..., include: $I, ...}'
+              - pattern-not: '($...ARGS) => $BODY'
+              - pattern-not: 'function ($...ARGS) { ... }'
+              - pattern-not: '"..."'
+        - focus-metavariable: $FILTER
+
+  - id: mongoose-where-method
+    reason: >
+      Mongoose's Model.$where and Query.$where take a JavaScript expression
+      the server runs against each document, so input in it is code.
+    opengrep:
+      patterns:
+        - pattern: $QUERY.$where($CODE, ...)
+        - focus-metavariable: $CODE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/nosql/http_express_mongoose.ts
+    - ts/nosql/http_koa_mongodb.js
+    - ts/nosql/http_express_mongodb_driver.ts
+  safe:
+    - ts/nosql/safe_cast_and_other_orms.ts

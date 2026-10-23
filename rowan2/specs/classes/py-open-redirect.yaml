@@ -1,0 +1,83 @@
+# Python open redirect. A sink is the target URL of a redirect response, so
+# a link to the site's own login page can forward a victim to a look-alike
+# site after sign-in (?next=https://evil.test). Only the URL argument is the
+# sink; a tainted status code or header is not.
+#
+# Safe targets are cleared by sanitizers: a URL built by the app's router
+# (url_for, reverse), a constant path or host prefix followed by input, and
+# a value inside the success branch of Django's url_has_allowed_host_and_scheme.
+# The early-exit form of that check (`if not url_has_allowed_host_and_scheme(
+# u, ...): return redirect("/")`) and hand-written relative-path checks
+# (`u.startswith("/") and not u.startswith("//")`) are guards, which Opengrep
+# cannot clear; rowan2.guards does not treat either as a guard yet, so both
+# are still reported. A hand-written check also misses "/\evil.test", which
+# browsers follow to another host.
+#
+# Request input is the only source kind: a redirect sends the user's own
+# browser, so a model or tool choosing the URL is not an attack on anyone
+# else, and stored URLs (bookmarks, short links) are redirected to on purpose.
+
+id: py-open-redirect
+language: python
+cwe: CWE-601
+base_severity: medium
+sink_class: redirect
+source_kinds: [http_input]
+message: >
+  The redirect target comes from the request, so a crafted link can send
+  users to another site. Redirect only to paths built with url_for or
+  reverse, or check the target with url_has_allowed_host_and_scheme and fall
+  back to a fixed page.
+
+sinks:
+  - id: flask-redirect
+    reason: >
+      flask.redirect (werkzeug.utils.redirect) answers with a 302 whose
+      Location is its first argument, absolute URLs included.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: flask.redirect($URL, ...)
+            - pattern: flask.redirect(..., location=$URL, ...)
+            - pattern: werkzeug.utils.redirect($URL, ...)
+            - pattern: werkzeug.utils.redirect(..., location=$URL, ...)
+        - focus-metavariable: $URL
+
+  - id: django-redirect
+    reason: >
+      django.shortcuts.redirect, HttpResponseRedirect and
+      HttpResponsePermanentRedirect send their first argument as the
+      Location. Django checks only the scheme (http, https, ftp), not the
+      host.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: django.shortcuts.redirect($URL, ...)
+            - pattern: django.http.HttpResponseRedirect($URL, ...)
+            - pattern: django.http.HttpResponsePermanentRedirect($URL, ...)
+            - pattern: django.http.response.HttpResponseRedirect($URL, ...)
+            - pattern: django.http.response.HttpResponsePermanentRedirect($URL, ...)
+        - focus-metavariable: $URL
+
+  - id: starlette-redirect-response
+    reason: >
+      Starlette's RedirectResponse, which FastAPI re-exports, sends its `url`
+      argument as the Location header.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: starlette.responses.RedirectResponse($URL, ...)
+            - pattern: starlette.responses.RedirectResponse(..., url=$URL, ...)
+            - pattern: fastapi.responses.RedirectResponse($URL, ...)
+            - pattern: fastapi.responses.RedirectResponse(..., url=$URL, ...)
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - redirect/http_flask_next.py
+    - redirect/http_django_fastapi.py
+  safe:
+    - redirect/safe_internal_targets.py
+    - redirect/safe_django_checked.py

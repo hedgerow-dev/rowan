@@ -1,0 +1,51 @@
+# TypeScript and JavaScript XML external entity injection. libxmljs and
+# libxmljs2 wrap libxml2, and their `noent: true` option substitutes
+# entities, external ones included, so a document declaring
+# <!ENTITY x SYSTEM "file:///etc/passwd"> reads the file into the parsed
+# tree. Without that option they leave entities alone. The common pure
+# JavaScript parsers (xml2js, fast-xml-parser, @xmldom/xmldom, sax) do not
+# load external entities at all and are not sinks.
+
+id: ts-xxe
+language: typescript
+cwe: CWE-611
+base_severity: high
+sink_class: xml
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted XML is parsed by libxmljs with noent: true, which expands
+  external entities and lets the document read local files. Drop the noent
+  option.
+
+sinks:
+  - id: libxmljs-noent
+    reason: >
+      parseXml and parseXmlString (the older name) of libxmljs and libxmljs2
+      with `noent: true` in the options object. The XML text is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $LIB from "$MOD";
+                ...
+            - pattern-inside: |
+                import * as $LIB from "$MOD";
+                ...
+            - pattern-inside: |
+                const $LIB = require("$MOD");
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^libxmljs2?$
+        - pattern-either:
+            - pattern: '$LIB.parseXml($XML, {..., noent: true, ...})'
+            - pattern: '$LIB.parseXmlString($XML, {..., noent: true, ...})'
+        - focus-metavariable: $XML
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/xxe/http_express_libxmljs.ts
+  safe:
+    - ts/xxe/safe_default_options.ts

@@ -430,3 +430,280 @@ sanitizers:
               - metavariable-regex:
                   metavariable: $S
                   regex: ^"?https?://[^/?#"@%]+[/?#]
+
+  # MongoDB operator injection (py-nosql-injection) needs a value that is an
+  # object, so anything known to be a string or number is safe for it. These
+  # clear only that class: a string is still enough for SQL, a shell, a path
+  # or a $where clause.
+
+  - id: py-nosql-scalar-cast
+    language: python
+    clears: [nosql]
+    reason: >
+      str(), int(), float() and bool() return a scalar, and bson's ObjectId()
+      returns an id or raises, so a client object such as {"$ne": ""} cannot
+      survive into the filter as an operator. re.escape returns a string as
+      well. Call form only, and `exact`: the call's result is clean, while a
+      query nested in its arguments, as in str(coll.find_one({...})), is
+      still checked.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: str(...)
+        - pattern: int(...)
+        - pattern: float(...)
+        - pattern: bool(...)
+        - pattern: bson.ObjectId(...)
+        - pattern: bson.objectid.ObjectId(...)
+        - pattern: re.escape(...)
+
+  - id: py-nosql-request-string-value
+    language: python
+    clears: [nosql]
+    reason: >
+      One value read out of the query string, form, headers or cookies is a
+      string (a list of strings from getlist): Flask's and werkzeug's
+      MultiDicts, Django's QueryDicts and Starlette's QueryParams and
+      Headers never build nested objects, unlike Express's qs. That holds
+      for .get, .getlist and subscripts of args, form, values, headers,
+      cookies, GET, POST, COOKIES, META, query_params and path_params on any
+      receiver. The whole MultiDict, or .to_dict() of it, is not cleared: its
+      keys are the client's, and a key such as $where is an operator.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $REQ.$PART.get(...)
+            - pattern: $REQ.$PART.getlist(...)
+            - pattern: $REQ.$PART[...]
+        - metavariable-regex:
+            metavariable: $PART
+            regex: ^(args|form|values|headers|cookies|GET|POST|COOKIES|META|query_params|path_params)$
+
+  - id: py-nosql-scalar-param
+    language: python
+    clears: [nosql]
+    reason: >
+      A parameter annotated with a scalar type holds a scalar where the
+      request sources take parameters from: FastAPI validates or converts
+      each route argument to its annotation before the handler runs, so an
+      `item_id: str` is never a dict. py-fastapi-route-param matches the
+      same parameters; this only says they cannot carry an operator. Any
+      other function's annotated parameter is cleared too, which costs
+      recall, never a false report.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                def $FUNC(..., $PARAM: $TYPE, ...):
+                  ...
+            - pattern-inside: |
+                async def $FUNC(..., $PARAM: $TYPE, ...):
+                  ...
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(str|bytes|int|float|bool|UUID|uuid\.UUID|EmailStr)( \| None)?$|^Optional\[(str|bytes|int|float|bool|UUID|uuid\.UUID|EmailStr)\]$
+        - pattern: $PARAM
+
+  - id: py-nosql-scalar-model-field
+    language: python
+    clears: [nosql]
+    reason: >
+      A field that a class in the module annotates with a scalar type, read
+      as an attribute: a FastAPI body model's `user.email` where the model
+      says `email: str` has been validated to a string by Pydantic before the
+      handler runs. The attribute name is matched against the module's
+      classes, not tied to the receiver's type, so an unrelated object with a
+      same-named attribute is cleared too; that costs recall, never a false
+      report.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                class $MODEL(...):
+                  ...
+                  $FIELD: $TYPE
+                  ...
+                ...
+            - pattern-inside: |
+                class $MODEL(...):
+                  ...
+                  $FIELD: $TYPE = $DEFAULT
+                  ...
+                ...
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(str|bytes|int|float|bool|UUID|uuid\.UUID|EmailStr)( \| None)?$|^Optional\[(str|bytes|int|float|bool|UUID|uuid\.UUID|EmailStr)\]$
+        - pattern: $OBJ.$FIELD
+
+  # Open redirect (py-open-redirect).
+
+  - id: py-redirect-internal-url
+    language: python
+    clears: [redirect]
+    reason: >
+      Flask's url_for, Django's reverse and reverse_lazy, and Starlette's
+      request.url_for build a URL from the app's own routes; input in their
+      arguments fills a path segment or the query string of a local route
+      and cannot pick the host. Text appended after such a URL, as in
+      str(request.url_for("login")) + "?" + urlencode(params) (chainlit's
+      OAuth error redirect), stays in its path or query, so a concatenation
+      whose leftmost operand is one of these calls is cleared as well. Call
+      form only: the arguments stay tainted.
+    opengrep:
+      pattern-either:
+        - pattern: flask.url_for(...)
+        - pattern: django.urls.reverse(...)
+        - pattern: django.urls.reverse_lazy(...)
+        - pattern: $REQ.url_for(...)
+        - pattern: flask.url_for(...) + ...
+        - pattern: str(flask.url_for(...)) + ...
+        - pattern: django.urls.reverse(...) + ...
+        - pattern: $REQ.url_for(...) + ...
+        - pattern: str($REQ.url_for(...)) + ...
+
+  - id: py-redirect-fixed-prefix
+    language: python
+    clears: [redirect]
+    reason: >
+      A target built by appending input to a constant that starts with a
+      local path ("/orders/", "/search?q=") or with a scheme, host and a
+      following /, ? or # stays on that path's host or that host. The
+      character after a leading / matters: "/" + "/evil.test" is the
+      protocol-relative //evil.test, and browsers read "/\evil.test" the
+      same way, so a bare "/" prefix is not cleared. The f-string form must
+      start with such a literal.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $P + $X
+                - pattern: $P % $X
+                - pattern: $P.format(...)
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?(/[^/\\"']|https?://[^/?#"'@\\]+[/?#])
+        - pattern-regex: \bf["'](/[^/\\{"']|https?://[^/?#"'@{\\]+[/?#])[^"'\n]*["']
+
+  - id: py-redirect-django-safe-url-check
+    language: python
+    clears: [redirect]
+    reason: >
+      Django's url_has_allowed_host_and_scheme (is_safe_url before Django
+      4.0) is true only for a relative URL or one whose host is in
+      allowed_hosts, and LoginView's `next if check else default` is the
+      documented use. A value is cleared inside the check's true branch
+      (of an if, with or without an else) and in the true arm of a
+      conditional expression. Branches that run when the check is false are
+      not cleared.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    if $CHECK:
+                      ...
+                - pattern-not-inside: |
+                    if $CHECK:
+                      ...
+                    else:
+                      ...
+            - patterns:
+                - pattern-inside: |
+                    if $CHECK:
+                      $...THEN
+                    else:
+                      ...
+                - focus-metavariable: $...THEN
+            - pattern-inside: $URL if $CHECK else $OTHER
+        - metavariable-pattern:
+            metavariable: $CHECK
+            pattern-either:
+              - pattern: django.utils.http.url_has_allowed_host_and_scheme($URL, ...)
+              - pattern: django.utils.http.url_has_allowed_host_and_scheme(..., url=$URL, ...)
+              - pattern: django.utils.http.is_safe_url($URL, ...)
+              - pattern: django.utils.http.is_safe_url(..., url=$URL, ...)
+              - pattern: $OTHER_CHECK and django.utils.http.url_has_allowed_host_and_scheme($URL, ...)
+              - pattern: $OTHER_CHECK and django.utils.http.url_has_allowed_host_and_scheme(..., url=$URL, ...)
+        - pattern: $URL
+
+  # TypeScript and JavaScript MongoDB injection (ts-nosql-injection).
+
+  - id: ts-nosql-scalar-cast
+    language: typescript
+    clears: [nosql]
+    reason: >
+      String(), Number(), parseInt(), parseFloat(), Boolean() and .toString()
+      return a primitive, and the MongoDB and Mongoose ObjectId constructors
+      return an id or throw, so a client object such as {"$ne": ""} cannot
+      reach the filter as an operator. Mongoose's sanitizeFilter and the
+      mongo-sanitize package strip keys that start with $. A TypeScript
+      `as string` is not here: it changes nothing at run time. `exact`
+      clears the call's result only, so a query nested in its arguments,
+      as in String(await User.findOne({...})), is still checked.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: String(...)
+        - pattern: Number(...)
+        - pattern: parseInt(...)
+        - pattern: parseFloat(...)
+        - pattern: Boolean(...)
+        - pattern: $X.toString()
+        - pattern: new ObjectId(...)
+        - pattern: new mongodb.ObjectId(...)
+        - pattern: mongoose.Types.ObjectId(...)
+        - pattern: new mongoose.Types.ObjectId(...)
+        - pattern: mongoose.sanitizeFilter(...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $FN from "mongo-sanitize";
+                    ...
+                - pattern-inside: |
+                    const $FN = require("mongo-sanitize");
+                    ...
+            - pattern: $FN(...)
+
+  - id: ts-nosql-route-params
+    language: typescript
+    clears: [nosql]
+    reason: >
+      Route parameters (Express, Fastify and Koa's req.params or ctx.params)
+      are path segments, always strings, with keys the route declares, and
+      header values are strings or arrays of strings. Neither can hold an
+      operator object. Query strings and bodies can, and are not cleared.
+    opengrep:
+      pattern-either:
+        - pattern: $REQ.params
+        - pattern: $REQ.headers
+
+  # TypeScript and JavaScript open redirect (ts-open-redirect).
+
+  - id: ts-redirect-fixed-prefix
+    language: typescript
+    clears: [redirect]
+    reason: >
+      A target built by appending input to a string that starts with a local
+      path ("/orders/") or a scheme, host and following /, ? or # stays on
+      that path's host or that host, in concatenation or a template literal.
+      A bare "/" prefix is not cleared: "/" + "/evil.test" is the
+      protocol-relative //evil.test, and browsers read "/\evil.test" the
+      same way. encodeURIComponent output cannot be absolute or
+      protocol-relative, since it encodes / and :, so it is a relative path.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $P + $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?(/[^/\\"']|https?://[^/?#"'@\\]+[/?#])
+        - pattern-regex: '`(/[^/\\$`]|https?://[^/?#`"''@$\\\s]+[/?#])[^`]*`'
+        - pattern: encodeURIComponent(...)

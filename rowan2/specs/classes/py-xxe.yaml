@@ -1,0 +1,125 @@
+# Python XML external entity injection. A sink parses untrusted XML with a
+# parser configured to expand external entities or fetch DTDs, so a document
+# declaring <!ENTITY x SYSTEM "file:///etc/passwd"> reads local files into the
+# result, and one naming an http:// entity makes the server send a request.
+#
+# The parser configuration decides it, measured on 2026-10-23 with a file://
+# entity and a local HTTP server:
+#   - lxml 5.0 and later (5.2.2, 6.1.3): the default parser, used by a bare
+#     etree.fromstring(x) or etree.parse(x), does not expand external entities
+#     (resolve_entities defaults to "internal" since 5.0). resolve_entities=True
+#     reads the file. no_network=False fetches an external parameter entity
+#     over HTTP on 5.2.2; the 6.1.3 wheel's libxml2 2.14 has no HTTP client.
+#   - lxml 4.9.4: the default parser expands the file entity, and
+#     no_network=False adds the HTTP fetch.
+# So a bare lxml parse is not a sink: whether it is exploitable depends on the
+# lxml version the project installs, which a dependency check sees and a
+# dataflow rule does not. Explicit resolve_entities=True or no_network=False
+# is a sink on every version.
+#   - xml.sax, xml.dom.minidom and xml.dom.pulldom (expat) ignore external
+#     general entities by default since Python 3.7.1; a SAX parser with
+#     feature_external_ges turned on reads the file. xml.etree.ElementTree
+#     never expands them.
+# defusedxml's parsers refuse entity declarations outright and never match.
+#
+# v1's resolved-parser-options pass (rowan/analysis/xml_parser_options.py)
+# evaluated XMLParser keyword dicts; here the options must be keyword
+# arguments written at the XMLParser call, which is how real code sets them.
+
+id: py-xxe
+language: python
+cwe: CWE-611
+base_severity: high
+sink_class: xml
+source_kinds: [http_input, tool_param, llm_output, file]
+message: >
+  Untrusted XML is parsed with external entities or network access enabled,
+  which lets the document read local files or make the server send requests.
+  Drop resolve_entities=True and no_network=False, or parse with defusedxml.
+
+sinks:
+  - id: lxml-unsafe-parser
+    reason: >
+      lxml parses with the XMLParser it is handed. One built with
+      resolve_entities=True expands external entities on every lxml version,
+      and one built with no_network=False fetches entities and DTDs over the
+      network where libxml2 has an HTTP client (lxml 4.x and 5.x wheels).
+      The parser may be bound in the same scope or at module level, or built
+      inline. The XML text, file or stream given to any lxml.etree function
+      with that parser (fromstring, XML, parse...) or to its incremental
+      feed is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $P = $PARSER
+                    ...
+                - pattern-either:
+                    - pattern: lxml.etree.$FUNC($XML, $P, ...)
+                    - pattern: lxml.etree.$FUNC($XML, ..., parser=$P, ...)
+                    - pattern: $P.feed($XML)
+            - pattern: lxml.etree.$FUNC($XML, $PARSER, ...)
+            - pattern: lxml.etree.$FUNC($XML, ..., parser=$PARSER, ...)
+        - metavariable-pattern:
+            metavariable: $PARSER
+            pattern-either:
+              - pattern: lxml.etree.XMLParser(..., resolve_entities=True, ...)
+              - pattern: lxml.etree.XMLParser(..., no_network=False, ...)
+        - focus-metavariable: $XML
+
+  - id: lxml-iterparse-unsafe-options
+    reason: >
+      etree.iterparse takes the parser options as its own keyword
+      arguments, with the same effect as on XMLParser.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: lxml.etree.iterparse($XML, ..., resolve_entities=True, ...)
+            - pattern: lxml.etree.iterparse($XML, ..., no_network=False, ...)
+        - focus-metavariable: $XML
+
+  - id: sax-external-entities
+    reason: >
+      A SAX parser from xml.sax.make_parser with feature_external_ges set to
+      True reads the files and URLs that external general entities name.
+      The parser leaks whether it parses the input itself or is handed to
+      xml.dom.pulldom or xml.dom.minidom, which then parse with it. The
+      feature is matched by its constant or its URI string.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $P = xml.sax.make_parser(...)
+            ...
+            $P.setFeature($FEATURE, True)
+            ...
+        - metavariable-pattern:
+            metavariable: $FEATURE
+            pattern-either:
+              - pattern: xml.sax.handler.feature_external_ges
+              - pattern: '"http://xml.org/sax/features/external-general-entities"'
+        - pattern-either:
+            - pattern: $P.parse($XML)
+            - pattern: $P.feed($XML)
+            - pattern: xml.dom.pulldom.parse($XML, $P, ...)
+            - pattern: xml.dom.pulldom.parse($XML, ..., parser=$P, ...)
+            - pattern: xml.dom.pulldom.parseString($XML, $P, ...)
+            - pattern: xml.dom.pulldom.parseString($XML, ..., parser=$P, ...)
+            - pattern: xml.dom.minidom.parse($XML, $P, ...)
+            - pattern: xml.dom.minidom.parse($XML, ..., parser=$P, ...)
+            - pattern: xml.dom.minidom.parseString($XML, $P, ...)
+            - pattern: xml.dom.minidom.parseString($XML, ..., parser=$P, ...)
+        - focus-metavariable: $XML
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - xxe/http_flask_lxml_resolve_entities.py
+    - xxe/http_fastapi_sax_external_ges.py
+    - xxe/tool_langchain_lxml.py
+    - xxe/llm_openai_lxml.py
+    - xxe/file_hub_lxml_parse.py
+  safe:
+    - xxe/safe_default_parsers.py
+    - xxe/safe_defusedxml.py

@@ -1,0 +1,123 @@
+# Python MongoDB operator injection. A query filter is a document, so a value
+# the client sends as an object instead of a string becomes part of the query:
+# {"username": "admin", "password": {"$ne": ""}} logs in without the password,
+# and a whole filter taken from the request lets the client pick fields and
+# operators, $where included. A sink is a pymongo or Motor filter or
+# aggregation pipeline that is a whole tainted value, or a field value of a
+# literal filter.
+#
+# Only a non-string can inject an operator, and most request values in
+# Python are strings: query, form, header and cookie values, path parameters,
+# and FastAPI, tool or Pydantic fields annotated `str`. The py-nosql-* string
+# sanitizers clear those, so what is reported is JSON bodies and anything
+# typed as a dict. A tainted string spliced into a $where expression is the
+# other NoSQL bug; py-nosql-where covers it, because these sanitizers must not
+# clear it.
+#
+# The receiver is tied to MongoDB by the module importing pymongo, motor or
+# bson: find, find_one and aggregate are common method names (str.find,
+# BeautifulSoup.find, Django's QuerySet.aggregate). A module that only receives
+# a collection from elsewhere is missed, and inside a MongoDB module a JSON
+# value handed to str.find or BeautifulSoup's find is still reported.
+#
+# Source kinds: request input and nothing else. A database tool that lets the
+# model choose the filter is the tool's purpose, not an injection, and a value
+# read back from a SQL column is a scalar.
+
+id: py-nosql-injection
+language: python
+cwe: CWE-943
+base_severity: high
+sink_class: nosql
+source_kinds: [http_input]
+message: >
+  A MongoDB query filter is built from request data that can be an object,
+  so the client can inject query operators such as $ne, $gt or $where.
+  Convert each value to the expected type (str(), int(), ObjectId()) before
+  it goes into the filter, and never pass a request object as the filter.
+
+sinks:
+  - id: mongo-whole-filter
+    reason: >
+      The filter of find, find_one, the find_one_and_* family, count_documents,
+      update_*, replace_one and delete_*, or the pipeline of aggregate, given
+      as one tainted value rather than a literal. A filter the client sends
+      whole, or one assembled from a client dict, chooses its own fields and
+      operators. The filter is the first positional argument or `filter=`.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $MOD
+                ...
+            - pattern-inside: |
+                from $MOD import $NAME
+                ...
+            - pattern-inside: |
+                from $MOD.$SUB import $NAME
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(pymongo|motor|bson)$
+        - pattern-either:
+            - pattern: $COLL.$METHOD($FILTER, ...)
+            - pattern: $COLL.$METHOD(..., filter=$FILTER, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(find|find_one|find_one_and_delete|find_one_and_replace|find_one_and_update|count_documents|delete_one|delete_many|update_one|update_many|replace_one|aggregate)$
+        - metavariable-pattern:
+            metavariable: $FILTER
+            patterns:
+              - pattern-not: '{...}'
+              - pattern-not: '[...]'
+              - pattern-not: '"..."'
+        - focus-metavariable: $FILTER
+
+  - id: mongo-filter-field
+    reason: >
+      A field value of a literal filter, such as
+      {"username": body["username"], "password": body["password"]}, the
+      login-bypass shape. A nested literal ({"age": {"$gt": n}}) is not a
+      sink: an object in an operator's operand is compared, not run. A
+      `$match` stage of a literal pipeline is a filter too, as is a
+      `$match` whose whole document is tainted.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $MOD
+                ...
+            - pattern-inside: |
+                from $MOD import $NAME
+                ...
+            - pattern-inside: |
+                from $MOD.$SUB import $NAME
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(pymongo|motor|bson)$
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: '$COLL.$METHOD({..., $KEY: $VALUE, ...}, ...)'
+                    - pattern: '$COLL.$METHOD(..., filter={..., $KEY: $VALUE, ...}, ...)'
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(find|find_one|find_one_and_delete|find_one_and_replace|find_one_and_update|count_documents|delete_one|delete_many|update_one|update_many|replace_one)$
+            - pattern: '$COLL.aggregate([..., {"$match": {..., $KEY: $VALUE, ...}}, ...], ...)'
+            - pattern: '$COLL.aggregate([..., {"$match": $VALUE}, ...], ...)'
+        - metavariable-pattern:
+            metavariable: $VALUE
+            patterns:
+              - pattern-not: '{...}'
+        - focus-metavariable: $VALUE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - nosql/http_flask_login_bypass.py
+    - nosql/http_fastapi_motor_filter.py
+  safe:
+    - nosql/safe_string_values.py
+    - nosql/safe_cast_and_unrelated.py
