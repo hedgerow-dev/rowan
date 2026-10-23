@@ -32,7 +32,8 @@ offset tables are kept.
 
 Python calls are usually all resolved up front. A repo with more calls than
 resolve_py.SITE_LIMIT has only the calls these walks can follow resolved, found from the
-source search before anything is resolved (`demand`); the rest count as unresolved.
+source search before anything is resolved (`demand`). The others are on no path the
+walks follow, so they are not coverage gaps.
 
 The walk is the same for TypeScript and JavaScript: the resolver (rowan2.resolve_ts)
 hands over the edges and the offset tables together, and `_Syntax` holds the few
@@ -1603,8 +1604,10 @@ def demand(
     """For a repo too large to resolve whole (not resolver.whole): find the real sources
     and the store reads first, then resolve only the calls the walks follow from them
     (Demand.reach). Pass the Search to analyze(). Every call the walks follow gets the
-    edges it gets in a whole-repo run, but opaque_calls() sees only these, so a name
-    whose other calls go into a library elsewhere in the repo may count as opaque."""
+    edges it gets in a whole-repo run, so every repo function a walk may enter is in
+    opaque_calls() for these edges. That set can hold a few names more than a whole
+    run's: a name whose other calls, never resolved, go into a library (on vllm, 3 of
+    857 names; settling them would take 9,000 more calls resolved)."""
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, [], set(), timeout)
     files = walk.search()

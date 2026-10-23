@@ -495,17 +495,27 @@ def test_calls_asked_on_demand_get_the_edges_of_a_whole_run(case):
     assert resolver.unresolved() == 0
 
 
-def test_demand_counts_the_calls_it_never_resolves(monkeypatch, tmp_path):
+def test_demand_counts_only_calls_asked_and_not_resolved(monkeypatch, tmp_path):
     repo = _cache_repo(monkeypatch, tmp_path)
     resolver = resolve_py.Resolver(repo, cache=False)
     got = resolver.calls_in({("mid.py", "mid.f")})
     assert [(e.callee, e.how) for e in got] == [("base.helper", "name-match")]
-    assert resolver.unresolved() == 5  # int, mid.f, len, sib.s and print
-    # Past SITE_LIMIT nothing more is asked, and what is left still counts.
+    # Calls never asked about are on no path a walk follows: no gap.
+    assert (resolver.unresolved(), resolver.bounded()) == (0, 0)
+    # Past SITE_LIMIT nothing more is asked; what was asked counts, as a bound too.
     monkeypatch.setattr(resolve_py, "SITE_LIMIT", 2)
     got = resolver.calls_in({("top.py", "top.g"), ("lone.py", "lone.h")})
     assert [e.file for e in got] == ["lone.py"]
-    assert resolver.unresolved() == 4
+    assert (resolver.unresolved(), resolver.bounded()) == (1, 1)
+    resolver.close()
+
+
+def test_demand_counts_calls_the_server_failed_on(monkeypatch, tmp_path):
+    repo = _fake_langserver(monkeypatch, tmp_path, "malformed")
+    resolver = resolve_py.Resolver(repo, cache=False)
+    with pytest.raises(LangserverError):
+        resolver.calls_in({("a.py", "a.f")})
+    assert (resolver.unresolved(), resolver.bounded()) == (1, 0)
     resolver.close()
 
 

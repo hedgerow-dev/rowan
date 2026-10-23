@@ -45,7 +45,7 @@ def scan(
         for lang in ("python", *TS_LANGUAGES)
     }
     # A repo with more calls than resolve_py.SITE_LIMIT has only the calls the walks
-    # can follow resolved (crossfile.demand); the rest count as unresolved.
+    # can follow resolved (crossfile.demand).
     resolver = search = None
     try:
         resolver = Resolver(target, python, cache)
@@ -130,6 +130,7 @@ def scan(
     skipped = 0
     if py_edges is not None and resolver is not None and not resolver.whole:
         skipped = resolver.unresolved()
+        bounds += resolver.bounded()
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
@@ -141,7 +142,7 @@ def scan(
 
 def _with_bounds(coverage: dict, bounds: int, unresolved: int = 0) -> dict:
     """Python's coverage with the bounds the tools' privilege walk hit added, and the
-    calls a repo resolved on demand never resolved."""
+    calls a repo resolved on demand was asked about but did not resolve."""
     if (bounds or unresolved) and "python" in coverage:
         data = coverage["python"].model_dump()
         data["bounds_hit"] += bounds

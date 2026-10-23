@@ -671,7 +671,8 @@ def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[Call
 # SITE_LIMIT calls, Resolver answers only the calls the cross-file layer asks for
 # (rowan2.crossfile.demand), and never more than SITE_LIMIT of them. Each call's answer
 # does not depend on which other calls are asked, so a call asked gets the edges a
-# whole-repo run gives it. The calls never asked are counted in calls_unresolved.
+# whole-repo run gives it. A call asked past SITE_LIMIT counts in calls_unresolved and
+# bounds_hit; a call never asked is on no path the walks follow, so it counts nowhere.
 # ---------------------------------------------------------------------------
 
 SITE_LIMIT = 150_000  # langflow, the largest repo measured whole, has 133,000
@@ -706,6 +707,8 @@ class Resolver:
         self.python, self.cache = python, cache
         self.whole = len(self.repo.sites) <= SITE_LIMIT
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
+        self.skipped: set[int] = set()  # asked for past SITE_LIMIT
+        self.failed: set[int] = set()  # asked for when the server failed
         self.lsp: _Lsp | None = None
         self.by_caller: dict[tuple[str, str], list[int]] | None = None  # built when asked
         self.by_name: dict[str, list[int]] = {}
@@ -742,8 +745,13 @@ class Resolver:
         return sorted((e for found in self.done.values() for e in found), key=_order)
 
     def unresolved(self) -> int:
-        """The calls never resolved: not asked about, or asked past SITE_LIMIT."""
-        return len(self.repo.sites) - len(self.done)
+        """The calls asked about but never resolved: past SITE_LIMIT, or when the server
+        failed. A call never asked about is on no path a walk follows, so it is no gap."""
+        return len((self.skipped | self.failed) - self.done.keys())
+
+    def bounded(self) -> int:
+        """The calls asked about past SITE_LIMIT."""
+        return len(self.skipped)
 
     def close(self) -> None:
         self._stop()
@@ -785,7 +793,9 @@ class Resolver:
         new = [i for i in wanted if i not in self.done]
         # The first SITE_LIMIT calls asked are answered, cached or not, so what is
         # answered never depends on the cache.
-        new = new[: max(0, SITE_LIMIT - len(self.done))]
+        room = max(0, SITE_LIMIT - len(self.done))
+        self.skipped.update(new[room:])
+        new = new[:room]
         rest = []
         for i in new:
             site = self.repo.sites[i]
@@ -801,9 +811,11 @@ class Resolver:
                     self.lsp.start()
                 found = _answer(self.lsp, self.repo, [self.repo.sites[i] for i in rest])
             except LangserverError:
+                self.failed.update(rest)
                 self._stop()
                 raise
             except (OSError, ValueError, LookupError, TypeError) as exc:
+                self.failed.update(rest)
                 self._stop()
                 raise _failed(exc) from exc
             self.done.update(zip(rest, found, strict=True))

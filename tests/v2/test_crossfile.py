@@ -89,8 +89,8 @@ def test_case_finds_exactly_the_marked_sinks(case):
 @needs_engines
 @pytest.mark.parametrize("case", sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()))
 def test_resolving_on_demand_finds_the_same_flows(case, monkeypatch):
-    """A repo past SITE_LIMIT resolves only the calls the walks follow, and counts the
-    others as unresolved; the flows found are the same."""
+    """A repo past SITE_LIMIT resolves only the calls the walks follow; the flows found
+    and the calls counted unresolved are the same."""
     whole = _scan(case)
 
     class OnDemand(resolve_py.Resolver):
@@ -101,8 +101,7 @@ def test_resolving_on_demand_finds_the_same_flows(case, monkeypatch):
     monkeypatch.setattr(scan_module, "Resolver", OnDemand)
     got = scan(FIXTURES / case, load_rules())
     assert got.findings == whole.findings
-    unresolved = got.coverage["python"].calls_unresolved
-    assert unresolved >= whole.coverage["python"].calls_unresolved
+    assert got.coverage["python"] == whole.coverage["python"]
 
 
 @needs_engines
