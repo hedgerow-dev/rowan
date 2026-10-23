@@ -69,7 +69,7 @@ include = ["rowan*", "rules*"]
 [tool.setuptools.package-data]
 rules = ["*.yaml", "converted/*.yaml", "converted/*.json"]
 rowan = ["config/*.yaml"]
-rowan2 = ["specs/*.yaml", "specs/classes/*.yaml", "ts/*.js", "ts/vendor/*"]
+rowan2 = ["specs/*.yaml", "specs/classes/*.yaml", "ts/*.js", "ts/vendor/*", "data/*"]
 
 [tool.setuptools.exclude-package-data]
 rules = ["_wip/*"]

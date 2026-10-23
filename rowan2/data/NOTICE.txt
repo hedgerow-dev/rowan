@@ -1,0 +1,20 @@
+vuln_symbols.json is built by scripts/build_vuln_symbols.py from the OSV.dev PyPI
+export (https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip). The file's
+header records the export's sha256 and snapshot date.
+
+Advisory identifiers, aliases and fix-commit references in it come from:
+
+- GitHub Advisory Database (GHSA-* records), https://github.com/github/advisory-database,
+  licensed CC-BY-4.0.
+- PyPI Advisory Database (PYSEC-* records), https://github.com/pypa/advisory-database,
+  licensed CC-BY-4.0.
+- OSS-Fuzz vulnerabilities (OSV-* records), https://github.com/google/oss-fuzz-vulns,
+  licensed CC-BY-4.0.
+
+Licence text: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Changes made: records were filtered to the packages listed in the header and reduced
+to identifiers. The function names were derived by Hedgerow from the public fix
+commits those records reference; they are not part of the advisory data.
+Malicious-package (MAL-*) records from the OpenSSF Malicious Packages project are
+not used.

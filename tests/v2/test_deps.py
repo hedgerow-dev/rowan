@@ -192,6 +192,20 @@ def test_osv_symbols_are_per_cve_function_data(tmp_path, osv):
     assert f.severity == Severity.medium
 
 
+@needs_langserver
+def test_osv_symbols_in_the_pypa_imports_shape(tmp_path, osv):
+    """PyPA advisories list imports as {modules, attribute}, not {path, symbols}."""
+    affected = [
+        {
+            **ADVISORY["affected"][0],
+            "ecosystem_specific": {"imports": [{"modules": ["yaml"], "attribute": "load"}]},
+        }
+    ]
+    osv[ADVISORY["id"]] = {**ADVISORY, "details": "Unsafe loading.", "affected": affected}
+    (f,) = _scan(_repo(tmp_path, CALLS_LOAD))[0]
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+
+
 def test_known_malicious_package_is_artifact_verified_critical(tmp_path, osv):
     osv[MALWARE["id"]] = MALWARE
     repo = _repo(tmp_path, SAFE_LOAD)

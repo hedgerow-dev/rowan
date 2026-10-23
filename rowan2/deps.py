@@ -367,9 +367,14 @@ def _symbols(meta: dict, record) -> list[VulnSymbol]:
                 continue
             groups = [("", spec.get("symbols"))]
             imports = spec.get("imports")
+            # Two shapes are in use: {path, symbols} and PyPA's {modules, attribute}.
             for imp in imports if isinstance(imports, list) else []:
-                if isinstance(imp, dict):
-                    groups.append((str(imp.get("path", "")), imp.get("symbols")))
+                if not isinstance(imp, dict):
+                    continue
+                groups.append((str(imp.get("path", "")), imp.get("symbols")))
+                modules = imp.get("modules")
+                for module in modules if isinstance(modules, list) else []:
+                    groups.append((str(module), [imp.get("attribute")]))
             for path, symbols in groups:
                 for symbol in symbols if isinstance(symbols, list) else []:
                     full = f"{path}.{symbol}" if path else str(symbol)

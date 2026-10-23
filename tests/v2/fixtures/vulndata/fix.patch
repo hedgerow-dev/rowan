@@ -1,0 +1,49 @@
+From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001
+From: Fixture <fixture@example.com>
+Subject: [PATCH] Restrict python/name tags
+
+---
+diff --git a/lib/yaml/constructor.py b/lib/yaml/constructor.py
+index f72a56a..e091cb6 100644
+--- a/lib/yaml/constructor.py
++++ b/lib/yaml/constructor.py
+@@ -1,24 +1,26 @@
+-"""Constructors."""
++"""Constructors for tagged nodes."""
+ 
+ 
+ class FullConstructor:
+-    def find_python_name(self, name, mark):
++    def find_python_name(self, name, mark, unsafe=False):
+         """Find a Python name."""
+         if not name:
+             raise ValueError(name)
++        if not unsafe:
++            check(name)
+         return name
+ 
+     def construct_python_object(self, suffix, node):
+-        # Format:
++        # Format: !!python/object:module.name { ... state ... }
+         return self.make(suffix)
+ 
+ 
+ def load(stream, Loader):
+     def inner(x):
+-        return x
++        return x.strip()
+ 
+     return inner(stream)
+ 
+ 
+-def full_load(stream, Loader=None):
++def full_load(stream):
+     return load(stream, None)
+diff --git a/tests/test_constructor.py b/tests/test_constructor.py
+index 33644b0..5c7d1d8 100644
+--- a/tests/test_constructor.py
++++ b/tests/test_constructor.py
+@@ -1,2 +1,2 @@
+ def test_x():
+-    assert 1
++    assert 2
