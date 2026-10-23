@@ -106,6 +106,12 @@ function calleeText(call) {
 function guardFile(sf) {
   const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   const endOf = (n) => sf.getLineAndCharacterOfPosition(n.getEnd()).line + 1;
+  // (1-based line, 0-based code-point column), as Offsets.lineCol gives a call edge.
+  const tokenAt = (n) => {
+    const pos = n.getStart(sf);
+    const lc = sf.getLineAndCharacterOfPosition(pos);
+    return [lc.line + 1, Array.from(sf.text.slice(pos - lc.character, pos)).length];
+  };
 
   const consts = new Map(); // module-level const -> string value, or null
   const colls = new Set(); // module-level consts holding an array or Set of literals
@@ -313,7 +319,24 @@ function guardFile(sf) {
       }
       return null;
     }
-    if (!ts.isCallExpression(e) || e.arguments.length !== 1) return null;
+    if (!ts.isCallExpression(e)) return null;
+    return knownCall(e, scope) ?? callLeaf(e);
+  }
+
+  // Any other call, as its callee's name token and its arguments' subjects; a
+  // call edge says what it runs.
+  function callLeaf(e) {
+    const callee = unwrap(e.expression);
+    let token = null;
+    if (ts.isIdentifier(callee)) token = callee;
+    else if (ts.isPropertyAccessExpression(callee)) token = callee.name;
+    if (token === null || e.arguments.some((a) => ts.isSpreadElement(a))) return null;
+    const [line, col] = tokenAt(token);
+    return { call: { line, col, args: e.arguments.map((a) => subject(a)) } };
+  }
+
+  function knownCall(e, scope) {
+    if (e.arguments.length !== 1) return null;
     const arg = e.arguments[0];
     const callee = unwrap(e.expression);
     if (!ts.isPropertyAccessExpression(callee)) return null;
@@ -345,7 +368,12 @@ function guardFile(sf) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
     if (ts.isIdentifier(e)) return { copy: e.text };
-    if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) return { collapse: true };
+    if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) {
+      // path.join(base, "/etc/passwd") stays under base, so only a collapse of the
+      // value alone is the same file as the value.
+      const one = e.arguments.length === 1 && ts.isIdentifier(unwrap(e.arguments[0]));
+      return { collapse: true, of: one ? unwrap(e.arguments[0]).text : null };
+    }
     const url = urlOf(e);
     if (url !== null) return { url };
     const test = cond(e, scope);
@@ -379,6 +407,21 @@ function guardFile(sf) {
 
   const asList = (s) => (ts.isBlock(s) ? [...s.statements] : [s]);
 
+  // A return: "false" for a value that is never true (false, null, undefined, 0,
+  // "", or none), and the check the value is, if it is one.
+  function returned(e, scope) {
+    if (e === undefined) return { kind: "return", ret: "false", test: null };
+    const v = unwrap(e);
+    const never =
+      v.kind === ts.SyntaxKind.FalseKeyword ||
+      v.kind === ts.SyntaxKind.NullKeyword ||
+      ts.isVoidExpression(v) ||
+      (ts.isIdentifier(v) && v.text === "undefined" && !scope.has("undefined")) ||
+      (ts.isNumericLiteral(v) && Number(v.text) === 0) ||
+      ((ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v)) && v.text === "");
+    return { kind: "return", ret: never ? "false" : "other", test: cond(e, scope) };
+  }
+
   function stmt(node, scope) {
     const out = { line: lineOf(node), end: endOf(node) };
     const block = (list) => list.map((s) => stmt(s, scope));
@@ -399,6 +442,7 @@ function guardFile(sf) {
     }
     if (ts.isSwitchStatement(node)) return { ...out, blocks: node.caseBlock.clauses.map((c) => block([...c.statements])) };
     if (ts.isLabeledStatement(node)) return { ...out, blocks: [block([node.statement])] };
+    if (ts.isReturnStatement(node)) return { ...out, ...returned(node.expression, scope) };
     const found = assigns(node, scope);
     return found.length ? { ...out, assigns: found } : out;
   }
@@ -407,9 +451,11 @@ function guardFile(sf) {
     const stores = [];
     const loops = [];
     let opaque = false; // a direct eval or `with` can write any local
+    let returns = 0;
     const params = fn.parameters.flatMap((p) => bindingNames(p.name));
     const walk = (n, nested) => {
       const line = lineOf(n);
+      if (ts.isReturnStatement(n) && !nested) returns++;
       if (isFunctionLike(n)) {
         for (const p of n.parameters) bindingNames(p.name).forEach((x) => stores.push([x, line, true]));
         if (n.name !== undefined && ts.isIdentifier(n.name)) stores.push([n.name.text, line, nested]);
@@ -442,11 +488,50 @@ function guardFile(sf) {
       n.forEachChild((c) => walk(c, nested));
     };
     fn.body.forEachChild((c) => walk(c, false));
-    const body = ts.isBlock(fn.body) && !opaque ? fn.body.statements.map((s) => stmt(s, scope)) : [];
+    let body = ts.isBlock(fn.body) && !opaque ? fn.body.statements.map((s) => stmt(s, scope)) : [];
+    if (!ts.isBlock(fn.body) && !opaque) {
+      // An arrow function's expression body is its one return.
+      returns = 1;
+      body = [{ line: lineOf(fn.body), end: endOf(fn.body), ...returned(fn.body, scope) }];
+    }
+    // Positional parameters (null for a pattern or a rest one). A call to an async
+    // function, a generator or a decorated one returns something else than its body,
+    // and a method, or a function whose name is assigned, may be replaced by another.
+    const positional = fn.parameters
+      .filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this"))
+      .map((p) => (ts.isIdentifier(p.name) && !p.dotDotDotToken ? p.name.text : null));
+    const wrapped =
+      (fn.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword || ts.isDecorator(m)) ||
+      fn.asteriskToken !== undefined ||
+      !fixedName(fn);
     return {
       start: lineOf(fn), end: endOf(fn), locals: [...new Set([...params, ...stores.map((s) => s[0])])],
-      stores, loops, body,
+      stores, loops, body, params: positional, returns, wrapped,
     };
+  }
+
+  // Every name an assignment or a declaration with a value anywhere in the file
+  // writes (`var f = ...` replaces a function f declared before it).
+  const assigned = new Set();
+  const visitStores = (n) => {
+    if (isAssignment(n)) targetNames(n.left).forEach((x) => assigned.add(x));
+    if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
+      bindingNames(n.name).forEach((x) => assigned.add(x));
+    }
+    n.forEachChild(visitStores);
+  };
+  sf.forEachChild(visitStores);
+
+  // A function declaration whose name nothing assigns, or a function that is a
+  // const's value: what a call by that name runs.
+  function fixedName(fn) {
+    if (ts.isFunctionDeclaration(fn)) return fn.name !== undefined && !assigned.has(fn.name.text);
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false;
+    const decl = fn.parent;
+    return (
+      ts.isVariableDeclaration(decl) && decl.initializer === fn && ts.isIdentifier(decl.name) &&
+      ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
+    );
   }
 
   const funcs = [];

@@ -29,7 +29,10 @@ the sink is in the other arm, so the `if` does not dominate it, and if the
 picked branch does not exit it is no guard either. A generic predicate
 (`if not validate(x): return`) is reported as a candidate guard but does not
 suppress. A helper that checks a value and returns it (`guarded`, asked by
-rowan2.crossfile of each return value) protects its callers.
+rowan2.crossfile of each return value) protects its callers, and so does a helper
+whose every true (or, in Go, nil) return passed a closed-shape check on the
+parameter the value binds to (`if not valid_name(n): abort(400)`): Repo.predicate,
+and for TypeScript, JavaScript and Go, _Foreign.helper through the call edges.
 
 Ported from v1 rowan/analysis/guard_clause.py: the exit test, membership
 polarity (allowlist `not in`; a blocklist proves nothing), the one-hop alias and the
@@ -40,11 +43,13 @@ form of each function (see the section at the end of this file).
 """
 
 import ast
+import contextlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from rowan2 import opengrep, resolve_ts
+from rowan2.resolve_py import CallEdge
 from rowan2.schema import Finding, FlowStep
 
 _NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path", "join"})
@@ -86,19 +91,22 @@ def filter_guarded(
     root: Path,
     findings: list[Finding],
     candidates: list[tuple[Finding, int]] | None = None,
+    edges: list[CallEdge] | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """Split findings into (kept, suppressed), each in input order. A finding
     is suppressed when a closed-shape guard on its tainted variable dominates
     its sink. When `candidates` is given, each kept finding behind a generic
-    predicate guard is appended to it with the guard's line."""
+    predicate guard is appended to it with the guard's line. `edges` are the
+    TypeScript, JavaScript and Go call edges (rowan2.resolve_ts, rowan2.resolve_go):
+    a call in a check there is a helper guard only through one of them."""
     repo = Repo(root)
-    foreign = _Foreign(root, findings)
+    foreign = _Foreign(root, findings, edges or [])
     kept, suppressed = [], []
     for finding in findings:
         if finding.sink.file.endswith(_FOREIGN_EXTS):
             facts = foreign.facts(finding.sink.file)
             try:
-                kind = _ir_check(facts, finding.flow, finding.cwe) if facts else None
+                kind = _ir_check(facts, finding, foreign) if facts else None
             except (KeyError, IndexError, TypeError, ValueError, RecursionError):
                 kind = None  # a malformed or too deeply nested form keeps the finding
             (suppressed if kind else kept).append(finding)
@@ -141,15 +149,23 @@ class Repo:
 
     def predicate(self, rel: str, name: str, cwe: str) -> int | None:
         """The index of the positional parameter that function `name`, as seen
-        from file `rel`, checks with a closed shape and returns True only when
-        it passed:
+        from file `rel`, checks with a closed shape and returns a true value only
+        when it passed:
 
             def is_path_inside(child, parent):
                 return parent.resolve() in child.resolve().parents
 
+            def valid_name(name):
+                if not re.fullmatch(r"[a-z]+", name):
+                    return False
+                return True
+
         `if not is_path_inside(p, BASE): raise` is then a guard on p. The
         function is found in `rel` itself or through a `from M import name`
-        there. Only a body that is one return of a closed shape counts."""
+        there (_find_def). Every return of a value that is not a false constant
+        must be behind a guard on the parameter, by the rules _guard applies to a
+        sink, or return a closed-shape check itself (_returns_checked). Checks
+        inside the helper do not follow further helpers."""
         key = (rel, name, cwe)
         if key not in self.predicates:
             self.predicates[key] = self._predicate(rel, name, cwe)
@@ -160,18 +176,13 @@ class Repo:
         if found is None:
             return None
         home, func = found
-        body = func.body
-        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-            body = body[1:]  # docstring
-        if len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+        if not _plain(func, self.tree(home)):
             return None
         params = [a.arg for a in func.args.posonlyargs + func.args.args]
         consts = _module_strings(self.tree(home))
-        rejects = ast.UnaryOp(op=ast.Not(), operand=body[0].value)
+        colls = self.constant_colls(home)
         for i, param in enumerate(params):
-            collapsed = set() if cwe == "CWE-22" else None
-            ctx = _Ctx({param}, collapsed, cwe, consts, colls=self.constant_colls(home))
-            if _classify(rejects, ctx):
+            if _returns_checked(func, param, cwe, consts, colls, home):
                 return i
         return None
 
@@ -259,23 +270,28 @@ class Repo:
         return any(i < len(call.args) and _is_subject(call.args[i], names) for i in checked)
 
     def _find_def(self, rel: str, name: str) -> tuple[str, ast.FunctionDef] | None:
+        """The module-level `def name` that `name` means in `rel`: one there, or
+        one a `from M import name` there brings in. A name bound more than once
+        at module level (`f = wrap(f)`) has no one definition."""
         tree = self.tree(rel)
         if tree is None:
             return None
-        for stmt in tree.body:
-            if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
-                return rel, stmt
-        for stmt in tree.body:
-            if not isinstance(stmt, ast.ImportFrom):
-                continue
-            for alias in stmt.names:
-                if (alias.asname or alias.name) != name:
-                    continue
-                home = self._module_file(rel, stmt.module or "", stmt.level)
-                home_tree = self.tree(home) if home else None
-                for node in home_tree.body if home_tree else []:
-                    if isinstance(node, ast.FunctionDef) and node.name == alias.name:
-                        return home, node
+        bound = _top_bindings(tree, name)
+        if len(bound) != 1:
+            return None
+        stmt = bound[0]
+        if isinstance(stmt, ast.FunctionDef):
+            return rel, stmt
+        if not isinstance(stmt, ast.ImportFrom):
+            return None
+        alias = next((a for a in stmt.names if (a.asname or a.name) == name), None)
+        home = self._module_file(rel, stmt.module or "", stmt.level) if alias else None
+        home_tree = self.tree(home) if home else None
+        if home_tree is None:
+            return None
+        bound = _top_bindings(home_tree, alias.name)
+        if len(bound) == 1 and isinstance(bound[0], ast.FunctionDef):
+            return home, bound[0]
         return None
 
     def _module_file(self, rel: str, module: str, level: int) -> str | None:
@@ -370,6 +386,114 @@ class Repo:
         return True
 
 
+def _top_bindings(tree: ast.Module, name: str) -> list[ast.stmt]:
+    """The module-level statements that bind `name`: a def, class, import or
+    store, in any block outside a function or class body, plus each function or
+    class that says `global name`. A star import may bind it too."""
+    out = []
+    for stmt in tree.body:
+        if isinstance(stmt, (*_FUNCS, ast.ClassDef)):
+            if stmt.name == name or any(
+                isinstance(n, ast.Global) and name in n.names for n in ast.walk(stmt)
+            ):
+                out.append(stmt)
+            continue
+        for node in ast.walk(stmt):
+            if (
+                (
+                    isinstance(node, ast.Name)
+                    and node.id == name
+                    and not isinstance(node.ctx, ast.Load)
+                )
+                or (isinstance(node, (*_FUNCS, ast.ClassDef)) and node.name == name)
+                or (isinstance(node, ast.Global) and name in node.names)
+                or (
+                    isinstance(node, (ast.Import, ast.ImportFrom))
+                    and any((a.asname or a.name.split(".")[0]) in (name, "*") for a in node.names)
+                )
+            ):
+                out.append(stmt)
+                break
+    return out
+
+
+_CACHES = frozenset({"lru_cache", "cache"})
+
+
+def _plain(func: ast.AST, tree: ast.Module) -> bool:
+    """A call to `func` returns what its body returns: a plain def, not a
+    generator, decorated by nothing but functools' caches (functools.cache, or
+    `cache` imported from functools)."""
+    for dec in func.decorator_list:
+        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec) or ""
+        if name.startswith("functools."):
+            name = name[len("functools.") :]
+        elif _imported_name(tree, "functools", name) != name or len(_top_bindings(tree, name)) != 1:
+            return False
+        if name not in _CACHES:
+            return False
+    return isinstance(func, ast.FunctionDef) and not any(
+        isinstance(n, (ast.Yield, ast.YieldFrom)) for n in _own_nodes(func)
+    )
+
+
+def _own_nodes(func: ast.AST):
+    """The nodes of a function's body, not those of a function, lambda or class
+    inside it."""
+    stack = list(func.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (*_FUNCS, ast.Lambda, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _stores(func: ast.AST, name: str) -> int:
+    """How many times `func` (closures included) may store to `name`; a
+    `global` or `nonlocal` one counts as many."""
+    count = 0
+    for node in ast.walk(func):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return 1 << 30
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            count += 1
+    return count
+
+
+def _returns_checked(
+    func: ast.AST, param: str, cwe: str, consts: dict[str, str], colls: frozenset[str], file: str
+) -> bool:
+    """Every return of `func` that may give a true value either is a closed-shape
+    check on `param` or sits behind one, by the rules a sink gets (_guard), and
+    the body never stores to `param`. A false constant (False, None, 0, "") and a
+    bare return give no pass. A return that shares its line with another
+    statement is not told apart from it, so it fails."""
+    if _stores(func, param):
+        return False
+    passing = [
+        n
+        for n in _own_nodes(func)
+        if isinstance(n, ast.Return)
+        and not (n.value is None or (isinstance(n.value, ast.Constant) and not n.value.value))
+    ]
+    if not passing:
+        return False
+    for ret in passing:
+        on_line = [
+            s
+            for s in ast.walk(func)
+            if isinstance(s, ast.stmt)
+            and not isinstance(s, _COMPOUND)
+            and s.lineno <= ret.lineno <= s.end_lineno
+        ]
+        if on_line != [ret]:
+            return False
+        kind = _guard(None, func, param, ret.lineno, cwe, consts, colls, file, ret.value)[0]
+        if kind is None or kind == "candidate":
+            return False
+    return True
+
+
 def _literal_coll(value: ast.expr) -> bool | None:
     """True for an immutable literal collection of constants (a tuple, or
     frozenset or tuple of a literal), False for a mutable one (list, set, dict,
@@ -447,25 +571,55 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
     var = _sink_var(func, flow)
     if var is None:
         return None, 0
+    colls = repo.constant_colls(flow[-1].file)
+    return _guard(repo, func, var, sink_line, cwe, _module_strings(tree), colls, flow[-1].file)
+
+
+def _guard(
+    repo: Repo | None,
+    func: ast.AST,
+    var: str,
+    sink_line: int,
+    cwe: str,
+    consts: dict[str, str],
+    colls: frozenset[str],
+    file: str,
+    value: ast.expr | None = None,
+) -> tuple[str | None, int]:
+    """The guard on `var` that protects line `sink_line` of `func`: (kind or
+    "candidate", guard line), or (None, 0). With `repo` None the function is a
+    helper being checked for Repo.predicate: no further helper is followed, and a
+    name assigned once from realpath, Path(...) and the like of the checked
+    value counts as it (`real = os.path.realpath(p)`), as in Repo._checks.
+    `value`, a returned expression, may be the check itself."""
     found, dominating = _dominating(func.body, sink_line)
     if not found:
         return None, 0
     candidate = None
-    consts = _module_strings(tree)
-    colls = repo.constant_colls(flow[-1].file)
+    local = frozenset() if repo is None else _local_bindings(func)
 
     def ctx_before(line: int) -> _Ctx:
         before = [s for s in dominating if s.end_lineno < line]
         names = {var} | _aliases(func, before, var, sink_line)
+        if repo is None:
+            names |= _derived(func, before, names)
         collapsed = None
         if cwe == "CWE-22":
             collapsed = _collapsed(func, before, names, sink_line)
-        return _Ctx(names, collapsed, cwe, consts, repo, flow[-1].file, colls)
+        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local)
 
+    if value is not None:
+        kind = _classify(ast.UnaryOp(op=ast.Not(), operand=value), ctx_before(sink_line))
+        if kind:
+            return kind, sink_line
     for stmt in dominating:
         if isinstance(stmt, ast.Expr):
+            call = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
+            callee = call.func if isinstance(call, ast.Call) else None
+            if repo is None or (isinstance(callee, ast.Name) and callee.id in local):
+                continue
             names = ctx_before(stmt.lineno).names
-            if repo.checking_call(stmt, flow[-1].file, names, cwe, 0) and not _reassigned(
+            if repo.checking_call(stmt, file, names, cwe, 0) and not _reassigned(
                 func, var, stmt.end_lineno, sink_line
             ):
                 return "helper", stmt.lineno
@@ -629,6 +783,37 @@ def _aliases(func: ast.AST, before: list[ast.stmt], var: str, sink_line: int) ->
     return out
 
 
+def _derived(func: ast.AST, before: list[ast.stmt], names: set[str]) -> set[str]:
+    """Names assigned once, on the check's path, from realpath, abspath,
+    normpath, join, Path(...) or .resolve() of one of `names`."""
+    out: set[str] = set()
+    for stmt in before:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+            and _call_name(stmt.value) in _NORMALIZERS
+            and _is_subject(stmt.value, names | out)
+            and _stores(func, stmt.targets[0].id) == 1
+        ):
+            out.add(stmt.targets[0].id)
+    return out
+
+
+def _local_bindings(func: ast.AST) -> frozenset[str]:
+    """Every name `func` binds itself: parameters, stores, and the defs,
+    classes and imports inside it. A call to one is not a call to the module's
+    function of that name."""
+    names = _locals(func)
+    for node in ast.walk(func):
+        if node is not func and isinstance(node, (*_FUNCS, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names |= {(a.asname or a.name).split(".")[0] for a in node.names}
+    return frozenset(names)
+
+
 def _collapsed(func: ast.AST, before: list[ast.stmt], names: set[str], sink_line: int) -> set[str]:
     """Names in `names` assigned from realpath, abspath, normpath or resolve()
     on the guard's path (`full = os.path.realpath(p)`) and not assigned again
@@ -707,6 +892,7 @@ class _Ctx:
     repo: Repo | None = None  # to look up predicate helpers; None inside one
     file: str = ""  # the file the test is in
     colls: frozenset[str] = frozenset()  # the module's constant collections
+    local: frozenset[str] = frozenset()  # names the enclosing function binds itself
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -749,8 +935,9 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
 
 def _helper_predicate(call: ast.Call, ctx: _Ctx) -> bool:
     """`is_path_inside(x, BASE)`, a call to a repo function that Repo.predicate
-    shows returns True only when the parameter x binds to passed a closed shape."""
-    if ctx.repo is None or not isinstance(call.func, ast.Name):
+    shows returns a true value only when the parameter x binds to passed a closed
+    shape. A name the calling function binds itself is not that function."""
+    if ctx.repo is None or not isinstance(call.func, ast.Name) or call.func.id in ctx.local:
         return False
     i = ctx.repo.predicate(ctx.file, call.func.id, ctx.cwe)
     return i is not None and i < len(call.args) and _is_subject(call.args[i], ctx.names)
@@ -1191,18 +1378,30 @@ def _call_name(call: ast.Call) -> str | None:
 #
 # A file's form is {"lang", "funcs"}; each function is
 #   {"start", "end", "locals", "stores": [[name, line, nested]], "loops":
-#    [[start, end]], "body": [stmt]}
+#    [[start, end]], "body": [stmt], "params", "returns", "wrapped"?}
 # where a store is any write or declaration of a name (an element or property
 # write counts against its root name), `nested` marks one inside a closure, which
 # may run at any time, and a statement is
 #   {"line", "end", "blocks": [[stmt]], "assigns": [assign]} plus, for an if,
 #   "kind": "if", "test", "exits" (the then-branch's last statement leaves),
-#   "init" (Go's `if init; cond`), with blocks [then, else].
+#   "init" (Go's `if init; cond`), with blocks [then, else], and for a return,
+#   "kind": "return", "ret" ("false" for a value never true, "nil", "error" for
+#   one never nil, else "other") and "test" (the check the value is, or None).
+# "params" are the positional parameters (None for one that is not a plain name),
+# "returns" counts the function's own return statements, and "wrapped" marks a
+# function whose call may return something else than its body does: an async
+# function, a generator or a decorated one, a method or a function whose name is
+# assigned (either may be replaced), or a Go function with named results or a
+# defer (a deferred call may change the results, or recover from the panic a
+# check exits with).
 # An assign is {"line", "targets", "value"}, the value one of {"copy": name},
 # {"collapse": true} (realpath, path.resolve, filepath.Clean and the like),
 # {"url": name} (new URL(name), url.Parse(name)), or {"slot", "nil", "test"}: the
 # target at `slot` is true (nil when "nil") exactly when "test" holds, as for
-# `ok := ALLOWED.includes(x)` or Go's `_, err := strconv.Atoi(x)`.
+# `ok := ALLOWED.includes(x)` or Go's `_, err := strconv.Atoi(x)`. A collapse
+# names in "of" the one value it is handed that is not a constant. Go's
+# `err := check(x)` is {"slot": 0, "call"}: the test of err says whether the
+# call returned nil.
 #
 # A test is {"not": t}, {"and": [t]}, {"or": [t]}, {"var": name, "nil": bool}
 # (a boolean name, or Go's `err == nil`), or a closed shape that holds when the
@@ -1215,6 +1414,10 @@ def _call_name(call: ast.Call) -> str | None:
 #   {"regex": pattern, "flags"}  matches a literal or constant pattern,
 #   {"type": true}    is a number (Number.isInteger, typeof "number", a Go
 #                     strconv.Atoi that returned no error).
+# Any other call is {"call": {"line", "col", "args"}, "nil"?}: its callee's name
+# token, where a call edge starts, and each argument's subject or None. It holds
+# when the call returns true (nil when "nil"), and proves a check only when the
+# edge leads to a repo function that makes one (_Foreign.helper, _ir_helper).
 # The producers resolve constants, so every shape here is already closed; the
 # soundness rules that depend on the finding (its class, its variable, `..`
 # collapsed) are applied below, as for Python. A shape never counts for SSRF when
@@ -1228,14 +1431,23 @@ _IDENT = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
 class _Foreign:
     """The forms of the TypeScript, JavaScript and Go sink files, built on first
-    use. One extractor run covers every TypeScript and JavaScript sink file."""
+    use, and the call edges out of them. One extractor run covers every
+    TypeScript and JavaScript sink file, and at most one more the files that the
+    calls in their checks land in."""
 
-    def __init__(self, root: Path, findings: list[Finding]):
+    def __init__(self, root: Path, findings: list[Finding], edges: list[CallEdge]):
         self.root = Path(root)
-        self.ts_files = sorted({f.sink.file for f in findings if f.sink.file.endswith(_TS_EXTS)})
+        sinks = {f.sink.file for f in findings if f.sink.file.endswith(_FOREIGN_EXTS)}
+        self.calls: dict[tuple[str, int, int], list[CallEdge]] = {}
+        for e in edges:
+            if e.file in sinks:
+                self.calls.setdefault((e.file, e.line, e.col), []).append(e)
+        self.ts_files = sorted(f for f in sinks if f.endswith(_TS_EXTS))
         self.ts: dict | None = None
+        self.ts_callees_read = False
         self.go: dict[str, dict | None] = {}
         self.go_trees: dict[Path, object] = {}
+        self.helpers: dict[tuple, str | None] = {}
 
     def go_tree(self, path: Path):
         if path not in self.go_trees:
@@ -1245,10 +1457,17 @@ class _Foreign:
     def facts(self, rel: str) -> dict | None:
         if rel.endswith(_TS_EXTS):
             if self.ts is None:
-                try:
-                    self.ts = resolve_ts.guard_facts(self.root, self.ts_files)
-                except resolve_ts.ResolverError:
-                    self.ts = {}
+                self.ts = self._ts_facts(self.ts_files)
+            if rel not in self.ts and not self.ts_callees_read:
+                # A helper's file: read with every other file a call in a check lands in.
+                self.ts_callees_read = True
+                wanted = set()
+                for file, form in self.ts.items():
+                    for call in _ir_calls(form):
+                        for e in self.calls.get((file, call["line"], call["col"]), []):
+                            wanted.add(e.callee_file)
+                more = {f for f in wanted if f and f.endswith(_TS_EXTS)} - self.ts.keys()
+                self.ts.update(self._ts_facts(sorted(more)))
             return self.ts.get(rel)
         if rel not in self.go:
             # A package-level var is shared by every file in the directory's package,
@@ -1262,10 +1481,51 @@ class _Foreign:
                 self.go[rel] = None
         return self.go[rel]
 
+    def _ts_facts(self, files: list[str]) -> dict:
+        try:
+            return resolve_ts.guard_facts(self.root, files)
+        except resolve_ts.ResolverError:
+            return {}
 
-def _ir_check(facts: dict, flow: list[FlowStep], cwe: str) -> str | None:
-    """The kind of guard that protects the flow's sink, or None: _check on the
+    def helper(self, file: str, call: dict, i: int, cwe: str, nil: bool) -> str | None:
+        """The kind of check the function that `call` in `file` resolves to makes
+        on its i-th parameter before it returns true (nil when `nil`), or None.
+        The call must have one edge, type-resolved, to a function in the repo."""
+        found = self.calls.get((file, call["line"], call["col"]), [])
+        if len(found) != 1 or found[0].how != "type-resolved" or not found[0].callee_file:
+            return None
+        edge = found[0]
+        key = (edge.callee_file, edge.callee_line, i, cwe, nil)
+        if key not in self.helpers:
+            self.helpers[key] = None
+            facts = (
+                self.facts(edge.callee_file) if edge.callee_file.endswith(_FOREIGN_EXTS) else None
+            )
+            funcs = [f for f in facts["funcs"] if f["start"] == edge.callee_line] if facts else []
+            # A malformed form is no helper.
+            with contextlib.suppress(KeyError, IndexError, TypeError, ValueError, RecursionError):
+                if len(funcs) == 1:
+                    self.helpers[key] = _ir_helper(funcs[0], i, cwe, nil, facts["lang"])
+        return self.helpers[key]
+
+
+def _ir_calls(form):
+    """Every call leaf ({"line", "col", "args"}) in a file's form."""
+    stack = [form]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if isinstance(node.get("call"), dict):
+                yield node["call"]
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
+    """The kind of guard that protects the finding's sink, or None: _check on the
     language-neutral form."""
+    flow = finding.flow
     sink_line = flow[-1].line
     funcs = [f for f in facts["funcs"] if f["start"] <= sink_line <= f["end"]]
     if not funcs:
@@ -1274,6 +1534,56 @@ def _ir_check(facts: dict, flow: list[FlowStep], cwe: str) -> str | None:
     var = _ir_sink_var(func, flow)
     if var is None:
         return None
+
+    def helper(call: dict, i: int, nil: bool) -> str | None:
+        return foreign.helper(finding.sink.file, call, i, finding.cwe, nil)
+
+    return _ir_guard(func, var, sink_line, finding.cwe, facts["lang"], helper)
+
+
+def _ir_helper(func: dict, i: int, cwe: str, nil: bool, lang: str) -> str | None:
+    """_returns_checked on the neutral form: "helper" when every return of a value
+    that may pass (true, or nil when `nil`) is a closed-shape check on the i-th
+    parameter or sits behind one, and the function never stores to it; else None.
+    A wrapped function fails, as does a form that does not hold every return the
+    function has, and a return that shares a line with another statement, which
+    the line-based checks cannot tell apart from it."""
+    params = func.get("params") or []
+    if func.get("wrapped") or i >= len(params) or params[i] is None:
+        return None
+    param = params[i]
+    if any(name == param for name, _, _ in func["stores"]):
+        return None
+    returns, others = [], []
+    stack = [(s, ()) for s in func["body"]]
+    while stack:
+        stmt, above = stack.pop()
+        (returns if stmt.get("kind") == "return" else others).append((stmt, above))
+        for block in stmt.get("blocks", ()):
+            stack += [(s, (*above, id(stmt))) for s in block]
+    if not returns or len(returns) != func.get("returns"):
+        return None
+    passing = [(r, above) for r, above in returns if r["ret"] != ("error" if nil else "false")]
+    if not passing:
+        return None
+    for ret, above in passing:
+        line = ret["line"]
+        for stmt, _ in [*returns, *others]:
+            if stmt is not ret and id(stmt) not in above and stmt["line"] <= line <= stmt["end"]:
+                return None
+        if not _ir_guard(func, param, line, cwe, lang, None, None if nil else ret):
+            return None
+    return "helper"
+
+
+def _ir_guard(
+    func: dict, var: str, sink_line: int, cwe: str, lang: str, helper, ret: dict | None = None
+) -> str | None:
+    """The kind of guard on `var` that protects line `sink_line` of `func`, or
+    None. `helper(call, i, nil)` judges a call to a repo function; None inside a
+    helper, which follows no further helper and lets a name assigned once from a
+    collapsing call on the checked value count as it. `ret`, a return statement
+    at the line, may hold the check itself."""
     found, dominating = _ir_dominating(func["body"], sink_line)
     if not found:
         return None
@@ -1282,13 +1592,17 @@ def _ir_check(facts: dict, flow: list[FlowStep], cwe: str) -> str | None:
         before = [s for s in dominating if s["end"] < stmt["line"]]
         init = stmt.get("init", [])
         assigns = [a for s in before for a in s.get("assigns", ())] + init
-        ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, facts["lang"], assigns)
+        ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, lang, assigns, helper)
         # Go's `if x := other; ...` tests a new x, not the one the sink reads.
         shadowed = {t for a in init for t in a["targets"]}
         ctx.names -= shadowed
         ctx.collapsed -= shadowed
         return ctx
 
+    if ret is not None:
+        kind = _passes(ret.get("test"), ctx_at(ret))
+        if kind:
+            return kind
     # Stores are counted from the line before the branch that is known to run (the
     # one after an exiting then-branch, or the then-branch itself), so an else
     # branch or a store sharing the check's line is never skipped.
@@ -1386,18 +1700,27 @@ class _IrCtx:
     one-hop copies), the ones holding a `..`-collapsed path, the URL objects
     parsed from them, and the assignments on the path before the test. A host
     check on a URL object covers the string it was parsed from, never the object
-    itself, which a call it is handed may change without a store."""
+    itself, which a call it is handed may change without a store. `helper` judges
+    a call to a repo function (_ir_check); it is None inside a helper."""
 
     def __init__(
-        self, func: dict, var: str, line: int, sink_line: int, cwe: str, lang: str, assigns
+        self, func: dict, var: str, line: int, sink_line: int, cwe: str, lang: str, assigns, helper
     ):
         self.func, self.line, self.sink_line = func, line, sink_line
         self.cwe, self.lang, self.assigns = cwe, lang, assigns
+        self.helper = helper
         self.names = {var}
         for a in assigns:
             target, value = a["targets"][0], a["value"] or {}
             if value.get("copy") == var and self.fresh(target, a) and self.fresh(var, a):
                 self.names.add(target)
+        if helper is None:
+            # Inside a helper: `full := filepath.Clean(p)`, stored once, is p checked.
+            for a in assigns:
+                target, value = a["targets"][0], a["value"] or {}
+                stores = [n for n, _, _ in func["stores"] if n == target]
+                if value.get("collapse") and value.get("of") in self.names and len(stores) == 1:
+                    self.names.add(target)
         self.collapsed = set()
         self.urls = set()
         for a in assigns:
@@ -1436,18 +1759,12 @@ def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None
 def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
     if "var" in test:
         return _ir_var(test, ctx)
+    if "call" in test:
+        return _ir_call(test, ctx)
     subject = test.get("s")
-    if not subject:
+    if not _ir_tested(subject, ctx):
         return None
     host = subject.get("host")
-    if host:
-        # `new URL(x).host` or `u.hostname` for a u parsed from x: SSRF only.
-        if ctx.cwe != "CWE-918":
-            return None
-        if subject["name"] not in (ctx.names if host == "direct" else ctx.urls):
-            return None
-    elif subject["name"] not in ctx.names:
-        return None
     if "member" in test:
         return "membership"
     if "regex" in test:
@@ -1472,6 +1789,30 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
     return None
 
 
+def _ir_tested(subject: dict | None, ctx: _IrCtx) -> bool:
+    """The subject is the tainted value, or for SSRF only, the host of it: `new
+    URL(x).host`, or `u.hostname` for a u parsed from x."""
+    if not subject:
+        return False
+    host = subject.get("host")
+    if host:
+        if ctx.cwe != "CWE-918":
+            return False
+        return subject["name"] in (ctx.names if host == "direct" else ctx.urls)
+    return subject["name"] in ctx.names
+
+
+def _ir_call(test: dict, ctx: _IrCtx) -> str | None:
+    """A call to a repo function handed the tainted value, which returns true
+    (nil, for Go's `err == nil`) only when it passed a check: _Foreign.helper."""
+    if ctx.helper is None:
+        return None
+    for i, arg in enumerate(test["call"]["args"]):
+        if _ir_tested(arg, ctx) and ctx.helper(test["call"], i, test.get("nil", False)):
+            return "helper"
+    return None
+
+
 def _ir_var(test: dict, ctx: _IrCtx) -> str | None:
     """A boolean name, or Go's `err == nil`: the test its last assignment on the
     path recorded, when neither the name nor the values that test checked were
@@ -1484,6 +1825,10 @@ def _ir_var(test: dict, ctx: _IrCtx) -> str | None:
     if last is None:
         return None
     value = last["value"] or {}
+    if "call" in value:
+        # Go's `err := check(x)`: the test says whether the call returned nil.
+        call = {"call": value["call"], "nil": test["nil"]}
+        value = {"slot": value["slot"], "nil": test["nil"], "test": call}
     if "test" not in value or last["targets"].index(name) != value["slot"]:
         return None
     if value["nil"] != test["nil"]:
@@ -1503,6 +1848,8 @@ def _ir_subjects(test: dict | None) -> set[str]:
     parts = test.get("and") or test.get("or")
     if parts:
         return set().union(*(_ir_subjects(p) for p in parts))
+    if "call" in test:
+        return {a["name"] for a in test["call"]["args"] if a}
     return {test["s"]["name"]} if test.get("s") else set()
 
 
@@ -1535,6 +1882,8 @@ _GO_COLLAPSERS = frozenset(
     {("filepath", "Clean"), ("path", "Clean"), ("filepath", "Join"), ("path", "Join")}
 )
 _GO_COLLAPSERS_ERR = frozenset({("filepath", "Abs"), ("filepath", "EvalSymlinks")})
+# Calls that never return a nil error.
+_GO_ERRORS = frozenset({("errors", "New"), ("fmt", "Errorf")})
 _GO_SEPARATORS = frozenset({"os.PathSeparator", "filepath.Separator"})
 _GO_CASES = ("expression_case", "default_case", "type_case", "communication_case")
 # How a constant collection may be used: read by key, searched, measured, ranged.
@@ -1660,6 +2009,9 @@ class _GoFile:
 
     def __init__(self, root, siblings: list):
         self.root = root
+        # The root node starts at the file's first token, so its text may not.
+        self.source: bytes = root.text
+        self.offset: int = root.start_byte
         self.consts: dict[str, str | None] = {}
         self.colls: set[str] = set()
         self.regexes: dict[str, str] = {}
@@ -1772,13 +2124,26 @@ class _GoFile:
         for field in ("receiver", "parameters", "result"):
             for p in _named(fn.child_by_field_name(field)):
                 params |= {_gtext(n) for n in p.children_by_field_name("name")}
+        positional: list[str | None] = []
+        for p in _named(fn.child_by_field_name("parameters")):
+            names = [_gtext(n) for n in p.children_by_field_name("name")]
+            if p.type == "variadic_parameter_declaration":
+                positional.append(None)
+            else:
+                positional += names or [None]
         body = fn.child_by_field_name("body")
         stack = [(c, False) for c in body.children]
         opaque = False  # a goto can jump past a guard
+        returns = 0
+        deferred = False
         while stack:
             node, nested = stack.pop()
             line = node.start_point[0] + 1
             kind = node.type
+            if kind == "return_statement" and not nested:
+                returns += 1
+            if kind == "defer_statement" and not nested:
+                deferred = True
             if kind == "func_literal":
                 for p in _named(node.child_by_field_name("parameters")):
                     stores += [[_gtext(n), line, True] for n in p.children_by_field_name("name")]
@@ -1813,6 +2178,16 @@ class _GoFile:
             "stores": stores,
             "loops": loops,
             "body": [] if opaque else self._block(body, scope),
+            "params": positional,
+            "returns": returns,
+            # A deferred call can change a named result after `return false`, or
+            # recover from the panic a check exits with and return nil.
+            "wrapped": deferred
+            or any(
+                p.child_by_field_name("name") is not None
+                for p in _named(fn.child_by_field_name("result"))
+                if p.type == "parameter_declaration"
+            ),
         }
 
     def _statements(self, node) -> list:
@@ -1863,6 +2238,17 @@ class _GoFile:
             out["blocks"] = [[self._stmt(s, scope) for s in inner]]
         elif kind in ("short_var_declaration", "assignment_statement", "var_declaration"):
             out["assigns"] = self._assigns(node, scope)
+        elif kind == "return_statement":
+            values = [v for e in _named(node) for v in _named(e)]
+            ret, test = "other", None
+            if len(values) == 1:
+                value = values[0]
+                test = self._cond(value, scope)
+                if value.type in ("false", "nil"):
+                    ret = value.type
+                elif value.type == "call_expression" and _go_qual(value) in _GO_ERRORS:
+                    ret = "error"
+            out.update(kind="return", ret=ret, test=test)
         return out
 
     @staticmethod
@@ -1921,7 +2307,10 @@ class _GoFile:
             if (qual in _GO_COLLAPSERS and count == 1) or (
                 qual in _GO_COLLAPSERS_ERR and count == 2
             ):
-                return {"collapse": True}
+                # filepath.Join(base, "/etc/passwd") stays under base, so only a
+                # collapse of the value alone is the same file as the value.
+                one = len(args) == 1 and args[0].type == "identifier"
+                return {"collapse": True, "of": _gtext(args[0]) if one else None}
             if qual == ("url", "Parse") and count == 2 and first:
                 return {"url": first}
         if node.type == "index_expression" and count == 2:
@@ -1930,6 +2319,8 @@ class _GoFile:
                 return {"slot": 1, "nil": False, "test": {"member": True, "s": subject}}
             return None
         test = self._cond(node, scope) if count == 1 else None
+        if test and "call" in test:
+            return {"slot": 0, "call": test["call"]}
         return {"slot": 0, "nil": False, "test": test} if test else None
 
     def _cond(self, node, scope) -> dict | None:
@@ -1978,7 +2369,24 @@ class _GoFile:
             pattern = self._pattern(fn.child_by_field_name("operand"), scope)
             if pattern is not None:
                 return {"regex": pattern, "flags": "", "s": self._subject(args[0])}
-        return None
+        return self._call(node)
+
+    def _call(self, node) -> dict | None:
+        """Any other call, as its callee's name token (line, code-point column, as
+        rowan2.resolve_go gives a call edge) and its arguments' subjects."""
+        fn = node.child_by_field_name("function")
+        token = fn if fn.type == "identifier" else None
+        if fn.type == "selector_expression":
+            token = fn.child_by_field_name("field")
+        args = _go_args(node)
+        if token is None or any(a.type == "variadic_argument" for a in args):
+            return None
+        # Code points from the line's start, as rowan2.resolve_go counts an edge's column.
+        start = token.start_byte - self.offset
+        line_start = max(0, start - token.start_point[1])
+        col = len(self.source[line_start:start].decode("utf-8", "replace"))
+        line = token.start_point[0] + 1
+        return {"call": {"line": line, "col": col, "args": [self._subject(a) for a in args]}}
 
     def _pattern(self, node, scope) -> str | None:
         if node.type == "identifier":

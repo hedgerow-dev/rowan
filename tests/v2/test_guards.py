@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import opengrep, resolve_ts
+from rowan2 import opengrep, resolve_go, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
@@ -82,6 +82,7 @@ CASE_FINDINGS = {
     **_cases(),
     **_cases("redirect_cases.py"),
     **_cases("redirect_cases_flask.py"),
+    **_cases("helper_cases.py"),
 }
 
 
@@ -180,6 +181,24 @@ def test_predicate_helper_imported_from_another_file(tmp_path):
         }
     )
     assert filter_guarded(tmp_path, [finding]) == ([], [finding])
+
+
+def test_helper_behind_a_star_import_is_unresolved(tmp_path):
+    """A star import may bind any name, so the helper has no one definition."""
+    (tmp_path / "lib.py").write_text(
+        "import re\n\n\ndef valid(name):\n    return re.fullmatch(r'[a-z]+', name)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n\nfrom lib import *\n\n\n"
+        "def run(name):\n"
+        "    if not valid(name):\n"
+        "        return None\n"
+        '    os.system("ls " + name)\n',
+        encoding="utf-8",
+    )
+    finding = _finding("app.py", 6, "name", 9, '"ls " + name', "CWE-78")
+    assert filter_guarded(tmp_path, [finding]) == ([finding], [])
 
 
 def _have_langserver() -> bool:
@@ -282,6 +301,65 @@ def _case_key(finding: Finding) -> str:
     return next(k for k, f in FOREIGN_FINDINGS.items() if f is finding)
 
 
+# Validation in a repo helper, found through the resolvers' call edges.
+
+HELPER_FINDINGS = {**_foreign_cases("helpers.ts"), **_foreign_cases("helpers.go")}
+
+
+@pytest.fixture(scope="module")
+def fixture_edges():
+    try:
+        ts_edges = resolve_ts.resolve_calls(FIXTURES, cache=False)[0]
+    except resolve_ts.ResolverError:
+        pytest.skip("no TypeScript resolver")
+    return [*ts_edges, *resolve_go.resolve_calls(FIXTURES, cache=False)[0]]
+
+
+@pytest.mark.parametrize("name", sorted(HELPER_FINDINGS))
+def test_foreign_helper_case(name, fixture_edges):
+    finding = HELPER_FINDINGS[name]
+    kept, suppressed = filter_guarded(FIXTURES, [finding], edges=fixture_edges)
+    if name.split(":")[1].startswith("guarded_"):
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
+def test_go_helper_column_counts_code_points(tmp_path):
+    """The call's column is counted in code points from the start of its line,
+    as resolve_go counts an edge's, in a file whose first token is not at byte
+    0 and with a non-ASCII name before the call."""
+    (tmp_path / "files.go").write_text(
+        "\n\npackage files\n\n"
+        'import (\n\t"os"\n\t"regexp"\n)\n\n'
+        "var nameRE = regexp.MustCompile(`^[a-z]+$`)\n\n"
+        "func check(name string) bool {\n"
+        "\treturn nameRE.MatchString(name)\n"
+        "}\n\n"
+        "func read(name string) {\n"
+        "\u00f6k := check(name)\n"
+        "\tif !\u00f6k {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\tos.ReadFile(name)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    finding = _finding("files.go", 16, "name", 21, "name", "CWE-22")
+    finding = finding.model_copy(update={"rule": "go-path-traversal.tool_param"})
+    edges = resolve_go.resolve_calls(tmp_path, cache=False)[0]
+    assert filter_guarded(tmp_path, [finding], edges=edges) == ([], [finding])
+
+
+def test_foreign_helper_without_edges_is_unresolved():
+    """No call edges, no helper: the finding is kept."""
+    findings = [
+        HELPER_FINDINGS["helpers.ts:guarded_cmd_helper_exit"],
+        HELPER_FINDINGS["helpers.go:guarded_cmd_helper_exit"],
+    ]
+    assert filter_guarded(FIXTURES, findings) == (findings, [])
+
+
 def test_go_without_tree_sitter_keeps_findings(monkeypatch):
     monkeypatch.setitem(sys.modules, "tree_sitter_go", None)
     finding = FOREIGN_FINDINGS["cases.go:guarded_map_bool"]
@@ -346,6 +424,74 @@ def test_opengrep_go_and_typescript_guards(tmp_path):
     assert sorted((f.sink.file, f.sink.line) for f in kept) == [
         ("files.go", 23),
         ("server.ts", 17),
+    ]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_follows_go_and_typescript_helper_guards(tmp_path):
+    """A full scan hands the guard check its call edges: the handler behind a
+    helper that validates is dropped, the one behind a helper that does not is
+    kept."""
+    (tmp_path / "files.go").write_text(
+        "package files\n\n"
+        'import (\n\t"errors"\n\t"net/http"\n\t"os"\n\t"regexp"\n)\n\n'
+        "var nameRE = regexp.MustCompile(`^[a-z]{1,20}$`)\n\n"
+        "func checkName(name string) error {\n"
+        "\tif !nameRE.MatchString(name) {\n"
+        '\t\treturn errors.New("bad name")\n'
+        "\t}\n"
+        "\treturn nil\n"
+        "}\n\n"
+        "func checkNothing(name string) error {\n"
+        "\treturn nil\n"
+        "}\n\n"
+        "func readSafe(w http.ResponseWriter, r *http.Request) {\n"
+        '\tname := r.URL.Query().Get("name")\n'
+        "\tif err := checkName(name); err != nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\tos.ReadFile(name)\n"
+        "}\n\n"
+        "func readOpen(w http.ResponseWriter, r *http.Request) {\n"
+        '\tname := r.URL.Query().Get("name")\n'
+        "\tif err := checkNothing(name); err != nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\tos.ReadFile(name)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "server.ts").write_text(
+        'import express from "express";\n'
+        'import { exec } from "child_process";\n\n'
+        "const app = express();\n"
+        "const NAME_RE = /^[a-z]{1,20}$/;\n\n"
+        "function isName(value: string): boolean {\n"
+        "  return NAME_RE.test(value);\n"
+        "}\n\n"
+        "function isAnything(value: string): boolean {\n"
+        "  return value.length > 0;\n"
+        "}\n\n"
+        'app.get("/safe", (req, res) => {\n'
+        "  const name = String(req.query.name);\n"
+        "  if (!isName(name)) return res.status(400).end();\n"
+        '  exec("ls " + name);\n'
+        "});\n\n"
+        'app.get("/open", (req, res) => {\n'
+        "  const name = String(req.query.name);\n"
+        "  if (!isAnything(name)) return res.status(400).end();\n"
+        '  exec("ls " + name);\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    raw = opengrep.scan(tmp_path, load_rules()).findings
+    assert {("files.go", 28), ("files.go", 36), ("server.ts", 18), ("server.ts", 24)} <= {
+        (f.sink.file, f.sink.line) for f in raw
+    }
+    found = scan(tmp_path, load_rules(), cache=False).findings
+    assert sorted({(f.sink.file, f.sink.line) for f in found}) == [
+        ("files.go", 36),
+        ("server.ts", 24),
     ]
 
 

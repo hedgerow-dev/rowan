@@ -161,7 +161,9 @@ def _scan_dir(
     model_findings, model_coverage = models.scan_models(target)
     if model_coverage.files_parsed or model_coverage.files_failed:
         coverage["models"] = model_coverage
-    findings = filter_guarded(target, [*result.findings, *new])[0]
+    # A check made by a TypeScript, JavaScript or Go helper is found through the edges.
+    helper_edges = [*(ts_edges or []), *go_edges]
+    findings = filter_guarded(target, [*result.findings, *new], edges=helper_edges)[0]
     # Prompt flows become findings only when joined to what the model can do.
     try:
         findings, bounds = agents.link(
