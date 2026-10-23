@@ -187,9 +187,11 @@ def read_source(path: Path, root: Path | None = None) -> bytes | None:
     try:
         if path.stat().st_size > MAX_TARGET_BYTES:
             return None
-        return path.read_bytes()
+        with path.open("rb") as f:
+            data = f.read(MAX_TARGET_BYTES + 1)  # bounded: the file may grow after stat
     except OSError:
         return None
+    return data if len(data) <= MAX_TARGET_BYTES else None
 
 
 def parse_python(source: str | bytes, mode: str = "exec") -> ast.AST | None:
@@ -220,14 +222,19 @@ def _minified(path: Path) -> bool:
     MINIFIED_LINE_BYTES. Not source, so not analyzed, and reported as such."""
     if ".min" in path.suffixes:
         return True
-    data = path.read_bytes()
+    data = read_source(path)
+    if data is None:
+        return False  # excluded() reports it as too large, without reading it
     return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
 
 
 def _generated_go(path: Path) -> bool:
     """A Go file marked `// Code generated ... DO NOT EDIT.` before its package clause.
     Machine output, so not analyzed, and reported as such."""
-    head = (b"\n" + path.read_bytes()).split(b"\npackage ", 1)[0]
+    data = read_source(path)
+    if data is None:
+        return False  # excluded() reports it as too large, without reading it
+    head = (b"\n" + data).split(b"\npackage ", 1)[0]
     return _GO_GENERATED.search(head) is not None
 
 
@@ -242,14 +249,14 @@ def _generated_java(root: Path, rel: str) -> bool:
             return True
         if part == "build" and parts[i + 1 : i + 2] == ["generated"]:
             return True
-    path = root / rel
-    if path.stat().st_size > MAX_TARGET_BYTES:
+    data = read_source(root / rel, root)
+    if data is None:
         return False  # excluded() reports it as too large, without reading it
     # One pass over the lines up to the first type declaration: a @Generated counts
     # only there, among the annotations and modifiers before its keyword.
     generated = False
     in_comment = False
-    for line in path.read_bytes().split(b"\n"):
+    for line in data.split(b"\n"):
         line = line.strip()
         if in_comment:
             in_comment = b"*/" not in line

@@ -487,15 +487,40 @@ def test_generated_java_check_is_linear_on_blank_lines(tmp_path):
     assert time.perf_counter() - start < 2
 
 
-def test_oversized_java_is_too_large_and_never_read(tmp_path, monkeypatch):
-    text = "@Generated\npublic class A {}\n" + "//\n" * opengrep.MAX_TARGET_BYTES
-    _write(tmp_path, "A.java", text)
+@pytest.mark.parametrize("rel", ["A.java", "gen.go", "bundle.js"])
+def test_oversized_file_is_too_large_and_never_read(tmp_path, monkeypatch, rel):
+    with (tmp_path / rel).open("wb") as f:
+        f.truncate(64 * opengrep.MAX_TARGET_BYTES)  # sparse: instant to make, slow to read
 
-    def no_read(self):
+    def no_read(self, *args, **kwargs):
         raise AssertionError(f"read {self}")
 
     monkeypatch.setattr(Path, "read_bytes", no_read)
-    assert opengrep.excluded(tmp_path, ["A.java"]) == {"A.java": True}
+    monkeypatch.setattr(Path, "open", no_read)
+    start = time.perf_counter()
+    assert opengrep.excluded(tmp_path, [rel]) == {rel: True}
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.parametrize(
+    ("rel", "unit"),
+    [
+        # Lines a quadratic scan or a backtracking regex would revisit.
+        ("a.go", "// Code generated "),
+        ("b.go", "// Code generated  DO NOT EDIT.x"),
+        ("c.go", "// Code generated x\n"),
+        ("d.go", "\n"),
+        ("a.js", "\n"),
+        ("a.java", "/*\n"),
+        ("b.java", "@Generated "),
+        ("c.java", "@Generated\n"),
+    ],
+)
+def test_exclusion_checks_are_linear_on_crafted_files(tmp_path, rel, unit):
+    _write(tmp_path, rel, unit * (opengrep.MAX_TARGET_BYTES // len(unit)))
+    start = time.perf_counter()
+    assert opengrep.excluded(tmp_path, [rel]) == {}
+    assert time.perf_counter() - start < 1
 
 
 @needs_opengrep

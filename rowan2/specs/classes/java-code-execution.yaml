@@ -1,0 +1,124 @@
+# Java code and expression injection. A sink is text an engine parses and
+# runs: a Spring Expression Language (SpEL) expression, an OGNL, MVEL or JEXL
+# expression or script, or a script handed to a JSR-223 ScriptEngine
+# (Nashorn, GraalJS) or a GraalVM polyglot Context. Expression languages
+# (CWE-917) reach Java methods and classes, so they are code injection here,
+# as in the benchmarks. Input passed as a variable, root object or binding
+# of a fixed expression is the safe path and is not a sink. A SpEL
+# expression evaluated with a SimpleEvaluationContext cannot reach types,
+# constructors or bean references, and is not reported.
+
+id: java-code-execution
+language: java
+cwe: CWE-94
+base_severity: critical
+sink_class: code
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is parsed as an expression or script, and these can call
+  Java methods and start processes. Evaluate a fixed expression with the
+  input as a variable, or for SpEL evaluate with a SimpleEvaluationContext.
+
+sinks:
+  - id: spel-expression
+    reason: >
+      SpelExpressionParser.parseExpression compiles its argument, and
+      getValue or setValue on the result evaluates it. Without a context, or
+      with a StandardEvaluationContext, T(java.lang.Runtime) and
+      constructor calls in it run. An evaluation in the same method with a
+      SimpleEvaluationContext, built in the call or held in a variable,
+      allows only property access and is the safe twin; it clears only the
+      expression it evaluates.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: (SpelExpressionParser $P).parseExpression($X, ...)
+            - pattern: (ExpressionParser $P).parseExpression($X, ...)
+            - pattern: new SpelExpressionParser().parseExpression($X, ...)
+        - pattern-not-inside: $P.parseExpression($X, ...).$EVAL(SimpleEvaluationContext.$F(...). ... .build(), ...)
+        - pattern-not-inside: |
+            $CTX = SimpleEvaluationContext.$F(...). ... .build();
+            ...
+            $P.parseExpression($X, ...).$EVAL($CTX, ...);
+        - pattern-not-inside: |
+            $CTX = SimpleEvaluationContext.$F(...). ... .build();
+            ...
+            $E = $P.parseExpression($X, ...);
+            ...
+            $E.$EVAL($CTX, ...);
+        - pattern-not-inside: |
+            $E = $P.parseExpression($X, ...);
+            ...
+            $E.$EVAL(SimpleEvaluationContext.$F(...). ... .build(), ...);
+        - focus-metavariable: $X
+
+  - id: ognl-expression
+    reason: >
+      Ognl.parseExpression compiles its first argument, and Ognl.getValue
+      and setValue given a string parse and evaluate it; OGNL calls static
+      and instance methods.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Ognl.parseExpression($X)
+            - pattern: Ognl.getValue($X, ...)
+            - pattern: Ognl.setValue($X, ...)
+        - focus-metavariable: $X
+
+  - id: mvel-expression
+    reason: >
+      MVEL.eval and its evalToString and evalToBoolean forms evaluate their
+      first argument, and MVEL.compileExpression compiles it to run later;
+      MVEL calls Java methods.
+    opengrep:
+      patterns:
+        - pattern: MVEL.$M($X, ...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(eval|evalToString|evalToBoolean|compileExpression)$
+        - focus-metavariable: $X
+
+  - id: jexl-expression
+    reason: >
+      A JexlEngine's createExpression and createScript compile their
+      argument for evaluate or execute; JEXL calls methods on the objects it
+      reaches, and createScript allows loops and assignments.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: (JexlEngine $J).$M($X, ...)
+            - pattern: new JexlBuilder(). ... .create().$M($X, ...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(createExpression|createScript)$
+        - focus-metavariable: $X
+
+  - id: script-engine-eval
+    reason: >
+      ScriptEngine.eval runs its first argument as a script in the engine's
+      language (JavaScript on Nashorn or GraalJS), and Compilable.compile
+      compiles it to run later; both engines reach Java classes. A GraalVM
+      polyglot Context's eval(language, source) runs its second argument.
+      Values passed as bindings (engine.put) are data, not script.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: (ScriptEngine $E).eval($X, ...)
+            - pattern: (ScriptEngineManager $M).$GET(...).eval($X, ...)
+            - pattern: new ScriptEngineManager().$GET(...).eval($X, ...)
+            - pattern: (Compilable $C).compile($X)
+            - pattern: (Context $C).eval($LANG, $X)
+        - focus-metavariable: $X
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/code/http_spring_spel.java
+    - java/code/http_servlet_ognl_mvel.java
+    - java/code/tool_spring_ai_jexl.java
+    - java/code/tool_mcp_sdk_script.java
+    - java/code/llm_spring_ai_spel_graal.java
+  safe:
+    - java/code/safe_simple_context.java
+    - java/code/safe_fixed_expressions.java
