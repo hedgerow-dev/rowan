@@ -156,6 +156,31 @@ def test_uncalled_vulnerable_function_is_pattern_only(tmp_path, osv):
 
 
 @needs_langserver
+@pytest.mark.parametrize("confidence", ["high", "low"])
+def test_a_call_to_a_public_entry_point_counts_with_its_path(
+    tmp_path, osv, monkeypatch, confidence
+):
+    """rowan2.vulndata's callgraph entries: yaml.safe_load reaches yaml.load, so calling
+    it is a call to the vulnerable function, and the note says through what."""
+    entry = deps.VulnSymbol(
+        "CVE-2099-0001", "yaml.safe_load", "callgraph", confidence, ("yaml.load",)
+    )
+    monkeypatch.setattr(deps, "vulndata_symbols", lambda eco, pkg, ids: [entry])
+    osv[ADVISORY["id"]] = {**ADVISORY, "details": "Unsafe loading."}
+    (f,) = _scan(_repo(tmp_path, SAFE_LOAD))[0]
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("app.py", 5)
+    assert "calls yaml.safe_load, which calls yaml.load, a vulnerable function of pyyaml" in (
+        f.sink.note
+    )
+    inferred = [a for a in f.assumptions if a.kind == "vulnerable-function-inferred"]
+    if confidence == "high":
+        assert inferred == []
+    else:
+        assert "not all type-resolved" in inferred[0].detail
+
+
+@needs_langserver
 def test_a_repo_module_named_like_the_package_is_not_the_package(tmp_path, osv):
     repo = _repo(tmp_path, CALLS_LOAD)
     (repo / "yaml.py").write_text("def load(stream):\n    return stream\n")

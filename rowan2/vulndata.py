@@ -19,8 +19,11 @@ _DATA = Path(__file__).parent / "data" / "vuln_symbols.json"
 class VulnSymbol:
     advisory_id: str  # canonical CVE id when one exists, else the OSV id
     qualname: str  # importable dotted name, e.g. "yaml.load"
-    source: str  # "osv" | "fix-commit" | "curated"
+    source: str  # "osv" | "fix-commit" | "curated" | "callgraph"
     confidence: str  # "high" | "low"
+    # source "callgraph" only: the calls from qualname, a public function, down to the
+    # advisory's vulnerable function, which is the last name
+    via: tuple[str, ...] = ()
 
 
 @functools.lru_cache(maxsize=1)
@@ -38,6 +41,8 @@ def symbols(ecosystem: str, package: str, advisory_ids: Iterable[str]) -> list[V
     known = data["symbols"].get(ecosystem.lower(), {}).get(name, {})
     wanted = {data["aliases"].get(i, i) for i in advisory_ids}
     found = {
-        VulnSymbol(advisory, **entry) for advisory in wanted for entry in known.get(advisory, [])
+        VulnSymbol(advisory, **{**entry, "via": tuple(entry.get("via", ()))})
+        for advisory in wanted
+        for entry in known.get(advisory, [])
     }
-    return sorted(found, key=lambda s: (s.advisory_id, s.qualname, s.source, s.confidence))
+    return sorted(found, key=lambda s: (s.advisory_id, s.qualname, s.source, s.confidence, s.via))

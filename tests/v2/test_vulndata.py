@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from rowan2 import vulndata
+from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.vulndata import VulnSymbol
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -234,5 +235,198 @@ def test_shipped_pack_loads_with_attribution():
         for advisory, entries in advisories.items():
             got = vulndata.symbols("PyPI", package, [advisory])
             assert len(got) == len(entries)
-            assert all(s.source in {"osv", "fix-commit", "curated"} for s in got)
+            assert all(s.source in {"osv", "fix-commit", "curated", "callgraph"} for s in got)
+            assert all(bool(s.via) == (s.source == "callgraph") for s in got)
             assert all(s.confidence in {"high", "low"} for s in got)
+
+
+# Public entry points (source "callgraph"): the release's calls, resolved by rowan2's own
+# resolver, from public functions down to a mined vulnerable one.
+
+
+def _have_langserver() -> bool:
+    try:
+        find_langserver()
+    except LangserverError:
+        return False
+    return True
+
+
+needs_langserver = pytest.mark.skipif(
+    not _have_langserver(), reason="no basedpyright-langserver (set ROWAN2_PYRIGHT)"
+)
+_VULN = "fakevulnpkg._internal.Constructor.construct"
+
+
+def _entry_points(confidence="high"):
+    table = {
+        "fakevulnpkg": {
+            "CVE-1": [{"qualname": _VULN, "source": "fix-commit", "confidence": confidence}]
+        }
+    }
+    versions = {("fakevulnpkg", "CVE-1"): {"1.0", "0.9"}}
+    asked = []
+
+    def release(dist, version):
+        asked.append((dist, version))
+        return _FIXTURES / "callgraph"
+
+    stats = build.add_entry_points(table, versions, release)
+    return table["fakevulnpkg"]["CVE-1"], stats, asked
+
+
+@needs_langserver
+def test_public_functions_that_reach_a_vulnerable_one_are_entry_points():
+    """api.load reaches the vulnerable method in 2 calls through a private helper. Not
+    entry points: a name left out of __all__, a private method, a function in a private
+    module, and anything that does not reach it."""
+    entries, stats, asked = _entry_points()
+    assert asked == [("fakevulnpkg", "1.0")]
+    assert {e["qualname"]: e for e in entries if e["source"] == "callgraph"} == {
+        "fakevulnpkg.api.load": {
+            "qualname": "fakevulnpkg.api.load",
+            "source": "callgraph",
+            "confidence": "high",
+            "via": ["fakevulnpkg.api._prepare", _VULN],
+        },
+        "fakevulnpkg.api.Loader.run": {
+            "qualname": "fakevulnpkg.api.Loader.run",
+            "source": "callgraph",
+            "confidence": "high",
+            "via": ["fakevulnpkg.api.load", "fakevulnpkg.api._prepare", _VULN],
+        },
+        "fakevulnpkg.util.far": {
+            "qualname": "fakevulnpkg.util.far",
+            "source": "callgraph",
+            "confidence": "high",
+            "via": [
+                "fakevulnpkg.api.Loader.run",
+                "fakevulnpkg.api.load",
+                "fakevulnpkg.api._prepare",
+                _VULN,
+            ],
+        },
+    }
+    assert [e["qualname"] for e in entries] == sorted(e["qualname"] for e in entries)
+    assert stats["advisories_with_entry_points"] == 1
+    assert stats["paths_by_length"] == {"2": 1, "3": 1, "4": 1}
+
+
+@needs_langserver
+def test_entry_points_from_a_low_symbol_are_low_and_bounded(monkeypatch):
+    monkeypatch.setattr(build, "DEPTH", 3)
+    entries, _, _ = _entry_points("low")
+    found = {e["qualname"]: e["confidence"] for e in entries if e["source"] == "callgraph"}
+    assert found == {"fakevulnpkg.api.load": "low", "fakevulnpkg.api.Loader.run": "low"}
+
+
+@needs_langserver
+def test_entry_points_are_deterministic():
+    assert json.dumps(_entry_points()[:2]) == json.dumps(_entry_points()[:2])
+
+
+def test_an_advisory_whose_release_cannot_be_fetched_tries_another():
+    table = {"p": {"CVE-1": [{"qualname": "p.f", "source": "fix-commit", "confidence": "high"}]}}
+    asked = []
+
+    def release(dist, version):
+        asked.append(version)
+
+    stats = build.add_entry_points(table, {("p", "CVE-1"): {"1.0", "2.0rc1", "0.9"}}, release)
+    # most shared first, then a final release over a pre-release, then the newest
+    assert asked == ["1.0", "0.9", "2.0rc1"]
+    assert stats["releases_unfetched"] == 3
+
+
+def test_release_file_choice():
+    def f(name, kind, size):
+        return {
+            "filename": name,
+            "packagetype": kind,
+            "size": size,
+            "url": f"https://files.pythonhosted.org/packages/{name}",
+            "digests": {"sha256": "0" * 64},
+        }
+
+    py2 = f("p-1.0-cp27-cp27m-win32.whl", "bdist_wheel", 10)
+    py3 = f("p-1.0-cp38-cp38-win32.whl", "bdist_wheel", 30)
+    sdist = f("p-1.0.tar.gz", "sdist", 20)
+    huge = f("p-1.0-py3-none-any.whl", "bdist_wheel", build.MAX_RELEASE + 1)
+    elsewhere = {**f("p-1.0-py3-none-any.whl", "bdist_wheel", 1), "url": "https://x.test/p.whl"}
+    assert build.pick_release_file([py2, py3, sdist, huge, elsewhere]) == py3
+    assert build.pick_release_file([py2, sdist]) == sdist
+    assert build.pick_release_file([py2, huge]) is None
+
+
+def test_release_archives_are_read_not_extracted(tmp_path):
+    import io
+    import stat
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("yaml/__init__.py", "x = 1\n")
+        archive.writestr("../../evil.py", "y = 1\n")
+        link = zipfile.ZipInfo("yaml/link.py")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(link, "/etc/passwd")
+        archive.writestr("yaml/data.txt", "not python")
+    members = build._members(buf.getvalue(), "p.whl")
+    assert [m[0] for m in members] == ["../../evil.py", "yaml/__init__.py"]
+    assert build.package_path("../../evil.py", "pyyaml") is None
+    assert build.package_path("yaml/__init__.py", "pyyaml") == "yaml/__init__.py"
+    assert build.package_path("PyYAML-5.3/lib3/yaml/loader.py", "pyyaml") == "yaml/loader.py"
+    assert build.package_path("yaml/tests/test_x.py", "pyyaml") is None
+
+
+def test_loader_returns_the_path_of_an_entry_point(tmp_path, monkeypatch):
+    doc = {
+        "header": {},
+        "aliases": {},
+        "symbols": {
+            "pypi": {
+                "pyyaml": {
+                    "CVE-1": [
+                        {"qualname": "yaml.load", "source": "fix-commit", "confidence": "low"},
+                        {
+                            "qualname": "yaml.safe_load",
+                            "source": "callgraph",
+                            "confidence": "low",
+                            "via": ["yaml.load"],
+                        },
+                    ]
+                }
+            }
+        },
+    }
+    path = tmp_path / "vuln_symbols.json"
+    path.write_text(json.dumps(doc))
+    monkeypatch.setattr(vulndata, "_DATA", path)
+    vulndata._load.cache_clear()
+    try:
+        assert vulndata.symbols("PyPI", "pyyaml", ["CVE-1"]) == [
+            VulnSymbol("CVE-1", "yaml.load", "fix-commit", "low"),
+            VulnSymbol("CVE-1", "yaml.safe_load", "callgraph", "low", ("yaml.load",)),
+        ]
+    finally:
+        vulndata._load.cache_clear()
+
+
+@needs_langserver
+def test_an_advisory_whose_functions_a_release_lacks_is_retried_at_its_newest(tmp_path):
+    """1.0, which both advisories affect, is analysed first; it lacks the function, so
+    CVE-1 is tried again at 2.0, its newest affected release. CVE-2 has no other."""
+    entry = {"qualname": _VULN, "source": "fix-commit", "confidence": "high"}
+    table = {"fakevulnpkg": {"CVE-1": [dict(entry)], "CVE-2": [dict(entry)]}}
+    versions = {("fakevulnpkg", "CVE-1"): {"1.0", "2.0"}, ("fakevulnpkg", "CVE-2"): {"1.0"}}
+    asked = []
+
+    def release(dist, version):
+        asked.append(version)
+        return _FIXTURES / "callgraph" if version == "2.0" else tmp_path
+
+    stats = build.add_entry_points(table, versions, release)
+    assert asked == ["1.0", "2.0"]
+    assert len(table["fakevulnpkg"]["CVE-1"]) == 4
+    assert table["fakevulnpkg"]["CVE-2"] == [entry]
+    assert stats["advisories_symbols_absent"] == 1

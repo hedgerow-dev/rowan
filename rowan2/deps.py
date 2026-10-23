@@ -16,6 +16,9 @@ else from what the OSV record holds (`_symbols`): the symbols it lists for the p
 counts only when v2's resolver resolved its callee to one of them, or to a method or
 the constructor of a class one of them names, and only a symbol from structured data
 may name a class: a class named in prose matches nothing but its `__init__`.
+The pack also lists, per advisory, the package's public functions that reach one of
+them through the package's own calls (source "callgraph", with `via`, the calls down to
+it): a call to one counts the same way, and the finding's note gives that path.
 
 Evidence tier, per advisory, best first:
 
@@ -92,8 +95,9 @@ except ImportError:
 
         advisory_id: str
         qualname: str  # an importable dotted name
-        source: str  # "osv" | "fix-commit" | "curated"
+        source: str  # "osv" | "fix-commit" | "curated" | "callgraph"
         confidence: str  # "high" | "low"
+        via: tuple[str, ...] = ()  # callgraph: the calls down to the vulnerable function
 
 
 # What answers whether untrusted input reaches the calls: (all resolved edges, library
@@ -583,7 +587,8 @@ def _finding(
         flow = [declared.model_copy(update={"note": f"{advisory}: known malicious package"})]
     elif hits:
         call = hits[0]
-        note = f"{advisory}: calls {call.callee}, a vulnerable function of {name}"
+        matched = _matching(str(call.callee), symbols, name)
+        note = f"{advisory}: calls {call.callee}, {_described(matched)} of {name}"
         if pinned:
             # Called is not exploitable: at most medium (module docstring).
             tier = EvidenceTier.artifact_verified
@@ -604,8 +609,8 @@ def _finding(
                     f" this call to {call.callee}",
                 )
             )
-            if all(s.confidence != "high" for s in _matching(str(call.callee), symbols, name)):
-                assumptions.append(_inferred(call.file, call.line, str(call.callee)))
+            if all(s.confidence != "high" for s in matched):
+                assumptions.append(_inferred(call.file, call.line, str(call.callee), matched))
         else:
             note += "; the version is not pinned"
         if len(hits) > 1:
@@ -654,13 +659,26 @@ def _finding(
     )
 
 
-def _inferred(file: str, line: int, callee: str) -> Assumption:
-    return Assumption(
-        kind="vulnerable-function-inferred",
-        file=file,
-        line=line,
-        detail=f"{callee} is named only in the advisory's text, not in its structured data",
-    )
+def _described(matched: list[VulnSymbol]) -> str:
+    """What a callee matching these symbols is: a vulnerable function, or for a public
+    function known only as an entry point (source callgraph), the calls it makes down
+    to one, the shortest high-confidence path first."""
+    if not matched or any(not s.via for s in matched):
+        return "a vulnerable function"
+    best = min(matched, key=lambda s: (s.confidence != "high", len(s.via), s.via))
+    return f"which calls {' -> '.join(best.via)}, a vulnerable function"
+
+
+def _inferred(
+    file: str, line: int, callee: str, matched: list[VulnSymbol] | None = None
+) -> Assumption:
+    detail = f"{callee} is named only in the advisory's text, not in its structured data"
+    if matched and all(s.via for s in matched):
+        detail = (
+            f"{callee} reaches the vulnerable function only through calls not all "
+            "type-resolved, or that function is not known with high confidence"
+        )
+    return Assumption(kind="vulnerable-function-inferred", file=file, line=line, detail=detail)
 
 
 def _taint_finding(
@@ -682,7 +700,8 @@ def _taint_finding(
     name = str(meta["package"])
     candidates = []
     for callee in sorted({str(e.callee) for e in hits}):
-        inferred = all(s.confidence != "high" for s in _matching(callee, symbols, name))
+        matched = _matching(callee, symbols, name)
+        inferred = all(s.confidence != "high" for s in matched)
         for kind, steps, chain_assumptions in taint.get(callee, []):
             sink = steps[-1]
             extra = [
@@ -694,8 +713,8 @@ def _taint_finding(
                 )
             ]
             if inferred:
-                extra.append(_inferred(sink.file, sink.line, callee))
-            note = f"{advisory}: untrusted input reaches {callee}, a vulnerable function of {where}"
+                extra.append(_inferred(sink.file, sink.line, callee, matched))
+            note = f"{advisory}: untrusted input reaches {callee}, {_described(matched)} of {where}"
             candidates.append(
                 Finding(
                     rule=f"dep-taint.{canonical}.{kind.value}",

@@ -20,22 +20,32 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import re
+import shutil
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import venv as venv_module
 import warnings
 import zipfile
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
+
+from rowan2.resolve_py import LangserverError, Resolver
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache" / "vuln_symbols"
 OUT = ROOT / "rowan2" / "data" / "vuln_symbols.json"
 OSV_ZIP_URL = "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip"
-SCRIPT_VERSION = "1"
+SCRIPT_VERSION = "2"
 USER_AGENT = "rowan-vuln-symbols-builder/1 (+https://github.com/hedgerow-dev)"
 DELAY = 0.5  # seconds between uncached requests
 MAX_DOWNLOAD = 8 << 20
@@ -353,7 +363,7 @@ class Fetcher:
         self.requests = 0
         self.failures = 0
 
-    def get(self, url: str, path: Path) -> bytes | None:
+    def get(self, url: str, path: Path, limit: int = MAX_DOWNLOAD) -> bytes | None:
         marker = path.with_name(path.name + ".missing")
         if path.exists():
             return path.read_bytes()
@@ -365,11 +375,12 @@ class Fetcher:
                 time.sleep(wait)
             self.last = time.monotonic()
             self.requests += 1
-            # https URLs built from fixed github.com templates
+            # https URLs built from fixed github.com and pypi.org templates, or a
+            # files.pythonhosted.org URL checked in fetch_release
             request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
-                    data = response.read(MAX_DOWNLOAD + 1)
+                    data = response.read(limit + 1)
             except urllib.error.HTTPError as err:
                 # github.com answers 403 for good to a patch holding PDF or
                 # PostScript bytes; a rate limit says so
@@ -386,7 +397,7 @@ class Fetcher:
                 time.sleep(5 * 2**attempt)
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            if data is None or len(data) > MAX_DOWNLOAD:
+            if data is None or len(data) > limit:
                 marker.write_bytes(b"")
                 return None
             path.write_bytes(data)
@@ -588,6 +599,370 @@ def _validate(counts: list[int], mined: set[str], refs: set[str]) -> None:
     counts[4] += sum(any(symbol_match(m, r) for m in mined) for r in refs)
 
 
+# ---------------------------------------------------------------------------
+# Public entry points
+#
+# A fix commit names the function it changed, which is usually an internal helper
+# (yaml.constructor.FullConstructor.find_python_name), while user code calls the
+# package's public API (yaml.load). So for each advisory the package is fetched at a
+# release the advisory affects, v2's own resolver (rowan2.resolve_py) resolves the
+# calls inside it, and every public function or method that reaches one of the
+# advisory's functions through resolved calls, in at most DEPTH calls, becomes an
+# entry with source "callgraph" and `via`, the rest of the path down to that function.
+# ---------------------------------------------------------------------------
+
+PYPI_JSON = "https://pypi.org/pypi/{dist}/{version}/json"
+PYPI_FILES = "https://files.pythonhosted.org/"
+MAX_RELEASE = 64 << 20  # a larger release file (torch's, vllm's wheels) is not fetched
+MAX_MEMBER = 4 << 20  # per unpacked .py file
+MAX_UNPACKED = 256 << 20
+# Calls from a public function down to the vulnerable one. Measured on the whole pack
+# with a bound of 10: 93% of the paths found were 6 calls or fewer, and no advisory had
+# an entry point only beyond 6, so 7 to 10 only added more distant entries to advisories
+# that already had near ones, while every level asks about more calls.
+DEPTH = 6
+MAX_MISSES = 10  # releases per distribution that could not be fetched (torch: all too large)
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def affected_versions(records: list[dict]) -> dict[tuple[str, str], set[str]]:
+    """(distribution, canonical advisory) -> the versions the advisory lists as affected."""
+    canonical = alias_groups(records)
+    found: dict[tuple[str, str], set[str]] = {}
+    for record in records:
+        for affected in record.get("affected") or []:
+            pkg = affected.get("package", {})
+            if pkg.get("ecosystem") != "PyPI" or not in_scope(str(pkg.get("name", ""))):
+                continue
+            versions = affected.get("versions")
+            key = (norm(str(pkg["name"])), canonical[record["id"]])
+            found.setdefault(key, set()).update(
+                str(v)
+                for v in (versions if isinstance(versions, list) else [])
+                if _NAME.match(str(v))
+            )
+    return found
+
+
+def _newest(version: str) -> tuple:
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return (False, Version("0"), version)
+    return (not parsed.is_prerelease, parsed, version)
+
+
+def next_release(todo: dict[str, set[str]]) -> str:
+    """The release to analyse next, of the advisories not yet placed (each mapped to the
+    releases it affects and that could still be fetched): the release most of them
+    affect, so few are fetched, then a final release over a pre-release, then the
+    newest."""
+    count = Counter(v for vs in todo.values() for v in vs)
+    return max(count, key=lambda v: (count[v], *_newest(v)))
+
+
+def pick_release_file(files: list[dict]) -> dict | None:
+    """The file to unpack: the smallest Python 3 wheel (every wheel holds the same .py
+    files, laid out as installed), else the smallest sdist; none over MAX_RELEASE."""
+
+    def python3(name: str) -> bool:
+        parts = name[: -len(".whl")].split("-")
+        return len(parts) >= 5 and any(
+            t.startswith(("py3", "cp3", "pp3")) for t in parts[-3].split(".")
+        )
+
+    ok = [
+        f
+        for f in files
+        if isinstance(f, dict)
+        and isinstance(f.get("size"), int)
+        and f["size"] <= MAX_RELEASE
+        and str(f.get("url", "")).startswith(PYPI_FILES)
+        and _SHA256.match(str((f.get("digests") or {}).get("sha256", "")))
+    ]
+    wheels = [f for f in ok if f.get("packagetype") == "bdist_wheel" and python3(f["filename"])]
+    sdists = [
+        f
+        for f in ok
+        if f.get("packagetype") == "sdist" and f["filename"].endswith((".tar.gz", ".zip"))
+    ]
+    for group in (wheels, sdists):
+        if group:
+            return min(group, key=lambda f: (f["size"], f["filename"]))
+    return None
+
+
+def _members(data: bytes, filename: str):
+    """(path, bytes) of the archive's regular .py files, in name order. The archive is
+    untrusted: nothing is extracted by its own paths, links are skipped, sizes capped."""
+    found = []
+    total = 0
+    if filename.endswith((".whl", ".zip")):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for info in archive.infolist():
+                link = (info.external_attr >> 16) & 0o170000 == 0o120000
+                if info.is_dir() or link or not info.filename.endswith(".py"):
+                    continue
+                if info.file_size > MAX_MEMBER or total + info.file_size > MAX_UNPACKED:
+                    continue
+                total += info.file_size
+                found.append((info.filename, archive.read(info)))
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for member in archive.getmembers():
+                if not member.isfile() or not member.name.endswith(".py"):
+                    continue
+                if member.size > MAX_MEMBER or total + member.size > MAX_UNPACKED:
+                    continue
+                total += member.size
+                body = archive.extractfile(member)
+                if body is not None:
+                    found.append((member.name, body.read(MAX_MEMBER + 1)))
+    return sorted(found, key=lambda m: m[0])
+
+
+def package_path(member: str, dist: str) -> str | None:
+    """Where an archive file goes under the unpacked root: its import path
+    (yaml/constructor.py), or None when it is not the distribution's code."""
+    module = module_for(member.lstrip("/"), dist)
+    if module is None or not all(_IDENT.match(p) for p in module.split(".")):
+        return None
+    path = module.replace(".", "/")
+    return f"{path}/__init__.py" if member.endswith("/__init__.py") else f"{path}.py"
+
+
+def fetch_release(fetcher: Fetcher, dist: str, version: str) -> Path | None:
+    """The distribution's own .py files at `version`, unpacked by import path under
+    CACHE/src (cached), or None when no release file could be fetched. Nothing from
+    the release is run: no install, no build step."""
+    out = CACHE / "src" / f"{dist}-{version}"
+    done = out / ".complete"
+    if done.exists():
+        return out
+    base = CACHE / "pypi" / dist
+    meta = fetcher.get(PYPI_JSON.format(dist=dist, version=version), base / f"{version}.json")
+    try:
+        files = json.loads(meta)["urls"] if meta is not None else None
+    except (ValueError, KeyError, TypeError):
+        files = None
+    chosen = pick_release_file(files) if isinstance(files, list) else None
+    if chosen is None:
+        return None
+    sha = chosen["digests"]["sha256"]
+    ext = ".tar.gz" if chosen["filename"].endswith(".tar.gz") else chosen["filename"][-4:]
+    data = fetcher.get(chosen["url"], base / f"{sha}{ext}", MAX_RELEASE)
+    if data is None or hashlib.sha256(data).hexdigest() != sha:
+        return None
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    try:
+        members = _members(data, chosen["filename"])
+    except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError):
+        return None
+    for member, body in members:
+        target = package_path(member, dist)
+        if target is None or len(body) > MAX_MEMBER or (out / target).exists():
+            continue  # an sdist's second copy (PyYAML's lib/ and lib3/): the first wins
+        (out / target).parent.mkdir(parents=True, exist_ok=True)
+        (out / target).write_bytes(body)
+    done.write_text(chosen["filename"] + "\n", encoding="utf-8")
+    return out
+
+
+def bare_python() -> Path:
+    """An interpreter with nothing installed, so Pyright resolves the package's imports of
+    itself to the unpacked copy and not to one installed beside this script."""
+    venv = CACHE / "venv"
+    python = venv / "bin" / "python"
+    if not python.exists():
+        venv_module.create(venv, with_pip=False)
+    return python
+
+
+def _module_defs(body: list[ast.stmt]):
+    """The function and class definitions a module body makes, also under if/try."""
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield node
+        elif isinstance(node, (ast.If, ast.Try, ast.With)):
+            inner = [*node.body, *getattr(node, "orelse", []), *getattr(node, "finalbody", [])]
+            for handler in getattr(node, "handlers", []):
+                inner += handler.body
+            yield from _module_defs(inner)
+
+
+def _exported(tree: ast.Module) -> set[str] | None:
+    """The module's `__all__`, or None when it sets none or builds it at run time."""
+    names: set[str] = set()
+    seen = dynamic = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            continue
+        seen = True
+        if isinstance(value, (ast.List, ast.Tuple)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
+        ):
+            names.update(e.value for e in value.elts)
+        else:
+            dynamic = True
+    return names if seen and not dynamic else None
+
+
+def definitions(root: Path) -> tuple[dict[str, str], set[str]]:
+    """(every function and method -> its root-relative file, the public ones).
+
+    Public: in a module with no leading underscore in its dotted path, a top-level
+    function or a method of a top-level class (or of a class nested in one), with no
+    leading underscore in any name but `__init__` (the constructor), and when the module
+    sets `__all__`, the function or class is listed in it."""
+    every: dict[str, str] = {}
+    public: set[str] = set()
+
+    def walk(node: ast.AST, prefix: str, rel: str, shown: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = f"{prefix}.{child.name}"
+                ok = shown and (not child.name.startswith("_") or child.name == "__init__")
+                if not isinstance(child, ast.ClassDef):
+                    every.setdefault(name, rel)
+                    if ok:
+                        public.add(name)
+                    ok = False  # a function's nested functions cannot be called from outside
+                walk(child, name, rel, ok)
+            else:
+                walk(child, prefix, rel, False)
+
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        parts = rel[: -len(".py")].split("/")
+        if parts[-1] == "__init__":
+            parts.pop()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(path.read_bytes())
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        module = ".".join(parts)
+        exported = _exported(tree)
+        module_ok = not any(p.startswith("_") for p in parts)
+        for node in _module_defs(tree.body):
+            shown = module_ok and (exported is None or node.name in exported)
+            holder = ast.Module(body=[node], type_ignores=[])
+            walk(holder, module, rel, shown)
+    return every, public
+
+
+def entry_points(
+    resolver: Resolver, every: dict[str, str], public: set[str], targets: dict[str, bool]
+) -> dict[str, tuple[bool, tuple[str, ...]]]:
+    """Public function -> (whether the path is good, the path from it down to one of
+    `targets`), the shortest within DEPTH calls. `targets` maps a vulnerable function to
+    whether its symbol is high confidence; a path is good when that is so and every call
+    on it is type-resolved. Of two paths of one length, a good one wins, then the one
+    that sorts first. Targets the release does not define are skipped."""
+    frontier = {q: (high, (q,)) for q, high in sorted(targets.items()) if q in every}
+    files = {q: every[q] for q in frontier}
+    seen = dict(frontier)
+    for _ in range(DEPTH):
+        if not frontier:
+            break
+        found: dict[str, tuple[bool, tuple[str, ...]]] = {}
+        for e in resolver.calls_to({(files[q], q) for q in frontier}):
+            if e.callee not in frontier or e.caller in seen:
+                continue
+            good, path = frontier[e.callee]
+            new = (good and e.how == "type-resolved", (e.caller, *path))
+            old = found.get(e.caller)
+            if old is None or (not new[0], new[1]) < (not old[0], old[1]):
+                found[e.caller] = new
+                files[e.caller] = e.file
+        seen.update(found)
+        frontier = found
+    return {q: v for q, v in sorted(seen.items()) if q in public and len(v[1]) > 1}
+
+
+def add_entry_points(
+    table: dict[str, dict[str, list[dict]]],
+    versions: dict[tuple[str, str], set[str]],
+    release: Callable[[str, str], Path | None],
+    python: Path | None = None,
+) -> dict:
+    """Add each advisory's public entry points to `table` (in place); return the stats.
+    `release(dist, version)` is the unpacked release, or None."""
+    stats: Counter = Counter()
+    lengths: Counter = Counter()
+    for dist in sorted(table):
+        advisories = table[dist]
+        todo = {a: set(versions.get((dist, a), ())) for a in advisories}
+        stats["advisories_without_versions"] += sum(not vs for vs in todo.values())
+        todo = {a: vs for a, vs in todo.items() if vs}
+        misses = 0
+        retried: set[str] = set()
+        while todo and misses < MAX_MISSES:
+            version = next_release(todo)
+            planned = sorted(a for a, vs in todo.items() if version in vs)
+            root = release(dist, version)
+            if root is None:
+                misses += 1
+                stats["releases_unfetched"] += 1
+                todo = {a: vs - {version} for a, vs in todo.items() if vs - {version}}
+                continue
+            for advisory in planned:
+                del todo[advisory]
+            stats["releases_analysed"] += 1
+            every, public = definitions(root)
+            try:
+                resolver = Resolver(root, python)
+            except LangserverError:
+                stats["releases_unresolved"] += 1
+                continue
+            try:
+                for advisory in planned:
+                    entries = advisories[advisory]
+                    targets = {e["qualname"]: e["confidence"] == "high" for e in entries}
+                    if not any(q in every for q in targets):
+                        # Mined from the fixed file, the functions may be newer than this
+                        # release: try once more at the newest release it affects.
+                        newest = max(versions[(dist, advisory)], key=_newest)
+                        if advisory not in retried and newest != version:
+                            retried.add(advisory)
+                            todo[advisory] = {newest}
+                        else:
+                            stats["advisories_symbols_absent"] += 1
+                        continue
+                    stats["advisories_analysed"] += 1
+                    found = entry_points(resolver, every, public, targets)
+                    added = [
+                        {
+                            "qualname": q,
+                            "source": "callgraph",
+                            "confidence": "high" if good else "low",
+                            "via": list(path[1:]),
+                        }
+                        for q, (good, path) in found.items()
+                        if q not in targets
+                    ]
+                    for e in added:
+                        stats["entries_" + e["confidence"]] += 1
+                        lengths[str(len(e["via"]))] += 1
+                    stats["advisories_with_entry_points"] += bool(added)
+                    entries.extend(added)
+                    entries.sort(key=lambda e: (e["qualname"], e["source"]))
+            except LangserverError:
+                stats["releases_unresolved"] += 1
+            finally:
+                resolver.close()
+    return {**dict(sorted(stats.items())), "paths_by_length": dict(sorted(lengths.items()))}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--offline", action="store_true", help="use only cached downloads")
@@ -598,8 +973,15 @@ def main(argv: list[str] | None = None) -> int:
     records, digest = load_osv(args.refresh_osv, args.offline)
     fetcher = Fetcher(args.offline)
     table, aliases, stats = build(records, fetcher)
+    warnings.simplefilter("ignore", SyntaxWarning)  # old library code; not ours to report
+    stats["callgraph"] = add_entry_points(
+        table,
+        affected_versions(records),
+        lambda dist, version: fetch_release(fetcher, dist, version),
+        bare_python(),
+    )
     header = {
-        "format": 1,
+        "format": 2,
         "script_version": SCRIPT_VERSION,
         "osv_export": OSV_ZIP_URL,
         "osv_export_sha256": digest,
@@ -611,7 +993,16 @@ def main(argv: list[str] | None = None) -> int:
         "confidence": (
             "high: the symbol is listed by OSV, or matches one OSV lists, or the fix "
             "changed 1 to 3 functions and the advisory text names one of them; low: "
-            "otherwise"
+            "otherwise. A callgraph entry is high when the symbol it reaches is high "
+            "and every call on its path was type-resolved, low otherwise"
+        ),
+        "callgraph_method": (
+            f"source callgraph: a public function or method of the package that reaches "
+            f"one of the advisory's other symbols in at most {DEPTH} calls resolved by "
+            "rowan2.resolve_py over the .py files of a release the advisory lists as "
+            "affected (fetched from PyPI, never installed or run); `via` is the rest of "
+            "the path, ending at that symbol. Public: no leading underscore in the module "
+            "path or the names (bar __init__), and in __all__ when the module sets one"
         ),
         **stats,
     }
