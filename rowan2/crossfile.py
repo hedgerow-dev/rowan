@@ -30,6 +30,10 @@ Locations are matched by byte offset: Opengrep reports them, and Python's ast gi
 UTF-8 byte columns. Each file is parsed once, only when the walk reaches it, and only
 offset tables are kept.
 
+Python calls are usually all resolved up front. A repo with more calls than
+resolve_py.SITE_LIMIT has only the calls these walks can follow resolved, found from the
+source search before anything is resolved (`demand`); the rest count as unresolved.
+
 The walk is the same for TypeScript and JavaScript: the resolver (rowan2.resolve_ts)
 hands over the edges and the offset tables together, and `_Syntax` holds the few
 Opengrep shapes that differ per language (how a parameter, a function body and a call
@@ -52,7 +56,7 @@ import yaml
 
 from rowan2 import opengrep, stores
 from rowan2.guards import Repo, guarded
-from rowan2.resolve_py import CallEdge, _module_name
+from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _module_name
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, _NoAliasDumper
 from rowan2.schema import Assumption, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
 
@@ -1292,6 +1296,13 @@ class _StoreWalk(_Walk):
         self.walk(sorted({path for path, _ in self.near}), real=True)
 
 
+def _accesses(root: Path, ruleset: RuleSet) -> tuple[list[stores.Access], list[stores.Access]]:
+    """The store writes, and the reads some write could have filled."""
+    files = opengrep.discover(root, {"python"})[1]
+    writes, reads = stores.index(root, files, ruleset.stores) if files else ([], [])
+    return writes, [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
+
+
 def _second_order(
     root: Path,
     ruleset: RuleSet,
@@ -1299,6 +1310,7 @@ def _second_order(
     opaque: set[str],
     timeout: int,
     kinds: dict,
+    accesses: tuple[list[stores.Access], list[stores.Access]] | None = None,
 ) -> tuple[list[Finding], set, int]:
     """Findings through stores, and the walks' unresolved calls and bounds hit.
 
@@ -1306,9 +1318,7 @@ def _second_order(
     filled reach a sink of each class, then, for those reads only, whether a real
     source reaches a write of the same key under that class's sanitizers. A store
     with no tainted write is no source, so most store reads never count."""
-    files = opengrep.discover(root, {"python"})[1]
-    writes, reads = stores.index(root, files, ruleset.stores) if files else ([], [])
-    reads = [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
+    writes, reads = accesses or _accesses(root, ruleset)
     classes = [
         c for c in ruleset.classes if c.language == "python" and SourceKind.store in c.source_kinds
     ]
@@ -1456,6 +1466,11 @@ def privileged(
     if not funcs:
         return {}, 0
     root = Path(root).resolve()
+    if isinstance(edges, Demand):
+        try:
+            edges.down(funcs)
+        except LangserverError:  # what was resolved is kept; the rest counts as unresolved
+            edges[:] = edges.resolver.edges()
     walk = _PrivilegeWalk(root, ruleset, edges, opaque, timeout, classes, funcs=funcs)
     walk.run()
     out: dict[tuple[str, str], tuple[BugClass, list[FlowStep], list]] = {}
@@ -1493,20 +1508,30 @@ def analyze(
     timeout: int = 600,
     language: str = "python",
     tables: dict[str, dict] | None = None,
+    search: Search | None = None,
 ) -> tuple[list[Finding], Stats]:
     """Findings through calls for the repo at root, leaving out any chain an in-file
     finding already reports (same rule, source and sink). `opaque` is opaque_calls()
     for these edges, and the in-file scan must have run with opaque_sanitizers(opaque).
-    `tables` are the resolver's offset tables, for a language other than Python."""
+    `tables` are the resolver's offset tables, for a language other than Python.
+    `search` is demand()'s, when the edges came from it."""
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, edges, opaque, timeout, language=language, tables=tables)
-    files = walk.search()
+    accesses = None
+    if search is None:
+        files = walk.search()
+    else:
+        files, accesses = search.files, (search.writes, search.reads)
+        walk.kinds = {at: set(k) for at, k in search.kinds.items()}
+        walk.bounded |= search.bounded
     stored, unresolved, bounded = [], set(), 0
     if language == "python":  # the store specs are Python's
         # The store walks need only the source search, so they run beside the call walk.
         kinds = {at: set(k) for at, k in walk.kinds.items()}
         with ThreadPoolExecutor(max_workers=1) as pool:
-            second = pool.submit(_second_order, root, ruleset, edges, opaque, timeout, kinds)
+            second = pool.submit(
+                _second_order, root, ruleset, edges, opaque, timeout, kinds, accesses
+            )
             walk.follow(files)
             stored, unresolved, bounded = second.result()
     else:
@@ -1521,6 +1546,77 @@ def analyze(
     files = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.bounded, key=str))
     stats = Stats(len(unresolved), len(files) + bounded, frozenset(unresolved), files)
     return findings, stats
+
+
+# ---------------------------------------------------------------------------
+# Resolution on demand
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Search:
+    """What demand() finds before it resolves anything, for analyze() to reuse: the
+    files to follow, the real source spans and the bounds hit finding them, and the
+    store accesses."""
+
+    files: list[str]
+    kinds: dict[tuple[str, int, int], set[SourceKind]]
+    bounded: frozenset[tuple]
+    writes: list[stores.Access]
+    reads: list[stores.Access]
+
+
+class Demand(list):
+    """The call edges of a repo resolved on demand: the calls the walks can follow from
+    the functions asked about so far. A walk that starts from functions found later, an
+    agent's tools, asks for theirs first (privileged)."""
+
+    def __init__(self, resolver: Resolver):
+        super().__init__()
+        self.resolver = resolver
+
+    def reach(self, starts: set[tuple[str, str]]) -> None:
+        """Resolve the calls _Walk.prune follows from these (file, qualname) functions:
+        into every caller, at any depth, and then in every callee of those, at any
+        depth. Every call into a caller is resolved, so the callers found are all of
+        them, as with every call resolved."""
+        up, todo = set(starts), set(starts)
+        while todo:
+            todo = {(e.file, e.caller) for e in self.resolver.calls_to(todo)} - up
+            up |= todo
+        self.down(up)
+
+    def down(self, funcs: set[tuple[str, str]]) -> None:
+        """Resolve the calls made in these functions and in their callees, at any depth."""
+        near, todo = set(funcs), set(funcs)
+        while todo:
+            called = self.resolver.calls_in(todo)
+            todo = {(e.callee_file, e.callee) for e in called if e.callee_file and e.callee}
+            todo -= near
+            near |= todo
+        self[:] = self.resolver.edges()
+
+
+def demand(
+    root: Path, ruleset: RuleSet, resolver: Resolver, timeout: int = 600
+) -> tuple[Demand, Search]:
+    """For a repo too large to resolve whole (not resolver.whole): find the real sources
+    and the store reads first, then resolve only the calls the walks follow from them
+    (Demand.reach). Pass the Search to analyze(). Every call the walks follow gets the
+    edges it gets in a whole-repo run, but opaque_calls() sees only these, so a name
+    whose other calls go into a library elsewhere in the repo may count as opaque."""
+    root = Path(root).resolve()
+    walk = _Walk(root, ruleset, [], set(), timeout)
+    files = walk.search()
+    writes, reads = _accesses(root, ruleset)
+    starts = set()
+    for path, start, _ in [*sorted(walk.kinds), *((r.file, r.start, r.end) for r in reads)]:
+        qualname = walk.file(path).enclosing(start)
+        if qualname:
+            starts.add((path, qualname))
+    edges = Demand(resolver)
+    edges.reach(starts)
+    return edges, Search(files, walk.kinds, frozenset(walk.bounded), writes, reads)
 
 
 _JS_CALL = re.compile(rb"[A-Za-z_$][A-Za-z0-9_$]*\s*\(")

@@ -462,3 +462,84 @@ def test_langserver_is_found_next_to_the_interpreter_without_path(monkeypatch):
     monkeypatch.delenv("ROWAN2_PYRIGHT", raising=False)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     assert find_langserver().name == "basedpyright-langserver"
+
+
+# ---------------------------------------------------------------------------
+# Resolution on demand
+# ---------------------------------------------------------------------------
+
+CASES = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
+
+
+def _sorted(got: list[CallEdge]) -> list[CallEdge]:
+    return sorted(got, key=resolve_py._order)
+
+
+@needs_langserver
+@pytest.mark.parametrize("case", CASES)
+def test_calls_asked_on_demand_get_the_edges_of_a_whole_run(case):
+    """calls_to finds every call into a function a whole run finds, through
+    constructors, aliases and renamed imports; calls_in every call made in one."""
+    whole = edges(case)
+    resolver = resolve_py.Resolver(FIXTURES / case, cache=False)
+    try:
+        for func in sorted({(e.callee_file, e.callee) for e in whole if e.callee_file}):
+            want = [e for e in whole if (e.callee_file, e.callee) == func]
+            assert _sorted(resolver.calls_to({func})) == want, func
+        for func in sorted({(e.file, e.caller) for e in whole}):
+            want = [e for e in whole if (e.file, e.caller) == func]
+            assert _sorted(resolver.calls_in({func})) == want, func
+    finally:
+        resolver.close()
+    assert resolver.edges() == whole
+    assert resolver.unresolved() == 0
+
+
+def test_demand_counts_the_calls_it_never_resolves(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    resolver = resolve_py.Resolver(repo, cache=False)
+    got = resolver.calls_in({("mid.py", "mid.f")})
+    assert [(e.callee, e.how) for e in got] == [("base.helper", "name-match")]
+    assert resolver.unresolved() == 5  # int, mid.f, len, sib.s and print
+    # Past SITE_LIMIT nothing more is asked, and what is left still counts.
+    monkeypatch.setattr(resolve_py, "SITE_LIMIT", 2)
+    got = resolver.calls_in({("top.py", "top.g"), ("lone.py", "lone.h")})
+    assert [e.file for e in got] == ["lone.py"]
+    assert resolver.unresolved() == 4
+    resolver.close()
+
+
+def test_whole_is_decided_by_site_limit(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    assert resolve_py.Resolver(repo, cache=False).whole
+    monkeypatch.setattr(resolve_py, "SITE_LIMIT", 4)
+    assert not resolve_py.Resolver(repo, cache=False).whole
+
+
+def test_demand_reuses_and_extends_the_cache(monkeypatch, tmp_path):
+    repo = _cache_repo(monkeypatch, tmp_path)
+    spy = _Spy(monkeypatch)
+    whole = resolve_calls(repo)  # every file cached whole
+    first = resolve_py.Resolver(repo)
+    assert _dump(first.calls_in({("mid.py", "mid.f")})) == _dump(
+        [e for e in whole if e.file == "mid.py"]
+    )
+    first.close()
+    assert spy.starts == 1  # only the whole run's
+    # A changed file is asked again; the part resolved on demand is saved and reused.
+    (repo / "base.py").write_text("def helper():\n    return int(2)\n", encoding="utf-8")
+    spy.reset()
+    second = resolve_py.Resolver(repo)
+    second.calls_in({("top.py", "top.g")})
+    second.close()
+    assert spy.asked == {"top.py"}
+    spy.reset()
+    third = resolve_py.Resolver(repo)
+    third.calls_in({("top.py", "top.g"), ("lone.py", "lone.h")})
+    third.close()
+    assert spy.starts == 0
+    # A whole run after a run on demand resolves what the cache does not hold whole.
+    spy.reset()
+    got = resolve_calls(repo)
+    assert spy.asked == {"base.py", "mid.py", "top.py"}
+    assert _dump(got) == _dump(resolve_calls(repo, cache=False))

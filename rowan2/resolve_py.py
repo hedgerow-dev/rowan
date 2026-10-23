@@ -13,6 +13,9 @@ how="name-match": a guess, never reported as type-resolved.
 
 Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
 starts no server, and after an edit only the files that could see the change are asked again.
+
+A repo with more calls than SITE_LIMIT is not asked about whole: Resolver answers only the
+calls the cross-file layer asks for (see Resolution on demand).
 """
 
 from __future__ import annotations
@@ -149,6 +152,7 @@ class _Source:
         self.bindings: dict[str, list[tuple]] = {}
         self.import_lines: set[int] = set()  # every line an import statement spans
         self.renames: dict[str, set[str]] = {}  # `import a as b`, in any scope: b -> {a}
+        self.aliases: dict[str, set[str]] = {}  # `x = y` or `x = m.y`, in any scope: x -> {y}
         if self.tree is not None:
             self._walk(self.tree.body, "")
             for node in ast.walk(self.tree):
@@ -193,6 +197,7 @@ class _Source:
                 rhs = self._token(v.end_lineno or v.lineno, vcol)
                 name = v.id if isinstance(v, ast.Name) else v.attr
                 self.tokens[self._token(t.lineno, t.col_offset)] = ("alias", *rhs, name)
+                self.aliases.setdefault(t.id, set()).add(name)
             elif isinstance(node, ast.ImportFrom):
                 base = self._import_base(node)
                 for a in node.names:
@@ -306,11 +311,19 @@ class _Repo:
         self.root = root
         self.files: dict[Path, _Source] = {}
         self.modules: dict[str, _Source] = {}
+        self.sites: list[_Site] = []  # every call inside a function, file by file
         for p in _py_files(root):
             rel = p.relative_to(root)
             src = _Source(p, _module_name(rel), p.name == "__init__.py")
             self.files[p] = src
             self.modules.setdefault(src.module, src)
+            if src.tree is not None:
+                visitor = _Sites(src)
+                visitor.visit(src.tree)
+                self.sites += visitor.out
+                # The syntax trees are most of the memory on a large repo, and nothing
+                # reads them once the calls are found.
+                src.tree = None
         self.external: dict[Path, _Source | None] = {}
 
     def rel(self, src: _Source) -> str:
@@ -376,8 +389,13 @@ class _Repo:
 
 
 class _Lsp:
-    def __init__(self, exe: Path, root: Path, python: Path | None):
+    def __init__(self, exe: Path, root: Path, python: Path | None, keep_open: bool = False):
         self.root, self.python = root, python
+        # Files stay open once opened. Pyright sometimes answers nothing at a call in a
+        # file opened again after a close (a loop variable's method, on the resolver's
+        # fixtures), so a server asked about one file more than once keeps it open.
+        self.keep_open = keep_open
+        self.open: set[Path] = set()
         self.proc = subprocess.Popen(  # noqa: S603 (the langserver binary, no shell)
             [str(exe), "--stdio"],
             stdin=subprocess.PIPE,
@@ -519,9 +537,11 @@ class _Lsp:
         ids = [0] * len(queries)
         still_open: list[tuple[Path, list[int]]] = []
         for path, indexes in by_file.items():
-            text = path.read_text(encoding="utf-8", errors="replace")
-            doc = {"uri": path.as_uri(), "languageId": "python", "version": 1, "text": text}
-            self.notify("textDocument/didOpen", {"textDocument": doc})
+            if path not in self.open:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                doc = {"uri": path.as_uri(), "languageId": "python", "version": 1, "text": text}
+                self.notify("textDocument/didOpen", {"textDocument": doc})
+                self.open.add(path)
             for i in indexes:
                 _, line, col16 = queries[i]
                 position = {"line": line - 1, "character": col16}
@@ -545,6 +565,9 @@ class _Lsp:
         return out
 
     def _close(self, path: Path) -> None:
+        if self.keep_open:
+            return
+        self.open.discard(path)
         self.notify("textDocument/didClose", {"textDocument": {"uri": path.as_uri()}})
 
     def stop(self) -> None:
@@ -582,43 +605,45 @@ def resolve_calls(root: Path, python: Path | None = None, cache: bool = True) ->
     Every failure, the langserver's or a malformed answer, is raised as LangserverError.
     `cache=False` neither reads nor writes the cache.
     """
-    try:
-        root = Path(root).resolve()
-        return _cached(root, python) if cache else _resolve(root, python)
-    except (OSError, ValueError, LookupError, TypeError) as exc:
-        raise LangserverError(f"call resolution failed: {type(exc).__name__}: {exc}") from exc
+    return Resolver(root, python, cache).all()
 
 
 def _resolve(
-    root: Path, python: Path | None, reuse: dict[str, list[CallEdge]] | None = None
+    root: Path, python: Path | None, repo: _Repo, reuse: dict[str, list[CallEdge]] | None = None
 ) -> list[CallEdge]:
     """Edges for every repo file, taking a file's from `reuse` when it is there."""
     reuse = reuse or {}
     exe = find_langserver()
-    repo = _Repo(root)
-    sites: list[_Site] = []
-    for src in repo.files.values():
-        if src.tree is not None and repo.rel(src) not in reuse:
-            visitor = _Sites(src)
-            visitor.visit(src.tree)
-            sites += visitor.out
+    sites = [s for s in repo.sites if repo.rel(s.src) not in reuse]
+    lsp = _Lsp(exe, root, python) if any(s.token for s in sites) else None
+    try:
+        if lsp is not None:
+            lsp.start()
+        found = _answer(lsp, repo, sites)
+    finally:
+        if lsp is not None:
+            lsp.stop()
+    edges = [e for file_edges in reuse.values() for e in file_edges]
+    edges += [e for site_edges in found for e in site_edges]
+    edges.sort(key=_order)
+    return edges
+
+
+def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[CallEdge]]:
+    """Each site's edges. `lsp` is a started server, or None when no site has a name."""
     asked = [i for i, s in enumerate(sites) if s.token]  # x[0]() has no name to look up
     answers: list[list[dict]] = [[] for _ in sites]
     targets: list[list[tuple]] = [[] for _ in sites]
     if asked:
-        lsp = _Lsp(exe, root, python)
-        try:
-            lsp.start()
-            queries = [(sites[i].src.path, sites[i].line, sites[i].col16) for i in asked]
-            for i, locs in zip(asked, lsp.definitions(queries), strict=True):
-                site = sites[i]
-                names = repo.known_as(site.src, site.token or "", site.names)
-                answers[i] = _named(repo, locs, names)
-            targets = _follow_aliases(lsp, repo, answers)
-        finally:
-            lsp.stop()
+        assert lsp is not None
+        queries = [(sites[i].src.path, sites[i].line, sites[i].col16) for i in asked]
+        for i, locs in zip(asked, lsp.definitions(queries), strict=True):
+            site = sites[i]
+            names = repo.known_as(site.src, site.token or "", site.names)
+            answers[i] = _named(repo, locs, names)
+        targets = _follow_aliases(lsp, repo, answers)
 
-    edges = [e for file_edges in reuse.values() for e in file_edges]
+    out = []
     for site, found, locs in zip(sites, targets, answers, strict=True):
         file = repo.rel(site.src)
         how = "type-resolved"
@@ -627,15 +652,216 @@ def _resolve(
             if hit is not None:
                 found, how = [(hit[0], True, hit[1])], "name-match"
         at = (site.caller, file, site.line, site.col)
+        edges = []
         for src, in_repo, (_, qualname, line) in found:
             callee_file, callee_line = (repo.rel(src), line) if in_repo else (None, None)
             edges.append(
                 CallEdge(*at, _qualify(src.module, qualname), callee_file, callee_line, how)
             )
-        if not found:
-            edges.append(CallEdge(*at, None, None, None, "unresolved"))
-    edges.sort(key=_order)
-    return edges
+        out.append(edges or [CallEdge(*at, None, None, None, "unresolved")])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Resolution on demand
+#
+# Asking about every call takes about as long as the repo has calls: on vllm (230,000
+# calls) well over half an hour, while the cross-file layer follows a few percent of them,
+# the calls made in or into functions that can be on a source-to-sink path. Above
+# SITE_LIMIT calls, Resolver answers only the calls the cross-file layer asks for
+# (rowan2.crossfile.demand), and never more than SITE_LIMIT of them. Each call's answer
+# does not depend on which other calls are asked, so a call asked gets the edges a
+# whole-repo run gives it. The calls never asked are counted in calls_unresolved.
+# ---------------------------------------------------------------------------
+
+SITE_LIMIT = 150_000  # langflow, the largest repo measured whole, has 133,000
+
+
+def _def_names(qualname: str) -> set[str]:
+    """The names a call to a function can be written with: its own, and a class's for
+    its constructor."""
+    parts = qualname.split(".")
+    if parts[-1] == "__init__" and len(parts) > 1:
+        return {parts[-1], parts[-2]}
+    return {parts[-1]}
+
+
+class Resolver:
+    """One repo's calls, resolved all at once (all()) or as asked (calls_in, calls_to)
+    when `whole` is False.
+
+    The language server started for asked calls stays up between questions, since one
+    question often leads to the next; close() stops it and saves what was resolved to
+    the cache, and a later question starts it again. Every failure is raised as
+    LangserverError.
+    """
+
+    def __init__(self, root: Path, python: Path | None = None, cache: bool = True):
+        try:
+            self.root = Path(root).resolve()
+            self.exe = find_langserver()
+            self.repo = _Repo(self.root)
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            raise _failed(exc) from exc
+        self.python, self.cache = python, cache
+        self.whole = len(self.repo.sites) <= SITE_LIMIT
+        self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
+        self.lsp: _Lsp | None = None
+        self.by_caller: dict[tuple[str, str], list[int]] | None = None  # built when asked
+        self.by_name: dict[str, list[int]] = {}
+        self.cached: dict[str, dict[tuple[int, int], list[CallEdge]]] = {}
+        self.complete: set[str] = set()  # files the cache holds every call of
+        self.saved: tuple | None = None  # (store, env, tree) once the cache is read
+
+    def all(self) -> list[CallEdge]:
+        """Every call's edges, through the cache."""
+        try:
+            if self.cache:
+                return _cached(self.root, self.python, self.repo)
+            return _resolve(self.root, self.python, self.repo)
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            raise _failed(exc) from exc
+
+    def calls_in(self, funcs: set[tuple[str, str]]) -> list[CallEdge]:
+        """The edges of the calls made in these (file, qualname) functions."""
+        self._index()
+        assert self.by_caller is not None
+        return self._ask(i for f in funcs for i in self.by_caller.get(f, []))
+
+    def calls_to(self, funcs: set[tuple[str, str]]) -> list[CallEdge]:
+        """The edges of the calls into these (file, qualname) functions. Every call that
+        may land on one is asked about: a call written with its name, or with a name an
+        import or an `x = y` makes stand for it (the names _named lets through)."""
+        self._index()
+        names = {n for _, qualname in funcs for n in _def_names(qualname)}
+        edges = self._ask(i for n in names for i in self.by_name.get(n, []))
+        return [e for e in edges if (e.callee_file, e.callee) in funcs]
+
+    def edges(self) -> list[CallEdge]:
+        """Every edge resolved so far."""
+        return sorted((e for found in self.done.values() for e in found), key=_order)
+
+    def unresolved(self) -> int:
+        """The calls never resolved: not asked about, or asked past SITE_LIMIT."""
+        return len(self.repo.sites) - len(self.done)
+
+    def close(self) -> None:
+        self._stop()
+        if self.saved is not None:
+            self._write_cache()
+
+    def _stop(self) -> None:
+        if self.lsp is not None:
+            self.lsp.stop()
+            self.lsp = None
+
+    def _index(self) -> None:
+        if self.by_caller is not None:
+            return
+        self.by_caller = {}
+        graph: dict[str, set[str]] = {}  # name -> names it may stand for
+        for src in self.repo.files.values():
+            for table in (src.renames, src.aliases):
+                for name, targets in table.items():
+                    graph.setdefault(name, set()).update(targets)
+        reach: dict[str, set[str]] = {}
+        for i, site in enumerate(self.repo.sites):
+            self.by_caller.setdefault((self.repo.rel(site.src), site.caller), []).append(i)
+            names: set[str] = set()
+            for start in {site.token, *(site.names or [])} - {None}:
+                if start not in reach:
+                    reach[start] = _reach(start, graph)
+                names |= reach[start]
+            for name in names:
+                self.by_name.setdefault(name, []).append(i)
+        if self.cache:
+            try:
+                self._read_cache()
+            except OSError:  # an unreadable library or config file: run without the cache
+                self.saved = None
+
+    def _ask(self, indexes) -> list[CallEdge]:
+        wanted = sorted(set(indexes))
+        new = [i for i in wanted if i not in self.done]
+        # The first SITE_LIMIT calls asked are answered, cached or not, so what is
+        # answered never depends on the cache.
+        new = new[: max(0, SITE_LIMIT - len(self.done))]
+        rest = []
+        for i in new:
+            site = self.repo.sites[i]
+            hit = self.cached.get(self.repo.rel(site.src), {}).get((site.line, site.col))
+            if hit is not None:
+                self.done[i] = hit
+            else:
+                rest.append(i)
+        if rest:
+            try:
+                if self.lsp is None and any(self.repo.sites[i].token for i in rest):
+                    self.lsp = _Lsp(self.exe, self.root, self.python, keep_open=True)
+                    self.lsp.start()
+                found = _answer(self.lsp, self.repo, [self.repo.sites[i] for i in rest])
+            except LangserverError:
+                self._stop()
+                raise
+            except (OSError, ValueError, LookupError, TypeError) as exc:
+                self._stop()
+                raise _failed(exc) from exc
+            self.done.update(zip(rest, found, strict=True))
+        return [e for i in wanted for e in self.done.get(i, [])]
+
+    def _read_cache(self) -> None:
+        """Take the cached edges of every file whose own and imported code is unchanged."""
+        store = _store(self.root)
+        env = _env(self.root, self.exe, self.python) if store else None
+        if store is None or env is None:
+            return
+        tree = _tree(self.root)
+        self.saved = (store, env, tree)
+        old = _load(store, env)
+        if not old:
+            return
+        clean = _clean(self.root, old, tree)
+        for key in ("files", "partial"):
+            for rel, edges in old[key].items():
+                if rel in clean:
+                    table = self.cached.setdefault(rel, {})
+                    for e in edges:
+                        table.setdefault((e.line, e.col), []).append(e)
+                    if key == "files":
+                        self.complete.add(rel)
+
+    def _write_cache(self) -> None:
+        """Files the cache held whole stay whole; the calls resolved in any other file
+        are saved as a part of it."""
+        assert self.saved is not None
+        store, env, tree = self.saved
+        parts: dict[str, list] = {}
+        for rel, table in self.cached.items():
+            if rel not in self.complete:
+                parts[rel] = [list(astuple(e)) for found in table.values() for e in found]
+        for i, found in self.done.items():
+            rel = self.repo.rel(self.repo.sites[i].src)
+            site = self.repo.sites[i]
+            if rel not in self.complete and (site.line, site.col) not in self.cached.get(rel, {}):
+                parts.setdefault(rel, []).extend(list(astuple(e)) for e in found)
+        files = {
+            rel: [list(astuple(e)) for found in self.cached[rel].values() for e in found]
+            for rel in sorted(self.complete)
+        }
+        _save(store, {"env": env, "tree": tree, "files": files, "partial": parts})
+
+
+def _reach(name: str, graph: dict[str, set[str]]) -> set[str]:
+    out, todo = {name}, [name]
+    while todo:
+        for nxt in graph.get(todo.pop(), set()) - out:
+            out.add(nxt)
+            todo.append(nxt)
+    return out
+
+
+def _failed(exc: Exception) -> LangserverError:
+    return LangserverError(f"call resolution failed: {type(exc).__name__}: {exc}")
 
 
 def _order(e: CallEdge) -> tuple:
@@ -766,7 +992,7 @@ def _cache_dir() -> Path:
     return (Path(xdg) if xdg else Path.home() / ".cache") / "rowan2"
 
 
-def _cached(root: Path, python: Path | None) -> list[CallEdge]:
+def _cached(root: Path, python: Path | None, repo: _Repo) -> list[CallEdge]:
     exe = find_langserver()
     store = _store(root)
     try:
@@ -775,12 +1001,12 @@ def _cached(root: Path, python: Path | None) -> list[CallEdge]:
     except OSError:  # an unreadable library or config file: run without the cache
         env = None
     if store is None or env is None:
-        return _resolve(root, python)
+        return _resolve(root, python, repo)
     indexed = opengrep.discover(root, {"python"})[1]
     old = _load(store, env)
     if old and old["tree"] == tree and old["files"].keys() == set(indexed):
         return sorted((e for rel in indexed for e in old["files"][rel]), key=_order)
-    edges = _resolve(root, python, _reusable(root, old, tree, indexed) if old else None)
+    edges = _resolve(root, python, repo, _reusable(root, old, tree, indexed) if old else None)
     files: dict[str, list] = {rel: [] for rel in indexed}
     for e in edges:
         files.setdefault(e.file, []).append(list(astuple(e)))
@@ -896,26 +1122,29 @@ def _sha256(path: Path) -> str:
 
 
 def _load(store: Path, env: dict) -> dict | None:
-    """The cache, checked for shape: {"tree": {rel: sha}, "files": {rel: [CallEdge]}}.
-    Unreadable, malformed or for another env: None."""
+    """The cache, checked for shape: {"tree": {rel: sha}, "files": {rel: [CallEdge]},
+    "partial": {rel: [CallEdge]}}, where a file in "partial" has only some of its calls
+    (rowan2.resolve_py.Resolver). Unreadable, malformed or for another env: None."""
     try:
         data = json.loads(store.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("env") != env:
         return None
-    tree, files = data.get("tree"), data.get("files")
-    if not isinstance(tree, dict) or not isinstance(files, dict):
+    tree, files, partial = data.get("tree"), data.get("files"), data.get("partial", {})
+    if not all(isinstance(x, dict) for x in (tree, files, partial)):
         return None
     for rel, sha in tree.items():
         parts = rel.split("/")
         if not isinstance(sha, str) or rel.startswith("/") or ".." in parts or "" in parts:
             return None
     out: dict[str, list[CallEdge]] = {}
-    for rel, rows in files.items():
+    parts: dict[str, list[CallEdge]] = {}
+    sections = [(files, out), (partial, parts)]
+    for rel, rows, into in [(r, rows, into) for raw, into in sections for r, rows in raw.items()]:
         if rel not in tree or not isinstance(rows, list):
             return None
-        out[rel] = []
+        into[rel] = []
         for row in rows:
             if not (isinstance(row, list) and len(row) == 8):
                 return None
@@ -931,8 +1160,8 @@ def _load(store: Path, env: dict) -> dict | None:
                 and how in HOWS
             ):
                 return None
-            out[rel].append(CallEdge(*row))
-    return {"tree": tree, "files": out}
+            into[rel].append(CallEdge(*row))
+    return {"tree": tree, "files": out, "partial": parts}
 
 
 def _save(store: Path, data: dict) -> None:
@@ -951,6 +1180,13 @@ def _reusable(
 ) -> dict[str, list[CallEdge]]:
     """Cached edges of the files that neither changed nor import, transitively, a file
     that was added, removed or changed."""
+    clean = _clean(root, old, tree)
+    return {p: old["files"][p] for p in indexed if p in old["files"] and p in clean}
+
+
+def _clean(root: Path, old: dict, tree: dict[str, str]) -> set[str]:
+    """The files in tree that neither changed nor import, transitively, a file that was
+    added, removed or changed."""
     before: dict[str, str] = old["tree"]
     paths = before.keys() | tree.keys()
     changed = {p for p in paths if before.get(p) != tree.get(p)}
@@ -970,7 +1206,8 @@ def _reusable(
             changed.add(p)
             continue
         names, packages = imported
-        deps = {e.callee_file for e in old["files"].get(p, []) if e.callee_file}
+        cached = old["files"].get(p, []) + old["partial"].get(p, [])
+        deps = {e.callee_file for e in cached if e.callee_file}
         for name in names:
             deps |= as_module.get(_graph_name(name), set())
         for name in packages:
@@ -983,9 +1220,7 @@ def _reusable(
             if user not in dirty:
                 dirty.add(user)
                 todo.append(user)
-    return {
-        p: old["files"][p] for p in indexed if p in old["files"] and p in tree and p not in dirty
-    }
+    return tree.keys() - dirty
 
 
 def _graph_name(module: str) -> str:

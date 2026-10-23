@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rowan2 import agents, crossfile, models, opengrep, resolve_ts
 from rowan2.guards import filter_guarded
-from rowan2.resolve_py import LangserverError, resolve_calls
+from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
 from rowan2.schema import LanguageCoverage, ScanResult
 
@@ -44,8 +44,18 @@ def scan(
         lang: [f for f in files if f.endswith(opengrep.EXTENSIONS[lang])]
         for lang in ("python", *TS_LANGUAGES)
     }
+    # A repo with more calls than resolve_py.SITE_LIMIT has only the calls the walks
+    # can follow resolved (crossfile.demand); the rest count as unresolved.
+    resolver = search = None
     try:
-        py_edges = resolve_calls(target, python, cache=cache)
+        resolver = Resolver(target, python, cache)
+        if resolver.whole:
+            py_edges = resolver.all()
+        else:
+            try:
+                py_edges, search = crossfile.demand(target, ruleset, resolver, timeout)
+            finally:
+                resolver.close()  # its server is not needed while Opengrep runs
     except LangserverError:
         py_edges = None
         gaps["python"] = crossfile.count_calls(target, by_lang["python"])
@@ -80,7 +90,7 @@ def scan(
     stats: dict[str, crossfile.Stats] = {}
     if py_edges is not None:
         found, stats["python"] = crossfile.analyze(
-            target, ruleset, py_edges, result.findings, py_opaque, timeout
+            target, ruleset, py_edges, result.findings, py_opaque, timeout, search=search
         )
         new += found
     if ts_edges is not None:
@@ -110,23 +120,32 @@ def scan(
         coverage["models"] = model_coverage
     findings = filter_guarded(target, [*result.findings, *new])[0]
     # Prompt flows become findings only when joined to what the model can do.
-    findings, bounds = agents.link(
-        target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
-    )
+    try:
+        findings, bounds = agents.link(
+            target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
+        )
+    finally:
+        if resolver is not None:
+            resolver.close()  # the tools' walk may have resolved more
+    skipped = 0
+    if py_edges is not None and resolver is not None and not resolver.whole:
+        skipped = resolver.unresolved()
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
         input_hash=result.input_hash,
-        coverage=_with_bounds(coverage, bounds),
+        coverage=_with_bounds(coverage, bounds, skipped),
         findings=[*findings, *model_findings],
     )
 
 
-def _with_bounds(coverage: dict, bounds: int) -> dict:
-    """Python's coverage with the bounds the tools' privilege walk hit added."""
-    if bounds and "python" in coverage:
+def _with_bounds(coverage: dict, bounds: int, unresolved: int = 0) -> dict:
+    """Python's coverage with the bounds the tools' privilege walk hit added, and the
+    calls a repo resolved on demand never resolved."""
+    if (bounds or unresolved) and "python" in coverage:
         data = coverage["python"].model_dump()
         data["bounds_hit"] += bounds
+        data["calls_unresolved"] += unresolved
         coverage = {**coverage, "python": LanguageCoverage(**data)}
     return coverage
 
