@@ -38,7 +38,8 @@ def guarded_not_in_literal(host):
     return fetch(host)  # sink: host
 
 
-def guarded_in_blocklist(host):
+def kept_in_blocklist(host):
+    # A blocklist cannot name every bad host.
     if host in BLOCKED_HOSTS:
         return None
     return fetch(host)  # sink: host

@@ -10,6 +10,7 @@ import * as path from "path";
 const ALLOWED_HOSTS = ["a.example", "b.example"];
 const allowedModes = new Set(["fast", "slow"]);
 const ALLOWED_TEXT = "a.example,b.example";
+const BLOCKED_HOSTS = ["evil.example"];
 const BASE_DIR = "/srv/data";
 const baseDir = "/srv/data";
 const API_BASE = "https://api.example.com/v1/";
@@ -468,5 +469,11 @@ function kept_class_field_store(host: string, other: string) {
   }
   if (!ALLOWED_HOSTS.includes(host)) return null;
   new Later();
+  return fetch(host); // sink: host
+}
+
+function kept_in_blocklist(host: string) {
+  // A blocklist cannot name every bad host.
+  if (BLOCKED_HOSTS.includes(host)) return null;
   return fetch(host); // sink: host
 }

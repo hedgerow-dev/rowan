@@ -23,6 +23,7 @@ const apiBase = "https://api.example.com/v1/"
 var allowedHosts = map[string]bool{"a.example": true, "b.example": true}
 var allowedList = []string{"a.example", "b.example"}
 var mutableHosts = map[string]bool{"a.example": true}
+var blockedHosts = map[string]bool{"evil.example": true}
 var shadowedHosts = map[string]bool{"a.example": true}
 var ExportedHosts = map[string]bool{"a.example": true}
 var nameRE = regexp.MustCompile(`^[a-z]{1,20}$`)
@@ -472,6 +473,14 @@ func kept_else_reassigns(host string, other string) {
 		return
 	} else {
 		host = other
+	}
+	http.Get(host) // sink: host
+}
+
+func kept_in_blocklist(host string) {
+	// A blocklist cannot name every bad host.
+	if blockedHosts[host] {
+		return
 	}
 	http.Get(host) // sink: host
 }

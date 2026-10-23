@@ -32,7 +32,7 @@ suppress. A helper that checks a value and returns it (`guarded`, asked by
 rowan2.crossfile of each return value) protects its callers.
 
 Ported from v1 rowan/analysis/guard_clause.py: the exit test, membership
-polarity (allowlist `not in`, named blocklist `in`), the one-hop alias and the
+polarity (allowlist `not in`; a blocklist proves nothing), the one-hop alias and the
 reassignment check, the latter widened to cover loops that re-run the sink.
 
 TypeScript, JavaScript and Go sinks get the same check on a language-neutral
@@ -47,7 +47,6 @@ from pathlib import Path
 from rowan2 import opengrep, resolve_ts
 from rowan2.schema import Finding, FlowStep
 
-_BLOCKLIST_NAME_RE = re.compile(r"(?i)block|deny|forbid|ban|reject")
 _NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path", "join"})
 # The calls that collapse `..`; a path prefix check means nothing without one.
 _COLLAPSERS = frozenset({"realpath", "abspath", "normpath", "resolve"})
@@ -791,9 +790,9 @@ def _unwrap(test: ast.expr) -> tuple[ast.expr, bool]:
 
 def _membership(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
     """`x not in ALLOWED` (a literal collection, or a module constant collection
-    that nothing changes: Repo.constant_colls), or `x in BLOCKED` for an
-    UPPER_CASE name that says it is a blocklist. Exiting on `x in ALLOWED` sends
-    the unknown values on, so it is not a guard."""
+    that nothing changes: Repo.constant_colls). Exiting on `x in ALLOWED` sends
+    the unknown values on, so it is not a guard, and neither is `x in BLOCKED`:
+    a blocklist cannot name every bad value."""
     names = ctx.names
     if not (
         len(test.ops) == 1
@@ -803,14 +802,13 @@ def _membership(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
         return None
     coll = test.comparators[0]
     rejects_unknown = isinstance(test.ops[0], ast.NotIn) != negated
-    if rejects_unknown:
-        literal = isinstance(coll, (ast.List, ast.Tuple, ast.Set)) and all(
-            isinstance(e, ast.Constant) for e in coll.elts
-        )
-        constant = isinstance(coll, ast.Name) and coll.id in ctx.colls
-        return "membership" if literal or constant else None
-    named_blocklist = _is_upper_name(coll) and _BLOCKLIST_NAME_RE.search(coll.id)
-    return "membership" if named_blocklist else None
+    if not rejects_unknown:
+        return None
+    literal = isinstance(coll, (ast.List, ast.Tuple, ast.Set)) and all(
+        isinstance(e, ast.Constant) for e in coll.elts
+    )
+    constant = isinstance(coll, ast.Name) and coll.id in ctx.colls
+    return "membership" if literal or constant else None
 
 
 def _commonpath(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
