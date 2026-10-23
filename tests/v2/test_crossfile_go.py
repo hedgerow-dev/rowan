@@ -27,6 +27,8 @@ CASES = [
     "iface_fanout",
     "safe_twin",
     "lookup_result",
+    "multi_returns",
+    "struct_fields",
 ]
 
 needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
@@ -95,6 +97,28 @@ def test_variadic_argument_and_return_values():
         "argument to example.com/app/runner.Echo",
         "returned by example.com/app/runner.Echo",
     ]
+
+
+@needs_opengrep
+def test_each_return_position_is_followed_on_its_own():
+    # Swap returns Split's second value first: the name is Swap's position 0.
+    by_sink = {(f.sink.file, f.sink.line): f for f in _scan("multi_returns").findings}
+    assert _notes(by_sink[("api/handler.go", 25)]) == [
+        "argument to example.com/app/store.Swap",
+        "argument to example.com/app/store.Split",
+        "returned by example.com/app/store.Split",
+        "returned by example.com/app/store.Swap",
+    ]
+
+
+# Opengrep taints a whole composite literal when one of its fields is tainted, inside a
+# function, and the walk follows a call result whole, so a field read is as tainted as
+# the struct it is read from. Reading one field of a returned struct takes the taint of
+# every field (sound, not precise).
+@needs_opengrep
+@pytest.mark.xfail(strict=True, reason="struct fields are not tracked apart")
+def test_a_struct_field_keeps_only_its_own_taint():
+    assert _got(_scan("struct_fields_safe")) == set()
 
 
 @needs_opengrep
@@ -284,3 +308,38 @@ def test_a_variable_named_after_a_package_is_declared_after_the_call(tmp_path):
     assert edges[("use.go", 6)] == load
     assert edges[("use.go", 8)] == [("m/manifest.M.Read", "manifest/manifest.go", "type-resolved")]
     assert edges[("use.go", 16)] == load
+
+
+def test_multi_value_assignments_and_returns_record_each_position(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module m\n",
+            "a.go": (
+                "package m\n\nfunc Two(s string) (string, string, error) {\n"
+                '\treturn "x", s, nil\n}\n\nfunc Fwd(s string) (string, string, error) {\n'
+                "\treturn Two(s)\n}\n\nfunc Use(s string) {\n\ta, b, err := Two(s)\n"
+                "\tvar c string\n\tc, _, _ = Fwd(s)\n\td := Two\n\t_, _, _, _ = a, b, c, d\n"
+                "\t_ = err\n}\n"
+            ),
+        },
+    )
+    data = (root / "a.go").read_bytes()
+    _, tables = resolve_go.resolve_calls(root, cache=False)
+    table = tables["a.go"]
+
+    def text(start, end):
+        return data[start:end].decode()
+
+    # Error positions are left out of the returns; a forwarded call has no position.
+    returns = {text(s, e): q for s, e, q in table["returns"]}
+    assert returns == {'"x"': "m.Two", "s": "m.Two", "Two(s)": "m.Fwd"}
+    assert sorted((text(s, e), i) for s, e, i in table["results"]) == [('"x"', 0), ("s", 1)]
+    assigns = sorted((text(s, e), text(cs, ce), i) for s, e, cs, ce, i in table["assigns"])
+    # The blank identifier holds nothing.
+    assert assigns == [
+        ("a", "Two(s)", 0),
+        ("b", "Two(s)", 1),
+        ("c", "Fwd(s)", 0),
+        ("err", "Two(s)", 2),
+    ]

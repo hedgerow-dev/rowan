@@ -270,6 +270,9 @@ class _Syntax:
     # Return value shapes for "what reaches this function's return?", each a sink of its
     # own: Opengrep reports only the outermost of overlapping matches of one sink.
     returns: tuple[tuple[dict, ...], ...] = (({"pattern": "return $X"},),)
+    # Assignments of a multi-value call (callee $N, receiver $O) to names, one $P each:
+    # each name is a source of its own, for the call's result at its position.
+    assigned: tuple[str, ...] = ()
     # Whether an unresolved call counts against its name in opaque_calls: so for Go,
     # whose resolver has no type checker and leaves library method calls on values of
     # unknown type unresolved.
@@ -334,7 +337,10 @@ _SYNTAX["javascript"] = _SYNTAX["typescript"]
 # last parameter as a shape of its own. A multi-value return is asked about one value
 # at a time, so an error value quoting an argument is not taken for the result
 # (rowan2.resolve_go leaves error positions out of the return table); `return $X` alone
-# would match the whole list. Go has no constructors.
+# would match the whole list. A multi-value call's result is followed one position at a
+# time too: `r, m, err := f(x)` makes r and m sources of their own, for f's first and
+# second results, so taint f returns first never reaches what m reaches. Go has no
+# constructors.
 _GO_FUNCS = ("func $F(%s) { ... }", "func ($R $RT) $F(%s) { ... }", "func(%s) { ... }")
 _SYNTAX["go"] = _Syntax(
     languages=OPENGREP_LANGUAGES["go"],
@@ -360,6 +366,9 @@ _SYNTAX["go"] = _Syntax(
     returns=(
         ({"pattern": "return $X"}, {"pattern-not": "return $A, $B, ..."}),
         ({"pattern": "return ..., $X, ..."},),
+    ),
+    assigned=tuple(
+        f"..., $P, ... {op} {call}" for op in (":=", "=") for call in ("$N(...)", "$O.$N(...)")
     ),
     strict_opaque=True,
     name_match="matched by method name, not by receiver type",
@@ -421,6 +430,14 @@ def _calls(names: set[str], syntax: _Syntax) -> list[dict]:
     """Results of calls by these names, as sources."""
     head = [{"pattern-either": [{"pattern": c} for c in syntax.calls]}]
     return _by_name(names, "$N", head, [])
+
+
+def _assigned(names: set[str], syntax: _Syntax) -> list[dict]:
+    """The names multi-value calls by these names are assigned to, as sources."""
+    if not syntax.assigned:
+        return []
+    head = [{"pattern-either": [{"pattern": a} for a in syntax.assigned]}]
+    return _by_name(names, "$N", head, [{"focus-metavariable": "$P"}])
 
 
 def _rule(
@@ -531,6 +548,11 @@ class _File:
     by_key: dict[tuple[int, int], _Call] = field(default_factory=dict)
     owners: dict[Span, _Call] = field(default_factory=dict)  # argument -> its call
     returns: dict[Span, str] = field(default_factory=dict)  # return value -> qualname
+    # Go: a return value -> its result position, where known
+    positions: dict[Span, int] = field(default_factory=dict)
+    # Go: a name a multi-value call's results are assigned to -> (call, position)
+    assigned: dict[Span, tuple[Span, int]] = field(default_factory=dict)
+    multi: set[Span] = field(default_factory=set)  # Go: those multi-value calls
     spans: list[tuple[int, int, str]] = field(default_factory=list)  # function extents
     _called: dict[str, set[str]] | None = None  # by function, built on first use
 
@@ -683,6 +705,11 @@ def _index_ts(rel: str, data: dict | None) -> _File:
                 out.owners[a] = call
     for start, end, qualname in data["returns"]:
         out.returns[(start, end)] = qualname
+    for start, end, i in data.get("results", ()):
+        out.positions[(start, end)] = i
+    for start, end, cstart, cend, i in data.get("assigns", ()):
+        out.assigned[(start, end)] = ((cstart, cend), i)
+        out.multi.add((cstart, cend))
     out.spans = [(start, end, qualname) for start, end, qualname in data["spans"]]
     return out
 
@@ -997,7 +1024,8 @@ _NOT_A_CALL_WITH_ARGS = {
 # Graph nodes, all starting with the class id:
 #   (cls, "param", file, qualname, name, ctx)  a parameter that leads to a sink
 #   (cls, "arg", file, start, end, ctx)        an argument that leads to a sink
-#   (cls, "result", file, start, end, ctx)     a call whose result leads to a sink
+#   (cls, "result", file, start, end, ctx, i)  a call whose result leads to a sink: its
+#                                              result at position i (Go), -1 for all
 #   (cls, "source", file, start, end, kind)    a real source: the start of a chain
 #   (cls, "sink", file, start, end)            a class sink: the end of a chain
 # ctx is the stack of calls (file, start, end) the walk entered through their return
@@ -1112,8 +1140,13 @@ class _Walk:
         f = self.file(path)
         if start in f.params:
             return (hit.cls, "param", path, *f.params[start], ctx)
-        if (start, end) in f.calls:
-            return (hit.cls, "result", path, start, end, ctx)
+        if (start, end) in f.assigned:
+            (start, end), i = f.assigned[(start, end)]
+            return (hit.cls, "result", path, start, end, ctx, i)
+        # A multi-value call reaches a sink only through the names its results are
+        # assigned to, each a source of its own, so the call itself is not one.
+        if (start, end) in f.calls and (start, end) not in f.multi:
+            return (hit.cls, "result", path, start, end, ctx, -1)
         return None
 
     def arrive(self, node: tuple) -> None:
@@ -1182,7 +1215,8 @@ class _Walk:
         expression (`run_it(foo(x))`) hides the other sources inside it."""
         present = self.present(files)
         call_names = self.call_names & present
-        groups = {"params": [self.syntax.params], "calls": _calls(call_names, self.syntax)}
+        calls = _calls(call_names, self.syntax) + _assigned(call_names, self.syntax)
+        groups = {"params": [self.syntax.params], "calls": calls}
         if real:
             groups["src"] = self.src(cls)
         # Repo calls do not pass taint through on their own: the walk follows the
@@ -1357,12 +1391,12 @@ class _Walk:
         args: dict[tuple, list[tuple]] = {}  # (cls, file, start, end) -> [arg node]
         returns: dict[tuple, list[tuple]] = {}  # (cls, file, qualname) -> [(result, edge)]
         for node in frontier:
-            cls, kind, path, start, end, _ = node
+            cls, kind, path, start, end, ctx = node[:6]
             if kind == "arg":
                 if self.file(path).owners[(start, end)].token:
                     args.setdefault((cls, path, start, end), []).append(node)
                 continue
-            if len(node[-1]) >= MAX_NEST:
+            if len(ctx) >= MAX_NEST:
                 self.bounded.add(node)
                 continue
             call = self.file(path).calls[(start, end)]
@@ -1429,15 +1463,21 @@ class _Walk:
                         self.link(node, target, hit.steps, None)
                         self.arrive(node)
         for (cls, path, qualname), results in sorted(returns.items()):
-            spans = sorted(sp for sp, q in self.file(path).returns.items() if q == qualname)
-            for hit in [h for sp in spans for h in self.answers.get((cls, path, *sp), [])]:
+            f = self.file(path)
+            spans = sorted(sp for sp, q in f.returns.items() if q == qualname)
+            hits = [(sp, h) for sp in spans for h in self.answers.get((cls, path, *sp), [])]
+            for at, hit in hits:
                 # A helper that exits unless the value it returns passed a closed-shape
                 # check returns only checked values.
                 if guarded(self.guard_repo, list(hit.steps), self.classes[cls].cwe):
                     continue
                 for result, e in results:
+                    # Only the return values at the result's own position, if both known.
+                    i = result[6]
+                    if i >= 0 and f.positions.get(at, i) != i:
+                        continue
                     # Inside the callee, remember the call it must return to.
-                    node = self.origin(hit, (*result[-1], tuple(result[2:5])))
+                    node = self.origin(hit, (*result[5], tuple(result[2:5])))
                     if node is not None:
                         self.link(node, result, hit.steps, e)
                         self.arrive(node)

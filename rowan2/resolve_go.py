@@ -910,7 +910,7 @@ class _Offsets:
 def _file(repo: _Repo, rel: str) -> tuple[dict, list[CallEdge]]:
     data = opengrep.read_source(repo.root / rel, repo.root)
     table = {"file": rel, "funcs": [], "params": [], "calls": [], "returns": [], "spans": []}
-    table["variadic"] = []
+    table["variadic"], table["results"], table["assigns"] = [], [], []
     if data is None or rel not in repo.ctx:
         return table, []
     tree = repo.parser.parse(data).root_node
@@ -941,6 +941,8 @@ def _file(repo: _Repo, rel: str) -> tuple[dict, list[CallEdge]]:
             continue
         if t == "return_statement" and frames:
             _returns(table, node, frames[-1])
+        if t in ("short_var_declaration", "assignment_statement"):
+            _assigns(table, node)
         if t == "call_expression":
             _call(table, edges, node, frames, scope, off, rel)
         stack.extend((c, frames, scope) for c in reversed(node.children))
@@ -1002,6 +1004,24 @@ def _returns(table: dict, node, frame: dict) -> None:
         if len(items) == len(errors) and errors[i]:
             continue
         table["returns"].append([v.start_byte, v.end_byte, frame["qualname"]])
+        if len(items) == len(errors):  # not one call handing on all its results
+            table["results"].append([v.start_byte, v.end_byte, i])
+
+
+def _assigns(table: dict, node) -> None:
+    """Each name a multi-value call's results are assigned to, with its position:
+    `a, err := f(x)` gives `a` f's first result and `err` its second."""
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None:
+        return
+    names = [n for n in left.named_children if n.type != "comment"]
+    values = [n for n in right.named_children if n.type != "comment"]
+    if len(names) < 2 or len(values) != 1 or values[0].type != "call_expression":
+        return
+    call = values[0]
+    for i, n in enumerate(names):
+        if _text(n) != "_":
+            table["assigns"].append([n.start_byte, n.end_byte, call.start_byte, call.end_byte, i])
 
 
 def _call(table, edges, node, frames, scope, off: _Offsets, rel: str) -> None:
@@ -1044,7 +1064,9 @@ def _call(table, edges, node, frames, scope, off: _Offsets, rel: str) -> None:
 def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[str, dict]]:
     """(edges, tables) for the Go files under root; tables in the shape
     rowan2.crossfile._index_ts reads, plus "variadic": the qualnames whose last
-    parameter is variadic."""
+    parameter is variadic; "results": [start, end, position] of each return value
+    whose result position is known; "assigns": [start, end, call start, call end,
+    position] of each name a multi-value call's results are assigned to."""
     root = Path(root).resolve()
     files = opengrep.sources(root, {"go"})
     if not files:
@@ -1116,15 +1138,24 @@ def _load(store: Path, env: dict, files: set[str]) -> tuple[list[CallEdge], dict
     rows, tables = data.get("edges"), data.get("tables")
     if not (isinstance(rows, list) and isinstance(tables, dict)):
         return None
-    if not _well_formed(tables, files) or not all(
-        isinstance(t.get("variadic"), list) and all(isinstance(q, str) for q in t["variadic"])
-        for t in tables.values()
-    ):
+    if not _well_formed(tables, files) or not all(_go_rows(t) for t in tables.values()):
         return None
     try:
         return _edges(rows, files), tables
     except ValueError:
         return None
+
+
+def _go_rows(table: dict) -> bool:
+    """Whether a table has the Go-only rows rowan2.crossfile._index_ts reads."""
+    for name, width in (("results", 3), ("assigns", 5)):
+        rows = table.get(name)
+        if not isinstance(rows, list) or not all(
+            isinstance(r, list) and len(r) == width and all(type(x) is int for x in r) for r in rows
+        ):
+            return False
+    variadic = table.get("variadic")
+    return isinstance(variadic, list) and all(isinstance(q, str) for q in variadic)
 
 
 if __name__ == "__main__":  # rowan2.resolve_go <root>: the edges, one per line
