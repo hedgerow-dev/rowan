@@ -46,6 +46,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--fail-on high` | Exit 1 if any finding is this severe or worse (`low`, `medium`, `high`, `critical`). For CI. |
 | `--python FILE` | Your project's interpreter, so calls into its installed packages resolve. |
 | `--no-cache` | Resolve every call again and ignore the cache. |
+| `--sca` | Check dependency manifests and lockfiles for known CVEs on osv.dev. Off by default. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, or the engine failed).
 
@@ -56,6 +57,16 @@ one you trust. Without `--python`, Rowan uses its own interpreter.
 **The cache** holds resolved calls, not findings, outside the repo: `~/Library/Caches/rowan2`
 on macOS, `~/.cache/rowan2` on Linux. `ROWAN2_CACHE_DIR` moves it.
 A single file gets in-file analysis only; scan the directory for cross-file flows.
+
+**`--sca` sends your package names and versions to osv.dev.** Without it, nothing
+goes over the network: the manifests are listed under `dependencies` in the coverage
+as not analyzed. With it, a CVE is `artifact-verified` only when the advisory names
+its vulnerable function and your Python code calls it (as the call resolver sees
+it); the finding points at the call. A pin to a known-malicious package is
+`artifact-verified` and Critical. Any other CVE is `pattern-only`, so capped at
+Medium. If osv.dev cannot be reached, the manifests it could not check are listed as
+not analyzed; the scan still finishes.
+`--sca` results depend on osv.dev data at scan time, so two runs on the same input can differ as advisories change.
 
 ### In a pull request
 
@@ -111,7 +122,7 @@ Source kinds: `http_input`, `tool_param` (agent tool arguments), `llm_output`,
 | Tier | Meaning |
 |---|---|
 | `taint-flow` | Rowan computed the path from the source to the sink, step by step. |
-| `artifact-verified` | A model file's own structure shows the danger (section 5). |
+| `artifact-verified` | A model file's own structure shows the danger (section 5), or your code calls a dependency's vulnerable function (`--sca`). |
 | `pattern-only` | The shape matched, but nothing was proven. Capped at Medium. |
 
 **Severity is computed, not set.** Each bug class has a base severity. Each
@@ -244,7 +255,7 @@ Django models, LangChain vector stores, LangGraph state, Celery tasks).
 - Go, Java, Kotlin, C#, Ruby, PHP and Rust: not scanned at all, so no Go or Java cross-file analysis.
 - Template injection and XSS, XXE, open redirect, NoSQL injection, hardcoded secrets.
 - Unsafe deserialization in TypeScript and JavaScript.
-- v1 features: dependency (CVE) scanning, baselines, HTML reports, `hunt`, and the
+- v1 features: baselines, HTML reports, `hunt`, and the
   authorization (BOLA/IDOR) pass. Use `rowan` for those.
 
 ## 8. Troubleshooting

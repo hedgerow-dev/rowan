@@ -6,7 +6,7 @@ import importlib.metadata
 import subprocess
 from pathlib import Path
 
-from rowan2 import agents, crossfile, models, opengrep, resolve_ts
+from rowan2 import agents, crossfile, deps, models, opengrep, resolve_ts
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
@@ -21,10 +21,12 @@ def scan(
     python: Path | None = None,
     timeout: int = 600,
     cache: bool = True,
+    sca: bool = False,
 ) -> ScanResult:
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
-    into, so it gets the in-file scan only."""
+    into, so it gets the in-file scan only. `sca` checks dependencies against osv.dev
+    (rowan2.deps); without it nothing goes over the network."""
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout)
@@ -32,7 +34,19 @@ def scan(
         kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
         coverage = _with_bounds(dict(result.coverage), bounds)
-        return ScanResult(**{**dict(result), "findings": kept, "coverage": coverage})
+        dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
+        if dep_coverage is not None:
+            coverage["dependencies"] = dep_coverage
+        return ScanResult(
+            **{
+                **dict(result),
+                "findings": [*kept, *dep_findings],
+                "coverage": coverage,
+                "input_hash": deps.input_hash(result.input_hash, target)
+                if sca
+                else result.input_hash,
+            }
+        )
 
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
@@ -127,6 +141,11 @@ def scan(
         findings, bounds = agents.link(
             target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
         )
+        # Dependency CVEs, reachable through the same resolver (rowan2.deps).
+        reach = resolver if py_edges is not None else None
+        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca)
+        if dep_coverage is not None:
+            coverage["dependencies"] = dep_coverage
     finally:
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
@@ -137,9 +156,9 @@ def scan(
     return ScanResult(
         engine_version=version,
         rules_version=result.rules_version,
-        input_hash=result.input_hash,
+        input_hash=deps.input_hash(result.input_hash, target) if sca else result.input_hash,
         coverage=_with_bounds(coverage, bounds, skipped),
-        findings=[*findings, *model_findings],
+        findings=[*findings, *model_findings, *dep_findings],
     )
 
 

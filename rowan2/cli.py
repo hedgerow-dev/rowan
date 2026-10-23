@@ -105,6 +105,15 @@ def main():
     metavar="BASE",
     help="Report only findings whose flow touches a line changed since git ref BASE.",
 )
+@click.option(
+    "--sca",
+    is_flag=True,
+    help=(
+        "Check dependency manifests and lockfiles for known CVEs. This sends package "
+        "names and versions to osv.dev. Off by default: without it, nothing goes over "
+        "the network and dependencies are listed as not analyzed."
+    ),
+)
 def scan(
     path: Path,
     fmt: str,
@@ -113,6 +122,7 @@ def scan(
     python: Path | None,
     no_cache: bool,
     base: str | None,
+    sca: bool,
 ):
     """Scan PATH (a file or directory)."""
     changes = None
@@ -122,17 +132,21 @@ def scan(
         except diff.DiffError as exc:
             _fail(str(exc))
     try:
-        result = run_scan(path, load_rules(), python, cache=not no_cache)
+        result = run_scan(path, load_rules(), python, cache=not no_cache, sca=sca)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 
-    note = None
+    notes = []
+    if not sca and "dependencies" in result.coverage:
+        notes.append("dependencies not checked for known CVEs; --sca checks them on osv.dev")
     if changes is not None:
         # The whole repo is scanned, since flows need context; only findings are filtered.
         kept = [f for f in result.findings if diff.touches(f, changes)]
         result = ScanResult(**{**dict(result), "findings": kept})
-        note = f"coverage is for the whole repo; findings filtered to {len(changes)} changed files"
-    text = _render(result, fmt, note)
+        notes.append(
+            f"coverage is for the whole repo; findings filtered to {len(changes)} changed files"
+        )
+    text = _render(result, fmt, "\n".join(notes) or None)
     if output is None:
         click.echo(text, nl=False)
     else:
