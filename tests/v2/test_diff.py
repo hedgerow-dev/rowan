@@ -199,3 +199,57 @@ def test_changed_lines_handles_odd_names_renames_and_subdirectories(repo):
 def test_changed_lines_refuses_option_like_refs(repo):
     with pytest.raises(DiffError):
         changed_lines(repo, "-p")
+
+
+QUOTED_PING = """\
+import os
+import shlex
+
+from flask import request
+
+
+def ping():
+    host = request.args.get("host")
+    host = shlex.quote(host)
+    os.system("ping -c 1 " + host)
+"""
+
+
+@needs_opengrep
+def test_deleting_only_a_sanitizer_line_reports_the_flow_it_unprotects(repo):
+    (repo / "ping.py").write_text(QUOTED_PING, encoding="utf-8")
+    _commit(repo, "quote")
+    _git(repo, "branch", "-f", "main")
+    assert _finding_files(repo) == set()
+    assert _run("scan", str(repo), "-f", "json").exit_code == 0
+    unquoted = QUOTED_PING.replace("    host = shlex.quote(host)\n", "")
+    (repo / "ping.py").write_text(unquoted, encoding="utf-8")
+    _commit(repo, "drop quote")
+    assert _finding_files(repo) == {"ping.py"}
+
+
+# Line 4 of each is deleted; afterwards the function holding it starts on line 3.
+DELETE_IN_FUNCTION = {
+    "a.py": ("x = 1\n\ndef f(a):\n    a = 1\n    a = 2\n    return a\n\ny = 2\n", (3, 5)),
+    "a.go": ("package a\n\nfunc F(a int) int {\n\ta = 1\n\ta = 2\n\treturn a\n}\n", (3, 6)),
+    "a.ts": ("const x = 1;\n\nconst f = (a) => {\n  a = 1;\n  a = 2;\n  return a;\n};\n", (3, 6)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(DELETE_IN_FUNCTION))
+def test_deletion_inside_a_function_marks_the_whole_function(repo, name):
+    source, (start, end) = DELETE_IN_FUNCTION[name]
+    (repo / name).write_text(source, encoding="utf-8")
+    _commit(repo, "add")
+    _git(repo, "branch", "-f", "main")
+    lines = source.splitlines(keepends=True)
+    (repo / name).write_text("".join(lines[:3] + lines[4:]), encoding="utf-8")
+    assert changed_lines(repo, "main") == {name: set(range(start, end + 1))}
+
+
+def test_deletion_at_module_level_marks_the_lines_around_it(repo):
+    (repo / "m.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\n", encoding="utf-8")
+    _commit(repo, "add")
+    _git(repo, "branch", "-f", "main")
+    (repo / "m.py").write_text("a = 1\nb = 2\nd = 4\n", encoding="utf-8")
+    assert changed_lines(repo, "main") == {"m.py": {2, 3}}

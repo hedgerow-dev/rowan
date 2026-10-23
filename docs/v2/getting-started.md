@@ -66,7 +66,9 @@ rowan2 scan . --diff origin/main --fail-on high
 `--diff BASE` reports only findings whose flow (source, any step, or sink) is on a
 line changed since BASE, or in a new file. Changed means commits since the branch
 left BASE, staged and unstaged edits, and untracked files. A renamed file counts
-only for the lines that changed in it. The whole repo is still scanned, since flows
+only for the lines that changed in it. Deleting lines counts too: a deletion
+inside a function marks that whole function, so removing a sanitizer or a check
+still reports the flow it protected. The whole repo is still scanned, since flows
 need context, so coverage stays repo-wide. The text output says so:
 
 ```text

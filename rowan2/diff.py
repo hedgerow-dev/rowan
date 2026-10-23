@@ -1,10 +1,12 @@
 """PR mode: the lines a change touched since a git ref, so a scan can keep only the
 findings whose flow runs through them. Git runs with list-form argv, never a shell."""
 
+import ast
 import re
 import subprocess
 from pathlib import Path
 
+from rowan2 import opengrep, resolve_ts
 from rowan2.schema import Finding
 
 # Changed lines per file, relative to the scan root. None means every line (a new file).
@@ -44,6 +46,7 @@ def changed_lines(path: Path, base: str) -> Changes:
         root, *diff, "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", merge_base, "--", spec
     )
     changes: Changes = {}
+    deletions: dict[str, list[int]] = {}  # file -> new-side lines a pure deletion follows
     file = None
     header = False  # in a file's header, where "+++ " names the file, not an added line
     for line in patch.splitlines():
@@ -59,14 +62,30 @@ def changed_lines(path: Path, base: str) -> Changes:
             if file is None:
                 continue
             start, count = int(hunk[1]), int(hunk[2] or 1)
-            changes[file].update(range(start, start + count))
+            if count:
+                changes[file].update(range(start, start + count))
+            else:
+                deletions.setdefault(file, []).append(start)
 
     added = _git(root, *diff, "--name-only", "--diff-filter=A", "-z", merge_base, "--", spec)
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", spec)
     for name in (added + untracked).split("\0"):
         if name:
             changes[name] = None
-    # A file whose only change is a deletion of lines has nothing left to point at.
+
+    # A deletion (a sanitizer or guard taken out) changes what the code around it does.
+    # Inside a function, that is the whole function; at module level, the lines on
+    # either side. The deletion sits between new lines `after` and `after + 1`.
+    deletions = {name: points for name, points in deletions.items() if changes[name] is not None}
+    spans = _function_spans(root, sorted(deletions))
+    for name, points in deletions.items():
+        for after in points:
+            around = [(s, e) for s, e in spans.get(name, ()) if s <= after and after + 1 <= e]
+            if around:
+                start, end = min(around, key=lambda span: span[1] - span[0])
+                changes[name].update(range(start, end + 1))
+            else:
+                changes[name].update({max(after, 1), after + 1})
     return {name: lines for name, lines in changes.items() if lines is None or lines}
 
 
@@ -78,6 +97,53 @@ def touches(finding: Finding, changes: Changes) -> bool:
             if lines is None or step.line in lines:
                 return True
     return False
+
+
+def _function_spans(root: Path, files: list[str]) -> dict[str, list[tuple[int, int]]]:
+    """The (first, last) line of each function, nested ones included, in the files that
+    parse. A file that does not parse, or is in another language, has none."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    js_ts = opengrep.EXTENSIONS["typescript"] + opengrep.EXTENSIONS["javascript"]
+    for name in files:
+        if name.endswith(".py"):
+            try:
+                tree = ast.parse((root / name).read_bytes())
+            except (OSError, SyntaxError, ValueError):
+                continue
+            spans[name] = [
+                (node.lineno, node.end_lineno or node.lineno)
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            ]
+        elif name.endswith(".go"):
+            spans[name] = _go_spans(root / name)
+    scripts = [name for name in files if name.endswith(js_ts)]
+    try:
+        facts = resolve_ts.guard_facts(root, scripts)
+    except resolve_ts.ResolverError:
+        facts = {}
+    for name, fact in facts.items():
+        if fact:
+            spans[name] = [(func["start"], func["end"]) for func in fact["funcs"]]
+    return spans
+
+
+def _go_spans(path: Path) -> list[tuple[int, int]]:
+    try:
+        import tree_sitter_go
+        from tree_sitter import Language, Parser
+
+        source = path.read_bytes()
+    except (ImportError, OSError):
+        return []
+    stack = [Parser(Language(tree_sitter_go.language())).parse(source).root_node]
+    spans = []
+    while stack:
+        node = stack.pop()
+        if node.type in ("function_declaration", "method_declaration", "func_literal"):
+            spans.append((node.start_point[0] + 1, node.end_point[0] + 1))
+        stack.extend(node.children)
+    return spans
 
 
 def _git(cwd: Path, *args: str) -> str:
