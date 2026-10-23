@@ -57,6 +57,7 @@ EXTENSIONS = {
     "typescript": (".ts", ".tsx", ".mts", ".cts"),
     "javascript": (".js", ".jsx", ".mjs", ".cjs"),
     "go": (".go",),
+    "java": (".java",),
 }
 _JS_TS = EXTENSIONS["typescript"] + EXTENSIONS["javascript"]
 # A JS or TS file whose lines average more than this many bytes is a minified bundle.
@@ -64,6 +65,17 @@ MINIFIED_LINE_BYTES = 1000
 # Go's marker for a generated file (go help generate), on a line of its own before the
 # package clause.
 _GO_GENERATED = re.compile(rb"^// Code generated .* DO NOT EDIT\.\r?$", re.MULTILINE)
+# A Java type annotated @Generated (javax.annotation, its processing package, or
+# jakarta.annotation), as annotation processors and code generators mark their output.
+_JAVA_GENERATED = re.compile(
+    rb"^\s*@(?:(?:javax\.annotation\.(?:processing\.)?|jakarta\.annotation\.)?Generated)\b",
+    re.MULTILINE,
+)
+# The first top-level type declaration of a Java file, which a @Generated must precede.
+_JAVA_TYPE = re.compile(
+    rb"^(?:public |final |abstract |sealed |non-sealed )*(?:class|interface|enum|record|@interface) ",
+    re.MULTILINE,
+)
 SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})
 # Build output, skipped at the scan root only: a source package may be named build.
 ROOT_SKIP_DIRS = frozenset({"build", "dist"})
@@ -130,15 +142,17 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
 
 def excluded(root: Path, files: list[str]) -> dict[str, bool]:
     """The files of discover()'s list that no layer analyzes, each mapped to whether a
-    resource bound is why: a minified bundle or a generated Go file is not source
-    (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
+    resource bound is why: a minified bundle or a generated Go or Java file is not
+    source (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
     them as not analyzed; every other layer leaves them out (sources). This is the one
     place that decides, so the layers cannot disagree about a file."""
     out = {}
     for rel in files:
         path = root / rel
-        if (rel.endswith(_JS_TS) and _minified(path)) or (
-            rel.endswith(".go") and _generated_go(path)
+        if (
+            (rel.endswith(_JS_TS) and _minified(path))
+            or (rel.endswith(".go") and _generated_go(path))
+            or (rel.endswith(".java") and _generated_java(root, rel))
         ):
             out[rel] = False
         elif path.stat().st_size > MAX_TARGET_BYTES:
@@ -219,6 +233,23 @@ def _generated_go(path: Path) -> bool:
     Machine output, so not analyzed, and reported as such."""
     head = (b"\n" + path.read_bytes()).split(b"\npackage ", 1)[0]
     return _GO_GENERATED.search(head) is not None
+
+
+def _generated_java(root: Path, rel: str) -> bool:
+    """Java a build wrote: under a Maven target/ directory (one beside a pom.xml, since
+    a source package may be named target) or a Gradle build/generated/ directory, or a
+    file whose top-level type is annotated @Generated. Not source, so not analyzed, and
+    reported as such."""
+    parts = rel.split("/")[:-1]
+    for i, part in enumerate(parts):
+        if part == "target" and (root.joinpath(*parts[:i]) / "pom.xml").is_file():
+            return True
+        if part == "build" and parts[i + 1 : i + 2] == ["generated"]:
+            return True
+    data = (root / rel).read_bytes()
+    first_type = _JAVA_TYPE.search(data)
+    head = data[: first_type.start()] if first_type else data
+    return _JAVA_GENERATED.search(head) is not None
 
 
 def _batches(files: list[str]) -> list[list[str]]:

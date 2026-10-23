@@ -79,6 +79,7 @@ _READ_CALLS = frozenset(
     | {"enumerate", "repr", "str", "iter"}
 )
 _READ_METHODS = frozenset({"get", "keys", "values", "items", "copy", "index", "count"})
+_DJANGO_URL_CHECKS = frozenset({"url_has_allowed_host_and_scheme", "is_safe_url"})
 
 
 def filter_guarded(
@@ -484,7 +485,8 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
         conjuncts = stmt.test.values if isinstance(stmt.test, ast.BoolOp) else [stmt.test]
         if isinstance(stmt.test, ast.BoolOp) and not isinstance(stmt.test.op, ast.And):
             continue
-        for test in conjuncts:
+        # The whole test first: a relative-path check needs both of its parts.
+        for test in [stmt.test, *conjuncts] if len(conjuncts) > 1 else conjuncts:
             kind = _classify(ast.UnaryOp(op=ast.Not(), operand=test), ctx)
             if kind and not _reassigned(func, var, stmt.test.end_lineno, sink_line):
                 return kind, stmt.lineno
@@ -709,6 +711,8 @@ class _Ctx:
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
     names = ctx.names
+    if ctx.cwe == "CWE-601" and _relative_path(test, ctx):
+        return "relative"
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
         # `if A or B: exit` means both A and B are false afterwards.
         for value in test.values:
@@ -731,9 +735,12 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
         return "regex"
     if _is_relative_to(test, ctx):
         return "containment"
+    if ctx.cwe == "CWE-601" and _django_url_check(test, ctx):
+        return "redirect-check"
     # A number or a word is still a host: http://2130706433/ is 127.0.0.1, and
-    # "localhost" is alphanumeric.
-    if ctx.cwe != "CWE-918" and _type_shape(test, names):
+    # "localhost" is alphanumeric. open(3) reads file descriptor 3, so a check
+    # that the value is a number does not confine a path; a digit string does.
+    if ctx.cwe != "CWE-918" and _type_shape(test, names, ctx.cwe != "CWE-22"):
         return "type"
     if _helper_predicate(test, ctx):
         return "helper"
@@ -997,12 +1004,125 @@ def _is_relative_to(call: ast.Call, ctx: _Ctx) -> bool:
     )
 
 
-def _type_shape(call: ast.Call, names: set[str]) -> bool:
-    """`x.isdigit()`, `isalnum()`, `isidentifier()`, or `isinstance(x, int)`
-    with only numeric or bool types."""
+def _facts(test: ast.expr, holds: bool) -> list[tuple[ast.expr, bool]]:
+    """The parts of `test` known, with their values, when `test` is `holds`: a
+    conjunction that holds (or a disjunction that fails) fixes every part; the
+    other way round fixes none."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _facts(test.operand, not holds)
+    if isinstance(test, ast.BoolOp):
+        if isinstance(test.op, ast.And) != holds:
+            return []
+        return [fact for value in test.values for fact in _facts(value, holds)]
+    return [(test, holds)]
+
+
+def _relative_path(test: ast.expr, ctx: _Ctx) -> bool:
+    """Exiting on `test` leaves `x.startswith("/")` true and
+    `x.startswith("//")` false (a tuple of prefixes holding "//" too): a
+    path on this site. Either half alone lets "//evil.test" or
+    "https://evil.test" through. Browsers read "/\\evil.test" as
+    "//evil.test" and drop tabs from URLs. Django and Starlette percent-encode
+    both in the Location they send, so the target stays a path, but
+    Werkzeug's urlsplit drops a tab after the first slash and sends
+    "//evil.test": in a file that imports flask or werkzeug the check is no
+    guard."""
+    starts = rooted = False
+    for fact, value in _facts(test, False):
+        if not (
+            isinstance(fact, ast.Call)
+            and isinstance(fact.func, ast.Attribute)
+            and fact.func.attr == "startswith"
+            and isinstance(fact.func.value, ast.Name)
+            and fact.func.value.id in ctx.names
+            and len(fact.args) == 1
+            and not fact.keywords
+        ):
+            continue
+        arg = fact.args[0]
+        choices = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+        prefixes = [_str_value(c, ctx.consts) for c in choices]
+        if value and prefixes == ["/"]:
+            starts = True
+        if not value and "//" in prefixes:
+            rooted = True
+    if not (starts and rooted) or ctx.repo is None:
+        return False
+    tree = ctx.repo.tree(ctx.file)
+    return tree is not None and not _imports(tree, ("flask", "werkzeug"))
+
+
+def _imports(tree: ast.Module, packages: tuple[str, ...]) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] in packages for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if (node.module or "").split(".")[0] in packages:
+                return True
+    return False
+
+
+def _django_url_check(call: ast.Call, ctx: _Ctx) -> bool:
+    """`url_has_allowed_host_and_scheme(x, allowed_hosts=...)` from
+    django.utils.http (is_safe_url before Django 4.0), called by a name
+    imported from there or by its dotted path. It rejects other hosts, "//",
+    backslash and control-character tricks and unsafe schemes. The allowed
+    hosts must not come from the value itself: {urlparse(x).netloc} lets
+    every host through."""
+    if ctx.repo is None:
+        return False
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if not (func.attr in _DJANGO_URL_CHECKS and _dotted(func.value) == "django.utils.http"):
+            return False
+    elif isinstance(func, ast.Name):
+        tree = ctx.repo.tree(ctx.file)
+        if tree is None or _imported_name(tree, "django.utils.http", func.id) not in (
+            _DJANGO_URL_CHECKS
+        ):
+            return False
+    else:
+        return False
+    url = (
+        call.args[0]
+        if call.args
+        else next((k.value for k in call.keywords if k.arg == "url"), None)
+    )
+    if not (isinstance(url, ast.Name) and url.id in ctx.names):
+        return False
+    hosts = [*call.args[1:], *(k.value for k in call.keywords if k.arg != "url")]
+    return not any(
+        isinstance(n, ast.Name) and n.id in ctx.names for h in hosts for n in ast.walk(h)
+    )
+
+
+def _dotted(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        base = _dotted(expr.value)
+        return None if base is None else f"{base}.{expr.attr}"
+    return None
+
+
+def _imported_name(tree: ast.Module, module: str, local: str) -> str | None:
+    """The original name of `local` when the module does `from module import
+    name [as local]`, else None."""
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module:
+            for alias in node.names:
+                if (alias.asname or alias.name) == local:
+                    return alias.name
+    return None
+
+
+def _type_shape(call: ast.Call, names: set[str], numbers: bool = True) -> bool:
+    """`x.isdigit()`, `isalnum()`, `isidentifier()`, or, when `numbers`,
+    `isinstance(x, int)` with only numeric or bool types."""
     if isinstance(call.func, ast.Attribute):
         return call.func.attr in _SHAPE_METHODS and _is_subject(call.func.value, names)
-    if not (isinstance(call.func, ast.Name) and call.func.id == "isinstance"):
+    if not (numbers and isinstance(call.func, ast.Name) and call.func.id == "isinstance"):
         return False
     if len(call.args) != 2 or not _is_subject(call.args[0], names):
         return False
@@ -1345,8 +1465,10 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
         if ctx.cwe == "CWE-918":
             return "prefix" if _URL_PREFIX.match(prefix["value"] or "") else None
         return None
+    # fs.readFile(3) reads file descriptor 3, so a number is no path guard in
+    # TypeScript; Go's strconv.Atoi check leaves a digit string, which is.
     if "type" in test and ctx.cwe != "CWE-918":
-        return "type"
+        return "type" if ctx.cwe != "CWE-22" or ctx.lang == "go" else None
     return None
 
 

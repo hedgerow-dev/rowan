@@ -1,0 +1,75 @@
+# Java server-side template injection. A sink is template source text handed
+# to an engine that evaluates expressions in it: Velocity's evaluate,
+# FreeMarker's Template constructor and StringTemplateLoader, Thymeleaf's
+# TemplateEngine.process and Pebble's getLiteralTemplate. Values put into the
+# template's context or model are the safe path and are not sinks. A Spring
+# MVC view name built from input (Thymeleaf fragment expressions) needs the
+# view resolver's configuration and is not covered.
+
+id: java-template-injection
+language: java
+cwe: CWE-1336
+base_severity: critical
+sink_class: template
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as template source, and template expressions can
+  call Java methods. Load templates from fixed files and pass the input as a
+  context or model value instead.
+
+sinks:
+  - id: velocity-evaluate
+    reason: >
+      Velocity.evaluate and VelocityEngine.evaluate render their fourth
+      argument as template text; #set and method calls in it run.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Velocity.evaluate($CTX, $OUT, $TAG, $TEMPLATE)
+            - pattern: (VelocityEngine $VE).evaluate($CTX, $OUT, $TAG, $TEMPLATE)
+        - focus-metavariable: $TEMPLATE
+
+  - id: freemarker-template-text
+    reason: >
+      FreeMarker's new Template(name, source, configuration) compiles its
+      second argument, a Reader or a String, as template source, and
+      StringTemplateLoader.putTemplate stores the text it is given as one.
+      The name argument is only a label.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: new Template($NAME, $TEMPLATE, ...)
+            - pattern: (StringTemplateLoader $L).putTemplate($NAME, $TEMPLATE, ...)
+        - focus-metavariable: $TEMPLATE
+
+  - id: thymeleaf-process
+    reason: >
+      TemplateEngine.process takes the template first. With a
+      StringTemplateResolver that is the template text itself; with a file
+      resolver it names the template, so input there chooses it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: (TemplateEngine $E).process($TEMPLATE, ...)
+            - pattern: (SpringTemplateEngine $E).process($TEMPLATE, ...)
+            - pattern: (ITemplateEngine $E).process($TEMPLATE, ...)
+        - focus-metavariable: $TEMPLATE
+
+  - id: pebble-literal-template
+    reason: >
+      PebbleEngine.getLiteralTemplate compiles the string it is given as
+      template source.
+    opengrep:
+      patterns:
+        - pattern: (PebbleEngine $P).getLiteralTemplate($TEMPLATE)
+        - focus-metavariable: $TEMPLATE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/ssti/http_spring_velocity_freemarker.java
+    - java/ssti/tool_spring_ai_thymeleaf.java
+    - java/ssti/llm_langchain4j_pebble.java
+  safe:
+    - java/ssti/safe_context_values.java

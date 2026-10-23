@@ -1,0 +1,151 @@
+# Java path traversal. A sink is a path a file operation acts on: java.nio's
+# Files methods, the java.io file streams, File's delete and renameTo, a
+# MultipartFile's transferTo destination, Spring's file resources, and the
+# Commons IO and Hutool file helpers. Building a path (new File, Paths.get,
+# Path.resolve) is not a sink of its own but carries the taint, because the
+# usual containment check (normalize() then startsWith(base)) comes after it
+# and before the operation. That check is a guard, which Opengrep cannot see
+# and the guard check has no Java parser for, so it is still reported.
+
+id: java-path-traversal
+language: java
+cwe: CWE-22
+base_severity: high
+sink_class: path
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as a file path. Keep only the file name
+  (FilenameUtils.getName), or resolve the path against the base directory,
+  normalize it and check it still startsWith the base before using it.
+
+sinks:
+  - id: nio-files
+    reason: >
+      java.nio.file.Files reads, writes, opens, lists, copies, moves and
+      deletes the path it is given first. Files.copy(InputStream, Path)
+      takes a stream first, not a path, so a stream there is left out.
+      Creating directories is left out, as for Python and Go.
+    opengrep:
+      patterns:
+        - pattern: Files.$METHOD($PATH, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:readAllBytes|readString|readAllLines|lines|newInputStream|newOutputStream|newBufferedReader|newBufferedWriter|newByteChannel|write|writeString|delete|deleteIfExists|createFile|list|walk|newDirectoryStream|copy|move)$
+        - pattern-not: Files.copy($X.getInputStream(), ...)
+        - pattern-not: Files.copy(new $STREAM(...), ...)
+        - pattern-not: Files.copy((InputStream $IN), ...)
+        - focus-metavariable: $PATH
+
+  - id: nio-files-target
+    reason: >
+      Files.copy and Files.move write to the path they are given second.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Files.copy($SRC, $PATH, ...)
+            - pattern: Files.move($SRC, $PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: io-streams
+    reason: >
+      FileInputStream, FileOutputStream, FileReader, FileWriter and
+      RandomAccessFile open the file at the path or File they are given.
+    opengrep:
+      patterns:
+        - pattern: new $STREAM($PATH, ...)
+        - metavariable-regex:
+            metavariable: $STREAM
+            regex: ^(?:FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)$
+        - focus-metavariable: $PATH
+
+  - id: file-methods
+    reason: >
+      File.delete removes the file a File names, and renameTo moves it to
+      the File it is given. Existence and type checks read nothing and are
+      left out.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: (File $F).delete()
+                - pattern: (File $F).deleteOnExit()
+                - pattern: (File $F).renameTo(...)
+            - focus-metavariable: $F
+        - patterns:
+            - pattern: (File $F).renameTo($PATH)
+            - focus-metavariable: $PATH
+
+  - id: multipart-transfer
+    reason: >
+      Spring's MultipartFile.transferTo writes the upload to the File or
+      Path it is given, usually built from getOriginalFilename(), which the
+      client chooses.
+    opengrep:
+      patterns:
+        - pattern: (MultipartFile $MF).transferTo($PATH)
+        - focus-metavariable: $PATH
+
+  - id: spring-resource
+    reason: >
+      Spring's FileSystemResource, PathResource and UrlResource, and a
+      ResourceLoader's getResource (an ApplicationContext is one), read the
+      location they are given, which may be a file path or a file: URL;
+      ResourceUtils.getFile resolves one to a File.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: new FileSystemResource($PATH)
+            - pattern: new PathResource($PATH)
+            - pattern: new UrlResource($PATH)
+            - pattern: ResourceUtils.getFile($PATH)
+            - pattern: (ResourceLoader $RL).getResource($PATH)
+            - pattern: (ApplicationContext $RL).getResource($PATH)
+        - focus-metavariable: $PATH
+
+  - id: file-helpers
+    reason: >
+      Commons IO's FileUtils and Hutool's FileUtil (common in Spring AI
+      apps) read, write and delete the file they are given; for the write
+      and copy-to-file helpers that take the content first, the file is the
+      second argument.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern: FileUtils.$METHOD($PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:readFileToString|readFileToByteArray|readLines|lineIterator|openInputStream|openOutputStream|writeStringToFile|writeByteArrayToFile|writeLines|write|forceDelete|deleteDirectory|deleteQuietly|copyFile|moveFile|copyDirectory)$
+                - patterns:
+                    - pattern: FileUtil.$METHOD($PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:readUtf8String|readString|readBytes|readLines|readUtf8Lines|getInputStream|getOutputStream|del|touch)$
+            - focus-metavariable: $PATH
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern: FileUtils.$METHOD($CONTENT, $PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:copyInputStreamToFile|copyToFile|copyURLToFile)$
+                - patterns:
+                    - pattern: FileUtil.$METHOD($CONTENT, $PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:writeUtf8String|writeString|writeBytes|writeFromStream)$
+            - focus-metavariable: $PATH
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/path/http_servlet_download.java
+    - java/path/http_spring_upload_resource.java
+    - java/path/tool_langchain4j_files.java
+    - java/path/tool_mcp_sdk_read.java
+    - java/path/llm_spring_ai_read.java
+  safe:
+    - java/path/safe_file_name_only.java
+    - java/path/safe_constant_paths.java

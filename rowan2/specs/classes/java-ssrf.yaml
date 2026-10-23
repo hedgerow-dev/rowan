@@ -1,0 +1,118 @@
+# Java server-side request forgery. A sink is the URL of an outgoing request:
+# a java.net.URL opened, a java.net.http request built, a RestTemplate,
+# WebClient or RestClient call, an Apache HttpClient or OkHttp request, Jsoup
+# and Hutool fetches. new URL(...) and URI.create(...) are not sinks of their
+# own: they only parse, and a host allowlist check usually follows. That check
+# is a guard, which Opengrep cannot see, so it is still reported.
+
+id: java-ssrf
+language: java
+cwe: CWE-918
+base_severity: high
+sink_class: ssrf
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses the URL of a server-side request. Parse the URL and
+  allowlist its scheme and host (and refuse private and link-local
+  addresses), or keep the host fixed and put the input in the path or query.
+
+sinks:
+  - id: url-open
+    reason: >
+      URL.openConnection and openStream connect to the URL they are called
+      on.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $URL.openConnection(...)
+            - pattern: (URL $URL).openStream()
+            - pattern: new URL(...).openStream()
+        - focus-metavariable: $URL
+
+  - id: java-net-http
+    reason: >
+      java.net.http's HttpRequest.newBuilder(uri) and the builder's uri(...)
+      set the URI that HttpClient.send then requests.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: HttpRequest.newBuilder($URL)
+            - pattern: HttpRequest.newBuilder(). ... .uri($URL)
+            - pattern: (HttpRequest.Builder $B).uri($URL)
+        - focus-metavariable: $URL
+
+  - id: spring-rest-template
+    reason: >
+      RestTemplate's request methods take the URL first; values passed
+      after it fill URI template variables and are encoded, so they cannot
+      change the host. The template may be a field declared in a
+      superclass, so a receiver named like one counts too.
+    opengrep:
+      patterns:
+        - pattern: $RT.$METHOD($URL, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:getForObject|getForEntity|postForObject|postForEntity|postForLocation|patchForObject|exchange|put|delete|headForHeaders|optionsForAllow|execute)$
+        - pattern-either:
+            - pattern: (RestTemplate $RT).$METHOD(...)
+            - pattern: (RestOperations $RT).$METHOD(...)
+            - patterns:
+                - pattern: $RT.$METHOD(...)
+                - metavariable-regex:
+                    metavariable: $RT
+                    regex: (?i)^(?:this\.)?[a-z]*resttemplate$
+        - focus-metavariable: $URL
+
+  - id: spring-web-client
+    reason: >
+      WebClient and RestClient send to the uri(...) of the request spec a
+      verb method returns (template variables after it are encoded), or to
+      the base URL they were created or built with.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $CLIENT.$VERB(...).uri($URL, ...)
+                - metavariable-regex:
+                    metavariable: $VERB
+                    regex: ^(?:get|post|put|patch|delete|head|options|method)$
+            - pattern: WebClient.create($URL)
+            - pattern: RestClient.create($URL)
+            - pattern: WebClient.builder(). ... .baseUrl($URL)
+            - pattern: RestClient.builder(). ... .baseUrl($URL)
+        - focus-metavariable: $URL
+
+  - id: http-client-libraries
+    reason: >
+      Apache HttpClient's request classes (HttpGet, HttpPost and the rest)
+      and OkHttp's Request.Builder url(...) set the request URL; Jsoup.connect
+      and Hutool's HttpUtil fetch the URL they are given.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: new $REQUEST($URL)
+                - metavariable-regex:
+                    metavariable: $REQUEST
+                    regex: ^(?:HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete|HttpHead|HttpOptions)$
+            - pattern: new Request.Builder(). ... .url($URL)
+            - pattern: Jsoup.connect($URL)
+            - patterns:
+                - pattern: HttpUtil.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:get|post|createGet|createPost|downloadFile|downloadString|downloadBytes)$
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/ssrf/http_servlet_url_open.java
+    - java/ssrf/http_spring_rest_clients.java
+    - java/ssrf/tool_spring_ai_fetch.java
+    - java/ssrf/tool_mcp_sdk_fetch.java
+    - java/ssrf/llm_langchain4j_fetch.java
+  safe:
+    - java/ssrf/safe_fixed_host.java
+    - java/ssrf/safe_template_variables.java

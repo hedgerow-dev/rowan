@@ -32,6 +32,7 @@ def _finding(
             "CWE-22": "py-path-traversal",
             "CWE-78": "py-command-injection",
             "CWE-89": "py-sql-injection",
+            "CWE-601": "py-open-redirect",
         }.get(cwe, "py-ssrf")
         + ".tool_param",
         cwe=cwe,
@@ -46,12 +47,13 @@ def _finding(
     )
 
 
-def _cases() -> dict[str, Finding]:
+def _cases(name: str = CASES) -> dict[str, Finding]:
     """One finding per guarded_*/kept_* function: the first parameter is the
     source and the `# sink: <expr>` line is the sink. Names with `_path_` are
     path traversal (CWE-22) findings, `_cmd_` command injection (CWE-78),
-    `_sql_` SQL injection (CWE-89), the rest SSRF."""
-    text = (FIXTURES / CASES).read_text(encoding="utf-8")
+    `_sql_` SQL injection (CWE-89), `_redirect_` open redirect (CWE-601), the
+    rest SSRF. Cases outside cases.py are keyed `file:function`."""
+    text = (FIXTURES / name).read_text(encoding="utf-8")
     lines = text.splitlines()
     cases = {}
     for func in ast.parse(text).body:
@@ -69,11 +71,18 @@ def _cases() -> dict[str, Finding]:
             cwe = "CWE-78"
         if "_sql_" in func.name:
             cwe = "CWE-89"
-        cases[func.name] = _finding(CASES, func.lineno, func.args.args[0].arg, line, expr, cwe)
+        if "_redirect_" in func.name:
+            cwe = "CWE-601"
+        key = func.name if name == CASES else f"{name}:{func.name}"
+        cases[key] = _finding(name, func.lineno, func.args.args[0].arg, line, expr, cwe)
     return cases
 
 
-CASE_FINDINGS = _cases()
+CASE_FINDINGS = {
+    **_cases(),
+    **_cases("redirect_cases.py"),
+    **_cases("redirect_cases_flask.py"),
+}
 
 
 def test_sink_outside_a_function_is_kept(tmp_path):
@@ -86,7 +95,7 @@ def test_sink_outside_a_function_is_kept(tmp_path):
 @pytest.mark.parametrize("name", sorted(CASE_FINDINGS))
 def test_case(name):
     kept, suppressed = filter_guarded(FIXTURES, [CASE_FINDINGS[name]])
-    if name.startswith("guarded_"):
+    if name.split(":")[-1].startswith("guarded_"):
         assert suppressed == [CASE_FINDINGS[name]] and kept == []
     else:
         assert kept == [CASE_FINDINGS[name]] and suppressed == []

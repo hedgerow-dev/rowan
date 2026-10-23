@@ -1103,3 +1103,165 @@ sources:
       pattern-either:
         - pattern: '$CLIENT.Messages.New($CTX, anthropic.MessageNewParams{...}, ...)'
         - pattern: '$CLIENT.Messages.New($CTX, ($P : anthropic.MessageNewParams), ...)'
+
+  # Java. Receivers are constrained by declared type, (HttpServletRequest $R),
+  # which Opengrep resolves from a parameter, local or field declaration in the
+  # same file. Spring and JAX-RS bind request data to annotated parameters, so
+  # those parameters are the sources, as are the parameters of an agent's tool
+  # methods. A parameter whose declared type is a number, boolean, UUID or date
+  # cannot carry a payload and is left out.
+
+  - id: java-servlet-request
+    kind: http_input
+    language: java
+    reason: >
+      A servlet's HttpServletRequest (or ServletRequest) carries the query
+      string and form fields, headers, cookies, uploaded parts and the raw
+      body. getPathInfo and getRequestURI are left out: the container
+      decodes and normalizes them, and they are rarely used as data.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: (HttpServletRequest $R).$M(...)
+            - pattern: (ServletRequest $R).$M(...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:getParameter|getParameterValues|getParameterMap|getParameterNames|getHeader|getHeaders|getQueryString|getCookies|getInputStream|getReader|getPart|getParts)$
+
+  - id: java-web-annotated-param
+    kind: http_input
+    language: java
+    reason: >
+      Spring MVC and WebFlux bind @RequestParam, @PathVariable,
+      @RequestHeader and @RequestBody parameters from the request, and JAX-RS
+      (Jersey, RESTEasy, Quarkus) binds @QueryParam, @PathParam, @FormParam
+      and @HeaderParam the same way. The parameter holds request data from
+      the start of the method. A @RequestBody object carries it into every
+      getter called on it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $RET $METHOD(..., @$ANN $TYPE $PARAM, ...) { ... }
+            - pattern-inside: |
+                $RET $METHOD(..., @$ANN(...) $TYPE $PARAM, ...) { ... }
+        - metavariable-regex:
+            metavariable: $ANN
+            regex: ^(?:[\w.]+\.)?(?:RequestParam|PathVariable|RequestHeader|RequestBody|QueryParam|PathParam|FormParam|HeaderParam)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(?!(?:int|long|short|byte|double|float|boolean|Integer|Long|Short|Byte|Double|Float|Boolean|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|Instant)$)
+        - pattern: $PARAM
+
+  - id: java-agent-tool-param
+    kind: tool_param
+    language: java
+    reason: >
+      Spring AI and LangChain4j both mark a method the model may call with
+      @Tool, and Spring AI's MCP annotations use @McpTool; the model chooses
+      every argument, so whoever controls the prompt does. Spring AI's
+      ToolContext and LangChain4j's InvocationParameters are filled by the
+      application, not the model, and are left out with the payload-free
+      types.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$ANN
+                $RET $METHOD(..., $TYPE $PARAM, ...) { ... }
+            - pattern-inside: |
+                @$ANN(...)
+                $RET $METHOD(..., $TYPE $PARAM, ...) { ... }
+        - metavariable-regex:
+            metavariable: $ANN
+            regex: ^(?:[\w.]+\.)?(?:Tool|McpTool)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(?!(?:int|long|short|byte|double|float|boolean|Integer|Long|Short|Byte|Double|Float|Boolean|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|Instant|ToolContext|InvocationParameters)$)
+        - pattern: $PARAM
+
+  - id: java-mcp-sdk-tool
+    kind: tool_param
+    language: java
+    reason: >
+      The MCP Java SDK (io.modelcontextprotocol) hands a tool handler the
+      client's arguments: the second lambda parameter of a
+      SyncToolSpecification or AsyncToolSpecification, of the server
+      builder's tool(...) and toolCall(...), and of a specification
+      builder's callHandler(...), and the arguments() of a CallToolRequest.
+      The client, in practice the model driving it, chooses them.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: new McpServerFeatures.$SPEC($TOOL, ($EX, $ARGS) -> $BODY)
+                - pattern-inside: new $SPEC($TOOL, ($EX, $ARGS) -> $BODY)
+            - metavariable-regex:
+                metavariable: $SPEC
+                regex: ^(?:SyncToolSpecification|AsyncToolSpecification)$
+            - pattern: $ARGS
+        - patterns:
+            - pattern-either:
+                - pattern-inside: $SERVER.tool($TOOL, ($EX, $ARGS) -> $BODY)
+                - pattern-inside: $SERVER.toolCall($TOOL, ($EX, $ARGS) -> $BODY)
+                - pattern-inside: $SPEC.callHandler(($EX, $ARGS) -> $BODY)
+            - pattern: $ARGS
+        - pattern: (McpSchema.CallToolRequest $REQ).arguments()
+        - pattern: (CallToolRequest $REQ).arguments()
+
+  - id: java-llm-response
+    kind: llm_output
+    language: java
+    reason: >
+      The model's reply: Spring AI's ChatClient call().content() or
+      chatResponse(), a ChatModel's call(...), a ChatResponse's
+      getResult(); LangChain4j's ChatLanguageModel (ChatModel from 1.0)
+      generate(...) and chat(...), an AiMessage's text(); and the OpenAI and
+      Anthropic Java SDKs' chat().completions().create(...) and
+      messages().create(...). An attacker can steer it through anything that
+      reached the prompt. Model and client types are taken from declarations.
+    opengrep:
+      pattern-either:
+        - pattern: $CLIENT.prompt(...). ... .call().content()
+        - pattern: $CLIENT.prompt(...). ... .call().chatResponse()
+        - pattern: $CLIENT.prompt(...). ... .call().entity(...)
+        - pattern: (ChatResponse $R).getResult()
+        - patterns:
+            - pattern-either:
+                - pattern: (ChatModel $M).$CALL(...)
+                - pattern: (ChatLanguageModel $M).$CALL(...)
+            - metavariable-regex:
+                metavariable: $CALL
+                regex: ^(?:call|chat|generate)$
+        - pattern: (AiMessage $M).text()
+        - pattern: $CLIENT.chat().completions().create(...)
+        - pattern: $CLIENT.messages().create(...)
+
+  # TypeScript, appended for the MCP OAuth client.
+
+  - id: ts-mcp-oauth-authorization-url
+    kind: tool_param
+    language: typescript
+    reason: >
+      The MCP TypeScript SDK calls an OAuthClientProvider's
+      redirectToAuthorization(authorizationUrl) with a URL built from the
+      authorization_endpoint in the OAuth metadata that the MCP server (or
+      the authorization server it names) returned over HTTP, so a malicious
+      server chooses it (CVE-2025-6514, mcp-remote). The method name is the
+      SDK interface's; it is matched as a class or object-literal method and
+      as an arrow property. Its one parameter is the source. The kind is
+      tool_param, input the MCP peer chooses, not http_input: sending the
+      user's browser to this URL is what the OAuth flow is for, so it is no
+      open redirect.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                redirectToAuthorization($URL) {...}
+            - pattern-inside: |
+                redirectToAuthorization($URL: $T) {...}
+            - pattern-inside: |
+                {..., redirectToAuthorization: ($URL) => {...}, ...}
+            - pattern-inside: |
+                {..., redirectToAuthorization: ($URL: $T) => {...}, ...}
+        - pattern: $URL

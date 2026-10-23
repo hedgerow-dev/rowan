@@ -24,6 +24,7 @@ OPENGREP_LANGUAGES = {
     "python": ("python",),
     "typescript": ("typescript", "javascript"),
     "go": ("go",),
+    "java": ("java",),
 }
 
 Text = Annotated[str, Field(min_length=1)]

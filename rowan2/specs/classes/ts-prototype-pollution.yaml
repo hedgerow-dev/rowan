@@ -1,0 +1,133 @@
+# TypeScript and JavaScript prototype pollution. A sink is the key of an
+# object write that walks into nested objects by input-chosen keys: a
+# recursive merge (merge(target[key], source[key]) and target[key] = ...)
+# or a path setter (cur = cur[k] ... cur[last] = value). A key of
+# "__proto__" (or "constructor" then "prototype") walks the write onto
+# Object.prototype, which every object in the process inherits from.
+#
+# A plain `obj[key] = value` is everywhere and only sets one property of
+# one object, so it is not a sink: the write must sit in a function that
+# also recurses into, or walks down through, the object it writes to. A
+# transform that recurses to build a new object (out[k] = f(obj[k])) never
+# writes into an existing nested object, so it is not a sink either.
+# A write of a new empty container (`target[key] = {}`, `cur[k] = cur[k] ||
+# {}`) is the same walk's set-up; the write of the value after it is
+# reported.
+#
+# Library merges are not sinks here. lodash's merge, mergeWith,
+# defaultsDeep, set, setWith and zipObjectDeep skip __proto__, constructor
+# and prototype keys since the 4.17 fixes (CVE-2018-16487, CVE-2019-10744,
+# CVE-2020-8203), so a finding there depends on the installed version, which
+# is a dependency check. Object.assign and spread copy one level: a
+# JSON-parsed "__proto__" key replaces the target's own prototype (or adds
+# an own property), and never reaches Object.prototype.
+#
+# Opengrep carries taint from an object to the key of `for (k in obj)` and
+# `for (k of Object.keys(obj))`, not to the parameter of an
+# Object.keys(obj).forEach callback or through for-of destructuring of
+# Object.entries(obj), so those merges are missed (see `pending`).
+
+id: ts-prototype-pollution
+language: typescript
+cwe: CWE-1321
+base_severity: high
+sink_class: prototype
+source_kinds: [http_input, tool_param]
+message: >
+  An input-chosen key walks a nested object write, so a "__proto__" or
+  "constructor" key writes onto Object.prototype and changes every object in
+  the process. Skip __proto__, constructor and prototype keys, check keys
+  with Object.hasOwn on the source, or merge into Object.create(null).
+
+sinks:
+  - id: recursive-merge-key
+    reason: >
+      A function that writes param[key] and calls itself on param[key] (or
+      an expression of it, such as param[key] ?? {}) is an in-place deep
+      merge. With a source parsed from JSON, for-in yields an own
+      "__proto__" key, the recursive call gets param["__proto__"]
+      (Object.prototype) as the object it writes to, and the next level's
+      writes land there. The written object must be the function's own
+      parameter: a merge that copies into a new local object (const out =
+      {...left}) only ever writes that copy. The recursive call may be a
+      plain call, a this.method call or a static Class.method call. Writes
+      of a new container or of the recursive call's result set up the same
+      walk and are not reported again.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        function $F(..., $O, ...) { $...BODY }
+                    - pattern-inside: |
+                        function $F(..., $O: $T, ...) { $...BODY }
+                - metavariable-pattern:
+                    metavariable: $...BODY
+                    pattern: $F(..., <... $O[$K2] ...>, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $F(..., $O, ...) { $...BODY }
+                    - pattern-inside: |
+                        $F(..., $O: $T, ...) { $...BODY }
+                - metavariable-pattern:
+                    metavariable: $...BODY
+                    pattern-either:
+                      - pattern: this.$F(..., <... $O[$K2] ...>, ...)
+                      - patterns:
+                          - pattern: $CLASS.$F(..., <... $O[$K2] ...>, ...)
+                          - metavariable-regex:
+                              metavariable: $CLASS
+                              regex: ^[A-Z][\w$]*$
+        - pattern: $O[$K] = $V
+        - metavariable-regex:
+            metavariable: $V
+            regex: ^(?!\{\s*\}$|\[\s*\]$)
+        - pattern-not: $O[$K] = $O[$K] || $D
+        - pattern-not: $O[$K] = $O[$K] ?? $D
+        - pattern-not: $O[$K] = $F(...)
+        - pattern-not: $O[$K] = this.$F(...)
+        - pattern-not: $O[$K] = $CLASS.$F(...)
+        - focus-metavariable: $K
+
+  - id: path-walk-key
+    reason: >
+      A function that steps a cursor down an object by keys (cur =
+      cur[k], or cur[k] ?? (cur[k] = {})) and then writes cur[last] = value
+      is a path setter
+      (set(obj, "a.b.c", v)). A path of "__proto__.x" or
+      "constructor.prototype.x" moves the cursor onto Object.prototype
+      before the write.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            function $F(...) { $...BODY }
+        - metavariable-pattern:
+            metavariable: $...BODY
+            pattern: $O = <... $O[$K2] ...>
+        - pattern: $O[$K] = $V
+        - metavariable-regex:
+            metavariable: $V
+            regex: ^(?!\{\s*\}$|\[\s*\]$)
+        - pattern-not: $O[$K] = $O[$K] || $D
+        - pattern-not: $O[$K] = $O[$K] ?? $D
+        - focus-metavariable: $K
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/prototype/http_express_merge.ts
+    - ts/prototype/http_set_path.js
+    - ts/prototype/tool_mcp_merge_method.ts
+  safe:
+    - ts/prototype/safe_plain_writes.ts
+    - ts/prototype/safe_constant_walks.ts
+    - ts/prototype/safe_copy_merges.ts
+  pending:
+    - path: ts/prototype/http_foreach_merge.ts
+      reason: >
+        Opengrep does not carry taint from Object.keys(source) into the
+        forEach callback's key parameter, or through for-of destructuring of
+        Object.entries(source).

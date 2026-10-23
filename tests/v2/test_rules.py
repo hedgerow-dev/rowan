@@ -395,7 +395,12 @@ def test_discovery_by_language(tmp_path):
 def test_typescript_rules_run_on_javascript_too():
     doc = yaml.safe_load(generate(load_rules()))
     languages = {r["id"].split(".")[0][:3]: r["languages"] for r in doc["rules"]}
-    assert languages == {"py-": ["python"], "ts-": ["typescript", "javascript"], "go-": ["go"]}
+    assert languages == {
+        "py-": ["python"],
+        "ts-": ["typescript", "javascript"],
+        "go-": ["go"],
+        "jav": ["java"],
+    }
 
 
 def test_go_vendor_skipped_only_beside_go_mod(tmp_path):
@@ -418,6 +423,39 @@ def test_generated_go_files_are_reported_not_analyzed(tmp_path):
     cov = result.coverage["go"]
     assert (cov.files_parsed, cov.failed_files, cov.bounds_hit) == (2, ["gen.pb.go"], 0)
     assert sorted(f.sink.file for f in result.findings) == ["app.go", "late.go"]
+
+
+@needs_opengrep
+def test_generated_java_files_are_reported_not_analyzed(tmp_path):
+    source = (
+        "import javax.servlet.http.HttpServletRequest;\n\n"
+        "public class App {\n"
+        "    void h(HttpServletRequest r) throws Exception {\n"
+        '        Runtime.getRuntime().exec(r.getParameter("c"));\n'
+        "    }\n}\n"
+    )
+    generated = 'import javax.annotation.processing.Generated;\n\n@Generated("mapstruct")\n'
+    _write(tmp_path, "pom.xml", "<project/>\n")
+    _write(tmp_path, "src/main/java/App.java", source)
+    # A package named target or build in the sources is not build output.
+    _write(tmp_path, "src/main/java/target/Late.java", source + "@Generated\nclass Inner {}\n")
+    _write(tmp_path, "src/main/java/build/App.java", source)
+    _write(tmp_path, "src/main/java/Gen.java", generated + source)
+    _write(tmp_path, "target/generated-sources/App.java", source)
+    _write(tmp_path, "web/build/generated/sources/App.java", source)
+    result = opengrep.scan(tmp_path, load_rules())
+    cov = result.coverage["java"]
+    failed = [
+        "src/main/java/Gen.java",
+        "target/generated-sources/App.java",
+        "web/build/generated/sources/App.java",
+    ]
+    assert (cov.files_parsed, cov.failed_files, cov.bounds_hit) == (3, failed, 0)
+    assert sorted(f.sink.file for f in result.findings) == [
+        "src/main/java/App.java",
+        "src/main/java/build/App.java",
+        "src/main/java/target/Late.java",
+    ]
 
 
 @needs_opengrep

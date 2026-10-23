@@ -477,3 +477,14 @@ function kept_in_blocklist(host: string) {
   if (BLOCKED_HOSTS.includes(host)) return null;
   return fetch(host); // sink: host
 }
+
+function kept_path_is_integer(fd: unknown) {
+  // fs.readFileSync(3) reads file descriptor 3: a number is no path guard.
+  if (!Number.isInteger(fd)) return null;
+  return fs.readFileSync(fd); // sink: fd
+}
+
+function kept_path_typeof_number(fd: unknown) {
+  if (typeof fd !== "number") throw new TypeError("fd");
+  return fs.readFileSync(fd); // sink: fd
+}

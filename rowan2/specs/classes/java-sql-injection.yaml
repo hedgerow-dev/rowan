@@ -1,0 +1,110 @@
+# Java SQL injection. A sink is the SQL text argument of JDBC (Statement's
+# execute methods, Connection.prepareStatement and prepareCall), Spring's
+# JdbcTemplate, NamedParameterJdbcTemplate and JdbcClient, and JPA or
+# Hibernate query creation. Only the text is a sink: values bound to a
+# PreparedStatement with setString, or passed as JdbcTemplate's args, are the
+# fix. MyBatis `${}` substitution is not covered: it lives in mapper XML or a
+# @Select annotation on an interface method, and no in-file flow reaches it.
+
+id: java-sql-injection
+language: java
+cwe: CWE-89
+base_severity: high
+sink_class: sql
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is built into SQL query text. Keep the query text constant
+  and bind values as parameters (PreparedStatement setString, JdbcTemplate's
+  args, setParameter on a JPA query); map identifiers such as column names
+  through a fixed allowlist.
+
+sinks:
+  - id: jdbc-text
+    reason: >
+      Statement.executeQuery, executeUpdate, executeLargeUpdate, execute and
+      addBatch run the string they are given as SQL, and
+      Connection.prepareStatement, prepareCall and nativeSQL compile it. The
+      prepare and executeQuery/executeUpdate names are JDBC's own; execute
+      and addBatch are common method names, so for them the receiver must be
+      declared a Statement or be named like one, or be a createStatement()
+      call.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $C.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:prepareStatement|prepareCall|nativeSQL|executeQuery|executeUpdate|executeLargeUpdate)$
+            - patterns:
+                - pattern: $S.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:execute|addBatch)$
+                - pattern-either:
+                    - pattern: $C.createStatement().$METHOD(...)
+                    - pattern: (Statement $S).$METHOD(...)
+                    - pattern: (PreparedStatement $S).$METHOD(...)
+                    - patterns:
+                        - pattern: $S.$METHOD(...)
+                        - metavariable-regex:
+                            metavariable: $S
+                            regex: (?i)^(?:this\.)?(?:stmt|statement|st|[a-z]*statement)$
+        - focus-metavariable: $SQL
+
+  - id: spring-jdbc-text
+    reason: >
+      JdbcTemplate and NamedParameterJdbcTemplate run the first argument of
+      query, queryForList, queryForObject, queryForMap, queryForRowSet,
+      queryForStream, update, execute and batchUpdate as SQL; values passed
+      after it are bound. JdbcClient's sql(...) takes the text. The template
+      is often injected through a field declared in a superclass, so a
+      receiver named like one (jdbcTemplate, jdbc) counts too.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $J.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:query|queryForList|queryForObject|queryForMap|queryForRowSet|queryForStream|update|execute|batchUpdate)$
+                - pattern-either:
+                    - pattern: (JdbcTemplate $J).$METHOD(...)
+                    - pattern: (NamedParameterJdbcTemplate $J).$METHOD(...)
+                    - pattern: (JdbcOperations $J).$METHOD(...)
+                    - patterns:
+                        - pattern: $J.$METHOD(...)
+                        - metavariable-regex:
+                            metavariable: $J
+                            regex: (?i)^(?:this\.)?[a-z]*jdbc[a-z]*$
+            - pattern: (JdbcClient $J).sql($SQL)
+        - focus-metavariable: $SQL
+
+  - id: jpa-query-text
+    reason: >
+      EntityManager.createQuery and createNativeQuery, and Hibernate
+      Session's createSQLQuery, createNativeQuery, createSelectionQuery and
+      createMutationQuery, compile the string they are given as JPQL, HQL or
+      SQL. A CriteriaQuery argument is built from objects, not text, and
+      carries no taint.
+    opengrep:
+      patterns:
+        - pattern: $EM.$METHOD($SQL, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:createQuery|createNativeQuery|createSQLQuery|createSelectionQuery|createMutationQuery|createNativeMutationQuery)$
+        - focus-metavariable: $SQL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/sql/http_servlet_jdbc.java
+    - java/sql/http_spring_jdbc_template_jpa.java
+    - java/sql/tool_spring_ai_query.java
+    - java/sql/tool_mcp_sdk_query.java
+    - java/sql/llm_spring_ai_text_to_sql.java
+  safe:
+    - java/sql/safe_prepared_statement.java
+    - java/sql/safe_number_parse.java
+    - java/sql/safe_unrelated_receivers.java

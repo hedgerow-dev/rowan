@@ -1,0 +1,101 @@
+# Java OS command injection. ProcessBuilder and Runtime.exec with an argument
+# list never start a shell: each element is one argv item. So, as for Go, the
+# sinks are the script text handed to a shell with `sh -c` (or cmd /c,
+# powershell -Command) and the program name, since whoever picks it picks
+# what runs. Input as a later element of a fixed program's list is argument
+# injection (CWE-88), a different class, and is not reported. Runtime.exec
+# with one string is different: it splits the string on whitespace, so input
+# anywhere in it adds arguments or, first, picks the program; the whole string
+# is the sink. A list or array held in a variable cannot be split into
+# program and arguments here, so the whole of it is the sink too.
+
+id: java-command-injection
+language: java
+cwe: CWE-78
+base_severity: critical
+sink_class: command
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches a shell command or chooses the program to run. Pass
+  a fixed program and the input as separate ProcessBuilder arguments, with no
+  shell, and allowlist anything that selects behaviour.
+
+sinks:
+  - id: shell-script
+    reason: >
+      A command list of a shell, its command flag and a script ("sh", "-c",
+      script), given to ProcessBuilder, its command(...) method or
+      Runtime.exec as varargs, List.of, Arrays.asList or a String[] literal,
+      runs the script text, so shell metacharacters in it are executed.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: new ProcessBuilder($SHELL, $FLAG, $CMD, ...)
+            - pattern: (ProcessBuilder $PB).command($SHELL, $FLAG, $CMD, ...)
+            - pattern: List.of($SHELL, $FLAG, $CMD, ...)
+            - pattern: Arrays.asList($SHELL, $FLAG, $CMD, ...)
+            - pattern: 'new String[]{$SHELL, $FLAG, $CMD, ...}'
+        - metavariable-regex:
+            metavariable: $SHELL
+            regex: ^"(?:(?:/usr)?/bin/)?(?:sh|bash|zsh|dash|ash|ksh|cmd|cmd\.exe|powershell|powershell\.exe|pwsh)"$
+        - metavariable-regex:
+            metavariable: $FLAG
+            regex: ^"(?:-[a-z]*c|/c|/C|-Command)"$
+        - focus-metavariable: $CMD
+
+  - id: program-name
+    reason: >
+      The first element of a ProcessBuilder or Runtime.exec command list is
+      the program to run, so input there chooses what executes.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: new ProcessBuilder($BIN, $ARG, ...)
+            - pattern: (ProcessBuilder $PB).command($BIN, $ARG, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: List.of($BIN, ...)
+                    - pattern: Arrays.asList($BIN, ...)
+                - pattern-either:
+                    - pattern-inside: new ProcessBuilder(...)
+                    - pattern-inside: (ProcessBuilder $PB).command(...)
+            - patterns:
+                - pattern: 'new String[]{$BIN, ...}'
+                - pattern-inside: $RT.exec(...)
+        - focus-metavariable: $BIN
+
+  - id: whole-command
+    reason: >
+      Runtime.exec(String) splits its string on whitespace into the program
+      and its arguments, and Apache Commons Exec's CommandLine.parse does the
+      same. A single list or array handed to ProcessBuilder or Runtime.exec
+      from a variable or expression holds the program as well as its
+      arguments. Input anywhere in these chooses the program or adds
+      arguments to it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Runtime.getRuntime().exec($CMD, ...)
+            - pattern: (Runtime $RT).exec($CMD, ...)
+            - pattern: new ProcessBuilder($CMD)
+            - pattern: (ProcessBuilder $PB).command($CMD)
+            - pattern: CommandLine.parse($CMD, ...)
+        - pattern-not: $RT.exec(new String[]{...}, ...)
+        - pattern-not: new ProcessBuilder(List.of(...))
+        - pattern-not: new ProcessBuilder(Arrays.asList(...))
+        - pattern-not: (ProcessBuilder $PB).command(List.of(...))
+        - pattern-not: (ProcessBuilder $PB).command(Arrays.asList(...))
+        - focus-metavariable: $CMD
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - java/command/http_servlet_shell.java
+    - java/command/http_spring_exec.java
+    - java/command/tool_spring_ai_shell.java
+    - java/command/tool_mcp_sdk_program.java
+    - java/command/llm_spring_ai_shell.java
+  safe:
+    - java/command/safe_fixed_program_args.java
+    - java/command/safe_number_parse.java

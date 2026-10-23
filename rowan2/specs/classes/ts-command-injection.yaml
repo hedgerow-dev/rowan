@@ -4,7 +4,8 @@
 # with util.promisify (the MCP server shape of GHSA-xc68-rrqc-qgq3). execFile
 # and spawn with an argument array and no shell are not sinks, and
 # RegExp.prototype.exec is not child_process.exec, so the receiver is tied to
-# the module.
+# the module. The `open` package's target is a sink too: the OS launcher it
+# calls runs the program registered for that target.
 #
 # Opengrep resolves `import { exec } from "child_process"` and
 # require("child_process") to the module name, so `child_process.exec` matches
@@ -181,6 +182,31 @@ sinks:
         - pattern: $EXEC($CMD, ...)
         - focus-metavariable: $CMD
 
+  - id: open-package
+    reason: >
+      The `open` package hands its target to the OS launcher (open on macOS,
+      xdg-open, PowerShell Start on Windows), which runs whatever program is
+      registered for the target's scheme or file type, so an attacker's URL
+      can start a local program (a file: path, an app bundle, a custom
+      protocol handler). mcp-remote passed an MCP server's OAuth
+      authorization URL to it (CVE-2025-6514). The callee must be bound from
+      an import or require of "open" in the same file; window.open and
+      fs.open are other functions.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    import $OPEN from "open";
+                    ...
+                - pattern: $OPEN($TARGET, ...)
+            - patterns:
+                - pattern-inside: |
+                    const $OPEN = require("open");
+                    ...
+                - pattern: $OPEN($TARGET, ...)
+        - focus-metavariable: $TARGET
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `// expect: <source_kind>`.
 fixtures:
@@ -192,7 +218,10 @@ fixtures:
     - ts/command/tool_ai_sdk_spawn.ts
     - ts/command/tool_langchain_exec.ts
     - ts/command/llm_openai_anthropic_exec.ts
+    - ts/command/mcp_oauth_open.ts
+    - ts/command/mcp_oauth_open_require.js
   safe:
     - ts/command/safe_execfile_array.ts
     - ts/command/safe_number_cast.ts
     - ts/command/safe_unrelated_receivers.ts
+    - ts/command/safe_open_lookalikes.ts

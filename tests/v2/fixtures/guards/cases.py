@@ -497,6 +497,21 @@ def kept_url_isalnum(host):
     return fetch("http://" + host)  # sink: "http://" + host
 
 
+# open(3) reads file descriptor 3: a number is no path guard, a digit string is.
+
+
+def kept_path_isinstance_int(fd):
+    if not isinstance(fd, int):
+        return None
+    return open(fd)  # sink: fd
+
+
+def guarded_path_isdigit(name):
+    if not name.isdigit():
+        return None
+    return open(name)  # sink: name
+
+
 # A prefix that is only a separator admits every absolute path.
 
 

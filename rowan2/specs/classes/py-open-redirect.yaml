@@ -9,9 +9,9 @@
 # The early-exit form of that check (`if not url_has_allowed_host_and_scheme(
 # u, ...): return redirect("/")`) and hand-written relative-path checks
 # (`u.startswith("/") and not u.startswith("//")`) are guards, which Opengrep
-# cannot clear; rowan2.guards does not treat either as a guard yet, so both
-# are still reported. A hand-written check also misses "/\evil.test", which
-# browsers follow to another host.
+# cannot clear; rowan2.guards clears them. The hand-written check is no guard
+# in a Flask or Werkzeug file: Werkzeug drops a tab after the first slash, so
+# "/<tab>/evil.test" is sent as "//evil.test".
 #
 # Request input is the only source kind: a redirect sends the user's own
 # browser, so a model or tool choosing the URL is not an attack on anyone

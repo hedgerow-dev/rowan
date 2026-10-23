@@ -707,3 +707,66 @@ sanitizers:
                       regex: ^["']?(/[^/\\"']|https?://[^/?#"'@\\]+[/?#])
         - pattern-regex: '`(/[^/\\$`]|https?://[^/?#`"''@$\\\s]+[/?#])[^`]*`'
         - pattern: encodeURIComponent(...)
+
+  # Java. A containment check (Path.normalize() then startsWith(base)) before
+  # a file operation is a guard, which Opengrep cannot see and the guard check
+  # has no Java parser for, so such a flow is still reported.
+
+  - id: java-number-parse
+    language: java
+    clears: [sql, command]
+    reason: >
+      Integer.parseInt, Long.parseLong, their valueOf forms and
+      Double.parseDouble return a number, and a number formatted into SQL
+      text or a command line carries no quotes or metacharacters. Call form
+      only: the argument stays tainted.
+    opengrep:
+      pattern-either:
+        - pattern: Integer.parseInt(...)
+        - pattern: Integer.valueOf(...)
+        - pattern: Long.parseLong(...)
+        - pattern: Long.valueOf(...)
+        - pattern: Double.parseDouble(...)
+
+  - id: java-file-name-only
+    language: java
+    clears: [path]
+    reason: >
+      Commons IO's FilenameUtils.getName, Path.getFileName() and
+      File.getName() keep only the last path element, so directory parts in
+      the input are gone. As with Go's filepath.Base, a bare `..` survives
+      and climbs one level; that residue is accepted. Call form only.
+    opengrep:
+      pattern-either:
+        - pattern: FilenameUtils.getName(...)
+        - pattern: (Path $P).getFileName()
+        - pattern: Paths.get(...).getFileName()
+        - pattern: Path.of(...).getFileName()
+        - pattern: (File $F).getName()
+
+  - id: java-url-fixed-host
+    language: java
+    clears: [ssrf]
+    reason: >
+      A URL built by appending input to a string that already holds the
+      scheme, host and a following /, ? or #, as in
+      "https://api.example.com/users/" + id or
+      String.format("https://api.example.com/users/%s", id), goes to that
+      fixed host whatever the input is; so does a path starting with a
+      single / handed to a WebClient, RestClient or RestTemplate that has a
+      base URL. The separator matters: "https://api.example.com" +
+      "@evil.test" changes the host. Opengrep's constant propagation lets $P
+      be a constant.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $P + $X
+            - pattern: String.format($P, ...)
+            - pattern: $P.formatted(...)
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: ^"?(/[^/\\"]|https?://[^/?#"@%]+[/?#])
