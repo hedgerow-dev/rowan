@@ -13,8 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import crossfile, opengrep, resolve_py
-from rowan2 import scan as scan_module
+from rowan2 import crossfile, opengrep
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -90,17 +89,11 @@ def test_case_finds_exactly_the_marked_sinks(case):
 @needs_engines
 @pytest.mark.parametrize("case", sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()))
 def test_resolving_on_demand_finds_the_same_flows(case, monkeypatch):
-    """A repo past SITE_LIMIT resolves only the calls the walks follow; the flows found
-    and the calls counted unresolved are the same."""
-    whole = _scan(case)
-
-    class OnDemand(resolve_py.Resolver):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.whole = False
-
-    monkeypatch.setattr(scan_module, "Resolver", OnDemand)
-    got = scan(FIXTURES / case, load_rules())
+    """A scan resolves only the calls the walks follow; the flows found and the calls
+    counted unresolved are those of a scan with every call resolved."""
+    got = _scan(case)
+    monkeypatch.setattr(crossfile, "demand", lambda _r, _s, resolver, _t: (resolver.all(), None))
+    whole = scan(FIXTURES / case, load_rules())
     assert got.findings == whole.findings
     assert got.coverage["python"] == whole.coverage["python"]
 

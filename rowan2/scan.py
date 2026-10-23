@@ -39,23 +39,19 @@ def scan(
     # unresolved and no call followed.
     versions = []
     gaps: dict[str, int] = {}  # language -> calls unresolved
-    files = opengrep.discover(target, {"python", *TS_LANGUAGES})[1]
+    files = opengrep.sources(target, {"python", *TS_LANGUAGES})
     by_lang = {
         lang: [f for f in files if f.endswith(opengrep.EXTENSIONS[lang])]
         for lang in ("python", *TS_LANGUAGES)
     }
-    # A repo with more calls than resolve_py.SITE_LIMIT has only the calls the walks
-    # can follow resolved (crossfile.demand).
+    # Only the calls the walks can follow are resolved (crossfile.demand).
     resolver = search = None
     try:
         resolver = Resolver(target, python, cache)
-        if resolver.whole:
-            py_edges = resolver.all()
-        else:
-            try:
-                py_edges, search = crossfile.demand(target, ruleset, resolver, timeout)
-            finally:
-                resolver.close()  # its server is not needed while Opengrep runs
+        try:
+            py_edges, search = crossfile.demand(target, ruleset, resolver, timeout)
+        finally:
+            resolver.close()  # its server is not needed while Opengrep runs
     except LangserverError:
         py_edges = None
         gaps["python"] = crossfile.count_calls(target, by_lang["python"])
@@ -135,7 +131,7 @@ def scan(
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
     skipped = 0
-    if py_edges is not None and resolver is not None and not resolver.whole:
+    if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()
         bounds += resolver.bounded()
     return ScanResult(

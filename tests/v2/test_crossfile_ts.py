@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import crossfile, opengrep
+from rowan2 import crossfile, opengrep, resolve_ts
 from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -171,3 +171,31 @@ def test_a_timed_out_source_search_counts_as_a_bound(tmp_path, monkeypatch):
     monkeypatch.setattr(crossfile, "_run", run)
     coverage = scan(tmp_path, load_rules()).coverage
     assert (coverage["javascript"].bounds_hit, coverage["typescript"].bounds_hit) == (1, 0)
+
+
+@needs_engines
+def test_minified_bundles_are_left_out_of_the_cross_file_layer(tmp_path, monkeypatch):
+    """The in-file scan reports a minified bundle as not analyzed; the resolver, the
+    source search and the rounds leave it out too, and it is counted once."""
+    source = 'const app = require("express")();\napp.get("/", (req, res) => eval(req.query.c));\n'
+    repo = tmp_path / "repo"
+    (repo / "vendor").mkdir(parents=True)
+    (repo / "app.js").write_text(source, encoding="utf-8")
+    (repo / "vendor" / "app.min.js").write_text(source, encoding="utf-8")
+    bundle = source.replace("\n", "") + "x = 1;" * 400 + "\n"
+    (repo / "bundle.js").write_text(bundle, encoding="utf-8")
+    assert sorted(resolve_ts.resolve_calls(repo, cache=False)[1]) == ["app.js"]
+    seen = set()
+    real = crossfile._run
+
+    def run(binary, root, files, rules, timeout):
+        seen.update(files)
+        return real(binary, root, files, rules, timeout)
+
+    monkeypatch.setattr(crossfile, "_run", run)
+    result = scan(repo, load_rules())
+    assert seen == {"app.js"}
+    cov = result.coverage["javascript"]
+    assert (cov.files_parsed, cov.files_failed, cov.bounds_hit) == (1, 2, 0)
+    assert cov.failed_files == ["bundle.js", "vendor/app.min.js"]
+    assert [f.sink.file for f in result.findings] == ["app.js"]

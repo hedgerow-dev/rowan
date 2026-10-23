@@ -30,9 +30,8 @@ Locations are matched by byte offset: Opengrep reports them, and Python's ast gi
 UTF-8 byte columns. Each file is parsed once, only when the walk reaches it, and only
 offset tables are kept.
 
-Python calls are usually all resolved up front. A repo with more calls than
-resolve_py.SITE_LIMIT has only the calls these walks can follow resolved, found from the
-source search before anything is resolved (`demand`). The others are on no path the
+Python calls are resolved on demand: only the calls these walks can follow, found from
+the source search before anything is resolved (`demand`). The others are on no path the
 walks follow, so they are not coverage gaps.
 
 The walk is the same for TypeScript and JavaScript: the resolver (rowan2.resolve_ts)
@@ -980,7 +979,7 @@ class _Walk:
     def search(self) -> list[str]:
         """Find every real source (self.kinds). The files to follow, or none when no
         chain can start."""
-        files = opengrep.discover(self.root, set(self.syntax.languages))[1]
+        files = opengrep.sources(self.root, set(self.syntax.languages))
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
         if not files:
             return []
@@ -1308,7 +1307,7 @@ class _StoreWalk(_Walk):
 
 def _accesses(root: Path, ruleset: RuleSet) -> tuple[list[stores.Access], list[stores.Access]]:
     """The store writes, and the reads some write could have filled."""
-    files = opengrep.discover(root, {"python"})[1]
+    files = opengrep.sources(root, {"python"})
     writes, reads = stores.index(root, files, ruleset.stores) if files else ([], [])
     return writes, [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
 
@@ -1610,13 +1609,12 @@ class Demand(list):
 def demand(
     root: Path, ruleset: RuleSet, resolver: Resolver, timeout: int = 600
 ) -> tuple[Demand, Search]:
-    """For a repo too large to resolve whole (not resolver.whole): find the real sources
-    and the store reads first, then resolve only the calls the walks follow from them
-    (Demand.reach). Pass the Search to analyze(). Every call the walks follow gets the
-    edges it gets in a whole-repo run, so every repo function a walk may enter is in
-    opaque_calls() for these edges. That set can hold a few names more than a whole
-    run's: a name whose other calls, never resolved, go into a library (on vllm, 3 of
-    857 names; settling them would take 9,000 more calls resolved)."""
+    """Find the real sources and the store reads first, then resolve only the calls the
+    walks follow from them (Demand.reach). Pass the Search to analyze(). Every call the
+    walks follow gets the edges it gets in a whole-repo run, so every repo function a
+    walk may enter is in opaque_calls() for these edges. That set can hold a few names
+    more than a whole run's: a name whose other calls, never resolved, go into a library
+    (on vllm, 3 of 857 names; settling them would take 9,000 more calls resolved)."""
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, [], set(), timeout)
     files = walk.search()
@@ -1638,19 +1636,17 @@ _JS_KEYWORDS = frozenset(
 
 
 def count_calls(root: Path, files: list[str]) -> int:
-    """Every call in the files: what goes unfollowed when the resolver cannot run.
-    A TypeScript or JavaScript file is counted without a parser, so by its name
-    tokens followed by a parenthesis: close, not exact. Minified bundles are left
-    out, as the in-file scan leaves them out."""
+    """Every call in the files (opengrep.sources()): what goes unfollowed when the
+    resolver cannot run. A TypeScript or JavaScript file is counted without a parser,
+    so by its name tokens followed by a parenthesis: close, not exact."""
     n = 0
     for rel in files:
         data = opengrep.read_source(root / rel, root)
         if data is None:
             continue
         if not rel.endswith(".py"):
-            if not opengrep._minified(root / rel):
-                names = (m.split()[0].rstrip(b"(") for m in _JS_CALL.findall(data))
-                n += sum(name not in _JS_KEYWORDS for name in names)
+            names = (m.split()[0].rstrip(b"(") for m in _JS_CALL.findall(data))
+            n += sum(name not in _JS_KEYWORDS for name in names)
             continue
         tree = opengrep.parse_python(data)
         if tree is None:

@@ -2,13 +2,13 @@
 that basedpyright already brings, driven by a small extractor (ts/extract.js).
 
 resolve_calls() hands the extractor every .ts, .tsx, .js (and friends) file the in-file
-scan sees and gets back one CallEdge per call inside a function, plus the per-file
-offset tables rowan2.crossfile stitches flows with (functions, parameters, calls,
-returns). The compiler resolves imports, re-exports, class members and typed
-receivers. A call it has no answer for (a receiver typed `any`, an import into a
-package that is not installed) is matched by name to a repo function or method when
-exactly one has that name, and marked how="name-match": a guess, never reported as
-type-resolved.
+scan analyzes (rowan2.opengrep.sources) and gets back one CallEdge per call inside a
+function, plus the per-file offset tables rowan2.crossfile stitches flows with
+(functions, parameters, calls, returns). The compiler resolves imports, re-exports,
+class members and typed receivers. A call it has no answer for (a receiver typed
+`any`, an import into a package that is not installed) is matched by name to a repo
+function or method when exactly one has that name, and marked how="name-match": a
+guess, never reported as type-resolved.
 
 The compiler (typescript 5.9.3, Apache-2.0) ships inside the wheel under ts/vendor, so
 a scan needs no network and no Node or npm install of the user's own. Results are
@@ -94,7 +94,7 @@ def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[
     """
     root = Path(root).resolve()
     _DEPS.pop(root, None)
-    files = opengrep.discover(root, LANGUAGES)[1]
+    files = opengrep.sources(root, LANGUAGES)
     if not files:
         return [], {}
     try:

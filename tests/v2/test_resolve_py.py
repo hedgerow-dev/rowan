@@ -520,13 +520,6 @@ def test_demand_counts_calls_the_server_failed_on(monkeypatch, tmp_path):
     resolver.close()
 
 
-def test_whole_is_decided_by_site_limit(monkeypatch, tmp_path):
-    repo = _cache_repo(monkeypatch, tmp_path)
-    assert resolve_py.Resolver(repo, cache=False).whole
-    monkeypatch.setattr(resolve_py, "SITE_LIMIT", 4)
-    assert not resolve_py.Resolver(repo, cache=False).whole
-
-
 def test_demand_reuses_and_extends_the_cache(monkeypatch, tmp_path):
     repo = _cache_repo(monkeypatch, tmp_path)
     spy = _Spy(monkeypatch)

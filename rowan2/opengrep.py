@@ -128,6 +128,32 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     return target, sorted(files)
 
 
+def excluded(root: Path, files: list[str]) -> dict[str, bool]:
+    """The files of discover()'s list that no layer analyzes, each mapped to whether a
+    resource bound is why: a minified bundle or a generated Go file is not source
+    (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
+    them as not analyzed; every other layer leaves them out (sources). This is the one
+    place that decides, so the layers cannot disagree about a file."""
+    out = {}
+    for rel in files:
+        path = root / rel
+        if (rel.endswith(_JS_TS) and _minified(path)) or (
+            rel.endswith(".go") and _generated_go(path)
+        ):
+            out[rel] = False
+        elif path.stat().st_size > MAX_TARGET_BYTES:
+            out[rel] = True
+    return out
+
+
+def sources(root: Path, languages: set[str]) -> list[str]:
+    """discover()'s files in a directory less the excluded() ones: the files the
+    cross-file layer, the stores and the resolvers read."""
+    files = discover(root, languages)[1]
+    skip = excluded(root, files)
+    return [f for f in files if f not in skip]
+
+
 def regular_file(path: Path, root: Path | None = None) -> bool:
     """True for a regular file that is no symlink and, given root, lies inside root
     with no symlink on the way. Rowan reads no other file from a scanned repo: one can
@@ -338,10 +364,8 @@ def scan(
     languages = {lang for cls in ruleset.classes for lang in OPENGREP_LANGUAGES[cls.language]}
 
     root, files = discover(Path(target).resolve(), languages)
-    # Minified bundles and generated Go files are left out of the runs; they end up
-    # listed as not analyzed.
-    not_source = {p for p in files if p.endswith(_JS_TS) and _minified(root / p)}
-    not_source |= {p for p in files if p.endswith(".go") and _generated_go(root / p)}
+    # Excluded files are left out of the runs; they end up listed as not analyzed.
+    left_out = excluded(root, files)
     rules = ruleset.rules()
     rules_yaml = generate(ruleset)
     # The store specs change what the cross-file layer reports, so they version it too.
@@ -361,7 +385,7 @@ def scan(
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches([p for p in files if p not in not_source]):
+        for batch in _batches([p for p in files if p not in left_out]):
             left = deadline - time.monotonic()
             try:
                 part = _run(binary, rules_file, root, batch, left) if left > 0 else None
@@ -385,6 +409,7 @@ def scan(
         if skip["path"] in files:
             bound = skip.get("reason") in BOUND_SKIPS
             failed[skip["path"]] = failed.get(skip["path"], False) or bound
+    failed.update(left_out)
     scanned = set(out["scanned"])
     for path in files:
         if path not in scanned:

@@ -14,8 +14,8 @@ how="name-match": a guess, never reported as type-resolved.
 Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
 starts no server, and after an edit only the files that could see the change are asked again.
 
-A repo with more calls than SITE_LIMIT is not asked about whole: Resolver answers only the
-calls the cross-file layer asks for (see Resolution on demand).
+A scan does not ask about every call: Resolver answers only the calls the cross-file layer
+asks for, up to SITE_LIMIT of them (see Resolution on demand).
 """
 
 from __future__ import annotations
@@ -668,11 +668,11 @@ def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[Call
 # Resolution on demand
 #
 # Asking about every call takes about as long as the repo has calls: on vllm (230,000
-# calls) well over half an hour, while the cross-file layer follows a few percent of them,
-# the calls made in or into functions that can be on a source-to-sink path. Above
-# SITE_LIMIT calls, Resolver answers only the calls the cross-file layer asks for
-# (rowan2.crossfile.demand), and never more than SITE_LIMIT of them. Each call's answer
-# does not depend on which other calls are asked, so a call asked gets the edges a
+# calls) well over half an hour, while the cross-file layer follows a small part of them,
+# the calls made in or into functions that can be on a source-to-sink path (on langflow
+# 23,000 of 133,000). So a scan's Resolver answers only the calls the cross-file layer
+# asks for (rowan2.crossfile.demand), and never more than SITE_LIMIT of them. Each call's
+# answer does not depend on which other calls are asked, so a call asked gets the edges a
 # whole-repo run gives it. A call asked past SITE_LIMIT counts in calls_unresolved and
 # bounds_hit; a call never asked is on no path the walks follow, so it counts nowhere.
 # ---------------------------------------------------------------------------
@@ -690,8 +690,8 @@ def _def_names(qualname: str) -> set[str]:
 
 
 class Resolver:
-    """One repo's calls, resolved all at once (all()) or as asked (calls_in, calls_to)
-    when `whole` is False.
+    """One repo's calls, resolved as asked (calls_in, calls_to), which is how a scan
+    asks, or all at once (all()), which the tests and debugging use.
 
     The language server started for asked calls stays up between questions, since one
     question often leads to the next; close() stops it and saves what was resolved to
@@ -707,7 +707,6 @@ class Resolver:
         except (OSError, ValueError, LookupError, TypeError) as exc:
             raise _failed(exc) from exc
         self.python, self.cache = python, cache
-        self.whole = len(self.repo.sites) <= SITE_LIMIT
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
         self.skipped: set[int] = set()  # asked for past SITE_LIMIT
         self.failed: set[int] = set()  # asked for when the server failed
