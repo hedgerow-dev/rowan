@@ -83,6 +83,8 @@ def _files(finding) -> list[str]:
         "asked_together",
         "sink_in_helper_args",
         "lookup_result",
+        "override",
+        "enclosing_import_name",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):
@@ -135,6 +137,26 @@ def test_name_match_edge_adds_an_assumption_and_lowers_severity():
     assert [(a.kind, a.file, a.line) for a in f.assumptions] == [("name-match-call", "app.py", 7)]
     assert f.base_severity == Severity.critical
     assert f.severity == Severity.high
+
+
+@needs_engines
+def test_call_through_a_base_class_reaches_the_override_with_an_assumption():
+    (f,) = _scan("override").findings
+    assert _files(f) == ["app.py", "clients/base.py", "clients/shell.py"]
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [
+        ("override-call", "clients/base.py", 6)
+    ]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+@needs_engines
+def test_a_bound_hit_only_on_an_override_path_is_not_a_gap(monkeypatch):
+    """Override edges are tried on top of the resolver's own answers; where the walk
+    stops on a path only they lead to, nothing it followed before was cut short."""
+    monkeypatch.setattr(crossfile, "MAX_ROUNDS", 0)
+    assert scan(FIXTURES / "override", load_rules()).coverage["python"].bounds_hit == 0
+    assert scan(FIXTURES / "two_hop", load_rules()).coverage["python"].bounds_hit > 0
 
 
 @needs_engines

@@ -119,10 +119,59 @@ def test_union_receiver_gets_an_edge_per_target():
 
 
 @needs_langserver
+def test_call_on_a_base_method_reaches_subclass_overrides():
+    fetch, shell, logged = "base.Fetcher.fetch", "impl.ShellFetcher.fetch", "impl.LoggedShell.fetch"
+    assert repo_edges("overrides") == {
+        # self.fetch in Fetcher, and f: Fetcher: every override may run. Plain and
+        # Batch do not override, so they add nothing.
+        ("base.py", 6, fetch, "type-resolved"),
+        ("base.py", 6, shell, "override"),
+        ("base.py", 6, logged, "override"),
+        ("app.py", 6, fetch, "type-resolved"),
+        ("app.py", 6, shell, "override"),
+        ("app.py", 6, logged, "override"),
+        # s: ShellFetcher: only overrides below ShellFetcher
+        ("app.py", 10, shell, "type-resolved"),
+        ("app.py", 10, logged, "override"),
+        # Fetcher.fetch(s, u) and super().fetch(url) name the method that runs
+        ("app.py", 14, fetch, "type-resolved"),
+        ("impl.py", 14, shell, "type-resolved"),
+        # self in Batch, whose subclasses (none) are all that can differ
+        ("impl.py", 19, fetch, "type-resolved"),
+        # a class with no subclass
+        ("app.py", 18, "base.Lone.run", "type-resolved"),
+    }
+
+
+@needs_langserver
+def test_override_fan_out_past_the_bound_adds_none_and_is_counted(monkeypatch):
+    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 1)
+    resolver = resolve_py.Resolver(FIXTURES / "overrides", cache=False)
+    try:
+        got = resolver.calls_in({("app.py", "app.use"), ("app.py", "app.use_shell")})
+    finally:
+        resolver.close()
+    assert {(e.line, e.callee, e.how) for e in got} == {
+        (6, "base.Fetcher.fetch", "type-resolved"),
+        (10, "impl.ShellFetcher.fetch", "type-resolved"),
+        (10, "impl.LoggedShell.fetch", "override"),
+    }
+    assert resolver.bounded() == 1
+
+
+@needs_langserver
 def test_enclosing_call_answer_is_dropped():
     # Asked at `model_dump` (no definition), basedpyright answers with `log_event`.
     got = [(e.col, e.callee, e.how) for e in at("enclosing_call", "app.py", 8)]
     assert got == [(4, "tracing.log_event", "type-resolved"), (51, None, "unresolved")]
+
+
+@needs_langserver
+def test_enclosing_call_answer_is_dropped_when_an_import_shares_its_name():
+    # Asked at `get`, basedpyright answers with Client.request, the enclosing call;
+    # `request` is also the flask import the receiver starts from, not a name for get.
+    got = [(e.col, e.callee) for e in at("enclosing_import_name", "app.py", 7)]
+    assert [g for g in got if g[1] == "client.Client.request"] == [(13, "client.Client.request")]
 
 
 @needs_langserver

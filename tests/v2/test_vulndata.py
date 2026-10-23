@@ -321,6 +321,27 @@ def test_entry_points_from_a_low_symbol_are_low_and_bounded(monkeypatch):
 
 
 @needs_langserver
+def test_a_guessed_shorter_path_does_not_hide_a_type_resolved_one():
+    """api calls vuln through a guessed edge (an override) and through helper, which
+    is type-resolved: the entry point keeps the good path, not the shorter guess."""
+    from rowan2.resolve_py import CallEdge
+
+    calls = [
+        CallEdge("m.api", "m.py", 2, 4, "m.vuln", "m.py", 9, "override"),
+        CallEdge("m.api", "m.py", 3, 4, "m.helper", "m.py", 5, "type-resolved"),
+        CallEdge("m.helper", "m.py", 6, 4, "m.vuln", "m.py", 9, "type-resolved"),
+    ]
+
+    class Resolver:
+        def calls_to(self, funcs):
+            return [e for e in calls if ("m.py", e.callee) in funcs]
+
+    every = {"m.api": "m.py", "m.helper": "m.py", "m.vuln": "m.py"}
+    got = build.entry_points(Resolver(), every, {"m.api", "m.helper"}, {"m.vuln": True})
+    assert got["m.api"] == (True, ("m.api", "m.helper", "m.vuln"))
+    assert got["m.helper"] == (True, ("m.helper", "m.vuln"))
+
+
 def test_entry_points_are_deterministic():
     assert json.dumps(_entry_points()[:2]) == json.dumps(_entry_points()[:2])
 

@@ -1072,6 +1072,27 @@ class _Walk:
     def link(self, origin: tuple, target: tuple, steps: tuple, edge: CallEdge | None) -> None:
         self.out.setdefault(origin, {}).setdefault(target, (steps, edge))
 
+    def gaps(self) -> set[tuple]:
+        """The bounds hit that are coverage gaps. A node cut off where every path from
+        it to a sink crosses a subclass override edge (how="override", from
+        rowan2.resolve_py) is left out: those paths are tried on top of the ones the
+        resolver's own answers give, and were never tried, or counted, without them.
+        A path the walk follows without them is never cut short by them, since each
+        round goes one call further from the sinks and a node is followed from the
+        first round that reaches it."""
+        into: dict[tuple, list[tuple[tuple, CallEdge | None]]] = {}
+        for origin, targets in self.out.items():
+            for target, (_, edge) in targets.items():
+                into.setdefault(target, []).append((origin, edge))
+        direct = {t for targets in self.out.values() for t in targets if t[1] == "sink"}
+        todo = list(direct)
+        while todo:
+            for origin, edge in into.get(todo.pop(), []):
+                if origin not in direct and (edge is None or edge.how != "override"):
+                    direct.add(origin)
+                    todo.append(origin)
+        return {n for n in self.bounded if n in direct or n not in self.out}
+
     def reach(self, node: tuple) -> None:
         """Queue a node that needs an Opengrep question in the next round."""
         if node in self.seen:
@@ -1465,6 +1486,16 @@ class _Walk:
                             detail=f"call to {edge.callee} {self.syntax.name_match}",
                         )
                     )
+                elif edge.how == "override" and (edge.file, edge.line) not in seen:
+                    seen.add((edge.file, edge.line))
+                    assumptions.append(
+                        Assumption(
+                            kind="override-call",
+                            file=edge.file,
+                            line=edge.line,
+                            detail=f"call taken to run the subclass override {edge.callee}",
+                        )
+                    )
             for s in seg:
                 key = (s.file, s.line, s.column, s.snippet)
                 if (
@@ -1605,7 +1636,7 @@ def _second_order(
     rwalk.run()
     at = {(r.file, r.start, r.end): r for r in reads}
     found = [(at[src[2:5]], src, sink, steps, a) for src, sink, steps, a in rwalk.chains()]
-    unresolved, bounded = set(rwalk.unresolved), len(rwalk.bounded)
+    unresolved, bounded = set(rwalk.unresolved), len(rwalk.gaps())
     wanted: dict[str, set[stores.Access]] = {}  # pseudo-class id -> writes
     for read, src, *_ in found:
         pairs = {w for w in writes if stores.match(w.key, read.key)}
@@ -1628,7 +1659,7 @@ def _second_order(
     )
     wwalk.run()
     unresolved |= wwalk.unresolved
-    bounded += len(wwalk.bounded)
+    bounded += len(wwalk.gaps())
     tainted: dict[tuple[str, stores.Access], tuple] = {}  # (class, write) -> first chain
     for src, sink, steps, a in wwalk.chains():
         cls = by_id[src[0].removesuffix("--store")]
@@ -1759,7 +1790,7 @@ def privileged(
         key = (start[2], start[3])
         if key not in out:
             out[key] = (walk.classes[start[0]], steps, assumptions)
-    return out, len(walk.bounded)
+    return out, len(walk.gaps())
 
 
 def _closure(start: set, graph: dict) -> set:
@@ -1820,7 +1851,7 @@ def analyze(
             known.add(_ends(f))
             findings.append(f)
     unresolved |= walk.unresolved
-    files = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.bounded, key=str))
+    files = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.gaps(), key=str))
     stats = Stats(len(unresolved), len(files) + bounded, frozenset(unresolved), files)
     return findings, stats
 
@@ -1924,7 +1955,7 @@ def dep_flows(
         flow = (SourceKind.store, list(f.flow), list(f.assumptions))
         out.setdefault(callee_of[f.rule.split(".")[0]], []).append(flow)
     unresolved |= walk.unresolved | unread
-    stats = Stats(len(unresolved), len(walk.bounded) + bounded, frozenset(unresolved))
+    stats = Stats(len(unresolved), len(walk.gaps()) + bounded, frozenset(unresolved))
     return out, stats
 
 

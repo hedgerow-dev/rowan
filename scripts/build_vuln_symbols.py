@@ -867,7 +867,9 @@ def entry_points(
     `targets`), the shortest within DEPTH calls. `targets` maps a vulnerable function to
     whether its symbol is high confidence; a path is good when that is so and every call
     on it is type-resolved. Of two paths of one length, a good one wins, then the one
-    that sorts first. Targets the release does not define are skipped."""
+    that sorts first. A good path also wins over a shorter one that is not, so a guessed
+    edge (a name match, a subclass override) never hides a type-resolved path. Targets
+    the release does not define are skipped."""
     frontier = {q: (high, (q,)) for q, high in sorted(targets.items()) if q in every}
     files = {q: every[q] for q in frontier}
     seen = dict(frontier)
@@ -876,10 +878,12 @@ def entry_points(
             break
         found: dict[str, tuple[bool, tuple[str, ...]]] = {}
         for e in resolver.calls_to({(files[q], q) for q in frontier}):
-            if e.callee not in frontier or e.caller in seen:
+            if e.callee not in frontier:
                 continue
             good, path = frontier[e.callee]
             new = (good and e.how == "type-resolved", (e.caller, *path))
+            if e.caller in seen and (seen[e.caller][0] or not new[0]):
+                continue
             old = found.get(e.caller)
             if old is None or (not new[0], new[1]) < (not old[0], old[1]):
                 found[e.caller] = new

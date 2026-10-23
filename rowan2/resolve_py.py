@@ -11,6 +11,10 @@ ImportError: from .y import A` with module x absent. If the caller's module impo
 name from repo code, the imports are followed by name and the edge is marked
 how="name-match": a guess, never reported as type-resolved.
 
+A call that lands on a method of a repo class also gets an edge to each override of it
+in the repo's subclasses, how="override": the object may be one of them (see Subclass
+overrides).
+
 Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
 starts no server, and after an edit only the files that could see the change are asked again.
 
@@ -59,7 +63,7 @@ class CallEdge:
     callee: str | None  # module.qualname; library targets keep their qualified name
     callee_file: str | None  # repo-relative POSIX path; None outside the repo
     callee_line: int | None
-    how: str  # "type-resolved" | "name-match" | "unresolved"
+    how: str  # "type-resolved" | "name-match" | "override" | "unresolved"
 
 
 class LangserverError(RuntimeError):
@@ -152,6 +156,8 @@ class _Source:
         self.import_lines: set[int] = set()  # every line an import statement spans
         self.renames: dict[str, set[str]] = {}  # `import a as b`, in any scope: b -> {a}
         self.aliases: dict[str, set[str]] = {}  # `x = y` or `x = m.y`, in any scope: x -> {y}
+        # class qualname -> (each base as a dotted name, own method name -> its line)
+        self.classes: dict[str, tuple[list[list[str]], dict[str, int]]] = {}
         if self.tree is not None:
             self._walk(self.tree.body, "")
             for node in ast.walk(self.tree):
@@ -184,6 +190,14 @@ class _Source:
                 col = node.col_offset + len(kw.get(type(node), "def "))
                 self.tokens[self._token(node.lineno, col)] = entry
                 self._bind(prefix, node.name, entry)
+                if isinstance(node, ast.ClassDef):
+                    bases = [_dotted(_unsubscript(b)) for b in node.bases]
+                    methods = {
+                        s.name: s.lineno
+                        for s in node.body
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    }
+                    self.classes[q] = ([b for b in bases if b], methods)
                 self._walk(node.body, q + ".")
             elif (
                 isinstance(node, ast.Assign)
@@ -229,6 +243,11 @@ class _Source:
         return ".".join(parts)
 
 
+def _unsubscript(node: ast.expr) -> ast.expr:
+    """`Base[T]` -> `Base`."""
+    return node.value if isinstance(node, ast.Subscript) else node
+
+
 def _attr_col(node: ast.Attribute) -> int:
     """Byte column of the attribute name in `value.attr`."""
     return (node.end_col_offset or 0) - len(node.attr.encode("utf-8"))
@@ -243,6 +262,7 @@ class _Site:
     col16: int  # UTF-16, for the LSP position
     token: str | None  # the callee name: `f` in f(), `run` in a.b.run(); None for x[0]()
     names: list[str] | None  # dotted callee for name matching: ["pkg", "impl", "run_it"]
+    dispatch: bool  # a method call on an object (`x.m()`), not on super() and not `m()`
 
 
 class _Sites(ast.NodeVisitor):
@@ -286,7 +306,13 @@ class _Sites(ast.NodeVisitor):
             col, col16 = _cols(self.src.lines, line, col_bytes)
             caller = _qualify(self.src.module, caller)
             token = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
-            self.out.append(_Site(caller, self.src, line, col, col16, token, _dotted(f)))
+            dispatch = isinstance(f, ast.Attribute) and not (
+                isinstance(f.value, ast.Call)
+                and isinstance(f.value.func, ast.Name)
+                and f.value.func.id == "super"
+            )
+            site = _Site(caller, self.src, line, col, col16, token, _dotted(f), dispatch)
+            self.out.append(site)
         self.generic_visit(node)
 
 
@@ -326,6 +352,7 @@ class _Repo:
                 # reads them once the calls are found.
                 src.tree = None
         self.external: dict[Path, _Source | None] = {}
+        self.suffixes: dict[str, list[str]] | None = None  # built when a loose lookup asks
 
     def rel(self, src: _Source) -> str:
         return src.path.relative_to(self.root).as_posix()
@@ -341,39 +368,57 @@ class _Repo:
         return self.external[path], False
 
     def name_match(
-        self, src: _Source, names: list[str], seen: set[str] | None = None
+        self, src: _Source, names: list[str], seen: set[str] | None = None, loose: bool = False
     ) -> tuple[_Source, tuple] | None:
         """Follow the caller module's bindings and repo imports by name, repo code only.
-        `seen` collects every name the target is imported under on the way."""
+        `seen` collects every name the target is imported under on the way: the last part
+        only, since `request` in `request.args.get` names a module or object, never the
+        function called. `loose` also takes a module by the one repo module whose dotted
+        name ends with it, as an import of a package under src/ is written."""
         seen = set() if seen is None else seen
-        hit = self._lookup(src.module, names[0], seen, 0)
-        for attr in names[1:]:
+        last = len(names) - 1
+        hit = self._lookup(src.module, names[0], seen if last == 0 else set(), 0, loose)
+        for i, attr in enumerate(names[1:], 1):
             if hit is None or hit[1][0] != "module":
                 return None
-            hit = self._lookup(hit[1][1], attr, seen, 0)
+            hit = self._lookup(hit[1][1], attr, seen if i == last else set(), 0, loose)
         if hit is None or hit[1][0] != "def":
             return None
         return hit
 
     def _lookup(
-        self, module: str, name: str, seen: set[str], depth: int
+        self, module: str, name: str, seen: set[str], depth: int, loose: bool = False
     ) -> tuple[_Source, tuple] | None:
-        src = self.modules.get(module)
+        src = self._module(module, loose)
         if src is None or depth > 8:
             return None
         for b in src.bindings.get(name, []):
             if b[0] == "def":
                 return src, b
-            if b[0] == "module" and b[1] in self.modules:
+            if b[0] == "module" and self._module(b[1], loose):
                 return src, b
             if b[0] == "import":
                 seen.add(b[2])
-                hit = self._lookup(b[1], b[2], seen, depth + 1)
-                if hit is None and f"{b[1]}.{b[2]}" in self.modules:
+                hit = self._lookup(b[1], b[2], seen, depth + 1, loose)
+                if hit is None and self._module(f"{b[1]}.{b[2]}", loose):
                     hit = src, ("module", f"{b[1]}.{b[2]}")
                 if hit:
                     return hit
         return None
+
+    def _module(self, name: str, loose: bool) -> _Source | None:
+        src = self.modules.get(name)
+        if src is None and loose and name:
+            if self.suffixes is None:
+                self.suffixes = {}
+                for module in self.modules:
+                    parts = module.split(".")
+                    for i in range(1, len(parts)):
+                        self.suffixes.setdefault(".".join(parts[i:]), []).append(module)
+            found = self.suffixes.get(name, [])
+            if len(found) == 1:
+                src = self.modules[found[0]]
+        return src
 
     def known_as(self, src: _Source, token: str, names: list[str] | None) -> set[str]:
         """Names a definition may carry when called as `token` from src: the token itself,
@@ -708,6 +753,9 @@ class Resolver:
             raise _failed(exc) from exc
         self.python, self.cache = python, cache
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
+        self.extra: dict[int, list[CallEdge]] = {}  # site index -> its override edges
+        self.wide: set[int] = set()  # calls with more overrides than MAX_OVERRIDES
+        self.classes: _Classes | None = None  # built when asked
         self.skipped: set[int] = set()  # asked for past SITE_LIMIT
         self.failed: set[int] = set()  # asked for when the server failed
         self.lsp: _Lsp | None = None
@@ -721,8 +769,8 @@ class Resolver:
         """Every call's edges, through the cache."""
         try:
             if self.cache:
-                return _cached(self.root, self.python, self.repo)
-            return _resolve(self.root, self.python, self.repo)
+                return _with_overrides(self.repo, _cached(self.root, self.python, self.repo))
+            return _with_overrides(self.repo, _resolve(self.root, self.python, self.repo))
         except (OSError, ValueError, LookupError, TypeError) as exc:
             raise _failed(exc) from exc
 
@@ -743,7 +791,8 @@ class Resolver:
 
     def edges(self) -> list[CallEdge]:
         """Every edge resolved so far."""
-        return sorted((e for found in self.done.values() for e in found), key=_order)
+        every = [*self.done.values(), *self.extra.values()]
+        return sorted((e for found in every for e in found), key=_order)
 
     def unresolved(self) -> int:
         """The calls asked about but never resolved: past SITE_LIMIT, or when the server
@@ -751,8 +800,9 @@ class Resolver:
         return len((self.skipped | self.failed) - self.done.keys())
 
     def bounded(self) -> int:
-        """The calls asked about past SITE_LIMIT."""
-        return len(self.skipped)
+        """The calls asked about past SITE_LIMIT, and those with more overrides than
+        MAX_OVERRIDES."""
+        return len(self.skipped) + len(self.wide)
 
     def close(self) -> None:
         self._stop()
@@ -820,7 +870,14 @@ class Resolver:
                 self._stop()
                 raise _failed(exc) from exc
             self.done.update(zip(rest, found, strict=True))
-        return [e for i in wanted for e in self.done.get(i, [])]
+        for i in wanted:
+            if i in self.done and i not in self.extra:
+                self.classes = self.classes or _Classes(self.repo)
+                more = self.classes.overrides(self.repo.sites[i], self.done[i])
+                if more is None:
+                    self.wide.add(i)
+                self.extra[i] = more or []
+        return [e for i in wanted for e in self.done.get(i, []) + self.extra.get(i, [])]
 
     def _read_cache(self) -> None:
         """Take the cached edges of every file whose own and imported code is unchanged."""
@@ -960,6 +1017,126 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
             src, _, _, name = follow[k]
             pending[k] = _named(repo, locs, repo.known_as(src, name, [name]))
     return targets
+
+
+# ---------------------------------------------------------------------------
+# Subclass overrides
+#
+# Pyright answers a method call with the method of the receiver's declared type. When
+# that type is a base class, the object at run time is often a subclass whose own method
+# runs instead: urllib3's RequestMethods.request calls self.urlopen, which Pyright lands
+# on RequestMethods' abstract urlopen, while PoolManager.urlopen is what runs. So a call
+# `x.m()` that lands on a method of a repo class C also gets an edge to every override
+# of m in C's subclasses in the repo, how="override": an assumption, since whether the
+# object is one of them is not known. On `self.m()` or `cls.m()` the object is at least
+# the caller's own class, so only overrides below that class count. `super().m()` and
+# `C.m(x)` name the method that runs, and a constructor is never dispatched.
+#
+# basedpyright does answer textDocument/implementation with the overrides (asked at the
+# method's definition), but that needs the server on a rescan the cache answers whole,
+# and an override can be added in a file the caller never imports, which the per-file
+# cache cannot see. So the class tree comes from the parse every scan makes anyway: a
+# base is followed through the subclass module's bindings and repo imports (an
+# absolute import also by module-name suffix, as a package under src/ is imported), or,
+# for a name the module does not bind, as the one repo class with that name. Override
+# edges are never cached.
+#
+# A call with more overrides than MAX_OVERRIDES gets none and counts in bounds_hit: past
+# that the method is a plugin point with many implementations (a framework component's
+# build method), and following every one would mostly add guesses.
+# ---------------------------------------------------------------------------
+
+MAX_OVERRIDES = 8
+
+_Class = tuple[_Source, str]  # (file, class qualname)
+
+
+class _Classes:
+    """The repo's classes, each with its repo base classes and subclasses."""
+
+    def __init__(self, repo: _Repo):
+        self.repo = repo
+        self.named: dict[str, list[_Class]] = {}
+        for src in repo.files.values():
+            for q in src.classes:
+                self.named.setdefault(q.rsplit(".", 1)[-1], []).append((src, q))
+        self.parents: dict[_Class, list[_Class]] = {}
+        self.children: dict[_Class, list[_Class]] = {}
+        for src in repo.files.values():
+            for q, (bases, _) in src.classes.items():
+                for names in bases:
+                    base = self._base(src, names)
+                    if base is not None and base != (src, q):
+                        self.parents.setdefault((src, q), []).append(base)
+                        self.children.setdefault(base, []).append((src, q))
+
+    def _base(self, src: _Source, names: list[str]) -> _Class | None:
+        hit = self.repo.name_match(src, names, loose=True)
+        if hit is not None:
+            owner, (_, q, _) = hit
+            q = q if q in owner.classes else q.removesuffix(".__init__")
+            return (owner, q) if q in owner.classes else None
+        if names[0] in src.bindings:  # an import from outside the repo
+            return None
+        found = self.named.get(names[-1], [])
+        return found[0] if len(found) == 1 else None
+
+    def _closure(self, start: _Class, links: dict[_Class, list[_Class]]) -> list[_Class]:
+        out, seen, todo = [], {start}, [start]
+        while todo:
+            for nxt in links.get(todo.pop(), []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    out.append(nxt)
+                    todo.append(nxt)
+        return out
+
+    def overrides(self, site: _Site, edges: list[CallEdge]) -> list[CallEdge] | None:
+        """The override edges of one call's edges, or None past MAX_OVERRIDES."""
+        if not site.dispatch:
+            return []
+        names = site.names or []
+        if len(names) >= 2 and names[-2] in self.named:  # `C.m(x)` names the method
+            return []
+        have = {(e.callee_file, e.callee) for e in edges}
+        out = []
+        for e in edges:
+            owner = self.repo.files.get(self.repo.root / e.callee_file) if e.callee_file else None
+            if owner is None or not e.callee:
+                continue
+            qual = e.callee[len(owner.module) + 1 :] if owner.module else e.callee
+            cls, _, method = qual.rpartition(".")
+            if method == "__init__" or cls not in owner.classes:
+                continue
+            root = (owner, cls)
+            if len(names) == 2 and names[0] in ("self", "cls"):
+                caller = site.caller[len(site.src.module) + 1 :] if site.src.module else site.caller
+                own = (site.src, caller.rpartition(".")[0])
+                if own[1] in site.src.classes and (
+                    own == root or root in self._closure(own, self.parents)
+                ):
+                    root = own
+            for src, q in self._closure(root, self.children):
+                line = src.classes[q][1].get(method)
+                callee = _qualify(src.module, f"{q}.{method}")
+                if line is not None and (self.repo.rel(src), callee) not in have:
+                    have.add((self.repo.rel(src), callee))
+                    at = (e.caller, e.file, e.line, e.col)
+                    out.append(CallEdge(*at, callee, self.repo.rel(src), line, "override"))
+        return out if len(out) <= MAX_OVERRIDES else None
+
+
+def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
+    """Every call's edges plus its override edges, for a whole-repo run."""
+    classes = _Classes(repo)
+    sites = {(repo.rel(s.src), s.line, s.col): s for s in repo.sites}
+    by_site: dict[tuple, list[CallEdge]] = {}
+    for e in edges:
+        by_site.setdefault((e.file, e.line, e.col), []).append(e)
+    out = list(edges)
+    for at, found in by_site.items():
+        out += classes.overrides(sites[at], found) or []
+    return sorted(out, key=_order)
 
 
 # ---------------------------------------------------------------------------
