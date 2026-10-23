@@ -274,25 +274,23 @@ sources:
     kind: http_input
     language: python
     reason: >
-      FastAPI fills a route handler argument annotated with a class (in
-      practice a Pydantic model, as in `async def put_user(user: User)`) from
-      the JSON request body, so its string fields hold whatever the client
-      sent. Injected types are excluded: Request, Response, WebSocket,
-      BackgroundTasks, a database Session, UploadFile (its own source),
-      SecurityScopes and the security credential classes, and any argument
-      whose default is Depends(...) or Security(...). An argument whose
-      default is Query, Path, Header or Cookie is not in the body, and with
-      a class annotation it is in practice an Enum, which FastAPI has
-      already checked against the enum's values (chainlit's
-      `theme: Optional[Theme] = Query(Theme.light)`). Primitive annotations
-      such as str are py-fastapi-route-param's. A field the model declares
-      in the same module as int, float or bool is not a source, because
-      Pydantic has already rejected a body whose value is not a number; the
-      whole model, and fields of a model defined elsewhere, are. The
-      false-positive risk is moderate: the annotation is matched by its
-      capitalised name, not resolved to a BaseModel subclass, so a custom
-      injected class without a Depends default would match, as would a
-      numeric field of a model imported from another module.
+      FastAPI fills a route handler argument annotated with a Pydantic model,
+      as in vfapi's `async def put_user(user: User)`, from the JSON request
+      body, so its string fields hold whatever the client sent. The model
+      must be a class in the same module whose base is pydantic.BaseModel.
+      Matching any capitalised annotation instead took injected dependencies
+      for request bodies on clean code: langflow's
+      `CurrentActiveUser = Annotated[User, Depends(...)]` aliases, `UUID`
+      path parameters, Enum query parameters and mock.patch-decorated tests
+      (`patch` resolves like a PATCH route). The cost is recall: a model
+      imported from a schemas module, or one that subclasses another model,
+      is not a source until the resolver can tell the class. An argument
+      whose default is Depends(...) or Security(...) is injected and left
+      out. A field the model declares as int, float or bool is not a source
+      either, because Pydantic has already rejected a body whose value is
+      not a number. The false-positive risk is moderate: every string field
+      of the body counts, including ones the model constrains with a
+      pattern or Literal.
     opengrep:
       patterns:
         - pattern-either:
@@ -313,24 +311,19 @@ sources:
         - pattern-not-inside: |
             def $HANDLER(..., $PARAM: $TYPE = Security(...), ...):
               ...
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: $TYPE = Query(...), ...):
-              ...
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: $TYPE = Path(...), ...):
-              ...
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: $TYPE = Header(...), ...):
-              ...
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: $TYPE = Cookie(...), ...):
-              ...
-        - metavariable-regex:
+        - metavariable-pattern:
             metavariable: $TYPE
-            regex: ^(Optional\[[A-Z]\w*\]|[A-Z]\w*( \| None)?)$
-        - metavariable-regex:
-            metavariable: $TYPE
-            regex: ^(?!(Optional\[)?(Request|Response|WebSocket|BackgroundTasks|Session|AsyncSession|UploadFile|SecurityScopes|HTTPAuthorizationCredentials|HTTPBasicCredentials|OAuth2PasswordRequestForm)\b)
+            pattern-either:
+              - pattern: $MODEL
+              - pattern: Optional[$MODEL]
+              - pattern: $MODEL | None
+        - pattern-inside: |
+            class $MODEL(..., $BASE, ...):
+              ...
+            ...
+        - metavariable-pattern:
+            metavariable: $BASE
+            pattern: pydantic.BaseModel
         # Opengrep evaluates a nested `patterns` on its own, so each branch
         # binds $PARAM and $TYPE again for its negative patterns.
         - pattern-either:

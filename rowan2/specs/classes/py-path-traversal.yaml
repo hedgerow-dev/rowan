@@ -36,7 +36,12 @@ sinks:
       because ZipFile.open(name) takes a member name and an uploaded zip is
       not a path. rename and replace must have exactly one argument, the
       target, as Path's do: str.replace takes two and pandas'
-      DataFrame.rename takes keywords.
+      DataFrame.rename takes keywords. mkdir and the pattern argument of
+      glob were tried and left out: on the clean-code corpus mkdir only
+      flagged directories made under an admin-set or already validated root
+      (the file written into one is the sink that matters), and every glob
+      hit was a pattern a regex or `..` check had already vetted, a guard
+      the guard check does not model.
     opengrep:
       patterns:
         - pattern-either:
@@ -44,7 +49,7 @@ sinks:
                 - pattern: $PATH.$METHOD(...)
                 - metavariable-regex:
                     metavariable: $METHOD
-                    regex: ^(read_text|read_bytes|write_text|write_bytes|touch|unlink|mkdir|rmdir)$
+                    regex: ^(read_text|read_bytes|write_text|write_bytes|touch|unlink|rmdir)$
             - patterns:
                 - pattern: $PATH.$METHOD($TARGET)
                 - metavariable-regex:
@@ -62,22 +67,6 @@ sinks:
                     metavariable: $MODE
                     regex: ^[rwxabt+U]+$
         - focus-metavariable: $PATH
-
-  - id: glob-pattern
-    reason: >
-      Path.glob, Path.rglob, glob.glob and glob.iglob list the files that
-      match a pattern. Input in the pattern can add `..` segments or an
-      absolute path (glob.glob) to list files outside the directory, or
-      wildcards that match other users' files: vulpy looks up an API key
-      file with Path('/tmp/').glob('vulpy.apikey.*.' + key), so a key of `*`
-      matches any user's key. Only the pattern is the sink.
-    opengrep:
-      patterns:
-        - pattern-either:
-            - pattern: $DIR.glob($PATTERN, ...)
-            - pattern: $DIR.rglob($PATTERN, ...)
-            - pattern: glob.iglob($PATTERN, ...)
-        - focus-metavariable: $PATTERN
 
   - id: os-remove
     reason: os.remove and os.unlink delete the file at the given path.
