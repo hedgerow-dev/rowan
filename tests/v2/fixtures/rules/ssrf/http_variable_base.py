@@ -7,6 +7,7 @@ from flask import Flask, request
 
 app = Flask(__name__)
 BASE = os.environ["API_BASE"]
+SCHEME = "https:"
 
 
 @app.route("/fetch")
@@ -18,4 +19,11 @@ def fetch():
     requests.get(f"{BASE}{x}")  # expect: http_input
     requests.get(f"{BASE}//{x}")  # expect: http_input
     requests.get("https:" + "/" + x)  # expect: http_input
+    # A base that is empty or ends in ":", as a literal or a constant: x = "/evil.test"
+    requests.get("" + "/" + x)  # expect: http_input
+    requests.get(SCHEME + "/" + x)  # expect: http_input
+    requests.get(f"{SCHEME}/{x}")  # expect: http_input
+    requests.get("%s/%s" % ("https:", x))  # expect: http_input
+    requests.get("{}/{}".format("https:", x))  # expect: http_input
+    requests.get("{}/{}".format(SCHEME, x))  # expect: http_input
     return requests.get("{}{}".format(BASE, x)).text  # expect: http_input

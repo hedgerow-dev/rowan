@@ -41,6 +41,11 @@ def parse_version_tuple(version: str) -> tuple[int, ...] | None:
     return (*parts, -1) if _PRERELEASE_RE.match(text[m.end():]) else parts
 
 
+def _release(bound: tuple[int, ...]) -> tuple[int, ...]:
+    """The release components of a parsed version, without the pre-release -1."""
+    return bound[:-1] if bound and bound[-1] == -1 else bound
+
+
 def _cmp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
     la, lb = len(a), len(b)
     n = max(la, lb)
@@ -81,14 +86,15 @@ def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple
     if op == "<":
         return c < 0
     if op == "~=":
-        # PEP 440 compatible release: ~=1.4.2 means >=1.4.2, ==1.4.*
-        return c >= 0 and version[: len(bound) - 1] == bound[: len(bound) - 1]
+        # PEP 440 compatible release: ~=1.4.2 means >=1.4.2, ==1.4.* (also for 1.4.2rc1)
+        rel = _release(bound)
+        return c >= 0 and version[: len(rel) - 1] == rel[: len(rel) - 1]
     if op == "^":
-        # npm caret: ^1.2.3 means >=1.2.3, <2.0.0 (or <0.x+1.0 for 0.x.y)
+        # npm caret: ^1.2.3 means >=1.2.3, <2.0.0 (or <0.x+1.0 for 0.x.y; ^0 is <1.0.0)
         if c < 0:
             return False
         major = bound[0] if bound else 0
-        if major > 0:
+        if major > 0 or len(_release(bound)) == 1:
             return version[0] == major
         minor = bound[1] if len(bound) > 1 else 0
         if minor > 0:
@@ -98,8 +104,9 @@ def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple
         # npm tilde: ~1.2.3 means >=1.2.3, <1.3.0
         if c < 0:
             return False
-        return version[0] == (bound[0] if bound else 0) and (
-            len(bound) < 2 or (len(version) > 1 and version[1] == bound[1])
+        rel = _release(bound)
+        return version[0] == (rel[0] if rel else 0) and (
+            len(rel) < 2 or (len(version) > 1 and version[1] == rel[1])
         )
     return False
 
@@ -172,11 +179,12 @@ def parse_spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]] | No
             lo, hi = bound, _next_tuple(bound)
         elif op == "~=":
             lo = max(lo, bound)
-            hi = min(hi, _next_tuple(bound[:-1]) if len(bound) > 1 else _next_tuple(bound))
+            rel = _release(bound)
+            hi = min(hi, _next_tuple(rel[:-1]) if len(rel) > 1 else _next_tuple(rel))
         elif op == "^":
             lo = max(lo, bound)
             major = bound[0] if bound else 0
-            if major > 0:
+            if major > 0 or len(_release(bound)) == 1:
                 hi = min(hi, (major + 1,))
             else:
                 minor = bound[1] if len(bound) > 1 else 0
@@ -184,7 +192,8 @@ def parse_spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]] | No
         elif op == "~":
             lo = max(lo, bound)
             # ~1.2.3 is <1.3.0; ~1 is <2.0.0.
-            hi = min(hi, (bound[0], bound[1] + 1) if len(bound) > 1 else (bound[0] + 1,))
+            rel = _release(bound)
+            hi = min(hi, (rel[0], rel[1] + 1) if len(rel) > 1 else (rel[0] + 1,))
         elif op == "!=":
             # A single excluded version cannot narrow a half-open interval;
             # ignoring it over-approximates, so overlap can only stay True.

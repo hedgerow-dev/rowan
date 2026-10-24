@@ -86,6 +86,23 @@ class TestRangeCouldInclude:
         assert range_could_include("~1.2.0", "1.2.9") is True
         assert range_could_include("~1.2.0", "1.3.0") is False
 
+    def test_compatible_release_of_a_pre_release_keeps_its_release_prefix(self):
+        # ~=1.4.2rc1 is >=1.4.2rc1, ==1.4.*
+        assert range_could_include("~=1.4.2rc1", "1.4.3") is True
+        assert range_could_include("~=1.4.2rc1", "1.5.0") is False
+        assert parse_spec_bounds("~=1.4.2rc1") == ((1, 4, 2, -1), (1, 5))
+
+    def test_caret_on_a_bare_zero_major(self):
+        # ^0 is >=0.0.0 <1.0.0 (npm and Poetry); ^0.0 stays <0.1.0
+        assert range_could_include("^0", "0.5.0") is True
+        assert range_could_include("^0", "1.0.0") is False
+        assert range_could_include("^0.0", "0.1.0") is False
+        assert parse_spec_bounds("^0") == ((0,), (1,))
+
+    def test_tilde_on_a_pre_release(self):
+        assert range_could_include("~1-beta", "1.5.0") is True
+        assert parse_spec_bounds("~1-beta") == ((1, -1), (2,))
+
 
 class TestOsvAffectedIntervals:
     def test_single_introduced_fixed_pair(self):

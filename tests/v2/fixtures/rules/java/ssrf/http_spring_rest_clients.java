@@ -24,4 +24,11 @@ public class WebhookController {
         new HttpGet(base + "/health"); // expect: http_input
         return WebClient.builder().baseUrl(base).build(); // expect: http_input
     }
+
+    @GetMapping("/relay")
+    public String relay(@RequestParam String p) {
+        // "/" then "/evil.test/p" is "//evil.test/p", a new authority
+        restTemplate.getForObject(String.format("/%s", p), String.class); // expect: http_input
+        return restTemplate.getForObject("/%s".formatted(p), String.class); // expect: http_input
+    }
 }

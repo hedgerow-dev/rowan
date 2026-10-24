@@ -1260,9 +1260,9 @@ class _Walk:
     def func_start(self, rel: str, qualname: str) -> int | None:
         return next((s for s, _, q in self.file(rel).spans if q == qualname), None)
 
-    def kept(self, rel: str, methods: list[tuple[int, int]]) -> bool:
+    def kept(self, rel: str, methods: list[tuple[int, int]], field_name: str) -> bool:
         """Whether each of these method calls in rel is type-resolved to repo methods
-        that leave their receiver as it was."""
+        that leave their receiver's field `field_name` as it was."""
         for key in methods:
             edges = self.by_site.get((rel, *key), [])
             if not edges:
@@ -1272,7 +1272,7 @@ class _Walk:
                     return False
                 fn = self.file(e.callee_file).by_line.get(e.callee_line)
                 start = self.func_start(e.callee_file, fn.qualname) if fn else None
-                if start is None or not self.fields(e.callee_file).receiver_kept(start):
+                if start is None or not self.fields(e.callee_file).receiver_kept(start, field_name):
                     return False
         return True
 
@@ -1287,8 +1287,8 @@ class _Walk:
         start = self.func_start(path, qualname)
         if field_name is None or start is None:
             return ""
-        methods = facts.unchanged(start, name, field_name)
-        return field_name if methods is not None and self.kept(path, methods) else ""
+        methods = facts.unchanged(start, name, field_name, (sink[1], sink[2]))
+        return field_name if methods is not None and self.kept(path, methods, field_name) else ""
 
     def field_value(self, e: CallEdge, span: Span, field_name: str) -> Span | None:
         """What the argument at span gives the field, when a struct literal there fixes
@@ -1296,7 +1296,7 @@ class _Walk:
         out a field its repo struct type declares, which is then zero. None otherwise."""
         start = self.func_start(e.file, e.caller)
         got = self.fields(e.file).value(start, *span, field_name) if start is not None else None
-        if got is None or not self.kept(e.file, got[2]):
+        if got is None or not self.kept(e.file, got[2], field_name):
             return None
         lit, value, _ = got
         if value is not None:

@@ -253,6 +253,8 @@ def _modules(root: Path, dirs: set[str]) -> _Modules:
                 try:
                     target = (root / rel / new).resolve()
                     found = target.is_relative_to(root) and target.is_dir()
+                except RuntimeError:  # a symlink loop before Python 3.13: no directory
+                    found = False
                 except (OSError, ValueError):  # a NUL byte, a name too long for the OS
                     if gomod not in out.skipped:
                         out.skipped.append(gomod)
@@ -1147,6 +1149,23 @@ class _Uses:
     writes: set[str] = field(default_factory=set)  # fields written; "" for the name itself
     bare: list = field(default_factory=list)  # other uses: handed on, copied, &name
     methods: list[tuple[int, int]] = field(default_factory=list)  # name.M(...): (line, col)
+    # (field, start, end) of each path under name.field whose value may be shared
+    # there (Fields._shared): a pointer, map or slice in it can change through the copy
+    shared: list[tuple[str, int, int]] = field(default_factory=list)
+
+
+# Expressions that reach into their operand: x.f, x[i], x[i:j], x.(T).
+_PATH_STEPS = (
+    "selector_expression",
+    "index_expression",
+    "slice_expression",
+    "type_assertion_expression",
+)
+
+
+def _shares(uses: _Uses, field_name: str, sink: tuple[int, int] = (0, 0)) -> bool:
+    """Whether a path under name.field_name may be shared other than as the sink."""
+    return any(f == field_name and not (sink[0] <= a and b <= sink[1]) for f, a, b in uses.shared)
 
 
 def _strip(node):
@@ -1241,6 +1260,8 @@ class Fields:
                     return
             if self._written(parent):
                 out.writes.add(name)
+            elif (span := self._shared(parent)) is not None:
+                out.shared.append((name, *span))
         elif self._written(node):
             out.writes.add("")
         else:
@@ -1253,10 +1274,7 @@ class Fields:
         top = node
         while top.parent is not None and (
             top.parent.type == "parenthesized_expression"
-            or (
-                top.parent.type in ("selector_expression", "index_expression", "slice_expression")
-                and top.parent.child_by_field_name("operand") == top
-            )
+            or (top.parent.type in _PATH_STEPS and top.parent.child_by_field_name("operand") == top)
         ):
             top = top.parent
         up = top.parent
@@ -1270,26 +1288,59 @@ class Fields:
             return top is not node  # a method on a field; a call of the name is a read
         if up.type == "expression_list" and up.parent is not None:
             stmt = up.parent
-            return stmt.type == "assignment_statement" and stmt.child_by_field_name("left") == up
+            return (
+                stmt.type in ("assignment_statement", "range_clause")
+                and stmt.child_by_field_name("left") == up
+            )
         return False
 
-    def unchanged(self, func_start: int, name: str, field_name: str):
+    @staticmethod
+    def _shared(node) -> tuple[int, int] | None:
+        """The span of the path at node (a field under a name, or deeper) when its value
+        may be shared there: copied to a variable, handed to a call, put in a literal,
+        returned, sent or ranged over. None otherwise."""
+        top = node
+        while top.parent is not None and (
+            top.parent.type == "parenthesized_expression"
+            or (top.parent.type in _PATH_STEPS and top.parent.child_by_field_name("operand") == top)
+            or (
+                top.parent.type == "unary_expression"
+                and _text(top.parent.child_by_field_name("operator")) == "*"
+            )
+        ):
+            top = top.parent
+        up = top.parent
+        if up is not None and up.type in (
+            "expression_list",
+            "argument_list",
+            "literal_element",
+            "send_statement",
+            "range_clause",
+        ):
+            return top.start_byte, top.end_byte
+        return None
+
+    def unchanged(self, func_start: int, name: str, field_name: str, sink: tuple[int, int]):
         """The (line, col) of the method calls on `name` when, in the function at
         func_start, `name` is declared once (its parameter), never written, handed on
-        or its address taken, and its field `field_name` never written: then the field
-        keeps the value it came in with, provided those methods do not change it
-        (receiver_kept). None otherwise."""
+        or its address taken, and its field `field_name` never written or shared but by
+        the sink at `sink`: then the field keeps the value it came in with, provided
+        those methods do not change it (receiver_kept). None otherwise."""
         func = self.func(func_start)
         if func is None:
             return None
         uses = self.uses(func, name)
         if len(uses.decls) != 1 or uses.bare or uses.writes & {"", field_name}:
             return None
+        if _shares(uses, field_name, sink):
+            return None
         return uses.methods
 
-    def receiver_kept(self, func_start: int) -> bool:
-        """Whether the method at func_start leaves its receiver as it was: a value
-        receiver, or a pointer one it only reads fields of."""
+    def receiver_kept(self, func_start: int, field_name: str) -> bool:
+        """Whether the method at func_start leaves its receiver's field `field_name` as
+        it was: it calls no method on the receiver, never hands it on, and never writes
+        or shares that field. A pointer receiver must write no field at all; a value
+        receiver is a copy, but a pointer, map or slice in it is not."""
         func = self.func(func_start)
         recv = func.child_by_field_name("receiver") if func is not None else None
         if func is None or func.type != "method_declaration" or recv is None:
@@ -1298,14 +1349,16 @@ class Fields:
         if decl is None:
             return False
         names = decl.children_by_field_name("name")
-        if (
-            not names
-            or _text(names[0]) == "_"
-            or decl.child_by_field_name("type").type != "pointer_type"
-        ):
+        if not names or _text(names[0]) == "_":
             return True
         uses = self.uses(func, _text(names[0]))
-        return len(uses.decls) == 1 and not (uses.bare or uses.writes or uses.methods)
+        if decl.child_by_field_name("type").type == "pointer_type":
+            written = bool(uses.writes)
+        else:
+            written = bool(uses.writes & {"", field_name})
+        return len(uses.decls) == 1 and not (
+            uses.bare or uses.methods or written or _shares(uses, field_name)
+        )
 
     def value(self, func_start: int, start: int, end: int, field_name: str):
         """(the literal's span, the span of the value it gives field `field_name` or
@@ -1319,6 +1372,8 @@ class Fields:
             func = self.func(func_start)
             uses = self.uses(func, _text(node)) if func is not None else _Uses()
             if len(uses.decls) != 1 or uses.writes & {"", field_name}:
+                return None
+            if _shares(uses, field_name):
                 return None
             if [(b.start_byte, b.end_byte) for b in uses.bare] != [
                 (node.start_byte, node.end_byte)
@@ -1410,13 +1465,13 @@ def skipped_modules(root: Path) -> list[str]:
     return _modules(Path(root).resolve(), {str(PurePosixPath(f).parent) for f in files}).skipped
 
 
-def module_files(root: Path, files: list[str]) -> list[str]:
-    """The go.mod and go.sum files governing these .go files, and the directories their
-    replace directives resolve to: what the edges depend on besides the .go files (a
-    replace target can change with no file changing: a retargeted symlink)."""
+def module_files(root: Path, files: list[str]) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """(the go.mod and go.sum files governing these .go files, the directory each of
+    their local replace directives resolves to by go.mod directory and module): what
+    the edges depend on besides the .go files. The second changes with no file changing
+    when a symlink a replace names is retargeted."""
     mods = _modules(root, {str(PurePosixPath(f).parent) for f in files})
-    targets = {d for replaces in mods.replaces.values() for d in replaces.values()}
-    return sorted({*mods.files, *targets})
+    return mods.files, mods.replaces
 
 
 def _env(root: Path, files: list[str]) -> dict:

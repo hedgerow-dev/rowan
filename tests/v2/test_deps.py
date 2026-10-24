@@ -604,6 +604,38 @@ def test_an_npm_workspace_link_is_not_reported_missing(tmp_path, osv):
     assert _drift(tmp_path, manifest, lock, "pnpm-lock.yaml") == []
 
 
+def test_a_pre_release_compatible_range_takes_the_release_prefix(tmp_path, osv):
+    # ~=1.4.2rc1 is >=1.4.2rc1, ==1.4.*
+    lock = _uv_lock(("pkg", "1.4.3"))
+    assert _drift(tmp_path, _pyproject("pkg~=1.4.2rc1"), lock) == []
+    lock = _uv_lock(("pkg", "1.5.0"))
+    (f,) = _drift(tmp_path, _pyproject("pkg~=1.4.2rc1"), lock)
+    assert f.rule == "dep-pypi-lock-mismatch.pkg"
+
+
+def test_a_caret_on_a_bare_zero_major_allows_any_zero_minor(tmp_path, osv):
+    # ^0 is >=0.0.0, <1.0.0 in Poetry and npm
+    manifest = '[tool.poetry.dependencies]\npkg = "^0"\n'
+    assert _drift(tmp_path, manifest, _uv_lock(("pkg", "0.5.0")), "poetry.lock") == []
+
+
+def test_url_path_git_and_optional_dependencies_are_not_compared(tmp_path, osv):
+    manifest = (
+        '[project]\nname = "app"\nversion = "0.1.0"\n'
+        'dependencies = ["direct @ https://example.test/direct-1.0.tar.gz"]\n\n'
+        "[tool.poetry.dependencies]\n"
+        'python = "^3.10"\n'
+        'extra = { version = "^1.0", optional = true }\n'
+        'local = { path = "../local" }\n'
+        'fork = { git = "https://example.test/fork.git", rev = "main" }\n'
+        'wheel = { url = "https://example.test/wheel-1.0.whl" }\n'
+        'click = { version = "^8.0" }\n'
+    )
+    lock = _uv_lock(("click", "7.1.2"))
+    found = _drift(tmp_path, manifest, lock, "poetry.lock")
+    assert [f.rule for f in found] == ["dep-pypi-lock-mismatch.click"]
+
+
 def test_a_drift_finding_id_does_not_depend_on_its_line(tmp_path, osv):
     lock = _uv_lock(("click", "8.1.7"))
     (first,) = _drift(tmp_path, _pyproject("click>=8.0", "filelock>=3.16"), lock)

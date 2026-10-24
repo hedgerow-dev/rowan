@@ -266,3 +266,21 @@ def guarded_path_helper_regex_open_join(name):
     if not valid_name(name):
         abort(400)
     return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def checked_relative(p):
+    if not os.path.realpath(p).startswith(BASE_DIR + "/"):
+        raise ValueError(p)
+    return p
+
+
+def checked_relative_named(p):
+    if not re.fullmatch(r"[a-z]{1,20}", p):
+        raise ValueError(p)
+    return p
+
+
+def checked_relative_by_helper(p):
+    if not valid_name(p):
+        abort(400)
+    return p

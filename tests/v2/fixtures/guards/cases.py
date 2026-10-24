@@ -676,3 +676,35 @@ def guarded_path_regex_open_join(name):
     if not re.fullmatch(r"[a-z]{1,20}", name):
         raise PermissionError(name)
     return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+# A name derived from x before x (or the join's base) is assigned again says
+# nothing about the new x.
+
+
+def kept_path_derived_then_reassigned(p, q):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    p = q
+    if not full.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)
+
+
+def kept_path_derived_then_base_reassigned(p):
+    base = BASE_DIR
+    full = os.path.realpath(os.path.join(base, p))
+    base = "/"
+    if not full.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(base, p))  # sink: os.path.join(base, p)
+
+
+# The join and its normalization in two steps still check the join the sink reads.
+
+
+def guarded_path_join_then_realpath_open_same_join(p):
+    joined = os.path.join(BASE_DIR, p)
+    real = os.path.realpath(joined)
+    if not real.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)

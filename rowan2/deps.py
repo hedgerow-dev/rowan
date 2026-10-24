@@ -57,6 +57,7 @@ import ast
 import hashlib
 import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -85,6 +86,11 @@ from rowan2.schema import (
     StepKind,
     hash_inputs,
 )
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
 
 # CWE-1395: Dependency on Vulnerable Third-Party Component.
 DEFAULT_CWE = "CWE-1395"
@@ -322,7 +328,9 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
     npm dependency that is no registry range (workspace:, file:, link:, npm: aliases,
     git and URL specs), which a lockfile lists under another name or not at all, and, as
     missing, a Python dependency with an environment marker, which uv leaves out when
-    requires-python rules it out. Only a _PLAIN_RANGE range is compared with the locked
+    requires-python rules it out, and a Python dependency that is no registry range (a
+    PEP 508 URL, or a Poetry one that is optional or from a path, git or a URL,
+    _poetry_unregistered). Only a _PLAIN_RANGE range is compared with the locked
     versions, and it is a mismatch only when none of them is in it. pdm.lock is not
     compared: v1 does not parse it. Files are read through v1, with its file safety
     (no symlinks or special files, a size cap), and only those discover() listed."""
@@ -340,10 +348,17 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
             if versions:
                 locks[lock] = versions
         reported, declared = set(), {}
+        unregistered = (
+            _poetry_unregistered(root, rel) if locks and here.name == "pyproject.toml" else set()
+        )
         for dep in _packages(sca, root / rel) if locks else []:
             name, spec = str(dep.get("name", "")), str(dep.get("version", "*"))
             ecosystem, key = str(dep.get("ecosystem", "")), normalize_name(name)
             if key in reported or (ecosystem == "npm" and re.search(r"[:/]", spec)):
+                continue
+            if ecosystem == "PyPI" and (
+                key in unregistered or re.match(r"(\[[^\]]*\])?\s*@", spec)
+            ):
                 continue
             missing = [lock for lock, versions in locks.items() if key not in versions]
             if missing:
@@ -391,6 +406,26 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
                 )
             )
     return findings
+
+
+def _poetry_unregistered(root: Path, rel: str) -> set[str]:
+    """The normalized names in a pyproject.toml's tool.poetry.dependencies that are
+    optional or come from a path, git or a URL: a lockfile lists them under their
+    source, or not at all."""
+    raw = opengrep.read_source(root / rel, root) or b""
+    try:
+        data = tomllib.loads(raw.decode("utf-8", errors="replace"))
+    except (tomllib.TOMLDecodeError, RecursionError):
+        return set()
+    tool = data.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, dict) else None
+    table = poetry.get("dependencies") if isinstance(poetry, dict) else None
+    out = set()
+    for name, spec in table.items() if isinstance(table, dict) else ():
+        for one in spec if isinstance(spec, list) else [spec]:
+            if isinstance(one, dict) and (one.get("optional") or {"path", "git", "url"} & set(one)):
+                out.add(normalize_name(name))
+    return out
 
 
 def _aliases(meta: dict) -> list[str]:

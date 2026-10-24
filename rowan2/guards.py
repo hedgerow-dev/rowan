@@ -58,6 +58,8 @@ _NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path"})
 _PATH_MODULES = frozenset({"path", "posixpath", "ntpath"})  # os.path and its kin
 # The calls that collapse `..`; a path prefix check means nothing without one.
 _COLLAPSERS = frozenset({"realpath", "abspath", "normpath", "resolve"})
+# Of those, the ones that also make the path absolute, so a later join keeps it.
+_ABSOLUTE = frozenset({"realpath", "abspath", "resolve"})
 _SHAPE_METHODS = frozenset({"isdigit", "isalnum", "isidentifier"})
 _SAFE_TYPES = frozenset({"int", "float", "bool", "complex"})
 _EXIT_NAMES = frozenset({"exit", "quit", "abort"})
@@ -579,14 +581,63 @@ def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
                 raise ValueError(p)
             return real
 
-    hands its callers only checked values, so its result does not carry `p`."""
+    hands its callers only checked values, so its result does not carry `p`.
+
+    A containment check proves where the value points from here, and a caller
+    may join it onto a base: join(BASE, p) escapes when realpath(p) was checked
+    and p is "../../etc/passwd". So for a path it counts only when the helper
+    returns an absolute path (realpath, abspath, resolve()), which a join keeps,
+    or when the guard also holds wherever the value is used (a shape check)."""
     tree = repo.tree(flow[-1].file)
     kind = _check(repo, tree, flow, cwe)[0] if tree else None
+    if kind is None or kind == "candidate":
+        return False
+    if cwe != "CWE-22" or _returns_absolute(tree, flow[-1]):
+        return True
+    kind = _check(repo, tree, flow, cwe, any_use=True)[0]
     return kind is not None and kind != "candidate"
 
 
-def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tuple[str | None, int]:
-    """Return (guard kind or "candidate", guard line), or (None, 0)."""
+def _returns_absolute(tree: ast.Module, step: FlowStep) -> bool:
+    """The returned expression is realpath, abspath or resolve() of something, or
+    a name assigned from one on the return's path and not assigned again, maybe
+    inside str()."""
+    try:
+        expr = ast.parse(step.snippet.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    func = _enclosing_function(tree, step.line)
+    if func is None:
+        return False
+
+    def absolute(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Call) and _call_name(expr) == "str" and len(expr.args) == 1:
+            return absolute(expr.args[0])
+        if isinstance(expr, ast.Call):
+            return _call_name(expr) in _ABSOLUTE
+        if not isinstance(expr, ast.Name):
+            return False
+        for s in _dominating(func.body, step.line)[1]:
+            target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else None
+            target = s.target if isinstance(s, ast.AnnAssign) else target
+            if (
+                isinstance(target, ast.Name)
+                and target.id == expr.id
+                and isinstance(s.value, ast.Call)
+                and _call_name(s.value) in _ABSOLUTE
+                and not _reassigned(func, expr.id, s.end_lineno, step.line)
+            ):
+                return True
+        return False
+
+    return absolute(expr)
+
+
+def _check(
+    repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str, any_use: bool = False
+) -> tuple[str | None, int]:
+    """Return (guard kind or "candidate", guard line), or (None, 0). With
+    `any_use`, only a guard that holds whatever the value is joined onto."""
     sink_line = flow[-1].line
     func = _enclosing_function(tree, sink_line)
     if func is None:
@@ -595,8 +646,8 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
     if var is None:
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
-    joins = _sink_joins(flow[-1].snippet, var)
-    direct = _sink_direct(flow[-1].snippet, var)
+    joins = frozenset() if any_use else _sink_joins(flow[-1].snippet, var)
+    direct = not any_use and _sink_direct(flow[-1].snippet, var)
     consts = _module_strings(tree)
     file = flow[-1].file
     return _guard(repo, func, var, sink_line, cwe, consts, colls, file, joins=joins, direct=direct)
@@ -634,7 +685,7 @@ def _guard(
         names = {var} | _aliases(func, before, var, sink_line)
         # Inside a helper (repo None) a name assigned from realpath(var) and the like
         # stands for var; at a sink only one assigned from the join the sink reads.
-        derived = _derived(func, before, names, joins, joins_only=repo is not None)
+        derived = _derived(func, before, names, sink_line, joins, joins_only=repo is not None)
         names |= derived
         jnames = frozenset(derived) if repo is not None else frozenset()
         collapsed = None
@@ -820,13 +871,15 @@ def _derived(
     func: ast.AST,
     before: list[ast.stmt],
     names: set[str],
+    sink_line: int,
     joins: frozenset[str] = frozenset(),
     joins_only: bool = False,
 ) -> set[str]:
     """Names assigned once, on the check's path, from realpath, abspath,
     normpath, Path(...) or .resolve() of one of `names`, or of an
-    os.path.join(BASE, ...) with a base in `joins`. With `joins_only`, only
-    those that go through such a join."""
+    os.path.join(BASE, ...) with a base in `joins`, when no name the value
+    reads is assigned again before the sink. With `joins_only`, only those
+    that go through such a join (maybe through an earlier such name)."""
     out: set[str] = set()
     for stmt in before:
         if (
@@ -835,8 +888,12 @@ def _derived(
             and isinstance(stmt.targets[0], ast.Name)
             and isinstance(stmt.value, ast.Call)
             and _is_subject(stmt.value, names | out, joins)
-            and not (joins_only and _is_subject(stmt.value, names | out))
+            and not (joins_only and _is_subject(stmt.value, names))
             and _stores(func, stmt.targets[0].id) == 1
+            and not any(
+                isinstance(n, ast.Name) and _reassigned(func, n.id, stmt.end_lineno, sink_line)
+                for n in ast.walk(stmt.value)
+            )
         ):
             out.add(stmt.targets[0].id)
     return out

@@ -341,6 +341,39 @@ def test_scan_rescans_when_a_go_replace_target_is_retargeted(tmp_path, monkeypat
     assert fake.runs == 2
 
 
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks")
+def test_scan_rescans_when_go_replace_links_swap_or_a_broken_one_is_fixed(tmp_path, monkeypatch):
+    # The set of directories the replaces resolve to stays the same; which module
+    # maps to which does not.
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    for d in ("dir1", "dir2"):
+        (repo / d).mkdir(parents=True)
+        (repo / d / "d.go").write_text("package dep\n")
+    (repo / "go.mod").write_text(
+        "module example.com/m\n\nreplace example.com/a => ./link_a\n"
+        "replace example.com/b => ./link_b\n"
+    )
+    (repo / "main.go").write_text("package main\n")
+    (repo / "link_a").symlink_to("dir1")
+    (repo / "link_b").symlink_to("dir2")
+    fake = _FakeScan(monkeypatch)
+    _call(mcp_server.scan, str(repo))
+    for link, target in (("link_a", "dir2"), ("link_b", "dir1")):
+        (repo / link).unlink()
+        (repo / link).symlink_to(target)
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 2
+    (repo / "link_b").unlink()
+    (repo / "link_b").symlink_to("nowhere")
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 3
+    (repo / "link_b").unlink()
+    (repo / "link_b").symlink_to("dir1")
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 4
+
+
 def test_scan_rescans_when_a_go_module_file_changes(tmp_path, monkeypatch):
     # The Go resolver maps imports through every governing go.mod, nested ones too.
     monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))

@@ -112,6 +112,25 @@ def test_a_helper_returning_a_checked_join_guards_its_result():
     assert guarded(Repo(FIXTURES), flow, "CWE-22")
 
 
+@pytest.mark.parametrize(
+    ("helper", "ok"),
+    [
+        ("checked_relative", False),
+        ("checked_relative_named", True),
+        ("checked_relative_by_helper", True),
+    ],
+)
+def test_a_helper_returning_a_relative_value_after_a_containment_check(helper, ok):
+    # realpath(p) inside BASE_DIR says nothing about join(BASE_DIR, p) at a caller
+    # (p = "../../etc/passwd", working directory deep inside BASE_DIR); a shape
+    # check on p holds wherever p is used.
+    lines = (FIXTURES / "helper_cases.py").read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"def {helper}(p):") + 1
+    ret = lines.index("    return p", start) + 1
+    flow = _finding("helper_cases.py", start, "p", ret, "p", "CWE-22").flow
+    assert guarded(Repo(FIXTURES), flow, "CWE-22") is ok
+
+
 def test_generic_predicate_is_a_candidate_not_a_guard():
     finding = CASE_FINDINGS["kept_generic_predicate"]
     candidates: list = []

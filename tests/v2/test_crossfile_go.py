@@ -507,6 +507,81 @@ def test_a_field_the_callee_fills_from_another_field_stays_tainted(tmp_path):
     assert _sources(scan(root, load_rules())) == {("api/handler.go", 13)}
 
 
+SHARED_STORE = """package store
+
+import "net/http"
+
+type Sub struct{ URL string }
+
+type Req struct {
+	Raw  string
+	Sub  *Sub
+	List []string
+	URL  string
+}
+
+func (r Req) Fill() { r.Sub.URL = r.Raw }
+
+func (r *Req) FillAlias() {
+	s := r.Sub
+	s.URL = r.Raw
+}
+
+func fill(s *Sub, v string) { s.URL = v }
+
+func Value(r Req) {
+	r.Fill()
+	http.Get(r.Sub.URL)
+}
+
+func Pointer(r *Req) {
+	r.FillAlias()
+	http.Get(r.Sub.URL)
+}
+
+func Alias(r Req) {
+	s := r.Sub
+	s.URL = r.Raw
+	http.Get(r.Sub.URL)
+}
+
+func Passed(r Req) {
+	fill(r.Sub, r.Raw)
+	http.Get(r.Sub.URL)
+}
+
+func Ranged(r Req) {
+	for _, r.URL = range r.List {
+	}
+	http.Get(r.URL)
+}
+"""
+
+
+@needs_opengrep
+@pytest.mark.parametrize(
+    "call",
+    [
+        # a value receiver copies the pointer field, and writes through it
+        'store.Value(store.Req{Raw: r.FormValue("u"), Sub: &store.Sub{}})',
+        # a pointer receiver writes through a copy of the field
+        'store.Pointer(&store.Req{Raw: r.FormValue("u"), Sub: &store.Sub{}})',
+        # the field is copied, or handed on, and written through
+        'store.Alias(store.Req{Raw: r.FormValue("u"), Sub: &store.Sub{}})',
+        'store.Passed(store.Req{Raw: r.FormValue("u"), Sub: &store.Sub{}})',
+        # the field is assigned by a range clause
+        'store.Ranged(store.Req{List: []string{r.FormValue("u")}})',
+    ],
+)
+def test_a_field_changed_through_a_shared_value_stays_tainted(tmp_path, call):
+    root = _fields_repo(
+        tmp_path,
+        f"func Search(w http.ResponseWriter, r *http.Request) {{\n\t{call}\n}}\n",
+        SHARED_STORE,
+    )
+    assert _sources(scan(root, load_rules())) == {("api/handler.go", 13)}
+
+
 @needs_opengrep
 def test_a_struct_the_json_binding_fills_stays_tainted_in_every_field(tmp_path):
     root = _fields_repo(
@@ -568,6 +643,20 @@ def test_a_replace_target_that_is_no_path_is_skipped_and_noted(tmp_path):
     edges = _edges(root)
     assert edges[("main.go", 5)] == [("example.com/m/ok.F", "ok/ok.go", "type-resolved")]
     assert resolve_go.skipped_modules(root) == ["go.mod"]
+    mcp_server._inputs(root.resolve())  # no crash
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or sys.platform == "win32", reason="symlinks")
+def test_a_replace_target_in_a_symlink_loop_is_no_directory(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/m\n\nreplace x.io/loop => ./loop\n",
+            "main.go": "package main\n\nfunc main() {}\n",
+        },
+    )
+    (root / "loop").symlink_to("loop")
+    assert resolve_go._modules(root, {"."}).replaces == {".": {}}
     mcp_server._inputs(root.resolve())  # no crash
 
 

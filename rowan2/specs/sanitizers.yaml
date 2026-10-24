@@ -440,8 +440,9 @@ sanitizers:
       URL comes before it: in the path, query or fragment. The base's host
       stands, so only the input is cleared, and a base that is itself
       untrusted is still reported. A string starting with // is not one, nor
-      one that follows a string ending in / or a colon: "https:" + "//" + host
-      and "https:" + "/" + "/" + host build the authority.
+      one that follows a string ending in / or a colon, or an empty one, as a
+      literal or a constant: "https:" + "//" + host and "https:" + "/" + "/"
+      + host build the authority.
     opengrep:
       exact: true
       patterns:
@@ -452,6 +453,11 @@ sanitizers:
         - metavariable-regex:
             metavariable: $B
             regex: ^(?![\s\S]*[/:]"\s*$)
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
         - focus-metavariable: $X
 
   - id: go-url-resolve-relative-reference
@@ -801,8 +807,9 @@ sanitizers:
       fixed host whatever the input is; so does a path starting with a
       single / handed to a WebClient, RestClient or RestTemplate that has a
       base URL. The separator matters: "https://api.example.com" +
-      "@evil.test" changes the host. Opengrep's constant propagation lets $P
-      be a constant.
+      "@evil.test" changes the host, and so does String.format("/%s", x)
+      with x = "/evil.test". Opengrep's constant propagation lets $P be a
+      constant.
     opengrep:
       patterns:
         - pattern-either:
@@ -815,7 +822,7 @@ sanitizers:
               - pattern: '"$S"'
               - metavariable-regex:
                   metavariable: $S
-                  regex: ^"?(/[^/\\"]|https?://[^/?#"@%]+[/?#])
+                  regex: ^"?(/[^/\\"%]|https?://[^/?#"@%]+[/?#])
 
   # Kotlin. As for Java, a containment check before a file operation is a
   # guard that neither Opengrep nor the guard check sees, so such a flow is
@@ -871,8 +878,9 @@ sanitizers:
       string template ("https://api.example.com/users/$id"), goes to that
       fixed host whatever the input is; so does a path starting with a
       single / handed to a client with a base URL. The separator matters:
-      "https://api.example.com$suffix" can change the host. A template is
-      matched on its text, up to its closing quote.
+      "https://api.example.com$suffix" can change the host, and so can
+      String.format("/%s", x) with x = "/evil.test". A template is matched on
+      its text, up to its closing quote.
     opengrep:
       pattern-either:
         - patterns:
@@ -886,7 +894,7 @@ sanitizers:
                   - pattern: '"$S"'
                   - metavariable-regex:
                       metavariable: $S
-                      regex: ^"?(/[^/\\"$]|https?://[^/?#"@%$]+[/?#])
+                      regex: ^"?(/[^/\\"$%]|https?://[^/?#"@%$]+[/?#])
         - pattern-regex: '"(?:/[^/\\"$]|https?://[^/?#"@%$]+[/?#])[^"]*"'
 
   # Cross-site scripting (py-xss, ts-xss). URL encoders are not here:
@@ -962,10 +970,11 @@ sanitizers:
   - id: go-url-sprintf-after-base
     language: go
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       fmt.Sprintf("%s/tasks/%s", base, id): a format that starts with the base
@@ -981,22 +990,29 @@ sanitizers:
         - metavariable-regex:
             metavariable: $F
             regex: '^"%[sv](/[^/"]|/"|[?#])((?!%\[)[^"\\]|\\.)*"$'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
         - focus-metavariable: $X
 
   - id: py-url-concat-after-base
     language: python
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       base + "/v1/" + x: input after a variable base URL and a string starting
       with a single "/", "?" or "#" lands after the base's authority, so the
       base's host stands. Only the input is cleared, never the base. Not
-      cleared: no separator ("//" or none), or a literal base ending in "/" or
-      ":". The rule of go-url-input-after-base.
+      cleared: no separator ("//" or none), or a base that is a string,
+      literal or constant, that is empty or ends in "/" or ":". The rule of
+      go-url-input-after-base.
     opengrep:
       exact: true
       patterns:
@@ -1007,15 +1023,21 @@ sanitizers:
         - metavariable-regex:
             metavariable: $B
             regex: ^(?![\s\S]*[/:]["']\s*$)
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
         - focus-metavariable: $X
 
   - id: py-url-fstring-after-base
     language: python
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       f"{base}/v1/{x}": the text of an f-string after its leading {base} and a
@@ -1023,15 +1045,24 @@ sanitizers:
       not. Not cleared: no separator, "//", a base with a conversion or format
       spec, raw or triple-quoted f-strings.
     opengrep:
-      pattern-regex: '\bf["'']\{[A-Za-z_][\w.]*\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
+      patterns:
+        - pattern-regex: '\bf["'']\{[A-Za-z_][\w.]*\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
+        - pattern-not-inside:
+            patterns:
+              - pattern: f"{$B}..."
+              - metavariable-pattern:
+                  metavariable: $B
+                  patterns:
+                    - pattern: '"=~/^(.*[\/:])?$/"'
 
   - id: py-url-format-after-base
     language: python
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       "{}/v1/{}".format(base, x) and "%s/v1/%s" % (base, x): a template that
@@ -1052,22 +1083,29 @@ sanitizers:
                 - metavariable-regex:
                     metavariable: $F
                     regex: '^["'']%s(/[^/"'']|/["'']|[?#])'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
         - focus-metavariable: $X
 
   - id: ts-url-concat-after-base
     language: typescript
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       base + "/v1/" + x: input after a variable base URL and a string starting
       with a single "/", "?" or "#" lands after the base's authority, so the
       base's host stands. Only the input is cleared, never the base. Not
-      cleared: no separator ("//" or none), or a literal base ending in "/" or
-      ":". The rule of go-url-input-after-base.
+      cleared: no separator ("//" or none), or a base that is a string,
+      literal or constant, that is empty or ends in "/" or ":". The rule of
+      go-url-input-after-base.
     opengrep:
       exact: true
       patterns:
@@ -1078,15 +1116,21 @@ sanitizers:
         - metavariable-regex:
             metavariable: $B
             regex: ^(?![\s\S]*[/:]["']\s*$)
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
         - focus-metavariable: $X
 
   - id: ts-url-template-after-base
     language: typescript
     # Assumes the base's value does not end in ":" (or "/"): then "https:" + "/" +
-    # "/evil.test" starts a new authority. Only a literal base is checked for that;
-    # a variable base, such as configuration, is taken to hold a whole
-    # scheme://host. The base is not cleared, so a base the input chooses is still
-    # reported on its own.
+    # "/evil.test" starts a new authority. A base that is a string, literal or a
+    # constant Opengrep can see, is checked for that (and for ""); any other
+    # base, such as configuration, is taken to hold a whole scheme://host. The
+    # base is not cleared, so a base the input chooses is still reported on its
+    # own.
     clears: [ssrf]
     reason: >
       `${base}/v1/${x}`: the text of a template literal after its leading
@@ -1095,4 +1139,12 @@ sanitizers:
       whole literal and so needs a fixed host). Not cleared: no separator,
       "//", or a base that is an expression other than a name or property.
     opengrep:
-      pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
+      patterns:
+        - pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
+        - pattern-not-inside:
+            patterns:
+              - pattern: '`${$B}...`'
+              - metavariable-pattern:
+                  metavariable: $B
+                  patterns:
+                    - pattern: '"=~/^(.*[\/:])?$/"'

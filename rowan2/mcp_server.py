@@ -75,8 +75,8 @@ def _allowed_roots() -> list[Path]:
 
 # Read by the resolvers at the repo root, and go.work, which picks a Go workspace's
 # modules. Each resolver's deeper reads are its own: the TypeScript resolver reports
-# them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files and replace
-# targets are resolve_go.module_files.
+# them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files and where
+# their replaces resolve are resolve_go.module_files.
 _ROOT_CONFIGS = (*resolve_py.CONFIG_FILES, "tsconfig.json", "jsconfig.json", "go.work")
 
 
@@ -92,8 +92,12 @@ def _inputs(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     for rel in models.discover_models(root):
         languages.setdefault(rel, "models")
     go = [rel for rel, lang in languages.items() if lang == "go"]
-    configs = [*_ROOT_CONFIGS, *resolve_go.module_files(root, go)]
+    mod_files, replaces = resolve_go.module_files(root, go)
+    configs = [*_ROOT_CONFIGS, *mod_files]
     states = {rel: resolve_ts.path_state(root / rel) for rel in [*languages, *configs]}
+    # Where each replace resolves (a NUL is in no file name): a retargeted symlink
+    # changes it with no file changing.
+    states["\0go replaces"] = json.dumps(replaces, sort_keys=True)
     return states, languages
 
 

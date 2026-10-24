@@ -31,6 +31,12 @@ fun Application.proxy(httpClient: HttpClient) {
             val target = call.request.queryParameters["to"]!!
             httpClient.get(target) // expect: http_input
         }
+        get("/relay") {
+            // "/" then "/evil.test/p" is "//evil.test/p", a new authority
+            val path = call.request.queryParameters["p"]!!
+            httpClient.get(String.format("/%s", path)) // expect: http_input
+            httpClient.get("/%s".format(path)) // expect: http_input
+        }
         post("/import") {
             data class Import(val feed: String)
             val feed = call.receive<Import>().feed
