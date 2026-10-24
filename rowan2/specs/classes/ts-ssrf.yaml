@@ -112,6 +112,8 @@ fixtures:
     - ts/ssrf/tool_mcp_lowlevel_fetch.ts
     - ts/ssrf/tool_ai_sdk_base_override.ts
     - ts/ssrf/llm_anthropic_got.ts
+    - ts/ssrf/http_variable_base.ts
   safe:
     - ts/ssrf/safe_fixed_host.ts
     - ts/ssrf/safe_body_to_fixed_url.ts
+    - ts/ssrf/safe_variable_base_path.ts

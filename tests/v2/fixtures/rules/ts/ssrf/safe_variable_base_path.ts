@@ -1,0 +1,14 @@
+import express from "express";
+
+// An operator-configured base URL with the input after it and a "/", "?" or "#":
+// the base's host stands, whatever the input is.
+const BASE = process.env.API_BASE ?? "";
+const app = express();
+
+app.get("/item", async (req, res) => {
+  const x = String(req.query.id);
+  await fetch(BASE + "/v1/items/" + x);
+  await fetch(`${BASE}/v1/items/${x}?full=1`);
+  await fetch(`${BASE}?q=${x}`);
+  res.send("ok");
+});

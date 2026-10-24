@@ -137,9 +137,11 @@ fixtures:
     - ssrf/tool_mcp_lowlevel_fetch.py
     - ssrf/llm_pydantic_ai_fetch.py
     - ssrf/llm_claude_agent_sdk_fetch.py
+    - ssrf/http_variable_base.py
   safe:
     - ssrf/safe_fixed_host.py
     - ssrf/safe_fixed_host_constant.py
     - ssrf/safe_fixed_host_path_prefix.py
     - ssrf/safe_body_to_fixed_url.py
     - ssrf/safe_unrelated_sessions.py
+    - ssrf/safe_variable_base_path.py
