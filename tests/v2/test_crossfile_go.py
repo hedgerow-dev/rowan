@@ -7,7 +7,9 @@ must stay clean. The scan tests skip without Opengrep; the resolver tests need o
 tree-sitter-go, a core dependency.
 """
 
+import os
 import re
+import sys
 from functools import cache
 from pathlib import Path
 
@@ -589,11 +591,11 @@ def test_a_scan_notes_a_go_mod_it_could_not_read_whole(tmp_path):
 
 def test_import_paths_map_by_their_longest_known_prefix():
     mods = resolve_go._Modules(prefixes={"a.io/x": "x", "a.io/x/y": "lib/y", "a.io": "top"})
-    assert mods.directory("a.io/x/y/z") == "lib/y/z"
-    assert mods.directory("a.io/x/yy") == "x/yy"
-    assert mods.directory("a.io/x") == "x"
-    assert mods.directory("a.io") == "top"
-    assert mods.directory("b.io/x") is None
+    assert mods.directory("a.io/x/y/z", ".") == "lib/y/z"
+    assert mods.directory("a.io/x/yy", ".") == "x/yy"
+    assert mods.directory("a.io/x", ".") == "x"
+    assert mods.directory("a.io", ".") == "top"
+    assert mods.directory("b.io/x", ".") is None
 
 
 def test_replace_directives_past_the_cap_are_skipped_and_noted(tmp_path):
@@ -607,7 +609,7 @@ def test_replace_directives_past_the_cap_are_skipped_and_noted(tmp_path):
         },
     )
     mods = resolve_go._modules(root, {"."})
-    assert len(mods.prefixes) == resolve_go.MAX_REPLACES + 1  # the module's own too
+    assert len(mods.replaces["."]) == resolve_go.MAX_REPLACES
     assert mods.skipped == ["go.mod"]
 
 
@@ -628,3 +630,89 @@ def test_a_name_shadowed_in_an_inner_block_keeps_its_type_outside_it(tmp_path):
         },
     )
     assert _edges(root)[("a.go", 15)] == [("m.Server.Run", "a.go", "type-resolved")]
+
+
+def test_a_package_named_call_is_no_call_initialized_variable(tmp_path):
+    # Package-level variables record a type as (package path, name) and a call as
+    # ("call", ...): a package whose path is "call" must not read as the second.
+    root = _repo(
+        tmp_path,
+        {
+            "a.go": "package call\n\ntype T struct{}\n\nfunc (T) M() {}\n\nvar x T\n\nfunc f() { x.M() }\n"
+        },
+    )
+    assert _edges(root)[("a.go", 9)] == [("call.T.M", "a.go", "type-resolved")]
+
+
+NESTED_REPLACE = {
+    "go.mod": "module example.com/app\n",
+    "main.go": (
+        'package main\n\nimport "example.com/app/runner"\n\nfunc main() {\n\trunner.Exec("x")\n}\n'
+    ),
+    "runner/exec.go": "package runner\n\nfunc Exec(s string) {}\n",
+    "tools/go.mod": "module example.com/tools\n\nreplace example.com/app => ./stub\n",
+    "tools/stub/s.go": "package stub\n\nfunc S() {}\n",
+    "tools/use/u.go": ('package use\n\nimport app "example.com/app"\n\nfunc U() {\n\tapp.S()\n}\n'),
+}
+
+
+def test_a_replace_applies_only_to_files_its_go_mod_governs(tmp_path):
+    # Go honours a replace only in the module being built: the nested tools/go.mod
+    # remaps example.com/app for its own files, not for the root module's.
+    edges = _edges(_repo(tmp_path, NESTED_REPLACE))
+    assert edges[("main.go", 6)] == [
+        ("example.com/app/runner.Exec", "runner/exec.go", "type-resolved")
+    ]
+    assert edges[("tools/use/u.go", 6)] == [
+        ("example.com/tools/stub.S", "tools/stub/s.go", "type-resolved")
+    ]
+
+
+def test_a_type_named_through_a_replaced_import_has_its_methods(tmp_path):
+    # ./local declares its own module path: r.S is local.com/r's S, whose methods,
+    # fields and results resolve like any repo type's.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\nreplace ext.com/r => ./local\n",
+            "local/go.mod": "module local.com/r\n",
+            "local/r.go": (
+                "package r\n\ntype S struct{ Next *S }\n\nfunc (S) Run(cmd string) {}\n\n"
+                "func New() S { return S{} }\n"
+            ),
+            "main.go": (
+                'package main\n\nimport "ext.com/r"\n\nfunc main() {\n'
+                '\tvar s r.S\n\ts.Run("a")\n\ts.Next.Run("b")\n\tr.New().Run("c")\n}\n'
+            ),
+        },
+    )
+    edges = _edges(root)
+    run = ("local.com/r.S.Run", "local/r.go", "type-resolved")
+    assert edges[("main.go", 7)] == [run]
+    assert edges[("main.go", 8)] == [run]
+    assert edges[("main.go", 9)] == [("local.com/r.New", "local/r.go", "type-resolved"), run]
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or sys.platform == "win32", reason="symlinks")
+def test_the_cache_follows_a_replace_target_that_changed(tmp_path, monkeypatch):
+    # Retargeting a symlink a replace names changes no .go file, go.mod or go.sum,
+    # but changes what the import means: the cached edges must not be replayed.
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
+    root = _repo(
+        tmp_path / "repo",
+        {
+            "go.mod": "module example.com/app\n\nreplace example.com/dep => ./link\n",
+            "safe/s.go": "package dep\n\nfunc Run(s string) {}\n",
+            "vuln/v.go": "package dep\n\nfunc Run(s string) {}\n",
+            "main.go": 'package main\n\nimport "example.com/dep"\n\nfunc main() { dep.Run("x") }\n',
+        },
+    )
+    (root / "link").symlink_to("safe")
+    first = resolve_go.resolve_calls(root)
+    assert [e.callee_file for e in first[0] if e.file == "main.go"] == ["safe/s.go"]
+    (root / "link").unlink()
+    (root / "link").symlink_to("vuln")
+    assert resolve_go.resolve_calls(root) == resolve_go.resolve_calls(root, cache=False)
+    assert [e.callee_file for e in resolve_go.resolve_calls(root)[0] if e.file == "main.go"] == [
+        "vuln/v.go"
+    ]

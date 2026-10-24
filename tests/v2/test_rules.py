@@ -314,6 +314,25 @@ def test_coverage_lists_failed_files_by_name(tmp_path):
 
 
 @needs_opengrep
+def test_input_hash_never_holds_an_oversized_file_whole(tmp_path, monkeypatch):
+    # A file over the size cap is not analyzed, but the input hash still covers it,
+    # read in chunks: a multi-gigabyte file must not be loaded into memory at once.
+    _write(tmp_path, "ok.py", "x = 1\n")
+    _write(tmp_path, "big.py", "x = 1\n" * 200_000)
+    rules = load_rules()
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        assert self.stat().st_size <= opengrep.MAX_TARGET_BYTES, f"read {self.name} whole"
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    first = opengrep.scan(tmp_path, rules).input_hash
+    _write(tmp_path, "big.py", "x = 2\n" * 200_000)
+    assert opengrep.scan(tmp_path, rules).input_hash != first
+
+
+@needs_opengrep
 def test_a_syntax_error_opengrep_recovers_from_is_not_counted_as_parsed(tmp_path):
     _write(tmp_path, "ok.py", "import os\nos.system('uptime')\n")
     _write(tmp_path, "broken.py", "import os\ndef (:\n    pass\nos.system('uptime')\n")

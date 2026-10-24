@@ -374,3 +374,9 @@ def test_sarif_shape():
             assert steps[-1]["kinds"] == ["sink"]
         else:
             assert "codeFlows" not in res
+
+
+def test_hash_inputs_reads_a_path_in_chunks_to_the_same_hash(tmp_path):
+    data = bytes(range(256)) * 9000  # over one chunk
+    (tmp_path / "a.py").write_bytes(data)
+    assert hash_inputs([("a.py", tmp_path / "a.py")]) == hash_inputs([("a.py", data)])

@@ -656,7 +656,7 @@ def scan(
     return ScanResult(
         engine_version=f"rowan2 {__version__}; opengrep {_version(binary)}",
         rules_version="sha256:" + hashlib.sha256(versioned.encode("utf-8")).hexdigest()[:16],
-        input_hash=hash_inputs((p, (root / p).read_bytes()) for p in files),
+        input_hash=hash_inputs((p, root / p) for p in files),
         coverage=coverage,
         findings=findings,
     )

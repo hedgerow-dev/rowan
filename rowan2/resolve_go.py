@@ -9,10 +9,12 @@ flows with, in the shape rowan2.resolve_ts hands over.
 How each call is resolved, and how sure that is:
 
 * `pkg.F(...)`, pkg an import: the import path maps to a repo directory through the
-  module paths of the repo's go.mod files (nested ones too) and their local replace
-  directives. Go binds package-level names statically and has no overloading, so this
-  is the answer a type checker gives: how="type-resolved". `F(...)` is looked up the
-  same way in its own package (every file of the directory), then in dot imports.
+  module paths of the repo's go.mod files (nested ones too) and the local replace
+  directives of the go.mod governing the importing file (Go honours a replace only in
+  the module being built). Go binds package-level names statically and has no
+  overloading, so this is the answer a type checker gives: how="type-resolved".
+  `F(...)` is looked up the same way in its own package (every file of the directory),
+  then in dot imports.
 * `x.M(...)`: x's type where the function shows it (a parameter or receiver, `var x T`,
   `x := T{}` or `&T{}`, `new(T)`, a call whose declared result is T, a field of a known
   struct, a type assertion), then T's method or one promoted from an embedded field.
@@ -35,8 +37,9 @@ and run_windows.go) gets an edge to each definition. Calls through func values, 
 returned by a bare `return` into named results, and explicit instantiations `F[T](x)`
 are not followed.
 
-Results are cached outside the repo, keyed on every .go file, go.mod and go.sum, so a
-rescan of an unchanged repo parses nothing.
+Results are cached outside the repo, keyed on every .go file, go.mod and go.sum and the
+directories the replace directives resolve to, so a rescan of an unchanged repo parses
+nothing.
 """
 
 from __future__ import annotations
@@ -185,7 +188,9 @@ def _gomod(text: str) -> tuple[str | None, list[tuple[str, str]]]:
 @dataclass
 class _Modules:
     roots: dict[str, str] = field(default_factory=dict)  # rel dir of a go.mod -> module path
-    prefixes: dict[str, str] = field(default_factory=dict)  # import prefix -> rel dir
+    prefixes: dict[str, str] = field(default_factory=dict)  # module path -> rel dir
+    # rel dir of each go.mod read -> its local replaces (replaced path -> rel dir)
+    replaces: dict[str, dict[str, str]] = field(default_factory=dict)
     files: list[str] = field(default_factory=list)  # go.mod and go.sum, for the cache key
     skipped: list[str] = field(default_factory=list)  # go.mod files with a replace left out
 
@@ -199,11 +204,19 @@ class _Modules:
                 return module if rest == "." else f"{module}/{rest}"
         return None
 
-    def directory(self, path: str) -> str | None:
-        """The repo directory an import path names, by its longest known prefix."""
+    def directory(self, path: str, from_dir: str) -> str | None:
+        """The repo directory an import path names in a file of from_dir, by its longest
+        known prefix: a replace of from_dir's nearest go.mod, else a module path."""
+        replaces: dict[str, str] = {}
+        here = PurePosixPath(from_dir)
+        for d in [here, *here.parents]:
+            if d.as_posix() in self.replaces:
+                replaces = self.replaces[d.as_posix()]
+                break
         parts = path.split("/")
         for n in range(len(parts), 0, -1):
-            d = self.prefixes.get("/".join(parts[:n]))
+            prefix = "/".join(parts[:n])
+            d = replaces.get(prefix, self.prefixes.get(prefix))
             if d is not None:
                 return PurePosixPath(d, *parts[n:]).as_posix()
         return None
@@ -230,6 +243,7 @@ def _modules(root: Path, dirs: set[str]) -> _Modules:
                 out.roots[rel] = module
                 out.prefixes.setdefault(module, rel)
             gomod = (PurePosixPath(rel) / "go.mod").as_posix()
+            mine = out.replaces[rel] = {}
             for i, (old, new) in enumerate(replaces):
                 if i == MAX_REPLACES:
                     out.skipped.append(gomod)
@@ -244,7 +258,7 @@ def _modules(root: Path, dirs: set[str]) -> _Modules:
                         out.skipped.append(gomod)
                     continue
                 if found:
-                    out.prefixes[old] = target.relative_to(root).as_posix()
+                    mine[old] = target.relative_to(root).as_posix()
     out.files.sort()
     out.skipped.sort()
     return out
@@ -291,6 +305,8 @@ class _Ctx:
     pkg: str
     imports: dict[str, str]  # alias -> import path
     dots: list[str]
+    # import path -> the repo package it names, whose path differs under a replace
+    targets: dict[str, str] = field(default_factory=dict)
 
 
 def _typeref(node, ctx: _Ctx) -> TypeRef | None:
@@ -313,7 +329,7 @@ def _typeref(node, ctx: _Ctx) -> TypeRef | None:
             return None
         # A qualifier that is no import this can name is still an import: a library.
         path = ctx.imports.get(_text(alias))
-        return EXTERNAL if path is None else (path, _text(name))
+        return EXTERNAL if path is None else (ctx.targets.get(path, path), _text(name))
     return None
 
 
@@ -401,6 +417,13 @@ class _Repo:
         self.tops: dict[tuple[str, int], str] = {}  # (file, start byte) -> qualname
         self.method_names: dict[TypeRef, set[str]] = {}
         self.by_method: dict[str, list[tuple[TypeRef, _Def]]] = {}
+        # Every file's package path first: a type named through an import is recorded
+        # under the path of the package the import resolves to.
+        for rel in files:
+            self.context(rel)
+        for ctx in self.ctx.values():
+            paths = {*ctx.imports.values(), *ctx.dots}
+            ctx.targets = {p: t for p in paths if (t := self.pkg_of_import(p, ctx)) is not None}
         for rel in files:
             self.index(rel)
         for name in self.by_method:
@@ -410,7 +433,7 @@ class _Repo:
         data = opengrep.read_source(self.root / rel, self.root)
         return None if data is None else self.parser.parse(data).root_node
 
-    def index(self, rel: str) -> None:
+    def context(self, rel: str) -> None:
         tree = self.parse(rel)
         if tree is None:
             return
@@ -424,8 +447,15 @@ class _Repo:
         else:
             self.dir_pkg.setdefault(d, path)
         imports, dots = _imports(tree)
-        ctx = self.ctx[rel] = _Ctx(rel, path, imports, dots)
-        pkg = self.pkgs.setdefault(path, _Pkg())
+        self.ctx[rel] = _Ctx(rel, path, imports, dots)
+        self.pkgs.setdefault(path, _Pkg())
+
+    def index(self, rel: str) -> None:
+        tree = self.parse(rel)
+        if tree is None or rel not in self.ctx:
+            return
+        ctx = self.ctx[rel]
+        pkg = self.pkgs[ctx.pkg]
         used: set[str] = set()
         for node in tree.named_children:
             if node.type in ("function_declaration", "method_declaration"):
@@ -518,8 +548,8 @@ class _Repo:
 
     # -- lookups --------------------------------------------------------------
 
-    def pkg_of_import(self, path: str) -> str | None:
-        d = self.modules.directory(path)
+    def pkg_of_import(self, path: str, ctx: _Ctx) -> str | None:
+        d = self.modules.directory(path, str(PurePosixPath(ctx.rel).parent))
         return None if d is None else self.dir_pkg.get(d)
 
     def canon(self, ref: TypeRef | None) -> TypeRef | None:
@@ -567,7 +597,7 @@ class _Repo:
             return None
         found = set()
         for how in hows:
-            if how is not None and how[0] == "call":
+            if how is not None and len(how) == 5:  # a call; a TypeRef has two parts
                 _, rel, alias, fname, index = how
                 how = self.call_result(self.ctx[rel], alias, fname, index)
             found.add(how)
@@ -578,7 +608,7 @@ class _Repo:
         if alias is None:
             defs = self.pkgs[ctx.pkg].funcs.get(fname, [])
         elif alias in ctx.imports:
-            target = self.pkg_of_import(ctx.imports[alias])
+            target = self.pkg_of_import(ctx.imports[alias], ctx)
             if target is None:
                 return EXTERNAL
             defs = self.pkgs[target].funcs.get(fname, [])
@@ -761,7 +791,7 @@ class _Scope:
                 return None
             alias = _text(operand) if operand.type == "identifier" else None
             if alias is not None and self.imported(alias, operand.start_byte):
-                target = self.repo.pkg_of_import(self.ctx.imports.get(alias, alias))
+                target = self.repo.pkg_of_import(self.ctx.imports.get(alias, alias), self.ctx)
                 return EXTERNAL if target is None else self.repo.var_type(target, _text(name))
             base = self.type_of(operand)
             if base is None:
@@ -814,7 +844,7 @@ class _Scope:
         alias = _text(operand) if operand.type == "identifier" else None
         if alias is not None and self.imported(alias, operand.start_byte):
             path = ctx.imports.get(alias, alias)
-            target = repo.pkg_of_import(path)
+            target = repo.pkg_of_import(path, ctx)
             if target is None:
                 return [(f"{path}.{name}", None, None, None)], "type-resolved"
             return self.in_package(target, name, [], qualified=path)
@@ -831,7 +861,7 @@ class _Scope:
         if name in pkg.vars:
             return [], "unresolved"  # a func-valued variable
         for path in dots:
-            target = self.repo.pkg_of_import(path)
+            target = self.repo.pkg_of_import(path, self.ctx)
             if target is None:
                 return [(f"{path}.{name}", None, None, None)], "type-resolved"
             found, how = self.in_package(target, name, [])
@@ -1387,8 +1417,9 @@ def module_files(root: Path, files: list[str]) -> list[str]:
 
 def _env(root: Path, files: list[str]) -> dict:
     """Everything the edges and tables depend on: the code, the grammar, every .go
-    file, and the go.mod and go.sum files governing them."""
-    mods = module_files(root, files)
+    file, the go.mod and go.sum files governing them, and the module map they give
+    (a replace target can change with no file changing: a retargeted symlink)."""
+    mods = _modules(root, {str(PurePosixPath(f).parent) for f in files})
     try:
         sitter = importlib.metadata.version("tree-sitter")
     except importlib.metadata.PackageNotFoundError:
@@ -1397,7 +1428,8 @@ def _env(root: Path, files: list[str]) -> dict:
         "format": CACHE_FORMAT,
         "resolver": RESOLVER,
         "grammar": [sitter, version()],
-        "tree": {rel: _digest(root, rel) for rel in [*files, *mods]},
+        "tree": {rel: _digest(root, rel) for rel in [*files, *mods.files]},
+        "modules": [mods.roots, mods.prefixes, mods.replaces],
     }
 
 

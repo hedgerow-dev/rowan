@@ -15,7 +15,7 @@ import hashlib
 import json
 from collections.abc import Iterable
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -230,19 +230,28 @@ class ScanResult(_Frozen):
         return self
 
 
-def hash_inputs(paths_and_bytes: Iterable[tuple[str, bytes]]) -> str:
+def hash_inputs(paths_and_bytes: Iterable[tuple[str, bytes | Path]]) -> str:
     """Return the sha256 hex of the scanned inputs.
 
     Hashes the sorted (repo-relative path, sha256 of content) pairs, so the
     result depends on what was scanned, not on walk order or where the repo
-    sits on disk.
+    sits on disk. Content given as a Path is read in chunks, so a file of any
+    size is never held whole.
     """
-    pairs = sorted(
-        (_check_repo_path(path), hashlib.sha256(data).hexdigest()) for path, data in paths_and_bytes
-    )
+    pairs = sorted((_check_repo_path(path), _sha256_hex(data)) for path, data in paths_and_bytes)
     digest = hashlib.sha256()
     for path, content_hash in pairs:
         digest.update(f"{path}\0{content_hash}\n".encode())
+    return digest.hexdigest()
+
+
+def _sha256_hex(data: bytes | Path) -> str:
+    if isinstance(data, bytes):
+        return hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256()
+    with open(data, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
     return digest.hexdigest()
 
 
