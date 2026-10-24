@@ -150,7 +150,7 @@ class Repo:
             self.trees[rel] = _parse(self.root, rel) if rel.endswith(".py") else None
         return self.trees[rel]
 
-    def predicate(self, rel: str, name: str, cwe: str) -> int | None:
+    def predicate(self, rel: str, name: str, cwe: str, direct: bool = True) -> int | None:
         """The index of the positional parameter that function `name`, as seen
         from file `rel`, checks with a closed shape and returns a true value only
         when it passed:
@@ -168,13 +168,15 @@ class Repo:
         there (_find_def). Every return of a value that is not a false constant
         must be behind a guard on the parameter, by the rules _guard applies to a
         sink, or return a closed-shape check itself (_returns_checked). Checks
-        inside the helper do not follow further helpers."""
-        key = (rel, name, cwe)
+        inside the helper do not follow further helpers. With `direct` False the
+        caller's sink reads something built from the argument, not the argument
+        itself, so only checks that are not containment count (_same_value)."""
+        key = (rel, name, cwe, direct)
         if key not in self.predicates:
-            self.predicates[key] = self._predicate(rel, name, cwe)
+            self.predicates[key] = self._predicate(rel, name, cwe, direct)
         return self.predicates[key]
 
-    def _predicate(self, rel: str, name: str, cwe: str) -> int | None:
+    def _predicate(self, rel: str, name: str, cwe: str, direct: bool) -> int | None:
         found = self._find_def(rel, name)
         if found is None:
             return None
@@ -185,11 +187,13 @@ class Repo:
         consts = _module_strings(self.tree(home))
         colls = self.constant_colls(home)
         for i, param in enumerate(params):
-            if _returns_checked(func, param, cwe, consts, colls, home):
+            if _returns_checked(func, param, cwe, consts, colls, home, direct):
                 return i
         return None
 
-    def raiser(self, rel: str, name: str, cwe: str, depth: int = 0) -> frozenset[int]:
+    def raiser(
+        self, rel: str, name: str, cwe: str, depth: int = 0, direct: bool = True
+    ) -> frozenset[int]:
         """The positional parameters that function `name`, as seen from `rel`,
         raises on unless they pass a closed-shape check, on every path through it:
 
@@ -201,14 +205,14 @@ class Repo:
         A call `validate_in_root(ROOT, p)` as a statement is then a guard on p.
         The check may also be a call to another such function, inside a `try`
         whose handlers all raise again (translating the error), up to three
-        functions deep."""
-        key = ("raise", rel, name, cwe)
+        functions deep. `direct` as for predicate."""
+        key = ("raise", rel, name, cwe, direct)
         if key not in self.predicates:
             self.predicates[key] = frozenset()  # a recursive function checks nothing
-            self.predicates[key] = self._raiser(rel, name, cwe, depth)
+            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct)
         return self.predicates[key]
 
-    def _raiser(self, rel: str, name: str, cwe: str, depth: int) -> frozenset[int]:
+    def _raiser(self, rel: str, name: str, cwe: str, depth: int, direct: bool) -> frozenset[int]:
         found = self._find_def(rel, name)
         if found is None:
             return frozenset()
@@ -218,11 +222,18 @@ class Repo:
         return frozenset(
             i
             for i, param in enumerate(params)
-            if self._checks(home, func.body, {param}, cwe, consts, depth)
+            if self._checks(home, func.body, {param}, cwe, consts, depth, direct)
         )
 
     def _checks(
-        self, home: str, body: list[ast.stmt], names: set[str], cwe: str, consts, depth: int
+        self,
+        home: str,
+        body: list[ast.stmt],
+        names: set[str],
+        cwe: str,
+        consts,
+        depth: int,
+        direct: bool,
     ) -> bool:
         """A statement in `body`, reached on every path, raises unless one of
         `names` passes a check. Names assigned from a normalizing call on one of
@@ -244,39 +255,34 @@ class Repo:
                 if collapsed is not None and _call_name(stmt.value) in _COLLAPSERS:
                     collapsed.add(stmt.targets[0].id)
                 continue
-            if isinstance(stmt, ast.If) and _raises(stmt.body):
-                ctx = _Ctx(names, collapsed, cwe, consts, self, home, self.constant_colls(home))
-                if _classify(stmt.test, ctx):
-                    return True
-            if self.checking_call(stmt, home, names, cwe, depth + 1):
+            colls = self.constant_colls(home)
+            ctx = _Ctx(names, collapsed, cwe, consts, self, home, colls, direct=direct)
+            if isinstance(stmt, ast.If) and _raises(stmt.body) and _classify(stmt.test, ctx):
+                return True
+            if self.checking_call(stmt, home, ctx, depth + 1):
                 return True
             if (
                 isinstance(stmt, ast.Try)
                 and stmt.handlers
                 and all(_raises(h.body) for h in stmt.handlers)
-                and self._checks(home, stmt.body, names, cwe, consts, depth)
+                and self._checks(home, stmt.body, names, cwe, consts, depth, direct)
             ):
                 return True
         return False
 
-    def checking_call(
-        self,
-        stmt: ast.stmt,
-        rel: str,
-        names: set[str],
-        cwe: str,
-        depth: int,
-        joins: frozenset[str] = frozenset(),
-    ) -> bool:
+    def checking_call(self, stmt: ast.stmt, rel: str, ctx: "_Ctx", depth: int) -> bool:
         """`stmt` is a call, as a statement, to a function that raises unless the
-        argument it gets from `names` passes a check (see raiser)."""
+        argument it gets from ctx's names passes a check (see raiser)."""
         if depth > 2 or not isinstance(stmt, ast.Expr):
             return False
         call = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
             return False
-        checked = self.raiser(rel, call.func.id, cwe, depth)
-        return any(i < len(call.args) and _is_subject(call.args[i], names, joins) for i in checked)
+        for direct in (True, False):
+            checked = self.raiser(rel, call.func.id, ctx.cwe, depth, direct)
+            if any(i < len(call.args) and _checked_arg(call.args[i], ctx, direct) for i in checked):
+                return True
+        return False
 
     def _find_def(self, rel: str, name: str) -> tuple[str, ast.FunctionDef] | None:
         """The module-level `def name` that `name` means in `rel`: one there, or
@@ -470,7 +476,13 @@ def _stores(func: ast.AST, name: str) -> int:
 
 
 def _returns_checked(
-    func: ast.AST, param: str, cwe: str, consts: dict[str, str], colls: frozenset[str], file: str
+    func: ast.AST,
+    param: str,
+    cwe: str,
+    consts: dict[str, str],
+    colls: frozenset[str],
+    file: str,
+    direct: bool = True,
 ) -> bool:
     """Every return of `func` that may give a true value either is a closed-shape
     check on `param` or sits behind one, by the rules a sink gets (_guard), and
@@ -497,7 +509,9 @@ def _returns_checked(
         ]
         if on_line != [ret]:
             return False
-        kind = _guard(None, func, param, ret.lineno, cwe, consts, colls, file, ret.value)[0]
+        kind = _guard(
+            None, func, param, ret.lineno, cwe, consts, colls, file, ret.value, direct=direct
+        )[0]
         if kind is None or kind == "candidate":
             return False
     return True
@@ -582,8 +596,10 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
     joins = _sink_joins(flow[-1].snippet, var)
+    direct = _sink_direct(flow[-1].snippet, var)
     consts = _module_strings(tree)
-    return _guard(repo, func, var, sink_line, cwe, consts, colls, flow[-1].file, joins=joins)
+    file = flow[-1].file
+    return _guard(repo, func, var, sink_line, cwe, consts, colls, file, joins=joins, direct=direct)
 
 
 def _guard(
@@ -597,6 +613,7 @@ def _guard(
     file: str,
     value: ast.expr | None = None,
     joins: frozenset[str] = frozenset(),
+    direct: bool = True,
 ) -> tuple[str | None, int]:
     """The guard on `var` that protects line `sink_line` of `func`: (kind or
     "candidate", guard line), or (None, 0). With `repo` None the function is a
@@ -617,11 +634,13 @@ def _guard(
         names = {var} | _aliases(func, before, var, sink_line)
         # Inside a helper (repo None) a name assigned from realpath(var) and the like
         # stands for var; at a sink only one assigned from the join the sink reads.
-        names |= _derived(func, before, names, joins, joins_only=repo is not None)
+        derived = _derived(func, before, names, joins, joins_only=repo is not None)
+        names |= derived
+        jnames = frozenset(derived) if repo is not None else frozenset()
         collapsed = None
         if cwe == "CWE-22":
             collapsed = _collapsed(func, before, names, sink_line)
-        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local, joins)
+        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames)
 
     if value is not None:
         kind = _classify(ast.UnaryOp(op=ast.Not(), operand=value), ctx_before(sink_line))
@@ -633,8 +652,7 @@ def _guard(
             callee = call.func if isinstance(call, ast.Call) else None
             if repo is None or (isinstance(callee, ast.Name) and callee.id in local):
                 continue
-            names = ctx_before(stmt.lineno).names
-            if repo.checking_call(stmt, file, names, cwe, 0, joins) and not _reassigned(
+            if repo.checking_call(stmt, file, ctx_before(stmt.lineno), 0) and not _reassigned(
                 func, var, stmt.end_lineno, sink_line
             ):
                 return "helper", stmt.lineno
@@ -917,6 +935,11 @@ class _Ctx:
     colls: frozenset[str] = frozenset()  # the module's constant collections
     local: frozenset[str] = frozenset()  # names the enclosing function binds itself
     joins: frozenset[str] = frozenset()  # bases of the join(BASE, var) the sink reads
+    # Whether the sink reads var itself (maybe through realpath and the like): a
+    # containment check proves where the checked value is, so it covers the sink
+    # only when that is the value the sink reads (_same_value).
+    direct: bool = True
+    jnames: frozenset[str] = frozenset()  # names assigned from the join the sink reads
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -963,8 +986,30 @@ def _helper_predicate(call: ast.Call, ctx: _Ctx) -> bool:
     shape. A name the calling function binds itself is not that function."""
     if ctx.repo is None or not isinstance(call.func, ast.Name) or call.func.id in ctx.local:
         return False
-    i = ctx.repo.predicate(ctx.file, call.func.id, ctx.cwe)
-    return i is not None and i < len(call.args) and _is_subject(call.args[i], ctx.names, ctx.joins)
+    for direct in (True, False):
+        i = ctx.repo.predicate(ctx.file, call.func.id, ctx.cwe, direct)
+        if i is not None and i < len(call.args) and _checked_arg(call.args[i], ctx, direct):
+            return True
+    return False
+
+
+def _same_value(expr: ast.expr, ctx: _Ctx) -> bool:
+    """For a containment check (a prefix, commonpath, parents, is_relative_to):
+    the checked expression is the value the sink reads. realpath(x) inside BASE
+    says nothing about join(BASE, x): with x = "../../etc/passwd" and a working
+    directory deep inside BASE, the check passes and the join escapes. A URL
+    prefix that fixes the host holds for whatever is appended, so for SSRF any
+    form of the value counts."""
+    if ctx.cwe != "CWE-22":
+        return _is_subject(expr, ctx.names, ctx.joins)
+    names = ctx.names if ctx.direct else ctx.jnames
+    return _is_subject(expr, names, ctx.joins, ctx.names)
+
+
+def _checked_arg(arg: ast.expr, ctx: _Ctx, direct: bool) -> bool:
+    """A helper's argument, for a helper judged with `direct` (Repo.predicate):
+    one that may make containment checks needs the very value the sink reads."""
+    return _same_value(arg, ctx) if direct else _is_subject(arg, ctx.names, ctx.joins)
 
 
 def _is_collapsed(expr: ast.expr, ctx: _Ctx) -> bool:
@@ -988,7 +1033,7 @@ def _in_parents(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
     if not (isinstance(side, ast.Attribute) and side.attr == "parents"):
         return None
     subject = side.value
-    if _is_subject(subject, ctx.names, ctx.joins) and _is_collapsed(subject, ctx):
+    if _same_value(subject, ctx) and _is_collapsed(subject, ctx):
         return "containment"
     return None
 
@@ -1044,7 +1089,7 @@ def _commonpath(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
             isinstance(side, ast.Call)
             and _call_name(side) == "commonpath"
             and any(
-                _is_subject(e, ctx.names, ctx.joins) and _is_collapsed(e, ctx)
+                _same_value(e, ctx) and _is_collapsed(e, ctx)
                 for arg in side.args
                 for e in (arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg])
             )
@@ -1067,7 +1112,7 @@ def _prefix(call: ast.Call, ctx: _Ctx) -> bool:
     if not (isinstance(call.func, ast.Attribute) and call.func.attr == "startswith"):
         return False
     subject = call.func.value
-    if not (_is_collapsed(subject, ctx) and _is_subject(subject, ctx.names, ctx.joins)):
+    if not (_is_collapsed(subject, ctx) and _same_value(subject, ctx)):
         return False
     if len(call.args) != 1:
         return False
@@ -1210,7 +1255,7 @@ def _is_relative_to(call: ast.Call, ctx: _Ctx) -> bool:
     return (
         isinstance(call.func, ast.Attribute)
         and call.func.attr == "is_relative_to"
-        and _is_subject(call.func.value, ctx.names, ctx.joins)
+        and _same_value(call.func.value, ctx)
         and _is_collapsed(call.func.value, ctx)
     )
 
@@ -1354,24 +1399,30 @@ def _is_predicate(test: ast.expr, names: set[str]) -> bool:
     return False
 
 
-def _is_subject(expr: ast.expr, names: set[str], joins: frozenset[str] = frozenset()) -> bool:
+def _is_subject(
+    expr: ast.expr,
+    names: set[str] | frozenset[str],
+    joins: frozenset[str] = frozenset(),
+    inner: set[str] | None = None,
+) -> bool:
     """`x` itself, or x passed through realpath, abspath, normpath, Path(...) or
     .resolve(), which name the same file. With `joins`, also os.path.join(BASE,
     ..., x) or Path(BASE, ..., x) whose leading arguments are one of those bases:
-    the join the sink reads. A join with another base, or a check of a join when
-    the sink reads x itself, is a different file."""
+    the join the sink reads, with x among `inner` (default `names`). A join with
+    another base, or a check of a join when the sink reads x itself, is a
+    different file."""
     if isinstance(expr, ast.Name):
         return expr.id in names
     if not isinstance(expr, ast.Call):
         return False
     base = _join_base(expr)
     if base is not None:
-        return base in joins and _is_subject(expr.args[-1], names)
+        return base in joins and _is_subject(expr.args[-1], names if inner is None else inner)
     if _call_name(expr) not in _NORMALIZERS:
         return False
     if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
-        return _is_subject(expr.func.value, names, joins)
-    return len(expr.args) == 1 and _is_subject(expr.args[0], names, joins)
+        return _is_subject(expr.func.value, names, joins, inner)
+    return len(expr.args) == 1 and _is_subject(expr.args[0], names, joins, inner)
 
 
 def _join_base(call: ast.Call) -> str | None:
@@ -1391,6 +1442,16 @@ def _join_base(call: ast.Call) -> str | None:
     else:
         path_join = isinstance(func, ast.Attribute) and func.attr in ("Path", "PurePath")
     return "|".join(ast.dump(a) for a in call.args[:-1]) if path_join else None
+
+
+def _sink_direct(snippet: str, var: str) -> bool:
+    """Whether the sink expression is var itself, maybe inside realpath() and the
+    like, which name the same file."""
+    try:
+        expr = ast.parse(snippet.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return _is_subject(expr, {var})
 
 
 def _sink_joins(snippet: str, var: str) -> frozenset[str]:
@@ -1562,15 +1623,18 @@ class _Foreign:
         except resolve_ts.ResolverError:
             return {}
 
-    def helper(self, file: str, call: dict, i: int, cwe: str, nil: bool) -> str | None:
+    def helper(
+        self, file: str, call: dict, i: int, cwe: str, nil: bool, direct: bool = True
+    ) -> str | None:
         """The kind of check the function that `call` in `file` resolves to makes
         on its i-th parameter before it returns true (nil when `nil`), or None.
-        The call must have one edge, type-resolved, to a function in the repo."""
+        The call must have one edge, type-resolved, to a function in the repo.
+        `direct` as for Repo.predicate."""
         found = self.calls.get((file, call["line"], call["col"]), [])
         if len(found) != 1 or found[0].how != "type-resolved" or not found[0].callee_file:
             return None
         edge = found[0]
-        key = (edge.callee_file, edge.callee_line, i, cwe, nil)
+        key = (edge.callee_file, edge.callee_line, i, cwe, nil, direct)
         if key not in self.helpers:
             self.helpers[key] = None
             facts = (
@@ -1580,7 +1644,8 @@ class _Foreign:
             # A malformed form is no helper.
             with contextlib.suppress(KeyError, IndexError, TypeError, ValueError, RecursionError):
                 if len(funcs) == 1:
-                    self.helpers[key] = _ir_helper(funcs[0], i, cwe, nil, facts["lang"])
+                    lang = facts["lang"]
+                    self.helpers[key] = _ir_helper(funcs[0], i, cwe, nil, lang, direct)
         return self.helpers[key]
 
 
@@ -1610,13 +1675,16 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
     if var is None:
         return None
 
-    def helper(call: dict, i: int, nil: bool) -> str | None:
-        return foreign.helper(finding.sink.file, call, i, finding.cwe, nil)
+    def helper(call: dict, i: int, nil: bool, direct: bool) -> str | None:
+        return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct)
 
-    return _ir_guard(func, var, sink_line, finding.cwe, facts["lang"], helper)
+    direct = _ir_sink_direct(flow[-1].snippet, var)
+    return _ir_guard(func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct)
 
 
-def _ir_helper(func: dict, i: int, cwe: str, nil: bool, lang: str) -> str | None:
+def _ir_helper(
+    func: dict, i: int, cwe: str, nil: bool, lang: str, direct: bool = True
+) -> str | None:
     """_returns_checked on the neutral form: "helper" when every return of a value
     that may pass (true, or nil when `nil`) is a closed-shape check on the i-th
     parameter or sits behind one, and the function never stores to it; else None.
@@ -1646,19 +1714,27 @@ def _ir_helper(func: dict, i: int, cwe: str, nil: bool, lang: str) -> str | None
         for stmt, _ in [*returns, *others]:
             if stmt is not ret and id(stmt) not in above and stmt["line"] <= line <= stmt["end"]:
                 return None
-        if not _ir_guard(func, param, line, cwe, lang, None, None if nil else ret):
+        if not _ir_guard(func, param, line, cwe, lang, None, None if nil else ret, direct):
             return None
     return "helper"
 
 
 def _ir_guard(
-    func: dict, var: str, sink_line: int, cwe: str, lang: str, helper, ret: dict | None = None
+    func: dict,
+    var: str,
+    sink_line: int,
+    cwe: str,
+    lang: str,
+    helper,
+    ret: dict | None = None,
+    direct: bool = True,
 ) -> str | None:
     """The kind of guard on `var` that protects line `sink_line` of `func`, or
     None. `helper(call, i, nil)` judges a call to a repo function; None inside a
     helper, which follows no further helper and lets a name assigned once from a
     collapsing call on the checked value count as it. `ret`, a return statement
-    at the line, may hold the check itself."""
+    at the line, may hold the check itself. `direct`: the sink reads var itself, so
+    a containment (prefix) check on it covers the sink (_same_value)."""
     found, dominating = _ir_dominating(func["body"], sink_line)
     if not found:
         return None
@@ -1668,6 +1744,7 @@ def _ir_guard(
         init = stmt.get("init", [])
         assigns = [a for s in before for a in s.get("assigns", ())] + init
         ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, lang, assigns, helper)
+        ctx.direct = direct
         # Go's `if x := other; ...` tests a new x, not the one the sink reads.
         shadowed = {t for a in init for t in a["targets"]}
         ctx.names -= shadowed
@@ -1693,6 +1770,23 @@ def _ir_guard(
         if kind and not _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
             return kind
     return None
+
+
+# Calls that name the same file as their one argument, at a TypeScript, JavaScript or
+# Go sink: the sink still reads the checked value (_ir_sink_direct).
+_IR_SAME_FILE = re.compile(
+    r"(?:filepath\.(?:Clean|Abs|EvalSymlinks)|path\.(?:Clean|resolve|normalize)"
+    r"|fs\.realpathSync|path\.posix\.(?:resolve|normalize))\(\s*([\w$]+)\s*\)"
+)
+
+
+def _ir_sink_direct(snippet: str, var: str) -> bool:
+    """Whether the sink expression is var itself, or var in one call that names the
+    same file. A containment check on var covers nothing else: path.join(BASE, var)
+    escapes BASE for var = "../../etc/passwd" with a working directory inside it."""
+    text = snippet.strip()
+    m = _IR_SAME_FILE.fullmatch(text)
+    return text == var or (m is not None and m.group(1) == var)
 
 
 def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
@@ -1784,6 +1878,7 @@ class _IrCtx:
         self.func, self.line, self.sink_line = func, line, sink_line
         self.cwe, self.lang, self.assigns = cwe, lang, assigns
         self.helper = helper
+        self.direct = True  # the sink reads var itself (_ir_guard)
         self.names = {var}
         for a in assigns:
             target, value = a["targets"][0], a["value"] or {}
@@ -1847,6 +1942,8 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
     if host:
         return None
     if "prefix" in test:
+        if not ctx.direct and ctx.cwe == "CWE-22":
+            return None  # a containment check covers only the path it checked
         prefix = test["prefix"]
         if ctx.cwe == "CWE-22":
             collapsed = subject.get("collapsed") or subject["name"] in ctx.collapsed
@@ -1883,7 +1980,7 @@ def _ir_call(test: dict, ctx: _IrCtx) -> str | None:
     if ctx.helper is None:
         return None
     for i, arg in enumerate(test["call"]["args"]):
-        if _ir_tested(arg, ctx) and ctx.helper(test["call"], i, test.get("nil", False)):
+        if _ir_tested(arg, ctx) and ctx.helper(test["call"], i, test.get("nil", False), ctx.direct):
             return "helper"
     return None
 

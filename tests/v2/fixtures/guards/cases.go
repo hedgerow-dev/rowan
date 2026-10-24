@@ -504,3 +504,18 @@ func kept_path_join_derived_other_base(p string) {
 	}
 	os.ReadFile(filepath.Join(otherDir, p)) // sink: filepath.Join(otherDir, p)
 }
+
+// The reverse: a containment check on p itself says nothing about Join(baseDir, p).
+func kept_path_clean_checked_join_sink(p string) {
+	if !strings.HasPrefix(filepath.Clean(p), baseDir+"/") {
+		return
+	}
+	os.ReadFile(filepath.Join(baseDir, p)) // sink: filepath.Join(baseDir, p)
+}
+
+func guarded_path_regex_join_sink(p string) {
+	if !nameRE.MatchString(p) {
+		return
+	}
+	os.ReadFile(filepath.Join(baseDir, p)) // sink: filepath.Join(baseDir, p)
+}

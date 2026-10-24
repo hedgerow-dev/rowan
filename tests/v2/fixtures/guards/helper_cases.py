@@ -254,3 +254,15 @@ def kept_path_join_helper_open_other_base(p):
 def kept_path_join_raiser_open_bare(p):
     check_under_base(p)
     return open(p)  # sink: p
+
+
+def kept_path_helper_realpath_open_join(path):
+    if not inside_base(path):
+        raise PermissionError(path)
+    return open(os.path.join(BASE_DIR, path))  # sink: os.path.join(BASE_DIR, path)
+
+
+def guarded_path_helper_regex_open_join(name):
+    if not valid_name(name):
+        abort(400)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)

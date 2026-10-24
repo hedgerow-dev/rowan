@@ -659,3 +659,20 @@ def kept_path_join_inline_check_open_other_base(p):
     if not os.path.realpath(os.path.join(BASE_DIR, p)).startswith(BASE_DIR + os.sep):
         raise PermissionError(p)
     return open(os.path.join(OTHER_DIR, p))  # sink: os.path.join(OTHER_DIR, p)
+
+
+# The reverse: a containment check on x itself says nothing about join(BASE, x). With
+# x = "../../etc/passwd" and a working directory deep inside BASE_DIR, realpath(x)
+# passes while join(BASE_DIR, x) escapes. A shape check on x still covers the join.
+
+
+def kept_path_realpath_checked_open_join(p):
+    if not os.path.realpath(p).startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)
+
+
+def guarded_path_regex_open_join(name):
+    if not re.fullmatch(r"[a-z]{1,20}", name):
+        raise PermissionError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)

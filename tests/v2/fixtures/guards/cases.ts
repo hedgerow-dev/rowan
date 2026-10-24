@@ -509,3 +509,14 @@ function kept_path_inline_resolve_base_raw_sink(p: string) {
   if (!path.resolve(BASE_DIR, p).startsWith(BASE_DIR + "/")) throw new Error("outside");
   return fs.readFileSync(p); // sink: p
 }
+
+// The reverse: a containment check on p itself says nothing about join(BASE_DIR, p).
+function kept_path_resolve_checked_join_sink(p: string) {
+  if (!path.resolve(p).startsWith(BASE_DIR + "/")) throw new Error("outside");
+  return fs.readFileSync(path.join(BASE_DIR, p)); // sink: path.join(BASE_DIR, p)
+}
+
+function guarded_path_regex_join_sink(p: string) {
+  if (!/^[a-z]{1,20}$/.test(p)) throw new Error("bad name");
+  return fs.readFileSync(path.join(BASE_DIR, p)); // sink: path.join(BASE_DIR, p)
+}
