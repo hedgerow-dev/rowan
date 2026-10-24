@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import crossfile, opengrep, resolve_py, resolve_ts
+from rowan2 import crossfile, opengrep, resolve_ts
 from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -173,15 +173,15 @@ def _concrete_base(root: Path) -> Path:
 
 
 @needs_engines
-def test_override_fan_out_past_the_bound_adds_none_and_counts_in_bounds_hit(tmp_path, monkeypatch):
+def test_a_sink_in_an_override_is_reached_however_many_overrides_there_are(tmp_path, monkeypatch):
+    # Back from the sink in the override to the call is one edge: the cap on overrides
+    # (crossfile.MAX_TARGETS) only stops the walk into all of their return values.
     root = _concrete_base(tmp_path)
     before = scan(root, load_rules())
     assert _got(before) == {("shell.ts", 6, "http_input")}
-    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 0)
+    monkeypatch.setattr(crossfile, "MAX_TARGETS", 0)
     after = scan(root, load_rules())
-    assert after.findings == []
-    bounds = after.coverage["typescript"].bounds_hit
-    assert bounds == before.coverage["typescript"].bounds_hit + 1
+    assert _got(after) == _got(before)
 
 
 @needs_engines

@@ -933,6 +933,7 @@ def _file(repo: _Repo, rel: str) -> tuple[dict, list[CallEdge]]:
     data = opengrep.read_source(repo.root / rel, repo.root)
     table = {"file": rel, "funcs": [], "params": [], "calls": [], "returns": [], "spans": []}
     table["variadic"], table["results"], table["assigns"] = [], [], []
+    table["structs"] = []
     if data is None or rel not in repo.ctx:
         return table, []
     tree = repo.parser.parse(data).root_node
@@ -967,6 +968,8 @@ def _file(repo: _Repo, rel: str) -> tuple[dict, list[CallEdge]]:
             _assigns(table, node)
         if t == "call_expression":
             _call(table, edges, node, frames, scope, off, rel)
+        if t == "composite_literal":
+            _struct(table, node, repo, ctx)
         stack.extend((c, frames, scope) for c in reversed(node.children))
     return table, edges
 
@@ -1015,6 +1018,18 @@ def _frame(repo: _Repo, ctx: _Ctx, node, frames: tuple, used: set[str], off: _Of
         "variadic": variadic,
         "errors": errors,
     }
+
+
+def _struct(table: dict, node, repo: _Repo, ctx: _Ctx) -> None:
+    """A literal of a repo struct type, with the fields that type declares itself: one
+    of them the literal leaves out is its zero value, not one promoted from an embedded
+    field (Fields.value)."""
+    kind = node.child_by_field_name("type")
+    if kind is None or kind.type not in ("type_identifier", "qualified_type"):
+        return
+    typ = repo.type(repo.canon(_typeref(kind, ctx)))
+    if typ is not None and typ.kind == "struct":
+        table["structs"].append([node.start_byte, node.end_byte, sorted(typ.fields)])
 
 
 def _returns(table: dict, node, frame: dict) -> None:
@@ -1081,6 +1096,235 @@ def _call(table, edges, node, frames, scope, off: _Offsets, rel: str) -> None:
 # ---------------------------------------------------------------------------
 # Entry point and cache
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Struct fields, for rowan2.crossfile
+# ---------------------------------------------------------------------------
+#
+# Opengrep taints a whole composite literal when one field is tainted, and a field read
+# of a tainted parameter as tainted as the parameter. So `fetch(&Req{Q: input, Model:
+# loaded})` with a sink on `req.Model.URL` in fetch reads as if the input reached it.
+# These facts let rowan2.crossfile follow the one field instead, where that is sound:
+# the callee reads `p.F` and never changes p or p.F (nor hands p on, nor calls a method
+# that may), and the caller passes a typed, keyed literal, or a name declared once from
+# one and used nowhere else, whose F is then the only value the callee can read.
+
+
+@dataclass
+class _Uses:
+    decls: list = field(default_factory=list)  # the nodes declaring the name
+    writes: set[str] = field(default_factory=set)  # fields written; "" for the name itself
+    bare: list = field(default_factory=list)  # other uses: handed on, copied, &name
+    methods: list[tuple[int, int]] = field(default_factory=list)  # name.M(...): (line, col)
+
+
+def _strip(node):
+    """The expression under parentheses."""
+    while node is not None and node.type == "parenthesized_expression" and node.named_children:
+        node = node.named_children[0]
+    return node
+
+
+def _deref(node):
+    """The expression under parentheses, & and *."""
+    node = _strip(node)
+    while node is not None and node.type == "unary_expression":
+        if _text(node.child_by_field_name("operator")) not in ("&", "*"):
+            break
+        node = _strip(node.child_by_field_name("operand"))
+    return node
+
+
+class Fields:
+    """Field facts of one Go file, parsed on first use. Offsets are bytes, as in the
+    resolver's tables and Opengrep's answers."""
+
+    def __init__(self, root: Path, rel: str):
+        self.data = opengrep.read_source(Path(root) / rel, Path(root)) or b""
+        self.parsed = None
+
+    def tree(self):
+        if self.parsed is None:
+            tree = _parser().parse(self.data).root_node
+            self.parsed = False if tree.has_error else tree
+        return self.parsed or None
+
+    def node(self, start: int, end: int):
+        tree = self.tree()
+        node = tree.descendant_for_byte_range(start, end) if tree is not None else None
+        if node is None or (node.start_byte, node.end_byte) != (start, end):
+            return None
+        return node
+
+    def func(self, start: int):
+        tree = self.tree()
+        node = tree.descendant_for_byte_range(start, start) if tree is not None else None
+        while node is not None and not (node.type in _FUNCS and node.start_byte == start):
+            node = node.parent
+        return node
+
+    def read(self, start: int, end: int, name: str) -> str | None:
+        """F when the expression at start..end reads `name.F` (or a field of it, or
+        through * and &), else None."""
+        node, last = _deref(self.node(start, end)), None
+        while node is not None and node.type == "selector_expression":
+            last = node.child_by_field_name("field")
+            node = _strip(node.child_by_field_name("operand"))
+        if node is None or node.type != "identifier" or _text(node) != name or last is None:
+            return None
+        return _text(last)
+
+    def uses(self, func, name: str) -> _Uses:
+        out = _Uses()
+        stack = [func]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.named_children)
+            if node.type == "identifier" and _text(node) == name:
+                self._use(node, out)
+        return out
+
+    def _use(self, node, out: _Uses) -> None:
+        parent = node.parent
+        kind = parent.type if parent is not None else ""
+        if kind in ("parameter_declaration", "var_spec", "range_clause") or (
+            kind == "expression_list"
+            and parent.parent is not None
+            and parent.parent.type == "short_var_declaration"
+            and parent.parent.child_by_field_name("left") == parent
+        ):
+            out.decls.append(node)
+        elif kind == "literal_element" and parent.parent.child_by_field_name("key") == parent:
+            pass  # a key in a keyed literal: a field name, not the variable
+        elif kind == "selector_expression" and parent.child_by_field_name("operand") == node:
+            name = _text(parent.child_by_field_name("field"))
+            up = parent.parent
+            if up is not None and up.type == "call_expression":
+                if up.child_by_field_name("function") == parent:
+                    field_node = parent.child_by_field_name("field")
+                    line_start = field_node.start_byte - field_node.start_point[1]
+                    col = len(
+                        self.data[line_start : field_node.start_byte].decode("utf-8", "replace")
+                    )
+                    out.methods.append((field_node.start_point[0] + 1, col))
+                    return
+            if self._written(parent):
+                out.writes.add(name)
+        elif self._written(node):
+            out.writes.add("")
+        else:
+            out.bare.append(node)
+
+    @staticmethod
+    def _written(node) -> bool:
+        """Whether the value at node (a name, or a field path under one) may change
+        there: assigned, incremented, its address taken, or a method called on it."""
+        top = node
+        while top.parent is not None and (
+            top.parent.type == "parenthesized_expression"
+            or (
+                top.parent.type in ("selector_expression", "index_expression", "slice_expression")
+                and top.parent.child_by_field_name("operand") == top
+            )
+        ):
+            top = top.parent
+        up = top.parent
+        if up is None:
+            return False
+        if up.type == "inc_dec_statement":
+            return True
+        if up.type == "unary_expression" and _text(up.child_by_field_name("operator")) == "&":
+            return True
+        if up.type == "call_expression" and up.child_by_field_name("function") == top:
+            return top is not node  # a method on a field; a call of the name is a read
+        if up.type == "expression_list" and up.parent is not None:
+            stmt = up.parent
+            return stmt.type == "assignment_statement" and stmt.child_by_field_name("left") == up
+        return False
+
+    def unchanged(self, func_start: int, name: str, field_name: str):
+        """The (line, col) of the method calls on `name` when, in the function at
+        func_start, `name` is declared once (its parameter), never written, handed on
+        or its address taken, and its field `field_name` never written: then the field
+        keeps the value it came in with, provided those methods do not change it
+        (receiver_kept). None otherwise."""
+        func = self.func(func_start)
+        if func is None:
+            return None
+        uses = self.uses(func, name)
+        if len(uses.decls) != 1 or uses.bare or uses.writes & {"", field_name}:
+            return None
+        return uses.methods
+
+    def receiver_kept(self, func_start: int) -> bool:
+        """Whether the method at func_start leaves its receiver as it was: a value
+        receiver, or a pointer one it only reads fields of."""
+        func = self.func(func_start)
+        recv = func.child_by_field_name("receiver") if func is not None else None
+        if func is None or func.type != "method_declaration" or recv is None:
+            return False
+        decl = next((c for c in recv.named_children if c.type == "parameter_declaration"), None)
+        if decl is None:
+            return False
+        names = decl.children_by_field_name("name")
+        if (
+            not names
+            or _text(names[0]) == "_"
+            or decl.child_by_field_name("type").type != "pointer_type"
+        ):
+            return True
+        uses = self.uses(func, _text(names[0]))
+        return len(uses.decls) == 1 and not (uses.bare or uses.writes or uses.methods)
+
+    def value(self, func_start: int, start: int, end: int, field_name: str):
+        """(the literal's span, the span of the value it gives field `field_name` or
+        None when it leaves the field out, the (line, col) of the method calls to check
+        with receiver_kept), when the argument at start..end is a typed, keyed literal
+        (or & of one), or a name declared once from such a literal and used nowhere but
+        in this argument. None otherwise."""
+        arg = self.node(start, end)
+        node, methods = _deref(arg), []
+        if node is not None and node.type == "identifier":
+            func = self.func(func_start)
+            uses = self.uses(func, _text(node)) if func is not None else _Uses()
+            if len(uses.decls) != 1 or uses.writes & {"", field_name}:
+                return None
+            if [(b.start_byte, b.end_byte) for b in uses.bare] != [
+                (node.start_byte, node.end_byte)
+            ]:
+                return None
+            decl = uses.decls[0].parent
+            if decl.type == "expression_list":
+                decl = decl.parent
+            lefts = decl.child_by_field_name("left") or decl
+            values = decl.child_by_field_name("right") or decl.child_by_field_name("value")
+            names = [c for c in lefts.named_children if c.type == "identifier"]
+            exprs = values.named_children if values is not None else []
+            if len(names) != 1 or len(exprs) != 1:
+                return None
+            node, methods = _deref(exprs[0]), uses.methods
+        if node is None or node.type != "composite_literal":
+            return None
+        kind = node.child_by_field_name("type")
+        body = node.child_by_field_name("body")
+        if kind is None or kind.type not in ("type_identifier", "qualified_type") or body is None:
+            return None
+        found, lit = None, (node.start_byte, node.end_byte)
+        for element in body.named_children:
+            if element.type == "comment":
+                continue
+            if element.type != "keyed_element":
+                return None  # positional: which field is which needs the type
+            key = element.child_by_field_name("key")
+            if key is not None and _text(key) == field_name:
+                found = element.child_by_field_name("value")
+        if found is None:
+            return lit, None, methods  # zero, unless promoted from an embedded field
+        inner = found.named_children[0] if found.named_children else None
+        if inner is None or inner.type == "literal_value":
+            return None  # an untyped literal, which Opengrep's field sinks do not match
+        return lit, (inner.start_byte, inner.end_byte), methods
 
 
 def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[str, dict]]:
@@ -1183,6 +1427,17 @@ def _go_rows(table: dict) -> bool:
             isinstance(r, list) and len(r) == width and all(type(x) is int for x in r) for r in rows
         ):
             return False
+    structs = table.get("structs")
+    if not isinstance(structs, list) or not all(
+        isinstance(r, list)
+        and len(r) == 3
+        and type(r[0]) is int
+        and type(r[1]) is int
+        and isinstance(r[2], list)
+        and all(isinstance(f, str) for f in r[2])
+        for r in structs
+    ):
+        return False
     variadic = table.get("variadic")
     return isinstance(variadic, list) and all(isinstance(q, str) for q in variadic)
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import resolve_py, resolve_ts
+from rowan2 import resolve_ts
 from rowan2.resolve_py import CallEdge
 from rowan2.resolve_ts import ResolverError, find_node, resolve_calls
 
@@ -145,18 +145,15 @@ def test_call_on_a_base_method_or_interface_reaches_overrides():
 
 
 @needs_node
-def test_override_fan_out_past_the_bound_adds_none_and_is_listed(monkeypatch):
-    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 0)
-    edges, tables = resolve_calls(FIXTURES / "overrides", cache=False)
+def test_every_override_gets_its_edge():
+    # The walk bounds a call with many (crossfile.MAX_TARGETS); the resolver drops none.
+    edges, _ = resolve_calls(FIXTURES / "overrides", cache=False)
     assert [(e.callee, e.how) for e in edges if (e.file, e.line) == ("app.ts", 17)] == [
-        ("base.Store.save", "type-resolved")
+        ("base.Store.save", "type-resolved"),
+        ("impl.SafeStore.save", "override"),
     ]
-    # Fetcher.fetch has no body, so f.fetch stays unresolved and is counted there, not
-    # listed again as a bound.
-    assert [e.how for e in edges if (e.file, e.line) == ("app.ts", 9)] == ["unresolved"]
-    assert tables["app.ts"]["wide"] == [[13, 11, "app.useShell"], [17, 11, "app.useStore"]]
-    assert tables["impl.ts"]["wide"] == [[20, 16, "impl.ShellFetcher.again"]]
-    assert tables["base.ts"]["wide"] == []
+    # Fetcher.fetch has no body: the overrides are the only targets.
+    assert {e.how for e in edges if (e.file, e.line) == ("app.ts", 9)} == {"override"}
 
 
 @needs_node

@@ -241,6 +241,11 @@ def test_resolver_cache_returns_what_a_fresh_run_does(tmp_path, monkeypatch):
     root = FIXTURES / "struct_method"
     fresh = resolve_go.resolve_calls(root, cache=False)
     assert resolve_go.resolve_calls(root) == fresh  # written
+
+    def parse(*_):
+        raise AssertionError("a cached run parses nothing")
+
+    monkeypatch.setattr(resolve_go, "_file", parse)
     assert resolve_go.resolve_calls(root) == fresh  # read back
 
 
@@ -369,6 +374,148 @@ def test_a_name_matched_call_does_not_hide_a_library_sink(tmp_path):
         },
     )
     assert ("main.go", 13, "http_input") in _got(scan(root, load_rules()))
+
+
+def _plugins(tmp_path: Path, n: int, use: str) -> Path:
+    """api.Run calls Executor.Execute, which n repo types have: the first runs its
+    argument as a command, the second returns the request's query, the rest are inert."""
+    impls = (
+        "type E0 struct{}\n\n"
+        'func (E0) Execute(cmd string) string { exec.Command("sh", "-c", cmd).Run(); return "" }\n\n'
+        "type E1 struct{}\n\n"
+        'func (E1) Execute(cmd string) string { return Req.URL.Query().Get("q") }\n\n'
+    )
+    impls += "".join(
+        f"type E{i} struct{{}}\n\nfunc (E{i}) Execute(cmd string) string {{ return cmd }}\n\n"
+        for i in range(2, n)
+    )
+    return _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\ngo 1.22\n",
+            "api/handler.go": (
+                'package api\n\nimport (\n\t"net/http"\n\t"os/exec"\n\n'
+                '\t"example.com/app/executor"\n)\n\nvar _ = exec.Command\n\n'
+                "func Run(w http.ResponseWriter, r *http.Request) {\n"
+                "\tvar ex executor.Executor\n" + use + "}\n"
+            ),
+            "executor/executor.go": (
+                'package executor\n\nimport (\n\t"net/http"\n\t"os/exec"\n)\n\n'
+                "var Req *http.Request\n\n"
+                "type Executor interface {\n\tExecute(cmd string) string\n}\n\n" + impls
+            ),
+        },
+    )
+
+
+@needs_opengrep
+@pytest.mark.parametrize("n", [3, 12])
+def test_a_sink_in_one_of_many_implementations_is_reached_from_the_call(tmp_path, n):
+    # Back from the sink in E0 to the interface call is one edge, however many types
+    # implement the interface.
+    root = _plugins(tmp_path, n, '\tex.Execute(r.FormValue("cmd"))\n')
+    assert _got(scan(root, load_rules())) == {("executor/executor.go", 16, "http_input")}
+
+
+@needs_opengrep
+def test_a_wide_call_result_is_not_walked_into_every_implementation(tmp_path):
+    # The result reaching a sink would ask what every implementation returns: past the
+    # cap that counts once in bounds_hit instead.
+    use = '\texec.Command("sh", "-c", ex.Execute("x")).Run()\n'
+    few = scan(_plugins(tmp_path / "few", 3, use), load_rules())
+    assert _got(few) == {("api/handler.go", 14, "http_input")}
+    many = scan(_plugins(tmp_path / "many", 12, use), load_rules())
+    assert _got(many) == set()
+    assert many.coverage["go"].bounds_hit == 1
+
+
+# A request struct built from user input in some fields and from config in others: the
+# sink reads only the config field, through two struct literals (the ragflow shape).
+FIELDS_STORE = """package store
+
+import "net/http"
+
+type Model struct{ URL string }
+
+type Request struct {
+	Question string
+	Model    Model
+}
+
+func Load() Model { return Model{URL: "https://fixed.example/"} }
+
+func Run(req *Request) {
+	inner := &Request{Question: req.Question, Model: req.Model}
+	fetch(inner)
+}
+
+func fetch(req *Request) {
+	http.Get(req.Model.URL)
+}
+"""
+
+
+def _fields_repo(tmp_path: Path, handler: str, store: str = FIELDS_STORE) -> Path:
+    return _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\ngo 1.21\n",
+            "api/handler.go": (
+                'package api\n\nimport (\n\t"encoding/json"\n\t"net/http"\n\n'
+                '\t"example.com/app/store"\n)\n\nvar _ = json.Marshal\n\n' + handler
+            ),
+            "store/store.go": store,
+        },
+    )
+
+
+def _sources(result: ScanResult) -> set[tuple[str, int]]:
+    return {(f.flow[0].file, f.flow[0].line) for f in result.findings}
+
+
+@needs_opengrep
+def test_a_struct_literal_field_keeps_only_its_own_value_through_calls(tmp_path):
+    root = _fields_repo(
+        tmp_path,
+        "func Search(w http.ResponseWriter, r *http.Request) {\n"  # line 12
+        "\tm := store.Load()\n"
+        '\treq := &store.Request{Question: r.FormValue("q"), Model: m}\n'
+        "\tstore.Run(req)\n"
+        '\tstore.Run(&store.Request{Question: "x", Model: store.Model{URL: r.FormValue("u")}})\n'
+        '\tstore.Run(&store.Request{Question: r.FormValue("q")})\n'  # Model left zero
+        "}\n",
+    )
+    assert _sources(scan(root, load_rules())) == {("api/handler.go", 16)}
+
+
+@needs_opengrep
+def test_a_field_the_callee_fills_from_another_field_stays_tainted(tmp_path):
+    store = FIELDS_STORE.replace(
+        "func fetch(req *Request) {\n",
+        "func fetch(req *Request) {\n\treq.Model = Model{URL: req.Question}\n",
+    )
+    root = _fields_repo(
+        tmp_path,
+        "func Search(w http.ResponseWriter, r *http.Request) {\n"
+        '\treq := &store.Request{Question: r.FormValue("q"), Model: store.Load()}\n'
+        "\tstore.Run(req)\n"
+        "}\n",
+        store,
+    )
+    assert _sources(scan(root, load_rules())) == {("api/handler.go", 13)}
+
+
+@needs_opengrep
+def test_a_struct_the_json_binding_fills_stays_tainted_in_every_field(tmp_path):
+    root = _fields_repo(
+        tmp_path,
+        "func Search(w http.ResponseWriter, r *http.Request) {\n"
+        "\tvar req store.Request\n"
+        "\tif err := json.NewDecoder(r.Body).Decode(&req); err != nil {\n\t\treturn\n\t}\n"
+        "\tstore.Run(&req)\n"
+        "}\n",
+    )
+    assert _sources(scan(root, load_rules())) == {("api/handler.go", 14)}
 
 
 @needs_opengrep

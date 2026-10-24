@@ -755,7 +755,6 @@ class Resolver:
         self.python, self.cache = python, cache
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
         self.extra: dict[int, list[CallEdge]] = {}  # site index -> its override edges
-        self.wide: set[int] = set()  # calls with more overrides than MAX_OVERRIDES
         self.classes: _Classes | None = None  # built when asked
         self.skipped: set[int] = set()  # asked for past SITE_LIMIT
         self.failed: set[int] = set()  # asked for when the server failed
@@ -813,9 +812,8 @@ class Resolver:
         return len((self.skipped | self.failed) - self.done.keys())
 
     def bounded(self) -> int:
-        """The calls asked about past SITE_LIMIT, and those with more overrides than
-        MAX_OVERRIDES."""
-        return len(self.skipped) + len(self.wide)
+        """The calls asked about past SITE_LIMIT."""
+        return len(self.skipped)
 
     def close(self) -> None:
         self._stop()
@@ -886,10 +884,7 @@ class Resolver:
         for i in wanted:
             if i in self.done and i not in self.extra:
                 self.classes = self.classes or _Classes(self.repo)
-                more = self.classes.overrides(self.repo.sites[i], self.done[i])
-                if more is None:
-                    self.wide.add(i)
-                self.extra[i] = more or []
+                self.extra[i] = self.classes.overrides(self.repo.sites[i], self.done[i])
         return [e for i in wanted for e in self.done.get(i, []) + self.extra.get(i, [])]
 
     def _read_cache(self) -> None:
@@ -1054,12 +1049,11 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
 # for a name the module does not bind, as the one repo class with that name. Override
 # edges are never cached.
 #
-# A call with more overrides than MAX_OVERRIDES gets none and counts in bounds_hit: past
-# that the method is a plugin point with many implementations (a framework component's
-# build method), and following every one would mostly add guesses.
+# Every override gets its edge. A call with more than crossfile.MAX_TARGETS of them is a
+# plugin point (a framework component's build method): rowan2.crossfile still goes back
+# from a sink in any one of them to the call, but does not walk into all of their return
+# values, and counts that once in bounds_hit.
 # ---------------------------------------------------------------------------
-
-MAX_OVERRIDES = 8
 
 _Class = tuple[_Source, str]  # (file, class qualname)
 
@@ -1104,8 +1098,8 @@ class _Classes:
                     todo.append(nxt)
         return out
 
-    def overrides(self, site: _Site, edges: list[CallEdge]) -> list[CallEdge] | None:
-        """The override edges of one call's edges, or None past MAX_OVERRIDES."""
+    def overrides(self, site: _Site, edges: list[CallEdge]) -> list[CallEdge]:
+        """The override edges of one call's edges."""
         if not site.dispatch:
             return []
         names = site.names or []
@@ -1136,7 +1130,7 @@ class _Classes:
                     have.add((self.repo.rel(src), callee))
                     at = (e.caller, e.file, e.line, e.col)
                     out.append(CallEdge(*at, callee, self.repo.rel(src), line, "override"))
-        return out if len(out) <= MAX_OVERRIDES else None
+        return out
 
 
 def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
@@ -1148,7 +1142,7 @@ def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
         by_site.setdefault((e.file, e.line, e.col), []).append(e)
     out = list(edges)
     for at, found in by_site.items():
-        out += classes.overrides(sites[at], found) or []
+        out += classes.overrides(sites[at], found)
     return sorted(out, key=_order)
 
 

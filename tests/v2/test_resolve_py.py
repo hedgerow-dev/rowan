@@ -144,8 +144,9 @@ def test_call_on_a_base_method_reaches_subclass_overrides():
 
 
 @needs_langserver
-def test_override_fan_out_past_the_bound_adds_none_and_is_counted(monkeypatch):
-    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 1)
+def test_every_override_gets_its_edge_and_none_is_a_bound():
+    # The walk bounds a call with many (crossfile.MAX_TARGETS); the resolver drops none,
+    # so the walk can still go back from a sink in any one of them to the call.
     resolver = resolve_py.Resolver(FIXTURES / "overrides", cache=False)
     try:
         got = resolver.calls_in({("app.py", "app.use"), ("app.py", "app.use_shell")})
@@ -153,10 +154,12 @@ def test_override_fan_out_past_the_bound_adds_none_and_is_counted(monkeypatch):
         resolver.close()
     assert {(e.line, e.callee, e.how) for e in got} == {
         (6, "base.Fetcher.fetch", "type-resolved"),
+        (6, "impl.ShellFetcher.fetch", "override"),
+        (6, "impl.LoggedShell.fetch", "override"),
         (10, "impl.ShellFetcher.fetch", "type-resolved"),
         (10, "impl.LoggedShell.fetch", "override"),
     }
-    assert resolver.bounded() == 1
+    assert resolver.bounded() == 0
 
 
 @needs_langserver

@@ -10,8 +10,8 @@ class members and typed receivers. A call it has no answer for (a receiver typed
 function or method when exactly one has that name, and marked how="name-match": a
 guess, never reported as type-resolved. A method call on a repo class or interface also
 gets how="override" edges to the methods of the repo classes below it, as in
-rowan2.resolve_py (see Subclass overrides in ts/extract.js); a call with more than
-resolve_py.MAX_OVERRIDES of them gets none and is listed in its file's `wide` table.
+rowan2.resolve_py (see Subclass overrides in ts/extract.js), every one of them: the walk
+bounds a call with many (rowan2.crossfile.MAX_TARGETS).
 
 The compiler (typescript 5.9.3, Apache-2.0) ships inside the wheel under ts/vendor, so
 a scan needs no network and no Node or npm install of the user's own. Results are
@@ -31,7 +31,7 @@ import sys
 from dataclasses import astuple
 from pathlib import Path
 
-from rowan2 import opengrep, resolve_py
+from rowan2 import opengrep
 from rowan2.resolve_py import HOWS, CallEdge, _cache_dir, _order, _save, _sha256
 
 TS_DIR = Path(__file__).resolve().parent / "ts"
@@ -156,7 +156,7 @@ def _run(request: dict) -> bytes:
 
 
 def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict], dict]:
-    request = {"root": str(root), "files": files, "max_overrides": resolve_py.MAX_OVERRIDES}
+    request = {"root": str(root), "files": files}
     out = json.loads(_run(request))
     edges = _edges(out["edges"], set(files))
     tables = {t["file"]: t for t in out["files"]}
@@ -193,7 +193,6 @@ _SHAPES = {  # table -> the type of each field in one row
     "calls": (int, int, int, int, (str, type(None)), (str, type(None)), list, bool),
     "returns": (int, int, str),
     "spans": (int, int, str),
-    "wide": (int, int, str),  # a call past MAX_OVERRIDES: line, column, caller
 }
 
 
@@ -270,7 +269,6 @@ def _env(root: Path, files: list[str]) -> dict:
     return {
         "format": CACHE_FORMAT,
         "resolver": RESOLVER,
-        "max_overrides": resolve_py.MAX_OVERRIDES,
         "extractor": _sha256(EXTRACTOR),
         "typescript": [str(typescript), _sha256(typescript)],
         "node": [str(node), _node_version(node)],

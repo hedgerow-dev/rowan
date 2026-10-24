@@ -764,7 +764,7 @@ for (const rel of input.files) {
   if (sf === undefined) continue;
   const off = new Offsets(sf);
   const module = moduleName(rel);
-  const table = { file: rel, funcs: [], params: [], calls: [], returns: [], spans: [], wide: [] };
+  const table = { file: rel, funcs: [], params: [], calls: [], returns: [], spans: [] };
   const used = new Set(); // qualnames in this file
   files.push(table);
   tableOf.set(rel, table);
@@ -953,9 +953,8 @@ function resolve(site) {
 // assumption, as in rowan2.resolve_py. The class tree comes from the checker (each
 // heritage clause's type), not from names. When the receiver's own type is a repo class
 // below C (as `this` is inside a subclass), only what is below that class counts.
-// `super.m()`, `new C()` and static methods are never dispatched. A call with more than
-// max_overrides of them gets none and is listed in its file's `wide` table, to count as
-// a bound; one whose member has no body then stays unresolved and is counted there.
+// `super.m()`, `new C()` and static methods are never dispatched. Every override gets its
+// edge; rowan2.crossfile bounds a call with many.
 // Not followed: a class that inherits m from a base outside C's tree.
 // ---------------------------------------------------------------------------
 
@@ -1001,8 +1000,7 @@ function isStatic(member) {
   return (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0;
 }
 
-// The override targets of one call, beside the targets it already has; null past
-// max_overrides.
+// The override targets of one call, beside the targets it already has.
 function overrides(site, targets) {
   const callee = unwrap(site.node.expression);
   if (site.ctor || !ts.isPropertyAccessExpression(callee)) return [];
@@ -1027,7 +1025,7 @@ function overrides(site, targets) {
       }
     }
   }
-  return out.length <= input.max_overrides ? out : null;
+  return out;
 }
 
 const edges = [];
@@ -1035,10 +1033,9 @@ for (const site of sites) {
   const at = [site.caller, site.rel, site.line, site.col];
   const [targets, how] = site.token === null ? [[], "unresolved"] : resolve(site);
   const more = site.token === null || how === "name-match" ? [] : overrides(site, targets);
-  if (more === null && targets.length) tableOf.get(site.rel).wide.push([site.line, site.col, site.caller]);
   for (const t of targets) edges.push([...at, t.qualname, t.file, t.line, how]);
-  for (const t of more ?? []) edges.push([...at, t.qualname, t.file, t.line, "override"]);
-  if (targets.length === 0 && !more?.length) edges.push([...at, null, null, null, "unresolved"]);
+  for (const t of more) edges.push([...at, t.qualname, t.file, t.line, "override"]);
+  if (targets.length === 0 && !more.length) edges.push([...at, null, null, null, "unresolved"]);
 }
 edges.sort((a, b) =>
   a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[2] - b[2] || a[3] - b[3] ||

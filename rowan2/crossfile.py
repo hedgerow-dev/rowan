@@ -60,7 +60,7 @@ from pathlib import Path
 
 import yaml
 
-from rowan2 import opengrep, stores
+from rowan2 import opengrep, resolve_go, stores
 from rowan2.guards import Repo, guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _cache_dir, _module_name
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
@@ -86,6 +86,12 @@ MAX_ROUNDS = 6
 # that hand a value back through more than two levels are rare. Deeper ones count in
 # bounds_hit.
 MAX_NEST = 2
+# A call with more guessed targets than this (overrides, or a Go interface's
+# implementations) is a plugin point. The walk still goes back from a sink in any one
+# of them to the call, one edge each, but does not walk into all of their return
+# values when the call's result reaches a sink: that is where the work grew, and it
+# counts once in bounds_hit instead.
+MAX_TARGETS = 8
 # Opengrep runs going at once, across the walks running side by side (analyze) and the
 # rule groups of a round (_Walk.ask_all). Each can take about a gigabyte on a large
 # repo, which bounds this more than the cores do.
@@ -424,6 +430,12 @@ def _by_name(names: set[str], var: str, head: list[dict], tail: list[dict]) -> l
 def _arg_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
     head = [{"pattern-either": [{"pattern": c} for c in syntax.args]}]
     return _by_name(names, "$N", head, [{"focus-metavariable": "$A"}])
+
+
+def _field_sinks(names: set[str]) -> list[dict]:
+    """The values Go struct literals give these fields, as sinks."""
+    head = [{"pattern": "$T{..., $K: $V, ...}"}]
+    return _by_name(names, "$K", head, [{"focus-metavariable": "$V"}])
 
 
 def _return_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
@@ -1060,8 +1072,11 @@ _NOT_A_CALL_WITH_ARGS = {
 # ---------------------------------------------------------------------------
 
 # Graph nodes, all starting with the class id:
-#   (cls, "param", file, qualname, name, ctx)  a parameter that leads to a sink
+#   (cls, "param", file, qualname, name, ctx, f)  a parameter that leads to a sink: only
+#                                              its field f when f is not "" (Go)
 #   (cls, "arg", file, start, end, ctx)        an argument that leads to a sink
+#   (cls, "field", file, start, end, ctx)      the value a struct literal gives the field
+#                                              an argument's parameter leads on (Go)
 #   (cls, "result", file, start, end, ctx, i)  a call whose result leads to a sink: its
 #                                              result at position i (Go), -1 for all
 #   (cls, "source", file, start, end, kind)    a real source: the start of a chain
@@ -1114,6 +1129,7 @@ class _Walk:
         self.files: dict[str, _File] = {}
         self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
+        self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
         self.seen: set[tuple] = set()
         self.asked: set[tuple] = set()  # questions Opengrep has answered
@@ -1178,7 +1194,9 @@ class _Walk:
             return (hit.cls, "source", path, start, end, min(paired).value)
         f = self.file(path)
         if start in f.params:
-            return (hit.cls, "param", path, *f.params[start], ctx)
+            qualname, name = f.params[start]
+            field_name = self.read_field(path, qualname, name, hit.sink)
+            return (hit.cls, "param", path, qualname, name, ctx, field_name)
         if (start, end) in f.assigned:
             (start, end), i = f.assigned[(start, end)]
             return (hit.cls, "result", path, start, end, ctx, i)
@@ -1196,7 +1214,7 @@ class _Walk:
             self.reach(node)
         elif node[1] == "param" and node not in self.seen:
             self.seen.add(node)
-            cls, _, path, qualname, name, ctx = node
+            cls, _, path, qualname, name, ctx, field_name = node
             fn = self.file(path).funcs.get(qualname)
             if fn is None:
                 return
@@ -1222,9 +1240,70 @@ class _Walk:
                 if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
                     self.unresolved.add((e.file, e.line, e.col))
                 for span in spans:
-                    arg = (cls, "arg", e.file, *span, ctx[:-1])
+                    value = self.field_value(e, span, field_name) if field_name else None
+                    if value == ():
+                        continue  # the field is zero there
+                    if value is None:
+                        arg = (cls, "arg", e.file, *span, ctx[:-1])
+                    else:
+                        arg = (cls, "field", e.file, *value, ctx[:-1], field_name)
                     self.link(arg, node, (), e)
                     self.reach(arg)
+
+    # -- struct fields (Go) ----------------------------------------------------
+
+    def fields(self, rel: str) -> resolve_go.Fields:
+        if rel not in self.go_fields:
+            self.go_fields[rel] = resolve_go.Fields(self.root, rel)
+        return self.go_fields[rel]
+
+    def func_start(self, rel: str, qualname: str) -> int | None:
+        return next((s for s, _, q in self.file(rel).spans if q == qualname), None)
+
+    def kept(self, rel: str, methods: list[tuple[int, int]]) -> bool:
+        """Whether each of these method calls in rel is type-resolved to repo methods
+        that leave their receiver as it was."""
+        for key in methods:
+            edges = self.by_site.get((rel, *key), [])
+            if not edges:
+                return False
+            for e in edges:
+                if e.how != "type-resolved" or not e.callee_file or not e.callee_line:
+                    return False
+                fn = self.file(e.callee_file).by_line.get(e.callee_line)
+                start = self.func_start(e.callee_file, fn.qualname) if fn else None
+                if start is None or not self.fields(e.callee_file).receiver_kept(start):
+                    return False
+        return True
+
+    def read_field(self, path: str, qualname: str, name: str, sink: tuple) -> str:
+        """The one field of parameter `name` a hit's sink reads (`name.F`, or deeper),
+        when the function leaves that field as it came in; else "". The parameter then
+        leads to the sink through that field alone."""
+        if self.language != "go" or sink[0] != path:
+            return ""
+        facts = self.fields(path)
+        field_name = facts.read(sink[1], sink[2], name)
+        start = self.func_start(path, qualname)
+        if field_name is None or start is None:
+            return ""
+        methods = facts.unchanged(start, name, field_name)
+        return field_name if methods is not None and self.kept(path, methods) else ""
+
+    def field_value(self, e: CallEdge, span: Span, field_name: str) -> Span | None:
+        """What the argument at span gives the field, when a struct literal there fixes
+        it (resolve_go.Fields.value): the value's span, or () when the literal leaves
+        out a field its repo struct type declares, which is then zero. None otherwise."""
+        start = self.func_start(e.file, e.caller)
+        got = self.fields(e.file).value(start, *span, field_name) if start is not None else None
+        if got is None or not self.kept(e.file, got[2]):
+            return None
+        lit, value, _ = got
+        if value is not None:
+            return value
+        structs = self.tables.get(e.file, {}).get("structs", ())
+        declared = any((s, end) == lit and field_name in names for s, end, names in structs)
+        return () if declared else None
 
     def present(self, files: list[str]) -> set[str]:
         """The names written anywhere in these files. The call names in a rule are only
@@ -1398,13 +1477,6 @@ class _Walk:
             if q:
                 start.add((path, q))
         self.near = _closure(_closure(start, self.up), self.down)
-        # A call the TypeScript resolver gave no override edges, having too many, is a
-        # bound where the walk may follow it, as the Python resolver counts one it is
-        # asked about.
-        for path, table in self.tables.items():
-            for line, col, caller in table.get("wide", ()):
-                if (path, caller) in self.near:
-                    self.bounded.add(("", "wide call", path, line, col))
         # Results of repo calls are sources (the callee may return a source or pass
         # an argument through), and so are unresolved calls, to be counted when reached.
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
@@ -1436,8 +1508,12 @@ class _Walk:
         # What to ask: the arguments, and the return values of the callees of the results.
         args: dict[tuple, list[tuple]] = {}  # (cls, file, start, end) -> [arg node]
         returns: dict[tuple, list[tuple]] = {}  # (cls, file, qualname) -> [(result, edge)]
+        fields: dict[tuple, list[tuple]] = {}  # (cls, file, start, end, field) -> [node]
         for node in frontier:
             cls, kind, path, start, end, ctx = node[:6]
+            if kind == "field":
+                fields.setdefault((cls, path, start, end, node[6]), []).append(node)
+                continue
             if kind == "arg":
                 if self.file(path).owners[(start, end)].token:
                     args.setdefault((cls, path, start, end), []).append(node)
@@ -1446,9 +1522,16 @@ class _Walk:
                 self.bounded.add(node)
                 continue
             call = self.file(path).calls[(start, end)]
-            for e in self.by_site.get((path, *call.key), []):
-                if (e.file, e.caller) not in self.near:
-                    continue
+            near = [
+                e
+                for e in self.by_site.get((path, *call.key), [])
+                if (e.file, e.caller) in self.near
+            ]
+            guessed = {e.callee for e in near if e.how in ("name-match", "override")}
+            if len(guessed) > MAX_TARGETS:
+                self.bounded.add(("", "wide call", path, *call.key))
+                continue
+            for e in near:
                 if e.how == "unresolved":
                     self.unresolved.add((e.file, e.line, e.col))
                 elif e.callee_file and e.callee_line:
@@ -1458,15 +1541,20 @@ class _Walk:
         # Opengrep answers each question once; a node met again in another context
         # reuses the answer.
         new = [*sorted(set(args) - self.asked), *sorted(set(returns) - self.asked)]
+        new += sorted(set(fields) - self.asked)
         if new:
             # cls -> (call name -> functions it is asked in, def names, their files)
             names: dict[str, tuple[dict[str, set[tuple[str, str]]], set[str], set[str]]] = {}
+            field_names: dict[str, dict[str, set[str]]] = {}  # cls -> field -> files
             wanted = set()  # the sinks asked about: only their answers are kept
             for key in new:
                 cls, path = key[0], key[1]
                 arg_names, ret_names, ret_files = names.setdefault(cls, ({}, set(), set()))
                 f = self.file(path)
-                if len(key) == 4:
+                if len(key) == 5:
+                    field_names.setdefault(cls, {}).setdefault(key[4], set()).add(path)
+                    wanted.add(key[:4])
+                elif len(key) == 4:
                     func = (path, f.enclosing(key[2]) or "")
                     arg_names.setdefault(f.owners[key[2:]].token, set()).add(func)
                     wanted.add(key)
@@ -1492,6 +1580,12 @@ class _Walk:
                     files = sorted(ret_files)
                     rules = self.rules("xf-ret", cls, sinks, files, real=True, extra=_DB_READS)
                     groups.append((files, rules))
+            for cls_id, by_field in sorted(field_names.items()):
+                files = sorted(set().union(*by_field.values()))
+                rules = self.rules(
+                    "xf-field", self.classes[cls_id], _field_sinks(set(by_field)), files, real=True
+                )
+                groups.append((files, rules))
             hits = self.ask_all(groups)
             if hits is None:
                 self.bounded.update(frontier)
@@ -1500,11 +1594,13 @@ class _Walk:
             for hit in hits:
                 if (hit.cls, *hit.sink) in wanted:
                     self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
-        for key, targets in sorted(args.items()):
+        asked = [(key, targets) for key, targets in sorted(args.items())]
+        asked += [(key[:4], targets) for key, targets in sorted(fields.items())]
+        for key, targets in asked:
             for hit in self.answers.get(key, []):
                 # An argument's sources are in its own function, so they share its context.
                 for target in targets:
-                    node = self.origin(hit, target[-1])
+                    node = self.origin(hit, target[5])
                     if node is not None:
                         self.link(node, target, hit.steps, None)
                         self.arrive(node)
