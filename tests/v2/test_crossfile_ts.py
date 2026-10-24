@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import crossfile, opengrep, resolve_ts
+from rowan2 import crossfile, opengrep, resolve_py, resolve_ts
 from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -65,7 +65,17 @@ def _files(finding) -> list[str]:
 
 @needs_engines
 @pytest.mark.parametrize(
-    "case", ["two_file", "typed_receiver", "reexport", "safe_twin", "name_match", "lookup_result"]
+    "case",
+    [
+        "two_file",
+        "typed_receiver",
+        "reexport",
+        "safe_twin",
+        "name_match",
+        "lookup_result",
+        "override_interface",
+        "override_abstract",
+    ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):
     assert _got(_scan(case)) == _expected(case)
@@ -107,6 +117,79 @@ def test_name_match_edge_adds_an_assumption_and_lowers_severity():
     assert [(a.kind, a.file, a.line) for a in f.assumptions] == [("name-match-call", "app.ts", 9)]
     assert f.base_severity == Severity.critical
     assert f.severity == Severity.high
+
+
+@needs_engines
+def test_interface_call_reaches_the_implementation_with_an_assumption():
+    (f,) = _scan("override_interface").findings
+    assert _files(f) == ["app.ts", "shell.ts"]
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [("override-call", "app.ts", 8)]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+@needs_engines
+def test_this_call_looks_only_below_the_callers_class():
+    # this.exec in Tool may run ShellTool's exec; in EchoTool it runs EchoTool's own, so
+    # the /echo route reaches no shell.
+    (f,) = _scan("override_abstract").findings
+    assert (f.flow[0].file, f.flow[0].line) == ("app.ts", 9)
+    assert _files(f) == ["app.ts", "base.ts", "tools.ts"]
+    assert [(a.kind, a.file, a.line) for a in f.assumptions] == [("override-call", "base.ts", 5)]
+
+
+def _concrete_base(root: Path) -> Path:
+    (root / "store.ts").write_text(
+        "export class Store {\n  save(x: string): string {\n    return x;\n  }\n}\n",
+        encoding="utf-8",
+    )
+    (root / "shell.ts").write_text(
+        'import { execSync } from "child_process";\n'
+        'import { Store } from "./store.js";\n'
+        "\n"
+        "class ShellStore extends Store {\n"
+        "  save(x: string): string {\n"
+        "    return execSync(x).toString();\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "export function make(): Store {\n"
+        "  return new ShellStore();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (root / "app.ts").write_text(
+        'import express from "express";\n'
+        'import { make } from "./shell.js";\n'
+        "\n"
+        "const app = express();\n"
+        "\n"
+        'app.get("/s", (req, res) => {\n'
+        "  res.send(make().save(req.query.x));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+@needs_engines
+def test_override_fan_out_past_the_bound_adds_none_and_counts_in_bounds_hit(tmp_path, monkeypatch):
+    root = _concrete_base(tmp_path)
+    before = scan(root, load_rules())
+    assert _got(before) == {("shell.ts", 6, "http_input")}
+    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 0)
+    after = scan(root, load_rules())
+    assert after.findings == []
+    bounds = after.coverage["typescript"].bounds_hit
+    assert bounds == before.coverage["typescript"].bounds_hit + 1
+
+
+@needs_engines
+def test_a_bound_hit_only_on_an_override_path_is_not_a_gap(monkeypatch):
+    monkeypatch.setattr(crossfile, "MAX_ROUNDS", 0)
+    rules = load_rules()
+    assert scan(FIXTURES / "override_interface", rules).coverage["typescript"].bounds_hit == 0
+    assert scan(FIXTURES / "two_file", rules).coverage["typescript"].bounds_hit > 0
 
 
 @needs_engines

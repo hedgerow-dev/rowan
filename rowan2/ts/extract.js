@@ -756,15 +756,18 @@ const sites = []; // {fileRel, table, node, token, caller, line, col}
 const declared = new Map(); // function-like node -> {file, qualname, line}
 const classes = new Map(); // class node -> {file, qualname, line} of its implicit constructor
 const byName = new Map(); // name -> [declared entries], for the name-match fallback
+const kinds = new Set(); // repo class and interface declarations, for subclass overrides
+const tableOf = new Map(); // repo-relative file -> its table
 
 for (const rel of input.files) {
   const sf = program.getSourceFile(path.join(root, rel));
   if (sf === undefined) continue;
   const off = new Offsets(sf);
   const module = moduleName(rel);
-  const table = { file: rel, funcs: [], params: [], calls: [], returns: [], spans: [] };
+  const table = { file: rel, funcs: [], params: [], calls: [], returns: [], spans: [], wide: [] };
   const used = new Set(); // qualnames in this file
   files.push(table);
+  tableOf.set(rel, table);
 
   function qualify(stack, name) {
     let q = [module, ...stack.map((s) => s.name), name].join(".");
@@ -851,7 +854,9 @@ for (const rel of input.files) {
       visit(node.body, inner);
       return;
     }
+    if (ts.isInterfaceDeclaration(node)) kinds.add(node);
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      kinds.add(node);
       const name = node.name !== undefined ? node.name.text : (functionName(node) ?? "default");
       const [line] = off.lineCol(node.getStart(sf));
       classes.set(node, { file: rel, qualname: [module, ...stack.map((s) => s.name), name, "constructor"].join("."), line });
@@ -901,12 +906,16 @@ function target(decl, name, ctor) {
   return { file: null, qualname: `${libraryModule(sf.fileName)}.${qual}`, line, inRepo: false };
 }
 
+function declarations(token) {
+  let sym = checker.getSymbolAtLocation(token);
+  if (sym !== undefined && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  return sym !== undefined && sym.declarations !== undefined ? sym.declarations : [];
+}
+
 function resolve(site) {
   const node = site.node;
   const name = site.token.text;
-  let sym = checker.getSymbolAtLocation(site.token);
-  if (sym !== undefined && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
-  const decls = sym !== undefined && sym.declarations !== undefined ? sym.declarations : [];
+  const decls = declarations(site.token);
   const found = [];
   let answered = false; // a declaration that is not a function is still an answer
   for (const d of decls) {
@@ -932,12 +941,104 @@ function resolve(site) {
   return [[], "unresolved"];
 }
 
+// ---------------------------------------------------------------------------
+// Subclass overrides
+//
+// The checker answers a method call with the member of the receiver's declared type.
+// When that is a class, the object at run time may be a subclass whose own method runs
+// instead; when it is an interface or an abstract method, the answer has no body at all
+// and the call used to stay unresolved. So a call `x.m()` that lands on a member m of a
+// repo class or interface C also gets an edge to each method m declared, with a body,
+// in a repo class that extends or implements C at any depth, how="override": an
+// assumption, as in rowan2.resolve_py. The class tree comes from the checker (each
+// heritage clause's type), not from names. When the receiver's own type is a repo class
+// below C (as `this` is inside a subclass), only what is below that class counts.
+// `super.m()`, `new C()` and static methods are never dispatched. A call with more than
+// max_overrides of them gets none and is listed in its file's `wide` table, to count as
+// a bound; one whose member has no body then stays unresolved and is counted there.
+// Not followed: a class that inherits m from a base outside C's tree.
+// ---------------------------------------------------------------------------
+
+const below = new Map(); // class or interface -> the repo classes and interfaces under it
+const above = new Map(); // class or interface -> the repo ones it extends or implements
+for (const node of kinds) {
+  for (const clause of node.heritageClauses ?? []) {
+    for (const t of clause.types) {
+      const sym = checker.getTypeAtLocation(t).getSymbol();
+      for (const d of sym?.declarations ?? []) {
+        if (!kinds.has(d) || d === node) continue;
+        if (!below.has(d)) below.set(d, []);
+        below.get(d).push(node);
+        if (!above.has(node)) above.set(node, []);
+        above.get(node).push(d);
+      }
+    }
+  }
+}
+
+function closure(start, links) {
+  const out = [];
+  const seen = new Set([start]);
+  const todo = [start];
+  while (todo.length) {
+    for (const next of links.get(todo.pop()) ?? []) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        out.push(next);
+        todo.push(next);
+      }
+    }
+  }
+  return out;
+}
+
+const MEMBERS = [
+  ts.SyntaxKind.MethodDeclaration, ts.SyntaxKind.MethodSignature,
+  ts.SyntaxKind.PropertyDeclaration, ts.SyntaxKind.PropertySignature,
+];
+
+function isStatic(member) {
+  return (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0;
+}
+
+// The override targets of one call, beside the targets it already has; null past
+// max_overrides.
+function overrides(site, targets) {
+  const callee = unwrap(site.node.expression);
+  if (site.ctor || !ts.isPropertyAccessExpression(callee)) return [];
+  if (callee.expression.kind === ts.SyntaxKind.SuperKeyword) return [];
+  const name = site.token.text;
+  const have = new Set(targets.map((t) => `${t.file}:${t.qualname}`));
+  const out = [];
+  for (const d of declarations(site.token)) {
+    if (!MEMBERS.includes(d.kind) || !kinds.has(d.parent) || isStatic(d)) continue;
+    let root = d.parent;
+    const own = checker.getTypeAtLocation(callee.expression).getSymbol();
+    for (const r of own?.declarations ?? []) {
+      if (kinds.has(r) && closure(r, above).includes(root)) root = r;
+    }
+    for (const sub of closure(root, below)) {
+      for (const m of sub.members) {
+        if (propertyName(m.name) !== name || isStatic(m)) continue;
+        const t = target(m, name, false);
+        if (t === null || !t.inRepo || have.has(`${t.file}:${t.qualname}`)) continue;
+        have.add(`${t.file}:${t.qualname}`);
+        out.push(t);
+      }
+    }
+  }
+  return out.length <= input.max_overrides ? out : null;
+}
+
 const edges = [];
 for (const site of sites) {
   const at = [site.caller, site.rel, site.line, site.col];
   const [targets, how] = site.token === null ? [[], "unresolved"] : resolve(site);
+  const more = site.token === null || how === "name-match" ? [] : overrides(site, targets);
+  if (more === null && targets.length) tableOf.get(site.rel).wide.push([site.line, site.col, site.caller]);
   for (const t of targets) edges.push([...at, t.qualname, t.file, t.line, how]);
-  if (targets.length === 0) edges.push([...at, null, null, null, "unresolved"]);
+  for (const t of more ?? []) edges.push([...at, t.qualname, t.file, t.line, "override"]);
+  if (targets.length === 0 && !more?.length) edges.push([...at, null, null, null, "unresolved"]);
 }
 edges.sort((a, b) =>
   a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[2] - b[2] || a[3] - b[3] ||

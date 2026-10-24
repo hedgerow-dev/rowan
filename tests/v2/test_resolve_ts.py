@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import resolve_ts
+from rowan2 import resolve_py, resolve_ts
 from rowan2.resolve_py import CallEdge
 from rowan2.resolve_ts import ResolverError, find_node, resolve_calls
 
@@ -109,6 +109,54 @@ def test_tables_carry_the_offsets_the_walk_needs():
     app = (FIXTURES / "hard" / "app.ts").read_bytes()
     assert app[call[0] : call[1]] == b"new Box(a)"
     assert [app[s:e] for s, e in call[6]] == [b"a"]
+
+
+@needs_node
+def test_call_on_a_base_method_or_interface_reaches_overrides():
+    fetch, logged = "impl.ShellFetcher.fetch", "impl.LoggedShell.fetch"
+    save, safe = "base.Store.save", "impl.SafeStore.save"
+    got = {(e.file, e.line, e.callee, e.how) for e in resolved("overrides")[0] if e.callee_file}
+    assert got == {
+        # r: Runner, an interface: each repo implementation, through an interface that
+        # extends it too
+        ("app.ts", 5, "impl.ShellRunner.run", "override"),
+        ("app.ts", 5, "impl.Labelled.run", "override"),
+        # f: Fetcher, an abstract method: each override
+        ("app.ts", 9, fetch, "override"),
+        ("app.ts", 9, logged, "override"),
+        ("base.ts", 13, fetch, "override"),  # this.fetch in Fetcher
+        ("base.ts", 13, logged, "override"),
+        # s: ShellFetcher: only overrides below ShellFetcher
+        ("app.ts", 13, fetch, "type-resolved"),
+        ("app.ts", 13, logged, "override"),
+        ("impl.ts", 20, fetch, "type-resolved"),
+        ("impl.ts", 20, logged, "override"),
+        # s: Store: SafeStore overrides save, CachedStore does not and adds nothing
+        ("app.ts", 17, save, "type-resolved"),
+        ("app.ts", 17, safe, "override"),
+        # c: CachedStore and this in CachedStore: nothing below overrides save
+        ("app.ts", 25, save, "type-resolved"),
+        ("impl.ts", 32, save, "type-resolved"),
+        # super.fetch names the method that runs
+        ("impl.ts", 26, fetch, "type-resolved"),
+        # a class with no subclass
+        ("app.ts", 21, "base.Lone.go", "type-resolved"),
+    }
+
+
+@needs_node
+def test_override_fan_out_past_the_bound_adds_none_and_is_listed(monkeypatch):
+    monkeypatch.setattr(resolve_py, "MAX_OVERRIDES", 0)
+    edges, tables = resolve_calls(FIXTURES / "overrides", cache=False)
+    assert [(e.callee, e.how) for e in edges if (e.file, e.line) == ("app.ts", 17)] == [
+        ("base.Store.save", "type-resolved")
+    ]
+    # Fetcher.fetch has no body, so f.fetch stays unresolved and is counted there, not
+    # listed again as a bound.
+    assert [e.how for e in edges if (e.file, e.line) == ("app.ts", 9)] == ["unresolved"]
+    assert tables["app.ts"]["wide"] == [[13, 11, "app.useShell"], [17, 11, "app.useStore"]]
+    assert tables["impl.ts"]["wide"] == [[20, 16, "impl.ShellFetcher.again"]]
+    assert tables["base.ts"]["wide"] == []
 
 
 @needs_node

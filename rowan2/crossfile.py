@@ -1116,8 +1116,9 @@ class _Walk:
     def gaps(self) -> set[tuple]:
         """The bounds hit that are coverage gaps. A node cut off where every path from
         it to a sink crosses a subclass override edge (how="override", from
-        rowan2.resolve_py) is left out: those paths are tried on top of the ones the
-        resolver's own answers give, and were never tried, or counted, without them.
+        rowan2.resolve_py or rowan2.resolve_ts) is left out: those paths are tried on
+        top of the ones the resolver's own answers give, and were never tried, or
+        counted, without them.
         A path the walk follows without them is never cut short by them, since each
         round goes one call further from the sinks and a node is followed from the
         first round that reaches it."""
@@ -1372,6 +1373,13 @@ class _Walk:
             if q:
                 start.add((path, q))
         self.near = _closure(_closure(start, self.up), self.down)
+        # A call the TypeScript resolver gave no override edges, having too many, is a
+        # bound where the walk may follow it, as the Python resolver counts one it is
+        # asked about.
+        for path, table in self.tables.items():
+            for line, col, caller in table.get("wide", ()):
+                if (path, caller) in self.near:
+                    self.bounded.add(("", "wide call", path, line, col))
         # Results of repo calls are sources (the callee may return a source or pass
         # an argument through), and so are unresolved calls, to be counted when reached.
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
