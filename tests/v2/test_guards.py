@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from rowan2 import opengrep, resolve_go, resolve_ts
-from rowan2.guards import filter_guarded
+from rowan2.guards import Repo, filter_guarded, guarded
 from rowan2.resolve_py import LangserverError, find_langserver
 from rowan2.rules import load_rules
 from rowan2.scan import scan
@@ -100,6 +100,16 @@ def test_case(name):
         assert suppressed == [CASE_FINDINGS[name]] and kept == []
     else:
         assert kept == [CASE_FINDINGS[name]] and suppressed == []
+
+
+def test_a_helper_returning_a_checked_join_guards_its_result():
+    # resolve_under_base returns realpath(join(BASE, p)) only after checking it, so
+    # its callers get a checked value (guarded, asked by rowan2.crossfile).
+    lines = (FIXTURES / "helper_cases.py").read_text(encoding="utf-8").splitlines()
+    start = lines.index("def resolve_under_base(p):") + 1
+    ret = lines.index("    return full", start) + 1
+    flow = _finding("helper_cases.py", start, "p", ret, "full", "CWE-22").flow
+    assert guarded(Repo(FIXTURES), flow, "CWE-22")
 
 
 def test_generic_predicate_is_a_candidate_not_a_guard():

@@ -52,7 +52,10 @@ from rowan2 import opengrep, resolve_ts
 from rowan2.resolve_py import CallEdge
 from rowan2.schema import Finding, FlowStep
 
-_NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path", "join"})
+# Calls that name the same file as their one argument. A join is not one: join(BASE, x)
+# names a file under BASE, x one under the working directory (_join_base).
+_NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path"})
+_PATH_MODULES = frozenset({"path", "posixpath", "ntpath"})  # os.path and its kin
 # The calls that collapse `..`; a path prefix check means nothing without one.
 _COLLAPSERS = frozenset({"realpath", "abspath", "normpath", "resolve"})
 _SHAPE_METHODS = frozenset({"isdigit", "isalnum", "isidentifier"})
@@ -257,7 +260,13 @@ class Repo:
         return False
 
     def checking_call(
-        self, stmt: ast.stmt, rel: str, names: set[str], cwe: str, depth: int
+        self,
+        stmt: ast.stmt,
+        rel: str,
+        names: set[str],
+        cwe: str,
+        depth: int,
+        joins: frozenset[str] = frozenset(),
     ) -> bool:
         """`stmt` is a call, as a statement, to a function that raises unless the
         argument it gets from `names` passes a check (see raiser)."""
@@ -267,7 +276,7 @@ class Repo:
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
             return False
         checked = self.raiser(rel, call.func.id, cwe, depth)
-        return any(i < len(call.args) and _is_subject(call.args[i], names) for i in checked)
+        return any(i < len(call.args) and _is_subject(call.args[i], names, joins) for i in checked)
 
     def _find_def(self, rel: str, name: str) -> tuple[str, ast.FunctionDef] | None:
         """The module-level `def name` that `name` means in `rel`: one there, or
@@ -572,7 +581,9 @@ def _check(repo: Repo, tree: ast.Module, flow: list[FlowStep], cwe: str) -> tupl
     if var is None:
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
-    return _guard(repo, func, var, sink_line, cwe, _module_strings(tree), colls, flow[-1].file)
+    joins = _sink_joins(flow[-1].snippet, var)
+    consts = _module_strings(tree)
+    return _guard(repo, func, var, sink_line, cwe, consts, colls, flow[-1].file, joins=joins)
 
 
 def _guard(
@@ -585,13 +596,16 @@ def _guard(
     colls: frozenset[str],
     file: str,
     value: ast.expr | None = None,
+    joins: frozenset[str] = frozenset(),
 ) -> tuple[str | None, int]:
     """The guard on `var` that protects line `sink_line` of `func`: (kind or
     "candidate", guard line), or (None, 0). With `repo` None the function is a
     helper being checked for Repo.predicate: no further helper is followed, and a
     name assigned once from realpath, Path(...) and the like of the checked
     value counts as it (`real = os.path.realpath(p)`), as in Repo._checks.
-    `value`, a returned expression, may be the check itself."""
+    `value`, a returned expression, may be the check itself. `joins` are the bases
+    of the os.path.join(BASE, var) the sink reads (_sink_joins): a check on that
+    join, or on a name assigned from it, guards it too."""
     found, dominating = _dominating(func.body, sink_line)
     if not found:
         return None, 0
@@ -601,12 +615,13 @@ def _guard(
     def ctx_before(line: int) -> _Ctx:
         before = [s for s in dominating if s.end_lineno < line]
         names = {var} | _aliases(func, before, var, sink_line)
-        if repo is None:
-            names |= _derived(func, before, names)
+        # Inside a helper (repo None) a name assigned from realpath(var) and the like
+        # stands for var; at a sink only one assigned from the join the sink reads.
+        names |= _derived(func, before, names, joins, joins_only=repo is not None)
         collapsed = None
         if cwe == "CWE-22":
             collapsed = _collapsed(func, before, names, sink_line)
-        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local)
+        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local, joins)
 
     if value is not None:
         kind = _classify(ast.UnaryOp(op=ast.Not(), operand=value), ctx_before(sink_line))
@@ -619,7 +634,7 @@ def _guard(
             if repo is None or (isinstance(callee, ast.Name) and callee.id in local):
                 continue
             names = ctx_before(stmt.lineno).names
-            if repo.checking_call(stmt, file, names, cwe, 0) and not _reassigned(
+            if repo.checking_call(stmt, file, names, cwe, 0, joins) and not _reassigned(
                 func, var, stmt.end_lineno, sink_line
             ):
                 return "helper", stmt.lineno
@@ -783,9 +798,17 @@ def _aliases(func: ast.AST, before: list[ast.stmt], var: str, sink_line: int) ->
     return out
 
 
-def _derived(func: ast.AST, before: list[ast.stmt], names: set[str]) -> set[str]:
+def _derived(
+    func: ast.AST,
+    before: list[ast.stmt],
+    names: set[str],
+    joins: frozenset[str] = frozenset(),
+    joins_only: bool = False,
+) -> set[str]:
     """Names assigned once, on the check's path, from realpath, abspath,
-    normpath, join, Path(...) or .resolve() of one of `names`."""
+    normpath, Path(...) or .resolve() of one of `names`, or of an
+    os.path.join(BASE, ...) with a base in `joins`. With `joins_only`, only
+    those that go through such a join."""
     out: set[str] = set()
     for stmt in before:
         if (
@@ -793,8 +816,8 @@ def _derived(func: ast.AST, before: list[ast.stmt], names: set[str]) -> set[str]
             and len(stmt.targets) == 1
             and isinstance(stmt.targets[0], ast.Name)
             and isinstance(stmt.value, ast.Call)
-            and _call_name(stmt.value) in _NORMALIZERS
-            and _is_subject(stmt.value, names | out)
+            and _is_subject(stmt.value, names | out, joins)
+            and not (joins_only and _is_subject(stmt.value, names | out))
             and _stores(func, stmt.targets[0].id) == 1
         ):
             out.add(stmt.targets[0].id)
@@ -893,6 +916,7 @@ class _Ctx:
     file: str = ""  # the file the test is in
     colls: frozenset[str] = frozenset()  # the module's constant collections
     local: frozenset[str] = frozenset()  # names the enclosing function binds itself
+    joins: frozenset[str] = frozenset()  # bases of the join(BASE, var) the sink reads
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -940,7 +964,7 @@ def _helper_predicate(call: ast.Call, ctx: _Ctx) -> bool:
     if ctx.repo is None or not isinstance(call.func, ast.Name) or call.func.id in ctx.local:
         return False
     i = ctx.repo.predicate(ctx.file, call.func.id, ctx.cwe)
-    return i is not None and i < len(call.args) and _is_subject(call.args[i], ctx.names)
+    return i is not None and i < len(call.args) and _is_subject(call.args[i], ctx.names, ctx.joins)
 
 
 def _is_collapsed(expr: ast.expr, ctx: _Ctx) -> bool:
@@ -964,7 +988,7 @@ def _in_parents(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
     if not (isinstance(side, ast.Attribute) and side.attr == "parents"):
         return None
     subject = side.value
-    if _is_subject(subject, ctx.names) and _is_collapsed(subject, ctx):
+    if _is_subject(subject, ctx.names, ctx.joins) and _is_collapsed(subject, ctx):
         return "containment"
     return None
 
@@ -1020,7 +1044,7 @@ def _commonpath(test: ast.Compare, negated: bool, ctx: _Ctx) -> str | None:
             isinstance(side, ast.Call)
             and _call_name(side) == "commonpath"
             and any(
-                _is_subject(e, ctx.names) and _is_collapsed(e, ctx)
+                _is_subject(e, ctx.names, ctx.joins) and _is_collapsed(e, ctx)
                 for arg in side.args
                 for e in (arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg])
             )
@@ -1043,7 +1067,7 @@ def _prefix(call: ast.Call, ctx: _Ctx) -> bool:
     if not (isinstance(call.func, ast.Attribute) and call.func.attr == "startswith"):
         return False
     subject = call.func.value
-    if not (_is_collapsed(subject, ctx) and _is_subject(subject, ctx.names)):
+    if not (_is_collapsed(subject, ctx) and _is_subject(subject, ctx.names, ctx.joins)):
         return False
     if len(call.args) != 1:
         return False
@@ -1124,9 +1148,9 @@ def _regex(call: ast.Call, ctx: _Ctx) -> bool:
             func.attr == "fullmatch"
             and _is_upper_name(func.value)
             and bool(call.args)
-            and _is_subject(call.args[0], ctx.names)
+            and _is_subject(call.args[0], ctx.names, ctx.joins)
         )
-    if not (len(call.args) >= 2 and _is_subject(call.args[1], ctx.names)):
+    if not (len(call.args) >= 2 and _is_subject(call.args[1], ctx.names, ctx.joins)):
         return False
     if func.attr == "fullmatch":
         return _is_const(call.args[0])
@@ -1186,7 +1210,7 @@ def _is_relative_to(call: ast.Call, ctx: _Ctx) -> bool:
     return (
         isinstance(call.func, ast.Attribute)
         and call.func.attr == "is_relative_to"
-        and _is_subject(call.func.value, ctx.names)
+        and _is_subject(call.func.value, ctx.names, ctx.joins)
         and _is_collapsed(call.func.value, ctx)
     )
 
@@ -1330,16 +1354,67 @@ def _is_predicate(test: ast.expr, names: set[str]) -> bool:
     return False
 
 
-def _is_subject(expr: ast.expr, names: set[str]) -> bool:
-    """`x` itself, or x passed through realpath, abspath, normpath, join,
-    Path(...) or .resolve()."""
+def _is_subject(expr: ast.expr, names: set[str], joins: frozenset[str] = frozenset()) -> bool:
+    """`x` itself, or x passed through realpath, abspath, normpath, Path(...) or
+    .resolve(), which name the same file. With `joins`, also os.path.join(BASE,
+    ..., x) or Path(BASE, ..., x) whose leading arguments are one of those bases:
+    the join the sink reads. A join with another base, or a check of a join when
+    the sink reads x itself, is a different file."""
     if isinstance(expr, ast.Name):
         return expr.id in names
-    if not (isinstance(expr, ast.Call) and _call_name(expr) in _NORMALIZERS):
+    if not isinstance(expr, ast.Call):
+        return False
+    base = _join_base(expr)
+    if base is not None:
+        return base in joins and _is_subject(expr.args[-1], names)
+    if _call_name(expr) not in _NORMALIZERS:
         return False
     if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
-        return _is_subject(expr.func.value, names)
-    return any(_is_subject(a, names) for a in expr.args)
+        return _is_subject(expr.func.value, names, joins)
+    return len(expr.args) == 1 and _is_subject(expr.args[0], names, joins)
+
+
+def _join_base(call: ast.Call) -> str | None:
+    """For os.path.join(B, ..., x) (posixpath, ntpath, or join imported from one)
+    or Path(B, ..., x), the leading arguments as one comparable string; else None.
+    str.join is not one."""
+    func = call.func
+    if len(call.args) < 2 or call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    if isinstance(func, ast.Name):
+        path_join = func.id in ("join", "Path", "PurePath", "PurePosixPath")
+    elif isinstance(func, ast.Attribute) and func.attr == "join":
+        owner = func.value
+        path_join = (isinstance(owner, ast.Name) and owner.id in _PATH_MODULES) or (
+            isinstance(owner, ast.Attribute) and owner.attr == "path"
+        )
+    else:
+        path_join = isinstance(func, ast.Attribute) and func.attr in ("Path", "PurePath")
+    return "|".join(ast.dump(a) for a in call.args[:-1]) if path_join else None
+
+
+def _sink_joins(snippet: str, var: str) -> frozenset[str]:
+    """The base of the join the sink expression reads, when it is
+    os.path.join(BASE, ..., var), maybe inside realpath() and the like."""
+    try:
+        expr = ast.parse(snippet.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset()
+    while isinstance(expr, ast.Call) and _join_base(expr) is None:
+        if _call_name(expr) not in _NORMALIZERS:
+            return frozenset()
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
+            expr = expr.func.value
+        elif len(expr.args) == 1:
+            expr = expr.args[0]
+        else:
+            return frozenset()
+    if not isinstance(expr, ast.Call):
+        return frozenset()
+    base = _join_base(expr)
+    if base is None or not _is_subject(expr.args[-1], {var}):
+        return frozenset()
+    return frozenset({base})
 
 
 def _is_const(expr: ast.expr) -> bool:

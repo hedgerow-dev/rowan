@@ -484,3 +484,23 @@ func kept_in_blocklist(host string) {
 	}
 	http.Get(host) // sink: host
 }
+
+// A check on filepath.Join(baseDir, p), cleaned, says nothing about p itself or about
+// a join with another base.
+const otherDir = "/srv/private"
+
+func kept_path_join_derived_raw_sink(p string) {
+	full := filepath.Clean(filepath.Join(baseDir, p))
+	if !strings.HasPrefix(full, baseDir+"/") {
+		return
+	}
+	os.ReadFile(p) // sink: p
+}
+
+func kept_path_join_derived_other_base(p string) {
+	full := filepath.Clean(filepath.Join(baseDir, p))
+	if !strings.HasPrefix(full, baseDir+"/") {
+		return
+	}
+	os.ReadFile(filepath.Join(otherDir, p)) // sink: filepath.Join(otherDir, p)
+}

@@ -214,3 +214,43 @@ def kept_cmd_helper_other_cache_decorator(name):
     if not not_a_functools_cache(name):
         abort(400)
     os.system("ls " + name)  # sink: "ls " + name
+
+
+# A helper that checks os.path.join(BASE, x) proves nothing about x itself.
+
+OTHER_DIR = "/srv/private"
+
+
+def ok_under_base(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    return full.startswith(BASE_DIR + "/")
+
+
+def check_under_base(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    if not full.startswith(BASE_DIR + "/"):
+        raise ValueError(p)
+
+
+def resolve_under_base(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    if not full.startswith(BASE_DIR + "/"):
+        raise ValueError(p)
+    return full
+
+
+def kept_path_join_helper_open_bare(p):
+    if not ok_under_base(p):
+        raise ValueError(p)
+    return open(p)  # sink: p
+
+
+def kept_path_join_helper_open_other_base(p):
+    if not ok_under_base(p):
+        raise ValueError(p)
+    return open(os.path.join(OTHER_DIR, p))  # sink: os.path.join(OTHER_DIR, p)
+
+
+def kept_path_join_raiser_open_bare(p):
+    check_under_base(p)
+    return open(p)  # sink: p

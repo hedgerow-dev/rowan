@@ -488,3 +488,24 @@ function kept_path_typeof_number(fd: unknown) {
   if (typeof fd !== "number") throw new TypeError("fd");
   return fs.readFileSync(fd); // sink: fd
 }
+
+// A check on path.resolve(BASE_DIR, p) says nothing about p itself or about a path
+// under another base.
+const OTHER_DIR = "/srv/private";
+
+function kept_path_resolve_base_raw_sink(p: string) {
+  const full = path.resolve(BASE_DIR, p);
+  if (!full.startsWith(BASE_DIR + "/")) throw new Error("outside");
+  return fs.readFileSync(p); // sink: p
+}
+
+function kept_path_resolve_base_other_base(p: string) {
+  const full = path.resolve(BASE_DIR, p);
+  if (!full.startsWith(BASE_DIR + "/")) throw new Error("outside");
+  return fs.readFileSync(path.join(OTHER_DIR, p)); // sink: path.join(OTHER_DIR, p)
+}
+
+function kept_path_inline_resolve_base_raw_sink(p: string) {
+  if (!path.resolve(BASE_DIR, p).startsWith(BASE_DIR + "/")) throw new Error("outside");
+  return fs.readFileSync(p); // sink: p
+}

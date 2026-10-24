@@ -614,3 +614,48 @@ def kept_membership_in_string(host):
     if host not in HOST_TEXT:
         return None
     return fetch(host)  # sink: host
+
+
+# A containment check on os.path.join(BASE, x) proves where join(BASE, x) is, not x:
+# open(x) reads relative to the working directory, and another base is another tree.
+
+OTHER_DIR = "/srv/private"
+
+
+def kept_path_join_checked_open_bare(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    if not full.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(p)  # sink: p
+
+
+def kept_path_join_checked_open_other_base(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    if not full.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(OTHER_DIR, p))  # sink: os.path.join(OTHER_DIR, p)
+
+
+def guarded_path_join_checked_open_same_join(p):
+    if not os.path.realpath(os.path.join(BASE_DIR, p)).startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)
+
+
+def guarded_path_join_derived_open_same_join(p):
+    full = os.path.realpath(os.path.join(BASE_DIR, p))
+    if not full.startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)
+
+
+def kept_path_join_inline_check_open_bare(p):
+    if not os.path.realpath(os.path.join(BASE_DIR, p)).startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(p)  # sink: p
+
+
+def kept_path_join_inline_check_open_other_base(p):
+    if not os.path.realpath(os.path.join(BASE_DIR, p)).startswith(BASE_DIR + os.sep):
+        raise PermissionError(p)
+    return open(os.path.join(OTHER_DIR, p))  # sink: os.path.join(OTHER_DIR, p)
