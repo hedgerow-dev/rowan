@@ -55,14 +55,22 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
 
 from rowan2 import opengrep, resolve_go, stores
 from rowan2.guards import Repo, guarded
-from rowan2.resolve_py import CallEdge, LangserverError, Resolver, _cache_dir, _module_name
+from rowan2.resolve_py import (
+    CallEdge,
+    LangserverError,
+    Resolver,
+    _cache_dir,
+    _dotted,
+    _module_name,
+    _unsubscript,
+)
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
 from rowan2.schema import (
     Assumption,
@@ -92,6 +100,10 @@ MAX_NEST = 2
 # values when the call's result reaches a sink: that is where the work grew, and it
 # counts once in bounds_hit instead.
 MAX_TARGETS = 8
+# A Python field-write summary of a call is the union over every target of the call
+# (_PyFields.written). It reads syntax trees and runs no Opengrep, so its cap is wider
+# than MAX_TARGETS; past it the call may write any field.
+MAX_WRITE_TARGETS = 32
 # Opengrep runs going at once, across the walks running side by side (analyze) and the
 # rule groups of a round (_Walk.ask_all). Each can take about a gigabyte on a large
 # repo, which bounds this more than the cores do.
@@ -1068,17 +1080,1001 @@ _NOT_A_CALL_WITH_ARGS = {
 
 
 # ---------------------------------------------------------------------------
+# Object fields (Python)
+# ---------------------------------------------------------------------------
+#
+# Opengrep taints a whole object when one of its fields is tainted, and a field read of
+# a tainted object as tainted as the object. So after `cfg = Config(handle=name,
+# endpoint="")`, a sink on `cfg.endpoint` two calls on reads as if name reached it. The
+# walk follows the one field F instead (the last element of its param, arg and result
+# nodes), where that is sound:
+#
+# * Where the object reaches a sink, as a parameter or a name assigned straight from a
+#   call's result: the sink's value is the object itself (F asked by the node after it)
+#   or its `.F`, or every use of it reads F alone or hands it to a repo call whose
+#   result the walk follows on its own (_PyFields._read). The name is never assigned
+#   from a value that uses it.
+# * No function the object passes through may write F (_PyFields.written): a summary of
+#   the fields a function may write on each parameter, directly or in the calls it
+#   hands it to, resolved as the walk resolves calls, as the union over every target of
+#   a call with overrides. An unresolved or library call, setattr or delattr with a
+#   name that is not a literal, a dunder such as __dict__, more than MAX_WRITE_TARGETS
+#   targets, or the object returned, stored or handed anywhere else may write any field.
+#   A field's own value changed in place or handed on (`o.F.append(x)`, `g(o.F)`)
+#   counts as a write of F.
+# * A constructor whose keywords are its fields (a pydantic model, a dataclass or attrs
+#   class, or a plain __init__ that only does self.x = x) gives F its keyword's value, and
+#   a field left out its default, unless a validator, an alias, a default factory or a
+#   property may make it something else (_PyFields.model).
+# * F is no property of any repo class, which may compute it from other fields. A
+#   library class's computed attributes, and __getattr__ or __setattr__ of a class
+#   other than the one a constructor builds, are not known.
+#
+# Anything else is followed whole, as before. A request body bound to a model is a real
+# source, so every field of it stays tainted.
+
+_Writes = frozenset[str] | None  # the fields a use may write; None: any field
+_ALIASES = 3  # how many local names deep a value is followed (`u = o.F; v = u`)
+_SUMMARY_DEPTH = 40  # calls deep a write summary follows the object, under the stack limit
+# Builtins that change nothing on the object handed to them.
+_PURE = frozenset(
+    {"isinstance", "issubclass", "hasattr", "len", "str", "repr", "id", "type", "bool"}
+    | {"hash", "callable", "print", "format"}
+)
+_DICT_READS = frozenset(("get", "keys", "values", "items", "copy", "__contains__"))
+_MODEL_READS = frozenset(("model_dump", "model_dump_json", "dict", "json"))  # pydantic's
+# Methods of values that cannot change, as the resolver names them: calling one changes
+# nothing, whatever it is called on.
+_IMMUTABLE = tuple(f"builtins.{t}." for t in ("str", "bytes", "int", "float", "bool", "complex"))
+# Methods that change how a class is built or its attributes are read and written.
+_HOOKS = frozenset(
+    {"__init__", "__new__", "__setattr__", "__delattr__", "__getattr__", "__getattribute__"}
+    | {"__post_init__", "model_post_init", "__attrs_post_init__"}
+)
+_BASE_MODELS = frozenset(("pydantic.BaseModel", "pydantic.main.BaseModel", "pydantic.v1.BaseModel"))
+_DATACLASS = frozenset(("dataclasses.dataclass", "pydantic.dataclasses.dataclass"))
+_ATTRS = frozenset(
+    f"{m}.{d}" for m in ("attr", "attrs") for d in ("s", "attrs", "define", "frozen", "mutable")
+)
+
+
+def _key(node: ast.AST) -> str | None:
+    """F in `o.F` or `o["F"]`."""
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+        return node.slice.value if isinstance(node.slice.value, str) else None
+    return None
+
+
+def _token_of(call: ast.Call) -> str | None:
+    f = call.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+
+def _shadows(node: ast.AST, name: str, fn: ast.AST) -> bool:
+    """Whether node is a parameter `name` of a function nested in fn: another variable."""
+    return (
+        isinstance(node, ast.arg)
+        and node.arg == name
+        and not any(node is p for p in ast.walk(fn.args))
+    )
+
+
+def _is_arg(call: ast.Call, node: ast.AST) -> bool:
+    return any(a is node for a in call.args) or any(
+        k.arg and k.value is node for k in call.keywords
+    )
+
+
+def _assigned_to(stmt: ast.AST | None, value: ast.AST) -> str | None:
+    """n when stmt is `n = value` (or `n: T = value`)."""
+    if isinstance(stmt, ast.Assign) and stmt.value is value and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is value:
+        target = stmt.target
+    else:
+        return None
+    return target.id if isinstance(target, ast.Name) else None
+
+
+def _fixed_default(value: ast.expr | None) -> bool:
+    """Whether a field's default is fixed when the class is defined: none, a literal, or
+    Field(...) and the like with literals, builtin types and argument-free lambdas of
+    literals. Anything else (a factory, a constant read from elsewhere) is not known."""
+    fields = ("Field", "field", "ib", "attrib")
+    types = ("list", "dict", "set", "tuple", "frozenset", "str", "int", "float", "bool")
+    for node in ast.walk(value) if value is not None else ():
+        if isinstance(node, ast.Call) and (_dotted(node.func) or [""])[-1] not in fields:
+            return False
+        if isinstance(node, ast.Lambda) and (node.args.posonlyargs or node.args.args):
+            return False
+        if isinstance(node, ast.Name) and node.id not in (*fields, *types, "attr", "attrs"):
+            return False
+    return True
+
+
+# A method a decorator makes a property, or a name assigned one: what reading it does is
+# not known.
+_PROPERTY = re.compile(
+    rb"@(?:[A-Za-z_][\w.]*\.)?(?:property|cached_property|computed_field|hybrid_property|getter)\b"
+    rb"[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)"
+    rb"|^[ \t]+(\w+)[ \t]*=[ \t]*(?:[A-Za-z_][\w.]*\.)?(?:property|cached_property)\(",
+    re.MULTILINE,
+)
+
+
+def _fixed_type(node: ast.expr) -> bool:
+    """Whether an annotation names only types whose values cannot change in place."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):  # a forward reference
+            try:
+                return _fixed_type(ast.parse(node.value, mode="eval").body)
+            except SyntaxError:
+                return False
+        return node.value is None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _fixed_type(node.left) and _fixed_type(node.right)
+    if isinstance(node, ast.Subscript):
+        kind = (_dotted(node.value) or [""])[-1]
+        items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        return kind == "Literal" or (kind in ("Optional", "Union") and all(map(_fixed_type, items)))
+    return isinstance(node, ast.Name) and node.id in (
+        ("str", "int", "float", "bool", "bytes", "complex", "None")
+    )
+
+
+class _PyTree:
+    """One Python file's syntax tree: each node's parent, expressions by byte span (as
+    Opengrep reports them), functions and classes by qualname (as _index names them),
+    and the dotted name each module-level import binds."""
+
+    def __init__(self, root: Path, rel: str):
+        self.rel = rel
+        self.module = _module_name(Path(rel))
+        self.is_package = Path(rel).name == "__init__.py"
+        self.parent: dict[ast.AST, ast.AST] = {}
+        self.at: dict[Span, ast.expr] = {}
+        self.funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        self.classes: dict[str, ast.ClassDef] = {}
+        self.imports: dict[str, str | None] = {}  # None: bound to more than one name
+        self.aliases: set[str] = set()  # module-level names assigned a value
+        data = opengrep.read_source(root / rel, root)
+        self.starts = [0] + [m.end() for m in re.finditer(rb"\r\n|\r|\n", data or b"")]
+        tree = None if data is None else opengrep.parse_python(data)
+        if tree is None:
+            return
+        stack: list[tuple[ast.AST, tuple[str, ...]]] = [(tree, ())]
+        while stack:  # in source order, so a name defined twice is the later one, as in _index
+            node, names = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                q = ".".join([self.module, *names, node.name]).lstrip(".")
+                if isinstance(node, ast.ClassDef):
+                    self.classes[q] = node
+                else:
+                    self.funcs[q] = node
+                names = (*names, node.name)
+            elif isinstance(node, ast.expr):
+                self.at.setdefault(self.span(node), node)
+            children = list(ast.iter_child_nodes(node))
+            # A keyword argument's value has the call as its parent, as a positional
+            # one does.
+            up = self.parent[node] if isinstance(node, ast.keyword) else node
+            for child in children:
+                self.parent[child] = up
+            stack.extend((child, names) for child in reversed(children))
+        todo = list(tree.body)
+        while todo:
+            s = todo.pop()
+            if isinstance(s, (ast.If, ast.Try)):
+                todo += [*s.body, *s.orelse, *getattr(s, "finalbody", [])]
+                todo += [x for h in getattr(s, "handlers", []) for x in h.body]
+            elif isinstance(s, ast.ImportFrom):
+                base = self._from(s)
+                for a in s.names:
+                    if a.name != "*":
+                        self._bind(a.asname or a.name, f"{base}.{a.name}".lstrip("."))
+            elif isinstance(s, ast.Import):
+                for a in s.names:
+                    top = a.name.split(".")[0]
+                    self._bind(a.asname or top, a.name if a.asname else top)
+            elif isinstance(s, (ast.Assign, ast.AnnAssign)) or type(s).__name__ == "TypeAlias":
+                # `type X = ...` (Python 3.12) names X in .name
+                targets = s.targets if isinstance(s, ast.Assign) else [getattr(s, "target", None)]
+                targets = [x for x in [*targets, getattr(s, "name", None)] if x is not None]
+                self.aliases.update(
+                    n.id for x in targets for n in ast.walk(x) if isinstance(n, ast.Name)
+                )
+
+    def _bind(self, name: str, dotted: str) -> None:
+        self.imports[name] = dotted if self.imports.get(name, dotted) == dotted else None
+
+    def _from(self, node: ast.ImportFrom) -> str:
+        if not node.level:
+            return node.module or ""
+        parts = self.module.split(".") if self.module else []
+        if not self.is_package:
+            parts = parts[:-1]
+        parts = parts[: len(parts) - (node.level - 1)]
+        return ".".join([*parts, *([node.module] if node.module else [])])
+
+    def span(self, node: ast.AST) -> Span:
+        def off(line: int, col: int) -> int:
+            return self.starts[line - 1] + col if 0 < line <= len(self.starts) else -1
+
+        return off(node.lineno, node.col_offset), off(node.end_lineno, node.end_col_offset)
+
+    def inside(self, node: ast.AST, span: Span) -> bool:
+        start, end = self.span(node)
+        return span[0] <= start and end <= span[1]
+
+    def within(self, node: ast.AST, outer: ast.AST) -> bool:
+        while node is not None and node is not outer:
+            node = self.parent.get(node)
+        return node is outer
+
+    def full(self, dotted: list[str] | None) -> str | None:
+        """The dotted name a name written here stands for: through an import, or a
+        class of this module."""
+        if not dotted:
+            return None
+        if dotted[0] in self.imports:
+            bound = self.imports[dotted[0]]
+            return ".".join([bound, *dotted[1:]]) if bound else None
+        local = ".".join([self.module, *dotted]).lstrip(".")
+        return local if local in self.classes else None
+
+
+class _PyFields:
+    """The field facts of one walk (see Object fields above), each worked out once."""
+
+    def __init__(self, walk: _Walk):
+        self.walk = walk
+        self.trees: dict[str, _PyTree] = {}
+        self.summaries: dict[tuple[str, str, str], _Writes] = {}
+        self.busy: set[tuple[str, str, str]] = set()
+        self.models: dict[tuple[str, str], dict[str, bool] | None] = {}
+        self.fixed: dict[tuple, bool] = {}
+        self.properties: set[str] | None = None  # built on first use
+
+    def is_property(self, name: str) -> bool:
+        """Whether some repo class has a property of this name."""
+        if self.properties is None:
+            self.properties = set()
+            for rel in opengrep.sources(self.walk.root, {"python"}):
+                data = opengrep.read_source(self.walk.root / rel, self.walk.root) or b""
+                for m in _PROPERTY.finditer(data):
+                    self.properties.add((m.group(1) or m.group(2)).decode())
+        return name in self.properties
+
+    def tree(self, rel: str) -> _PyTree:
+        if rel not in self.trees:
+            self.trees[rel] = _PyTree(self.walk.root, rel)
+        return self.trees[rel]
+
+    # -- where the walk asks ---------------------------------------------------
+
+    def param_field(self, path: str, qualname: str, name: str, sink, want: str, allowed) -> str:
+        """The field of parameter `name` a hit's sink takes (`want` when the node after
+        it asks for one), or "" for the whole value."""
+        t = self.tree(path)
+        fn = t.funcs.get(qualname)
+        return self._field(t, fn, name, None, sink, want, allowed) if fn else ""
+
+    def result_field(self, path: str, span: Span, sink, want: str, allowed) -> str:
+        """The same for the result of the call at span, when it is assigned to a name."""
+        t = self.tree(path)
+        call = t.at.get(span)
+        value = call
+        stmt = t.parent.get(value)
+        if isinstance(stmt, ast.Await):
+            value, stmt = stmt, t.parent.get(stmt)
+        name = _assigned_to(stmt, value)
+        fn = t.parent.get(stmt)
+        while fn is not None and not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn = None if isinstance(fn, (ast.Lambda, ast.ClassDef)) else t.parent.get(fn)
+        if not isinstance(call, ast.Call) or name is None or fn is None:
+            return ""
+        return self._field(t, fn, name, stmt, sink, want, allowed)
+
+    def _field(self, t: _PyTree, fn, name: str, origin, sink, want: str, allowed) -> str:
+        s = t.at.get((sink[1], sink[2])) if sink[0] == t.rel else None
+        if s is None or not t.within(s, fn) or not self._defs_ok(t, fn, name, origin):
+            return ""
+        if want:
+            if not (isinstance(s, ast.Name) and s.id == name):
+                return ""
+        else:
+            want = self._read(t, fn, name, s, allowed)
+        if not want or self.is_property(want):
+            return ""
+        written = self._writes(t, fn, name, t.span(s))
+        return want if written is not None and want not in written else ""
+
+    def elsewhere(self, hit: _Hit, want: str, allowed: set[str]) -> bool:
+        """Whether a hit's origin, a parameter or a call result, cannot reach field
+        `want` of the name its sink is: every value the name takes is its own
+        parameter's, a constant, or a call result Opengrep does not take from the
+        call's arguments (`allowed`); the origin is none of those, so it reaches the
+        name only written into a field, and nothing writes `want`. Opengrep reports one
+        result per sink for all real sources, and one per call name, so dropping a
+        source, or a call named as one of the name's own is, could hide another."""
+        path, start, end = hit.sink
+        t = self.tree(path)
+        s = t.at.get((start, end))
+        fn = t.parent.get(s)
+        while fn is not None and not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn = t.parent.get(fn)
+        if not isinstance(s, ast.Name) or fn is None or hit.origin[0] != path:
+            return False
+        if self.is_property(want):
+            return False
+        own = self._own(t, fn, s.id, allowed)
+        origin = t.at.get((hit.origin[1], hit.origin[2]))
+        if own is None or hit.origin[1] in own:
+            return False
+        if isinstance(origin, ast.Call) and _token_of(origin) in own.values():
+            return False
+        written = self._writes(t, fn, s.id, (start, end))
+        return written is not None and want not in written
+
+    def _own(self, t: _PyTree, fn, name: str, allowed: set[str]) -> dict[int, str] | None:
+        """Where the values of `name` in fn come from (the start of its parameter, and
+        of each call assigned to it -> the call's name), when each is one of those or
+        a constant. None for a name fn does not bind (a closure's) or binds otherwise."""
+        a = fn.args
+        out = {t.span(p)[0]: "" for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if p.arg == name}
+        binds = self._bindings(t, fn, name)
+        if binds is None or not (out or binds):
+            return None
+        for stmt, _ in binds:
+            if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                continue
+            value = stmt.value if _assigned_to(stmt, getattr(stmt, "value", None)) else None
+            if isinstance(value, ast.Await):
+                value = value.value
+            if isinstance(value, ast.Constant):
+                continue
+            if not (isinstance(value, ast.Call) and _token_of(value) in allowed):
+                return None
+            out[t.span(value)[0]] = _token_of(value)
+        return out
+
+    def field_value(self, rel: str, qualname: str, span: Span, f: str) -> Span | tuple | None:
+        """What the expression at span (an argument, or a return value, in function
+        qualname) gives field f, when a constructor there fixes it (model): the span of
+        the keyword's value, or () when the field is left out and keeps a default that
+        cannot come from the arguments. A name assigned once from such a constructor and
+        never written in f counts as the constructor. None otherwise."""
+        t = self.tree(rel)
+        node = t.at.get(span)
+        if isinstance(node, ast.Name):
+            fn = t.funcs.get(qualname)
+            if fn is None:
+                return None
+            a = fn.args
+            params = (*a.posonlyargs, *a.args, *a.kwonlyargs)
+            binds = self._bindings(t, fn, node.id)
+            stmt = binds[0][0] if binds and len(binds) == 1 else None
+            if any(p.arg == node.id for p in params) or not (
+                isinstance(stmt, ast.Assign) and _assigned_to(stmt, stmt.value) == node.id
+            ):
+                return None
+            written = self._writes(t, fn, node.id, span)
+            if written is None or f in written:
+                return None
+            node = stmt.value
+        if not isinstance(node, ast.Call) or node.args or any(k.arg is None for k in node.keywords):
+            return None
+        fields = self.constructed(t, node)
+        if fields is None or f not in fields:
+            return None
+        value = next((k.value for k in node.keywords if k.arg == f), None)
+        if value is None:
+            return () if fields[f] else None
+        return t.span(value)
+
+    # -- which field a value takes -----------------------------------------------
+
+    def _defs_ok(self, t: _PyTree, fn, name: str, origin) -> bool:
+        """Whether no assignment of `name` in fn but `origin` uses the name's own value
+        (so none can hand the value at origin on, changed), and nothing else binds it."""
+        binds = self._bindings(t, fn, name)
+        return binds is not None and all(
+            stmt is origin
+            or not any(isinstance(x, ast.Name) and x.id == name for r in rhs for x in ast.walk(r))
+            for stmt, rhs in binds
+        )
+
+    @staticmethod
+    def _bindings(t: _PyTree, fn, name: str) -> list[tuple[ast.AST, list[ast.expr]]] | None:
+        """Each statement in fn that binds `name` (an assignment, a for or with target,
+        a walrus) with the expressions its value comes from. None when something else
+        binds it too: del, +=, except, import, global, a match pattern, *args, or a
+        nested function's parameter (another variable of the same name)."""
+        a = fn.args
+        if any(p is not None and p.arg == name for p in (a.vararg, a.kwarg)):
+            return None
+        out = []
+        for node in ast.walk(fn):
+            if (
+                _shadows(node, name, fn)
+                or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
+                or (isinstance(node, ast.ExceptHandler) and node.name == name)
+                or (
+                    isinstance(node, (ast.Import, ast.ImportFrom))
+                    and any((x.asname or x.name.split(".")[0]) == name for x in node.names)
+                )
+            ):
+                return None
+            if not (isinstance(node, ast.Name) and node.id == name) or isinstance(
+                node.ctx, ast.Load
+            ):
+                continue
+            top = node
+            while isinstance(t.parent.get(top), (ast.Tuple, ast.List, ast.Starred)):
+                top = t.parent[top]
+            stmt = t.parent.get(top)
+            if isinstance(stmt, ast.Assign) and any(x is top for x in stmt.targets):
+                rhs = [stmt.value]
+            elif isinstance(stmt, ast.AnnAssign) and stmt.target is top:
+                rhs = [stmt.value] if stmt.value else []
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.comprehension)):
+                rhs = [stmt.iter]
+            elif isinstance(stmt, ast.NamedExpr):
+                rhs = [stmt.value]
+            elif isinstance(stmt, ast.withitem):
+                rhs = [stmt.context_expr]
+            else:
+                return None
+            out.append((stmt, rhs))
+        return out
+
+    def _read(self, t: _PyTree, fn, name: str, s: ast.AST, allowed: set[str]) -> str:
+        """The one field of `name` the sink expression s can take: s is `name.F` (or
+        deeper), or every use of name in fn reads F (or only tests a field), tests the
+        name, or hands it to a call in `allowed`, whose result Opengrep does not take
+        from its arguments. "" otherwise."""
+        node = s
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Constant):
+                break
+            if isinstance(node.value, ast.Name) and node.value.id == name:
+                return _key(node) or ""
+            node = node.value
+        found = set()
+        for occ in self._uses(fn, name):
+            up = t.parent.get(occ)
+            if isinstance(up, (ast.Attribute, ast.Subscript)) and up.value is occ:
+                call = t.parent.get(up)
+                if isinstance(call, ast.Call) and call.func is up:
+                    if _key(up) not in allowed:
+                        return ""
+                    continue
+                if _key(up) is None:
+                    return ""
+                if not self._test(t, self._top(t, up)):
+                    found.add(_key(up))
+            elif isinstance(up, ast.Call) and _is_arg(up, occ) and _token_of(up) in allowed:
+                continue
+            elif not self._test(t, occ):
+                return ""
+        return found.pop() if len(found) == 1 else ""
+
+    # -- what a function may write -----------------------------------------------
+
+    def written(self, rel: str, qualname: str, name: str) -> _Writes:
+        """The fields function qualname may write on the object its parameter `name`
+        is given, or None for any."""
+        key = (rel, qualname, name)
+        if key not in self.summaries:
+            if key in self.busy or len(self.busy) >= _SUMMARY_DEPTH:
+                return None  # recursion, or a chain of calls too long to follow
+            self.busy.add(key)
+            t = self.tree(rel)
+            fn = t.funcs.get(qualname)
+            got = self._writes(t, fn, name, None) if fn else None
+            self.busy.discard(key)
+            self.summaries[key] = got
+        return self.summaries[key]
+
+    @staticmethod
+    def _uses(fn, name: str) -> list[ast.Name]:
+        return [
+            n
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+        ]
+
+    def _writes(
+        self, t: _PyTree, fn, name: str, skip: Span | None, depth: int = 0, raw: bool = False
+    ) -> _Writes:
+        """The fields the uses of `name` in fn may write, but those inside `skip` (the
+        sink: the call the value is followed through). `raw`: the name holds a dict of
+        field values, as a pydantic before-validator's argument does."""
+        out: set[str] = set()
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+                return None
+            if not (isinstance(node, ast.Name) and node.id == name):
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                if isinstance(t.parent.get(node), ast.AugAssign):
+                    return None  # += changes a list or dict in place
+                continue  # a new value for the name, not a change to the object
+            if skip and t.inside(node, skip):
+                continue
+            got = self._use(t, fn, node, skip, depth, raw)
+            if got is None:
+                return None
+            out |= got
+        return frozenset(out)
+
+    def _use(self, t: _PyTree, fn, occ: ast.Name, skip, depth: int, raw: bool) -> _Writes:
+        up = t.parent.get(occ)
+        if isinstance(up, ast.Attribute) and up.value is occ:
+            call = t.parent.get(up)
+            if isinstance(call, ast.Call) and call.func is up:
+                return self._method(t, call, up.attr, raw)
+            if raw or up.attr.startswith("__"):
+                return None
+            return self._path(t, fn, occ.id, up, skip, depth)
+        if isinstance(up, ast.Subscript) and up.value is occ:
+            return self._path(t, fn, occ.id, up, skip, depth)
+        if isinstance(up, ast.Call) and _is_arg(up, occ):
+            return self._passed(t, fn, up, occ, skip, depth)
+        if raw and isinstance(up, ast.Return):
+            return frozenset()  # a validator hands its dict back
+        alias = _assigned_to(up, occ)
+        if alias is not None and depth < _ALIASES:
+            return self._writes(t, fn, alias, skip, depth + 1, raw)
+        return frozenset() if self._kept(t, fn, occ, skip, depth) else None
+
+    @staticmethod
+    def _top(t: _PyTree, node: ast.AST) -> ast.AST:
+        """The outermost of `o.F.G[0]...` above a path node."""
+        while (up := t.parent.get(node)) is not None and (
+            isinstance(up, (ast.Attribute, ast.Subscript)) and up.value is node
+        ):
+            node = up
+        return node
+
+    def _path(self, t: _PyTree, fn, name: str, head: ast.AST, skip, depth: int) -> _Writes:
+        """A use of field F of `name` through `name.F` or `name["F"]` (head), or deeper."""
+        key = _key(head)
+        one = None if key is None else frozenset((key,))
+        top = self._top(t, head)
+        if not isinstance(getattr(top, "ctx", None), ast.Load):
+            return one  # assigned or deleted
+        if key is not None and self._fixed(t, fn, name, key):
+            return frozenset()  # read: its value cannot change in place
+        call = t.parent.get(top)
+        if isinstance(call, ast.Call) and call.func is top:
+            # a method of the field's value, which may change it
+            return frozenset() if self._immutable(t, call) else one
+        return frozenset() if self._kept(t, fn, top, skip, depth) else one
+
+    def _fixed(self, t: _PyTree, fn, name: str, key: str) -> bool:
+        """Whether parameter `name` of fn is annotated with a repo class that declares
+        field `key` with a type whose values cannot change in place (str, int, None, a
+        Literal...), and no method of that name."""
+        memo = (t.rel, fn.lineno, fn.col_offset, name, key)
+        if memo not in self.fixed:
+            a = fn.args
+            arg = next((p for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if p.arg == name), None)
+            found = self._annotated(t, arg.annotation) if arg is not None else None
+            chain = self._chain(*found, 0) if found else None
+            types = [
+                s.annotation
+                for _, c in (chain[1] if chain else ())
+                for s in c.body
+                if isinstance(s, ast.AnnAssign)
+                and isinstance(s.target, ast.Name)
+                and s.target.id == key
+            ]
+            methods = [
+                s
+                for _, c in (chain[1] if chain else ())
+                for s in c.body
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == key
+            ]
+            self.fixed[memo] = bool(types) and not methods and _fixed_type(types[0])
+        return self.fixed[memo]
+
+    def _annotated(self, t: _PyTree, ann: ast.expr | None):
+        """The repo class an annotation names, Optional or not."""
+        if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            try:
+                ann = ast.parse(ann.value, mode="eval").body
+            except SyntaxError:
+                return None
+        if isinstance(ann, ast.Subscript) and (_dotted(ann.value) or [""])[-1] == "Optional":
+            ann = ann.slice
+        if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+            if isinstance(ann.right, ast.Constant) and ann.right.value is None:
+                ann = ann.left
+        dotted = _dotted(ann) if isinstance(ann, (ast.Name, ast.Attribute)) else None
+        return self._class(t, dotted) if dotted else None
+
+    def _kept(self, t: _PyTree, fn, expr: ast.AST, skip, depth: int) -> bool:
+        """Whether the value at expr cannot be changed through this use of it."""
+        if skip and t.inside(expr, skip):
+            return True
+        up = t.parent.get(expr)
+        if isinstance(up, (ast.BoolOp, ast.Await)) or (
+            isinstance(up, ast.IfExp) and up.test is not expr
+        ):
+            return self._kept(t, fn, up, skip, depth)
+        if self._test(t, expr) or isinstance(
+            up, (ast.BinOp, ast.UnaryOp, ast.Compare, ast.FormattedValue)
+        ):
+            return True
+        if isinstance(up, ast.Subscript) and up.slice is expr:
+            return True
+        if isinstance(up, ast.Call) and _is_arg(up, expr):
+            return self._passed(t, fn, up, expr, skip, depth) == frozenset()
+        alias = _assigned_to(up, expr)
+        if alias is not None and depth < _ALIASES:
+            return self._writes(t, fn, alias, skip, depth + 1) == frozenset()
+        return False
+
+    @staticmethod
+    def _test(t: _PyTree, node: ast.AST) -> bool:
+        """Whether node's value is only tested: an if, while, assert or conditional
+        test, or a comprehension filter, through and/or/not, comparisons and
+        isinstance-like checks."""
+        while True:
+            up = t.parent.get(node)
+            check = (
+                isinstance(up, ast.Call)
+                and isinstance(up.func, ast.Name)
+                and up.func.id in ("isinstance", "hasattr", "callable", "len", "bool")
+                and _is_arg(up, node)
+            )
+            if not (
+                check
+                or isinstance(up, (ast.BoolOp, ast.Compare))
+                or (isinstance(up, ast.UnaryOp) and isinstance(up.op, ast.Not))
+            ):
+                break
+            node = up
+        if isinstance(up, (ast.If, ast.While, ast.Assert, ast.IfExp)):
+            return up.test is node
+        return isinstance(up, ast.comprehension) and any(x is node for x in up.ifs)
+
+    def _passed(self, t: _PyTree, fn, call: ast.Call, arg, skip, depth: int) -> _Writes:
+        """The fields a call may write on the value of its argument arg."""
+        name = _token_of(call)
+        f = call.func
+        if (isinstance(f, ast.Name) and name in ("setattr", "delattr", "getattr")) or (
+            isinstance(f, ast.Attribute)
+            and name in ("__setattr__", "__delattr__")
+            and isinstance(f.value, ast.Name)
+            and f.value.id == "object"
+        ):
+            if not call.args or call.args[0] is not arg:
+                return None  # stored in another object
+            key = call.args[1] if len(call.args) > 1 else None
+            key = key.value if isinstance(key, ast.Constant) else None
+            if name == "getattr" and self._kept(t, fn, call, skip, depth):
+                return frozenset()
+            if not isinstance(key, str) or key.startswith("__"):
+                return None  # any field, or all of them through __dict__
+            return frozenset((key,))
+        edges = self.walk.edges_at(t.rel, t.span(call))
+        if isinstance(f, ast.Name) and name in _PURE and not any(e.callee_file for e in edges):
+            return frozenset()
+        span = t.span(arg)
+        return self._targets(
+            t,
+            call,
+            edges,
+            lambda g, c: [p for p in g.positional + g.kwonly if span in _binds(g, c, p)],
+        )
+
+    def _method(self, t: _PyTree, call: ast.Call, attr: str, raw: bool) -> _Writes:
+        """The fields `o.attr(...)` may write on o."""
+        if raw:
+            if attr in _DICT_READS:
+                return frozenset()
+            key = call.args[0] if call.args else None
+            if attr in ("setdefault", "pop") and isinstance(key, ast.Constant):
+                return frozenset((key.value,)) if isinstance(key.value, str) else None
+            return None
+        if self._immutable(t, call):
+            return frozenset()
+        edges = self.walk.edges_at(t.rel, t.span(call))
+        if (
+            edges
+            and attr in _MODEL_READS
+            and all(
+                e.how == "type-resolved"
+                and not e.callee_file
+                and (e.callee or "").startswith("pydantic.")
+                for e in edges
+            )
+        ):
+            return frozenset()
+        return self._targets(t, call, edges, lambda g, _: [] if g.static else g.positional[:1])
+
+    def _immutable(self, t: _PyTree, call: ast.Call) -> bool:
+        """Whether the call is type-resolved to a method of a value that cannot change."""
+        edges = self.walk.edges_at(t.rel, t.span(call))
+        return bool(edges) and all(
+            e.how == "type-resolved"
+            and not e.callee_file
+            and (e.callee or "").startswith(_IMMUTABLE)
+            for e in edges
+        )
+
+    def _targets(self, t: _PyTree, call: ast.Call, edges: list[CallEdge], bind) -> _Writes:
+        """The union of written() over the parameters bind(target, call) names in each
+        target of the call: any field when a target is not repo code or not known."""
+        if not edges or any(
+            e.how == "unresolved" or not e.callee_file or not e.callee_line for e in edges
+        ):
+            return None
+        if (
+            len({e.callee for e in edges if e.how in ("name-match", "override")})
+            > MAX_WRITE_TARGETS
+        ):
+            return None
+        c = self.walk.file(t.rel).calls.get(t.span(call))
+        if c is None or c.star:
+            return None
+        out: set[str] = set()
+        for e in edges:
+            g = self.walk.file(e.callee_file).by_line.get(e.callee_line)
+            node = self.tree(e.callee_file).funcs.get(g.qualname) if g else None
+            if node is None:
+                return None  # a class without __init__ keeps the value as a field
+            if any((_dotted(d) or [""])[-1] == "classmethod" for d in node.decorator_list):
+                g = replace(g, positional=g.positional[1:], static=True)  # cls is bound
+            names = bind(g, c)
+            if not names and (node.args.vararg or node.args.kwarg):
+                return None
+            for p in names:
+                got = self.written(e.callee_file, g.qualname, p)
+                if got is None:
+                    return None
+                out |= got
+        return frozenset(out)
+
+    # -- constructors ------------------------------------------------------------
+
+    def constructed(self, t: _PyTree, call: ast.Call) -> dict[str, bool] | None:
+        """model() of the one repo class a call is type-resolved to construct."""
+        edges = self.walk.edges_at(t.rel, t.span(call))
+        if not edges or len({(e.callee_file, e.callee) for e in edges}) != 1:
+            return None
+        e = edges[0]
+        if e.how != "type-resolved" or not e.callee_file or not e.callee:
+            return None
+        g = self.walk.file(e.callee_file).by_line.get(e.callee_line)
+        if g is not None and g.name != "__init__":
+            return None
+        return self.model(e.callee_file, g.qualname.rpartition(".")[0] if g else e.callee)
+
+    def model(self, rel: str, qual: str) -> dict[str, bool] | None:
+        """For a class whose constructor's keywords are its fields, each field a keyword
+        sets as given -> whether its default, when left out, cannot come from the other
+        arguments. None for any other class."""
+        key = (rel, qual)
+        if key not in self.models:
+            self.models[key] = None  # a class among its own bases
+            t = self.tree(rel)
+            cls = t.classes.get(qual)
+            self.models[key] = self._model(t, cls) if cls else None
+        return self.models[key]
+
+    def _model(self, t: _PyTree, cls: ast.ClassDef) -> dict[str, bool] | None:
+        got = self._chain(t, cls, 0)
+        if got is None or len(got[0]) > 1:
+            return None
+        kinds, chain = got
+        if not kinds:
+            return self._plain(cls) if len(chain) == 1 else None
+        fields: dict[str, bool] = {}
+        written: set[str] = set()
+        names: set[str] = set()  # methods, properties and class attributes
+        for tc, c in chain:
+            for s in c.body:
+                for node in ast.walk(s):
+                    if isinstance(node, ast.keyword) and node.arg and "alias" in node.arg:
+                        return None
+                    if isinstance(node, ast.Constant) and node.value == "alias":
+                        return None  # pydantic v1's Config.fields
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                        if "alias" in node.id:
+                            return None  # an alias generator in a Config class
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if s.name in _HOOKS:
+                        return None
+                    names.add(s.name)
+                    w = self._validator(tc, s)
+                    if w is None:
+                        return None
+                    written |= w
+                elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+                    if "ClassVar" in ast.unparse(s.annotation):
+                        names.add(s.target.id)
+                    elif self._validated(tc, s.annotation):
+                        written.add(s.target.id)
+                    elif "attrs" in kinds and s.target.id.startswith("_"):
+                        return None  # attrs names its keyword without the underscore
+                    else:
+                        fields.setdefault(s.target.id, _fixed_default(s.value))
+                elif isinstance(s, ast.Assign):
+                    names.update(
+                        n.id for x in s.targets for n in ast.walk(x) if isinstance(n, ast.Name)
+                    )
+                elif isinstance(s, ast.ClassDef):
+                    names.add(s.name)
+        return {f: fixed for f, fixed in fields.items() if f not in names | written}
+
+    def _chain(self, t: _PyTree, cls: ast.ClassDef, depth: int):
+        """(how the class is built: "pydantic", "dataclass", "attrs" or none for a plain
+        class, the class and its repo base classes), or None for a base or decorator
+        that is not known."""
+        if depth > 8 or any(k.arg == "metaclass" for k in cls.keywords):
+            return None
+        kinds: set[str] = set()
+        chain = [(t, cls)]
+        for d in cls.decorator_list:
+            name = t.full(_dotted(d.func if isinstance(d, ast.Call) else d))
+            if name in _DATACLASS:
+                kinds.add("dataclass")
+            elif name in _ATTRS:
+                kinds.add("attrs")
+            else:
+                return None
+        for base in cls.bases:
+            dotted = _dotted(_unsubscript(base))
+            if dotted == ["object"]:
+                continue
+            if t.full(dotted) in _BASE_MODELS:
+                kinds.add("pydantic")
+                continue
+            found = self._class(t, dotted)
+            got = self._chain(*found, depth + 1) if found else None
+            if got is None:
+                return None
+            kinds |= got[0]
+            chain += got[1]
+        return kinds, chain
+
+    def _class(self, t: _PyTree, dotted: list[str] | None):
+        """The repo class a base class name stands for: (its file's tree, the class)."""
+        name = t.full(dotted)
+        for _ in range(5):  # through re-exports
+            module, _, short = (name or "").rpartition(".")
+            tree = self._module(module)
+            if tree is None:
+                return None
+            if name in tree.classes:
+                return tree, tree.classes[name]
+            name = tree.imports.get(short)
+        return None
+
+    def _module(self, module: str) -> _PyTree | None:
+        stem = module.replace(".", "/")
+        for rel in (f"{stem}.py", f"{stem}/__init__.py"):
+            if module and (self.walk.root / rel).is_file():
+                return self.tree(rel)
+        return None
+
+    def _validated(self, t: _PyTree, ann: ast.expr) -> bool:
+        """Whether a field's annotation may carry validators, which may compute the field
+        from others: Annotated metadata, any call, or a type alias of the repo."""
+        todo = [ann]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Subscript) and (_dotted(node.value) or [""])[-1] == "Literal":
+                continue  # its strings are values, not names
+            todo.extend(ast.iter_child_nodes(node))
+            if isinstance(node, ast.Call) or (
+                isinstance(node, ast.Name) and node.id == "Annotated"
+            ):
+                return True
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                try:  # a forward reference
+                    todo.append(ast.parse(node.value, mode="eval").body)
+                except SyntaxError:
+                    return True
+            dotted = _dotted(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
+            if dotted and len(dotted) == 1 and dotted[0] in t.aliases:
+                return True
+            module, _, short = ((t.full(dotted) if dotted else None) or "").rpartition(".")
+            tree = self._module(module) if module else None
+            if tree is not None and short in tree.aliases:
+                return True
+        return False
+
+    def _validator(self, t: _PyTree, fn) -> _Writes:
+        """The fields a pydantic validator may set: a field validator's own fields, and
+        a before-validator's writes to the dict of values it is given. Nothing for
+        another method; None for any other kind of validator."""
+        out: set[str] = set()
+        for d in fn.decorator_list:
+            call = d if isinstance(d, ast.Call) else None
+            kind = (_dotted(call.func if call else d) or [""])[-1]
+            if kind in ("field_validator", "validator"):
+                keys = [a.value for a in call.args if isinstance(a, ast.Constant)] if call else []
+                if not call or len(keys) != len(call.args) or "*" in keys:
+                    return None
+                out.update(k for k in keys if isinstance(k, str))
+            elif kind in ("model_validator", "root_validator"):
+                mode = next(
+                    (k.value for k in (call.keywords if call else []) if k.arg == "mode"), None
+                )
+                if kind == "model_validator" and not (
+                    isinstance(mode, ast.Constant) and mode.value == "before"
+                ):
+                    return None
+                params = [a.arg for a in fn.args.posonlyargs + fn.args.args]
+                got = self._writes(t, fn, params[1], None, raw=True) if len(params) > 1 else None
+                returns = [r.value for r in ast.walk(fn) if isinstance(r, ast.Return)]
+                if got is None or not all(
+                    isinstance(r, ast.Name) and r.id == params[1] for r in returns
+                ):
+                    return None  # a dict built anew may set any field
+                out |= got
+        return frozenset(out)
+
+    @staticmethod
+    def _plain(cls: ast.ClassDef) -> dict[str, bool] | None:
+        """A class with no base whose own __init__ only does self.x = x."""
+        methods = {
+            s.name: s for s in cls.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        init = methods.get("__init__")
+        if init is None or (set(methods) & _HOOKS) - {"__init__"} or init.decorator_list:
+            return None
+        a = init.args
+        params = [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]]
+        if a.vararg or a.kwarg or not params:
+            return None
+        body = init.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            body = body[1:]  # the docstring
+        fields = {}
+        for s in body:
+            target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else None
+            if not (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == params[0]
+                and isinstance(s.value, ast.Name)
+                and s.value.id == target.attr
+                and target.attr in params[1:]
+            ):
+                return None
+            fields[target.attr] = True  # a parameter's default is fixed when def runs
+        names = set(methods) | {
+            n.id
+            for s in cls.body
+            if isinstance(s, ast.Assign)
+            for x in s.targets
+            for n in ast.walk(x)
+            if isinstance(n, ast.Name)
+        }
+        return {f: True for f in fields if f not in names}
+
+
+# ---------------------------------------------------------------------------
 # The backward walk
 # ---------------------------------------------------------------------------
 
 # Graph nodes, all starting with the class id:
 #   (cls, "param", file, qualname, name, ctx, f)  a parameter that leads to a sink: only
-#                                              its field f when f is not "" (Go)
-#   (cls, "arg", file, start, end, ctx)        an argument that leads to a sink
-#   (cls, "field", file, start, end, ctx)      the value a struct literal gives the field
-#                                              an argument's parameter leads on (Go)
-#   (cls, "result", file, start, end, ctx, i)  a call whose result leads to a sink: its
-#                                              result at position i (Go), -1 for all
+#                                              its field f when f is not ""
+#   (cls, "arg", file, start, end, ctx, f)     an argument that leads to a sink: only its
+#                                              field f when f is not "" (Python)
+#   (cls, "field", file, start, end, ctx, f)   the value a struct literal gives the field
+#                                              f an argument's parameter leads on (Go)
+#   (cls, "result", file, start, end, ctx, i, f)  a call whose result leads to a sink: its
+#                                              result at position i (Go), -1 for all; only
+#                                              its field f when f is not "" (Python)
 #   (cls, "source", file, start, end, kind)    a real source: the start of a chain
 #   (cls, "sink", file, start, end)            a class sink: the end of a chain
 # ctx is the stack of calls (file, start, end) the walk entered through their return
@@ -1130,6 +2126,7 @@ class _Walk:
         self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
         self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
+        self.py_fields = _PyFields(self)
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
         self.seen: set[tuple] = set()
         self.asked: set[tuple] = set()  # questions Opengrep has answered
@@ -1186,25 +2183,54 @@ class _Walk:
         else:
             self.next.add(node)
 
-    def origin(self, hit: _Hit, ctx: tuple) -> tuple | None:
-        """The graph node a hit starts from, or None when it is not a node."""
+    def origin(self, hit: _Hit, ctx: tuple, want: str = "") -> tuple | None:
+        """The graph node a hit starts from, or None when it is not a node. `want`: the
+        field of the hit's sink the node after it leads on (Python)."""
         path, start, end = hit.origin
         paired = self.kinds.get(hit.origin, set()) & set(self.classes[hit.cls].source_kinds)
         if paired:
             return (hit.cls, "source", path, start, end, min(paired).value)
+        if want and self.py_fields.elsewhere(hit, want, self.allowed(hit.sink)):
+            return None  # it reaches other fields only
         f = self.file(path)
         if start in f.params:
             qualname, name = f.params[start]
-            field_name = self.read_field(path, qualname, name, hit.sink)
+            fn = f.funcs.get(qualname)
+            if self.language != "python":
+                field_name = self.read_field(path, qualname, name, hit.sink)
+            elif fn is None or not (ctx or self.callers.get((path, fn.line))):
+                field_name = ""  # the walk goes no further, so the field is not needed
+            else:
+                allowed = self.allowed(hit.sink)
+                field_name = self.py_fields.param_field(
+                    path, qualname, name, hit.sink, want, allowed
+                )
             return (hit.cls, "param", path, qualname, name, ctx, field_name)
         if (start, end) in f.assigned:
             (start, end), i = f.assigned[(start, end)]
-            return (hit.cls, "result", path, start, end, ctx, i)
+            return (hit.cls, "result", path, start, end, ctx, i, "")
         # A multi-value call reaches a sink only through the names its results are
         # assigned to, each a source of its own, so the call itself is not one.
         if (start, end) in f.calls and (start, end) not in f.multi:
-            return (hit.cls, "result", path, start, end, ctx, -1)
+            field_name = ""
+            if self.language == "python":
+                allowed = self.allowed(hit.sink)
+                field_name = self.py_fields.result_field(
+                    path, (start, end), hit.sink, want, allowed
+                )
+            return (hit.cls, "result", path, start, end, ctx, -1, field_name)
         return None
+
+    def allowed(self, sink: tuple[str, int, int]) -> set[str]:
+        """The repo calls whose results Opengrep took as clean in the question a hit
+        answers: the opaque calls but the one the question is about, if any."""
+        owner = self.file(sink[0]).owners.get((sink[1], sink[2]))
+        return self.opaque - {owner.token} if owner else self.opaque
+
+    def edges_at(self, rel: str, span: Span) -> list[CallEdge]:
+        """The edges of the call at span in rel."""
+        call = self.file(rel).calls.get(span)
+        return self.by_site.get((rel, *call.key), []) if call else []
 
     def arrive(self, node: tuple) -> None:
         """Handle a node just linked into the graph."""
@@ -1240,15 +2266,30 @@ class _Walk:
                 if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
                     self.unresolved.add((e.file, e.line, e.col))
                 for span in spans:
-                    value = self.field_value(e, span, field_name) if field_name else None
-                    if value == ():
-                        continue  # the field is zero there
-                    if value is None:
-                        arg = (cls, "arg", e.file, *span, ctx[:-1])
-                    else:
-                        arg = (cls, "field", e.file, *value, ctx[:-1], field_name)
-                    self.link(arg, node, (), e)
-                    self.reach(arg)
+                    arg = self.bound(cls, e, span, ctx[:-1], field_name)
+                    if arg is not None:
+                        self.link(arg, node, (), e)
+                        self.reach(arg)
+
+    def bound(self, cls: str, e: CallEdge, span: Span, ctx: tuple, field_name: str):
+        """The node for the argument at span when it binds a parameter that leads to a
+        sink through field_name only ("" for all of it): the argument, the value a
+        constructor (Python) or a struct literal (Go) gives the field there, or None
+        when the field keeps a default or zero there."""
+        if not field_name:
+            return (cls, "arg", e.file, *span, ctx, "")
+        if self.language == "python":
+            value = self.py_fields.field_value(e.file, e.caller, span, field_name)
+        else:
+            value = self.field_value(e, span, field_name)
+        if value == ():
+            return None
+        if value is None:
+            # Python asks what reaches the field of the argument; Go, the argument
+            return (cls, "arg", e.file, *span, ctx, field_name if self.language == "python" else "")
+        if self.language == "python":
+            return (cls, "arg", e.file, *value, ctx, "")
+        return (cls, "field", e.file, *value, ctx, field_name)
 
     # -- struct fields (Go) ----------------------------------------------------
 
@@ -1600,13 +2641,28 @@ class _Walk:
             for hit in self.answers.get(key, []):
                 # An argument's sources are in its own function, so they share its context.
                 for target in targets:
-                    node = self.origin(hit, target[5])
+                    node = self.origin(hit, target[5], target[6] if target[1] == "arg" else "")
                     if node is not None:
                         self.link(node, target, hit.steps, None)
                         self.arrive(node)
         for (cls, path, qualname), results in sorted(returns.items()):
             f = self.file(path)
             spans = sorted(sp for sp, q in f.returns.items() if q == qualname)
+            # A result followed for one field, and a return value that is a constructor
+            # fixing that field: the keyword's value is asked about instead.
+            built = set()
+            for at in spans:
+                for result, e in results:
+                    value = None
+                    if result[7]:
+                        value = self.py_fields.field_value(path, qualname, at, result[7])
+                    if value is None:
+                        continue
+                    built.add((at, result))
+                    if value:
+                        arg = (cls, "arg", path, *value, (*result[5], tuple(result[2:5])), "")
+                        self.link(arg, result, (), e)
+                        self.reach(arg)
             hits = [(sp, h) for sp in spans for h in self.answers.get((cls, path, *sp), [])]
             for at, hit in hits:
                 # A helper that exits unless the value it returns passed a closed-shape
@@ -1616,10 +2672,10 @@ class _Walk:
                 for result, e in results:
                     # Only the return values at the result's own position, if both known.
                     i = result[6]
-                    if i >= 0 and f.positions.get(at, i) != i:
+                    if (i >= 0 and f.positions.get(at, i) != i) or (at, result) in built:
                         continue
                     # Inside the callee, remember the call it must return to.
-                    node = self.origin(hit, (*result[5], tuple(result[2:5])))
+                    node = self.origin(hit, (*result[5], tuple(result[2:5])), result[7])
                     if node is not None:
                         self.link(node, result, hit.steps, e)
                         self.arrive(node)
@@ -1759,7 +2815,7 @@ class _StoreWalk(_Walk):
     def wrote(self, cls: str, at: tuple[str, int, int]) -> list[stores.Access]:
         return _meeting(self.writes.get(cls, []), at)
 
-    def origin(self, hit: _Hit, ctx: tuple) -> tuple | None:
+    def origin(self, hit: _Hit, ctx: tuple, want: str = "") -> tuple | None:
         """A read, when the hit starts at one. Opengrep may report part of it as the
         source (`store.get` of `store.get(k)`, a parameter's name), but a parameter or
         a call result inside a read is a source of its own."""
@@ -1771,7 +2827,7 @@ class _StoreWalk(_Walk):
             own = not call and (start not in f.params or r.shape == "param")
             if (r.start, r.end) == (start, end) or (inside and own):
                 return (hit.cls, "source", r.file, r.start, r.end, SourceKind.store.value)
-        return super().origin(hit, ctx)
+        return super().origin(hit, ctx, want)
 
     def run(self) -> None:
         if not self.kinds:

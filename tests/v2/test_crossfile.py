@@ -85,6 +85,7 @@ def _files(finding) -> list[str]:
         "lookup_result",
         "override",
         "enclosing_import_name",
+        "fields",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):
