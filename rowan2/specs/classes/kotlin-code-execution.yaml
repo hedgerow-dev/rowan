@@ -1,0 +1,151 @@
+# Kotlin code and expression injection. Kotlin runs expressions and scripts
+# through the JVM's engines, so the sinks are Java's: Spring Expression
+# Language (SpEL), OGNL, MVEL and JEXL expressions, a JSR-223 ScriptEngine
+# (Nashorn, GraalJS, or Kotlin's own kotlin-scripting engine) and a GraalVM
+# polyglot Context. Input passed as a variable, root object or binding of a
+# fixed expression is the safe path. A SpEL expression evaluated with a
+# SimpleEvaluationContext cannot reach types or constructors and is not
+# reported. An engine or parser counts when it is declared with its type,
+# built in the call, or held in a local built with its constructor.
+
+id: kotlin-code-execution
+language: kotlin
+cwe: CWE-94
+base_severity: critical
+sink_class: code
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is parsed as an expression or script, and these can call
+  Java methods and start processes. Evaluate a fixed expression with the
+  input as a variable, or for SpEL evaluate with a SimpleEvaluationContext.
+
+sinks:
+  - id: spel-expression
+    reason: >
+      SpelExpressionParser.parseExpression compiles its argument, and
+      getValue or setValue on the result evaluates it. Without a context, or
+      with a StandardEvaluationContext, T(java.lang.Runtime) and constructor
+      calls in it run. An evaluation in the same function with a
+      SimpleEvaluationContext, built in the call or held in a local, allows
+      only property access and is the safe twin.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($P: SpelExpressionParser).parseExpression($X, ...)'
+            - pattern: '($P: ExpressionParser).parseExpression($X, ...)'
+            - pattern: SpelExpressionParser().parseExpression($X, ...)
+            - patterns:
+                - pattern: $P.parseExpression($X, ...)
+                - pattern-inside: |
+                    val $P = SpelExpressionParser(...)
+                    ...
+        - pattern-not-inside: $P.parseExpression($X, ...).$EVAL(SimpleEvaluationContext.$F(...). ... .build(), ...)
+        - pattern-not-inside: |
+            val $CTX = SimpleEvaluationContext.$F(...). ... .build()
+            ...
+            $P.parseExpression($X, ...).$EVAL($CTX, ...)
+        - pattern-not-inside: |
+            val $CTX = SimpleEvaluationContext.$F(...). ... .build()
+            ...
+            val $E = $P.parseExpression($X, ...)
+            ...
+            $E.$EVAL($CTX, ...)
+        - pattern-not-inside: |
+            val $E = $P.parseExpression($X, ...)
+            ...
+            $E.$EVAL(SimpleEvaluationContext.$F(...). ... .build(), ...)
+        - focus-metavariable: $X
+
+  - id: ognl-expression
+    reason: >
+      Ognl.parseExpression compiles its first argument, and Ognl.getValue
+      and setValue given a string parse and evaluate it; OGNL calls static
+      and instance methods.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Ognl.parseExpression($X)
+            - pattern: Ognl.getValue($X, ...)
+            - pattern: Ognl.setValue($X, ...)
+        - focus-metavariable: $X
+
+  - id: mvel-expression
+    reason: >
+      MVEL.eval and its evalToString and evalToBoolean forms evaluate their
+      first argument, and MVEL.compileExpression compiles it to run later;
+      MVEL calls Java methods.
+    opengrep:
+      patterns:
+        - pattern: MVEL.$M($X, ...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(eval|evalToString|evalToBoolean|compileExpression)$
+        - focus-metavariable: $X
+
+  - id: jexl-expression
+    reason: >
+      A JexlEngine's createExpression and createScript compile their
+      argument for evaluate or execute; JEXL calls methods on the objects it
+      reaches, and createScript allows loops and assignments.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($J: JexlEngine).$M($X, ...)'
+            - pattern: JexlBuilder(). ... .create().$M($X, ...)
+            - patterns:
+                - pattern: $J.$M($X, ...)
+                - pattern-inside: |
+                    val $J = JexlBuilder(). ... .create()
+                    ...
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(createExpression|createScript)$
+        - focus-metavariable: $X
+
+  - id: script-engine-eval
+    reason: >
+      ScriptEngine.eval runs its first argument as a script in the engine's
+      language, and Compilable.compile compiles it to run later; Nashorn,
+      GraalJS and the Kotlin script engine all reach Java classes. A GraalVM
+      polyglot Context's eval(language, source) runs its second argument.
+      Values passed as bindings (engine.put) are data, not script.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($E: ScriptEngine).eval($X, ...)'
+            - pattern: '($M: ScriptEngineManager).$GET(...).eval($X, ...)'
+            - pattern: ScriptEngineManager().$GET(...).eval($X, ...)
+            - pattern: '($C: Compilable).compile($X)'
+            - pattern: '($C: Context).eval($LANG, $X)'
+            - pattern: Context.create(...).eval($LANG, $X)
+            - patterns:
+                - pattern: $E.eval($X, ...)
+                - pattern-either:
+                    - pattern-inside: |
+                        val $E = ScriptEngineManager().$GET(...)
+                        ...
+                    - pattern-inside: |
+                        val $E = $M.getEngineByName(...)
+                        ...
+                    - pattern-inside: |
+                        val $E = $M.getEngineByExtension(...)
+                        ...
+            - patterns:
+                - pattern: $C.eval($LANG, $X)
+                - pattern-either:
+                    - pattern-inside: |
+                        val $C = Context.create(...)
+                        ...
+                    - pattern-inside: |
+                        val $C = Context.newBuilder(...). ... .build()
+                        ...
+        - focus-metavariable: $X
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/code/http_spring_ktor_spel_script.kt
+    - kotlin/code/tool_llm_jexl_graal.kt
+  safe:
+    - kotlin/code/safe_simple_context.kt

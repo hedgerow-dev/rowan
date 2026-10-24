@@ -402,7 +402,25 @@ def test_typescript_rules_run_on_javascript_too():
         "ts-": ["typescript", "javascript"],
         "go-": ["go"],
         "jav": ["java"],
+        "kot": ["kotlin"],
     }
+
+
+def test_kotlin_discovery_takes_sources_and_scripts(tmp_path):
+    for rel in ["App.kt", "build.gradle.kts", "App.java", "notes.ktx"]:
+        _write(tmp_path, rel, "x\n")
+    assert opengrep.discover(tmp_path, {"kotlin"})[1] == ["App.kt", "build.gradle.kts"]
+
+
+@needs_opengrep
+def test_java_and_kotlin_calls_are_reported_not_followed(tmp_path):
+    # Neither language has a call resolver, so no call in a directory scan is
+    # followed. Counted by name and parenthesis, a declaration counts too.
+    _write(tmp_path, "App.kt", 'fun main() {\n    helper(1)\n    println("x")\n}\n')
+    _write(tmp_path, "A.java", "class A {\n    void f() {\n        g();\n    }\n}\n")
+    cov = scan(tmp_path, load_rules()).coverage
+    assert (cov["kotlin"].files_parsed, cov["kotlin"].calls_unresolved) == (1, 3)
+    assert (cov["java"].files_parsed, cov["java"].calls_unresolved) == (1, 2)
 
 
 def test_go_vendor_skipped_only_beside_go_mod(tmp_path):

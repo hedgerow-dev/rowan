@@ -1,0 +1,127 @@
+# Kotlin SQL injection. Kotlin reaches SQL through the JVM's JDBC, Spring's
+# JdbcTemplate, NamedParameterJdbcTemplate and JdbcClient, and JPA or
+# Hibernate, so those sinks are Java's: only the SQL text is a sink, and
+# values bound as parameters are the fix. Kotlin adds JetBrains Exposed, whose
+# Transaction.exec runs a raw SQL string; its DSL and DAO build parameterized
+# statements and are not sinks. A string template ("... '$name'") builds the
+# text just as concatenation does.
+
+id: kotlin-sql-injection
+language: kotlin
+cwe: CWE-89
+base_severity: high
+sink_class: sql
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is built into SQL query text. Keep the query text constant
+  and bind values as parameters (PreparedStatement setString, JdbcTemplate's
+  args, setParameter on a JPA query, Exposed's exec args or DSL); map
+  identifiers such as column names through a fixed allowlist.
+
+sinks:
+  - id: jdbc-text
+    reason: >
+      Statement.executeQuery, executeUpdate, executeLargeUpdate, execute and
+      addBatch run the string they are given as SQL, and
+      Connection.prepareStatement, prepareCall and nativeSQL compile it. The
+      prepare and executeQuery/executeUpdate names are JDBC's own; execute
+      and addBatch are common method names, so for them the receiver must be
+      declared a Statement, be named like one, be a createStatement() call,
+      or be `it` inside createStatement().use { ... }.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $C.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:prepareStatement|prepareCall|nativeSQL|executeQuery|executeUpdate|executeLargeUpdate)$
+            - patterns:
+                - pattern: $S.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:execute|addBatch)$
+                - pattern-either:
+                    - pattern: $C.createStatement().$METHOD(...)
+                    - pattern: '($S: Statement).$METHOD(...)'
+                    - pattern: '($S: PreparedStatement).$METHOD(...)'
+                    - patterns:
+                        - pattern: it.$METHOD(...)
+                        - pattern-inside: $C.createStatement().use { ... }
+                    - patterns:
+                        - pattern: $S.$METHOD(...)
+                        - metavariable-regex:
+                            metavariable: $S
+                            regex: (?i)^(?:this\.)?(?:stmt|statement|st|[a-z]*statement)$
+        - focus-metavariable: $SQL
+
+  - id: spring-jdbc-text
+    reason: >
+      JdbcTemplate and NamedParameterJdbcTemplate run the first argument of
+      query, queryForList, queryForObject, queryForMap, queryForRowSet,
+      queryForStream, update, execute and batchUpdate as SQL; values passed
+      after it are bound. JdbcClient's sql(...) takes the text. A receiver
+      named like a template (jdbcTemplate, jdbc) counts too.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $J.$METHOD($SQL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(?:query|queryForList|queryForObject|queryForMap|queryForRowSet|queryForStream|update|execute|batchUpdate)$
+                - pattern-either:
+                    - pattern: '($J: JdbcTemplate).$METHOD(...)'
+                    - pattern: '($J: NamedParameterJdbcTemplate).$METHOD(...)'
+                    - pattern: '($J: JdbcOperations).$METHOD(...)'
+                    - patterns:
+                        - pattern: $J.$METHOD(...)
+                        - metavariable-regex:
+                            metavariable: $J
+                            regex: (?i)^(?:this\.)?[a-z]*jdbc[a-z]*$
+            - pattern: '($J: JdbcClient).sql($SQL)'
+        - focus-metavariable: $SQL
+
+  - id: jpa-query-text
+    reason: >
+      EntityManager.createQuery and createNativeQuery, and Hibernate
+      Session's createSQLQuery, createNativeQuery, createSelectionQuery and
+      createMutationQuery, compile the string they are given as JPQL, HQL or
+      SQL.
+    opengrep:
+      patterns:
+        - pattern: $EM.$METHOD($SQL, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:createQuery|createNativeQuery|createSQLQuery|createSelectionQuery|createMutationQuery|createNativeMutationQuery)$
+        - focus-metavariable: $SQL
+
+  - id: exposed-exec
+    reason: >
+      JetBrains Exposed's Transaction.exec(sql, args) runs its first
+      argument as SQL; values in args are bound. Inside a transaction { } or
+      newSuspendedTransaction { } block the Transaction is the receiver, so
+      exec is called bare; TransactionManager.current() and a declared
+      Transaction are the other receivers.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: exec($SQL, ...)
+                - pattern-either:
+                    - pattern-inside: transaction { ... }
+                    - pattern-inside: transaction($DB) { ... }
+                    - pattern-inside: newSuspendedTransaction { ... }
+                    - pattern-inside: newSuspendedTransaction(...) { ... }
+            - pattern: TransactionManager.current().exec($SQL, ...)
+            - pattern: '($T: Transaction).exec($SQL, ...)'
+        - focus-metavariable: $SQL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/sql/http_spring_ktor_jdbc.kt
+    - kotlin/sql/tool_exposed_query.kt
+  safe:
+    - kotlin/sql/safe_bound_parameters.kt

@@ -1,0 +1,211 @@
+# Python cross-site scripting. A sink is a place where input becomes HTML a
+# browser will parse without escaping: a response body served as text/html,
+# a string marked safe so the template engine skips escaping, or a page
+# rendered by a Jinja environment with escaping off.
+#
+# Precision rules. Flask views, Flask and Werkzeug Response, and Django
+# HttpResponse all default to text/html, but so do plenty of plain-text and
+# JSON-string answers in API code. A body counts only when the response is
+# clearly HTML: its content type is set to text/html, or the body is built
+# from a string literal holding an HTML tag from a fixed list of element
+# names (inline, or in a variable assigned from such a literal). The fixed
+# list keeps out the XML-style tags LLM prompts use (<context>, <document>).
+# Echoing input with no markup at all into a default text/html response is
+# still XSS, but is not reported (see the pending fixture).
+#
+# Not sinks: jsonify, dict and list returns from Flask views (sent as JSON),
+# FastAPI returns of a str (JSON-encoded), JsonResponse and JSONResponse,
+# render_template and render_template_string context values (Flask turns
+# autoescaping on for them), and Jinja environments built with an
+# `autoescape` argument other than False (select_autoescape escapes .html).
+# A Jinja render counts only for a template name ending in .html or .htm,
+# because prompt templates are rendered with escaping off on purpose.
+#
+# The store source kind is stored XSS: a comment saved by one request and
+# sent back in a page to everyone who views it.
+
+id: py-xss
+language: python
+cwe: CWE-79
+base_severity: medium
+sink_class: xss
+source_kinds: [http_input, llm_output, store]
+message: >
+  Untrusted input is written into HTML without escaping, so it can run
+  script in the browser of whoever views the page. Escape it with
+  html.escape or markupsafe.escape, render it through a template with
+  autoescaping on, or clean it with bleach or nh3 if markup must be kept.
+
+sinks:
+  - id: html-response
+    reason: >
+      FastAPI's and Starlette's HTMLResponse send their content as
+      text/html, as does a Starlette Response with media_type text/html, a
+      Flask or Werkzeug Response with a text/html mimetype or content_type,
+      and a Django HttpResponse with a text/html content_type. The content
+      type is stated, so any input in the body is in HTML.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: fastapi.responses.HTMLResponse($BODY, ...)
+            - pattern: fastapi.responses.HTMLResponse(..., content=$BODY, ...)
+            - pattern: starlette.responses.HTMLResponse($BODY, ...)
+            - pattern: starlette.responses.HTMLResponse(..., content=$BODY, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: $RESP($BODY, ..., media_type="$CT", ...)
+                    - pattern: $RESP(..., content=$BODY, ..., media_type="$CT", ...)
+                    - pattern: $RESP($BODY, ..., mimetype="$CT", ...)
+                    - pattern: $RESP($BODY, ..., content_type="$CT", ...)
+                    - pattern: $RESP($BODY, "$CT", ...)
+                - metavariable-pattern:
+                    metavariable: $RESP
+                    pattern-either:
+                      - pattern: starlette.responses.Response
+                      - pattern: fastapi.responses.Response
+                      - pattern: fastapi.Response
+                      - pattern: flask.Response
+                      - pattern: werkzeug.Response
+                      - pattern: werkzeug.wrappers.Response
+                      - pattern: django.http.HttpResponse
+                      - pattern: django.http.response.HttpResponse
+                - metavariable-regex:
+                    metavariable: $CT
+                    regex: ^text/html
+        - focus-metavariable: $BODY
+
+  - id: default-html-body
+    reason: >
+      Flask and Werkzeug's Response, Flask's make_response, and Django's
+      HttpResponse default to text/html, and so does a str returned from a
+      Flask view (alone or with a status). The body counts only when no
+      content type is given and it is built from an HTML literal (see the
+      header). A Flask view is recognised by its route decorator in a file
+      that imports flask, since FastAPI uses the same decorators and
+      JSON-encodes a returned str.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $RESP($BODY, ...)
+                    - pattern: $RESP(..., content=$BODY, ...)
+                    - pattern: $RESP(..., response=$BODY, ...)
+                - pattern-not: $RESP(..., mimetype=$CT, ...)
+                - pattern-not: $RESP(..., content_type=$CT, ...)
+                - pattern-not: $RESP($X, "$CT", ...)
+                - metavariable-pattern:
+                    metavariable: $RESP
+                    pattern-either:
+                      - pattern: flask.Response
+                      - pattern: flask.make_response
+                      - pattern: werkzeug.Response
+                      - pattern: werkzeug.wrappers.Response
+                      - pattern: django.http.HttpResponse
+                      - pattern: django.http.response.HttpResponse
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        from flask import $NAME
+                        ...
+                    - pattern-inside: |
+                        import flask
+                        ...
+                - pattern-either:
+                    - pattern-inside: |
+                        @$APP.$ROUTE(...)
+                        def $VIEW(...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.$ROUTE(...)
+                        async def $VIEW(...):
+                          ...
+                - metavariable-regex:
+                    metavariable: $ROUTE
+                    regex: ^(route|get|post|put|patch|delete)$
+                - pattern-either:
+                    - pattern: return $BODY
+                    - pattern: return $BODY, $STATUS
+        - pattern-either:
+            - patterns:
+                - pattern: $BODY
+                - metavariable-regex:
+                    metavariable: $BODY
+                    regex: (?i)^(?![\w.]+\()[\s\S]*<(!doctype|html|head|body|title|div|span|p|a|b|i|u|em|strong|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|br|hr|img|form|input|textarea|button|label|select|option|script|style|iframe|section|article|nav|header|footer|main)[\s/>]
+            - patterns:
+                - pattern-inside: |
+                    $BODY = $HTML
+                    ...
+                - metavariable-regex:
+                    metavariable: $HTML
+                    regex: (?i)^(?![\w.]+\()[\s\S]*<(!doctype|html|head|body|title|div|span|p|a|b|i|u|em|strong|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|br|hr|img|form|input|textarea|button|label|select|option|script|style|iframe|section|article|nav|header|footer|main)[\s/>]
+        - focus-metavariable: $BODY
+
+  - id: mark-safe
+    reason: >
+      markupsafe.Markup (also exported by older Flask and Jinja) and
+      Django's mark_safe and SafeString declare a string to be HTML that
+      needs no escaping, so a template with autoescaping on emits it raw.
+      Only the constructor's argument is the sink: Markup("<b>{}</b>")
+      .format(value) escapes the value.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: markupsafe.Markup($X)
+            - pattern: flask.Markup($X)
+            - pattern: jinja2.Markup($X)
+            - pattern: django.utils.safestring.mark_safe($X)
+            - pattern: django.utils.html.mark_safe($X)
+            - pattern: django.utils.safestring.SafeString($X)
+        - focus-metavariable: $X
+
+  - id: jinja2-unescaped-html-render
+    reason: >
+      A jinja2.Environment escapes nothing unless it is built with
+      autoescape (Jinja's default is off), so rendering an .html or .htm
+      template from one puts context values into the page raw. The
+      environment must be built in the same scope or at module level with
+      no autoescape argument or autoescape=False. Templates with other
+      names, such as prompt .txt or .j2 files, are left out.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $ENV = jinja2.Environment(...)
+                    ...
+                - pattern-not-inside: |
+                    $ENV = jinja2.Environment(..., autoescape=$A, ...)
+                    ...
+            - pattern-inside: |
+                $ENV = jinja2.Environment(..., autoescape=False, ...)
+                ...
+        - pattern-either:
+            - pattern: $ENV.get_template("$NAME", ...).render(...)
+            - patterns:
+                - pattern-inside: |
+                    $TPL = $ENV.get_template("$NAME", ...)
+                    ...
+                - pattern: $TPL.render(...)
+        - metavariable-regex:
+            metavariable: $NAME
+            regex: (?i)^.*\.html?$
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `# expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - xss/http_flask_html.py
+    - xss/http_markup_django.py
+    - xss/http_fastapi_jinja.py
+    - xss/llm_openai_html.py
+  safe:
+    - xss/safe_escaped.py
+    - xss/safe_not_html.py
+    - xss/safe_fastapi_not_html.py
+  pending:
+    - path: xss/pending_flask_text_echo.py
+      reason: >
+        Input echoed with no markup into a Flask view's default text/html
+        response. Left out on purpose: it looks the same as plain-text and
+        JSON-string answers, which are far more common.

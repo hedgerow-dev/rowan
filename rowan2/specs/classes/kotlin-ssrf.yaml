@@ -1,0 +1,140 @@
+# Kotlin server-side request forgery. A sink is the URL of an outgoing
+# request. Kotlin uses the JVM's java.net.URL, java.net.http, Spring's
+# RestTemplate, WebClient and RestClient, Apache HttpClient, OkHttp and Jsoup,
+# as Java does, and adds kotlin.io's URL.readText and readBytes and the Ktor
+# client. URL(...) and URI(...) only parse and are not sinks of their own; a
+# host allowlist check after them is a guard nothing here sees, so it is
+# still reported.
+
+id: kotlin-ssrf
+language: kotlin
+cwe: CWE-918
+base_severity: high
+sink_class: ssrf
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses the URL of a server-side request. Parse the URL and
+  allowlist its scheme and host (and refuse private and link-local
+  addresses), or keep the host fixed and put the input in the path or query.
+
+sinks:
+  - id: url-open
+    reason: >
+      URL.openConnection and openStream connect to the URL they are called
+      on, and kotlin.io's URL.readText and readBytes fetch it. readText and
+      readBytes are also File and stream names, so the receiver must be a
+      URL built in the call or declared as one.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $URL.openConnection(...)
+            - patterns:
+                - pattern: $URL.$M(...)
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(?:openStream|readText|readBytes)$
+                - pattern-either:
+                    - pattern: URL(...).$M(...)
+                    - pattern: URI(...).toURL().$M(...)
+                    - pattern: URI.create(...).toURL().$M(...)
+                    - pattern: '($URL: URL).$M(...)'
+        - focus-metavariable: $URL
+
+  - id: java-net-http
+    reason: >
+      java.net.http's HttpRequest.newBuilder(uri) and the builder's uri(...)
+      set the URI that HttpClient.send then requests.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: HttpRequest.newBuilder($URL)
+            - pattern: HttpRequest.newBuilder(). ... .uri($URL)
+        - focus-metavariable: $URL
+
+  - id: spring-rest-template
+    reason: >
+      RestTemplate's request methods take the URL first; values passed
+      after it fill URI template variables and are encoded, so they cannot
+      change the host. A receiver named like a template counts too.
+    opengrep:
+      patterns:
+        - pattern: $RT.$METHOD($URL, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:getForObject|getForEntity|postForObject|postForEntity|postForLocation|patchForObject|exchange|put|delete|headForHeaders|optionsForAllow|execute)$
+        - pattern-either:
+            - pattern: '($RT: RestTemplate).$METHOD(...)'
+            - pattern: '($RT: RestOperations).$METHOD(...)'
+            - patterns:
+                - pattern: $RT.$METHOD(...)
+                - metavariable-regex:
+                    metavariable: $RT
+                    regex: (?i)^(?:this\.)?[a-z]*resttemplate$
+        - focus-metavariable: $URL
+
+  - id: spring-web-client
+    reason: >
+      WebClient and RestClient send to the uri(...) of the request spec a
+      verb method returns (template variables after it are encoded), or to
+      the base URL they were created or built with.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $CLIENT.$VERB(...).uri($URL, ...)
+                - metavariable-regex:
+                    metavariable: $VERB
+                    regex: ^(?:get|post|put|patch|delete|head|options|method)$
+            - pattern: WebClient.create($URL)
+            - pattern: RestClient.create($URL)
+            - pattern: WebClient.builder(). ... .baseUrl($URL)
+            - pattern: RestClient.builder(). ... .baseUrl($URL)
+        - focus-metavariable: $URL
+
+  - id: http-client-libraries
+    reason: >
+      Apache HttpClient's request classes (HttpGet, HttpPost and the rest)
+      and OkHttp's Request.Builder url(...) set the request URL; Jsoup.connect
+      fetches the URL it is given.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $REQUEST($URL)
+                - metavariable-regex:
+                    metavariable: $REQUEST
+                    regex: ^(?:HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete|HttpHead|HttpOptions)$
+            - pattern: Request.Builder(). ... .url($URL)
+            - pattern: Jsoup.connect($URL)
+        - focus-metavariable: $URL
+
+  - id: ktor-client
+    reason: >
+      The Ktor client's get, post, put, patch, delete, head, options and
+      request functions, and their prepare forms, send to the URL string
+      they are given first. get and post are common names, so the client
+      must be declared an HttpClient, built in the call, or named like one.
+    opengrep:
+      patterns:
+        - pattern: $C.$VERB($URL, ...)
+        - metavariable-regex:
+            metavariable: $VERB
+            regex: ^(?:get|post|put|patch|delete|head|options|request|prepareGet|preparePost|preparePut|prepareDelete|prepareRequest)$
+        - pattern-either:
+            - pattern: '($C: HttpClient).$VERB(...)'
+            - pattern: HttpClient(...).$VERB(...)
+            - patterns:
+                - pattern: $C.$VERB(...)
+                - metavariable-regex:
+                    metavariable: $C
+                    regex: (?i)^(?:this\.)?[a-z]*httpclient$
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/ssrf/http_spring_ktor_fetch.kt
+    - kotlin/ssrf/tool_llm_fetch.kt
+  safe:
+    - kotlin/ssrf/safe_fixed_host.kt

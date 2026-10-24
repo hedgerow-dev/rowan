@@ -1,0 +1,201 @@
+# Kotlin path traversal. A sink is a path a file operation acts on. Kotlin uses
+# the JVM's java.nio Files methods, java.io streams, MultipartFile, Spring
+# resources and the Commons IO and Hutool helpers, as Java does, and adds the
+# kotlin.io and kotlin.io.path extension functions on File and Path
+# (readText, writeText, forEachLine, deleteRecursively and the rest). As in
+# Java, building a path (File(...), Paths.get, Path.resolve) is not a sink of
+# its own but carries the taint to the operation; a File or Path counts as the
+# receiver when it is built in the call, declared with its type, or held in a
+# local declared with File(...), Path(...), Paths.get or Path.of. Ktor's
+# call.respondFile(file) sends the file it is given. A containment check
+# before the operation is a guard nothing here sees, so it is still reported.
+
+id: kotlin-path-traversal
+language: kotlin
+cwe: CWE-22
+base_severity: high
+sink_class: path
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as a file path. Keep only the file name
+  (File(input).name, FilenameUtils.getName), or resolve the path against the
+  base directory, normalize it and check it still startsWith the base before
+  using it.
+
+sinks:
+  - id: nio-files
+    reason: >
+      java.nio.file.Files reads, writes, opens, lists, copies, moves and
+      deletes the path it is given first. Files.copy(InputStream, Path)
+      takes a stream first, so a stream there is left out.
+    opengrep:
+      patterns:
+        - pattern: Files.$METHOD($PATH, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(?:readAllBytes|readString|readAllLines|lines|newInputStream|newOutputStream|newBufferedReader|newBufferedWriter|newByteChannel|write|writeString|delete|deleteIfExists|createFile|list|walk|newDirectoryStream|copy|move)$
+        - pattern-not: Files.copy($X.inputStream, ...)
+        - pattern-not: Files.copy($X.getInputStream(), ...)
+        - pattern-not: 'Files.copy(($IN: InputStream), ...)'
+        - focus-metavariable: $PATH
+
+  - id: nio-files-target
+    reason: >
+      Files.copy and Files.move write to the path they are given second.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Files.copy($SRC, $PATH, ...)
+            - pattern: Files.move($SRC, $PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: io-streams
+    reason: >
+      FileInputStream, FileOutputStream, FileReader, FileWriter and
+      RandomAccessFile open the file at the path or File they are given.
+    opengrep:
+      patterns:
+        - pattern: $STREAM($PATH, ...)
+        - metavariable-regex:
+            metavariable: $STREAM
+            regex: ^(?:FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)$
+        - focus-metavariable: $PATH
+
+  - id: kotlin-io-file
+    reason: >
+      The kotlin.io extensions on File and the kotlin.io.path extensions on
+      Path read, write, stream, list, copy, move and delete the file they
+      are called on. The same names exist on streams and URLs (readBytes,
+      readText), so the receiver must be a File or Path as described above.
+      Existence and type checks read nothing and are left out.
+    opengrep:
+      patterns:
+        - pattern: $F.$M(...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:readText|readBytes|readLines|writeText|writeBytes|writeLines|appendText|appendBytes|appendLines|forEachLine|forEachBlock|useLines|inputStream|outputStream|reader|writer|bufferedReader|bufferedWriter|printWriter|delete|deleteOnExit|deleteRecursively|deleteExisting|deleteIfExists|copyTo|copyRecursively|copyToRecursively|moveTo|renameTo|listFiles|listDirectoryEntries|walk|walkTopDown|walkBottomUp)$
+        - pattern-either:
+            - pattern: File(...).$M(...)
+            - pattern: Path(...).$M(...)
+            - pattern: Paths.get(...).$M(...)
+            - pattern: Path.of(...).$M(...)
+            - pattern: '($F: File).$M(...)'
+            - pattern: '($F: Path).$M(...)'
+            - pattern-inside: |
+                val $F = File(...)
+                ...
+            - pattern-inside: |
+                val $F = Path(...)
+                ...
+            - pattern-inside: |
+                val $F = Paths.get(...)
+                ...
+            - pattern-inside: |
+                val $F = Path.of(...)
+                ...
+        - focus-metavariable: $F
+
+  - id: file-target
+    reason: >
+      File.copyTo and renameTo, and Path.copyTo and moveTo, write to the
+      File or Path they are given.
+    opengrep:
+      patterns:
+        - pattern: $F.$M($PATH, ...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:copyTo|copyRecursively|renameTo|moveTo)$
+        - pattern-either:
+            - pattern: File(...).$M(...)
+            - pattern: Path(...).$M(...)
+            - pattern: '($F: File).$M(...)'
+            - pattern: '($F: Path).$M(...)'
+            - pattern-inside: |
+                val $F = File(...)
+                ...
+            - pattern-inside: |
+                val $F = Path(...)
+                ...
+        - focus-metavariable: $PATH
+
+  - id: multipart-transfer
+    reason: >
+      Spring's MultipartFile.transferTo writes the upload to the File or
+      Path it is given, usually built from originalFilename, which the
+      client chooses.
+    opengrep:
+      patterns:
+        - pattern: '($MF: MultipartFile).transferTo($PATH)'
+        - focus-metavariable: $PATH
+
+  - id: spring-resource
+    reason: >
+      Spring's FileSystemResource, PathResource and UrlResource, and a
+      ResourceLoader's getResource, read the location they are given;
+      ResourceUtils.getFile resolves one to a File.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: FileSystemResource($PATH)
+            - pattern: PathResource($PATH)
+            - pattern: UrlResource($PATH)
+            - pattern: ResourceUtils.getFile($PATH)
+            - pattern: '($RL: ResourceLoader).getResource($PATH)'
+            - pattern: '($RL: ApplicationContext).getResource($PATH)'
+        - focus-metavariable: $PATH
+
+  - id: ktor-respond-file
+    reason: >
+      Ktor's call.respondFile(file) reads the File it is given and sends it
+      to the client. The two-argument respondFile(baseDir, fileName) form is
+      left out.
+    opengrep:
+      patterns:
+        - pattern: $CALL.respondFile($PATH)
+        - metavariable-regex:
+            metavariable: $CALL
+            regex: ^call$
+        - focus-metavariable: $PATH
+
+  - id: file-helpers
+    reason: >
+      Commons IO's FileUtils and Hutool's FileUtil read, write and delete the
+      file they are given; for the helpers that take the content first, the
+      file is the second argument.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern: FileUtils.$METHOD($PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:readFileToString|readFileToByteArray|readLines|lineIterator|openInputStream|openOutputStream|writeStringToFile|writeByteArrayToFile|writeLines|write|forceDelete|deleteDirectory|deleteQuietly|copyFile|moveFile|copyDirectory)$
+                - patterns:
+                    - pattern: FileUtil.$METHOD($PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:readUtf8String|readString|readBytes|readLines|readUtf8Lines|getInputStream|getOutputStream|del|touch)$
+            - focus-metavariable: $PATH
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern: FileUtils.$METHOD($CONTENT, $PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:copyInputStreamToFile|copyToFile|copyURLToFile)$
+                - patterns:
+                    - pattern: FileUtil.$METHOD($CONTENT, $PATH, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(?:writeUtf8String|writeString|writeBytes|writeFromStream)$
+            - focus-metavariable: $PATH
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/path/http_spring_ktor_files.kt
+    - kotlin/path/tool_mcp_sdk_read.kt
+  safe:
+    - kotlin/path/safe_file_name_only.kt

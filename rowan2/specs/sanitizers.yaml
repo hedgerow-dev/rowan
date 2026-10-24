@@ -816,3 +816,143 @@ sanitizers:
               - metavariable-regex:
                   metavariable: $S
                   regex: ^"?(/[^/\\"]|https?://[^/?#"@%]+[/?#])
+
+  # Kotlin. As for Java, a containment check before a file operation is a
+  # guard that neither Opengrep nor the guard check sees, so such a flow is
+  # still reported.
+
+  - id: kt-number-parse
+    language: kotlin
+    clears: [sql, command]
+    reason: >
+      Kotlin's String.toInt, toLong, toDouble and their OrNull forms, and
+      Java's Integer.parseInt, Long.parseLong and their valueOf forms,
+      return a number, and a number formatted into SQL text or a command
+      line carries no quotes or metacharacters. Call form only: the
+      receiver or argument stays tainted.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $X.$TO()
+            - metavariable-regex:
+                metavariable: $TO
+                regex: ^(?:toInt|toLong|toShort|toDouble|toFloat|toBigInteger|toBigDecimal)(?:OrNull)?$
+        - pattern: Integer.parseInt(...)
+        - pattern: Integer.valueOf(...)
+        - pattern: Long.parseLong(...)
+        - pattern: Long.valueOf(...)
+        - pattern: Double.parseDouble(...)
+
+  - id: kt-file-name-only
+    language: kotlin
+    clears: [path]
+    reason: >
+      Commons IO's FilenameUtils.getName, a Path's fileName (or Kotlin's
+      Path.name) and a File's name keep only the last path element, so
+      directory parts in the input are gone. A bare `..` survives and climbs
+      one level, as in Java; that residue is accepted.
+    opengrep:
+      pattern-either:
+        - pattern: FilenameUtils.getName(...)
+        - pattern: File(...).name
+        - pattern: '($F: File).name'
+        - pattern: '($P: Path).fileName'
+        - pattern: '($P: Path).name'
+        - pattern: Paths.get(...).fileName
+        - pattern: Path.of(...).fileName
+        - pattern: Path(...).name
+
+  - id: kt-url-fixed-host
+    language: kotlin
+    clears: [ssrf]
+    reason: >
+      A URL built from a string that already holds the scheme, host and a
+      following /, ? or #, by concatenation, String.format, .format or a
+      string template ("https://api.example.com/users/$id"), goes to that
+      fixed host whatever the input is; so does a path starting with a
+      single / handed to a client with a base URL. The separator matters:
+      "https://api.example.com$suffix" can change the host. A template is
+      matched on its text, up to its closing quote.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $P + $X
+                - pattern: String.format($P, ...)
+                - pattern: $P.format(...)
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^"?(/[^/\\"$]|https?://[^/?#"@%$]+[/?#])
+        - pattern-regex: '"(?:/[^/\\"$]|https?://[^/?#"@%$]+[/?#])[^"]*"'
+
+  # Cross-site scripting (py-xss, ts-xss). URL encoders are not here:
+  # encodeURIComponent leaves ' alone, so it does not make a value safe in
+  # HTML, only in a URL.
+
+  - id: py-html-escape
+    language: python
+    clears: [xss]
+    reason: >
+      html.escape, markupsafe.escape (also Markup.escape and the older Flask
+      and Jinja re-exports) and Django's escape and conditional_escape
+      replace & < > " and ' with entities, so the value is text in HTML
+      element content and quoted attributes. Markup("...").format(...) and
+      Django's format_html escape every argument they insert. bleach.clean
+      and nh3.clean keep only allowlisted tags and attributes. Call form
+      only: the argument stays tainted.
+    opengrep:
+      pattern-either:
+        - pattern: html.escape(...)
+        - pattern: markupsafe.escape(...)
+        - pattern: markupsafe.Markup.escape(...)
+        - pattern: flask.escape(...)
+        - pattern: jinja2.escape(...)
+        - pattern: django.utils.html.escape(...)
+        - pattern: django.utils.html.conditional_escape(...)
+        - pattern: django.utils.html.format_html(...)
+        - pattern: markupsafe.Markup(...).format(...)
+        - pattern: bleach.clean(...)
+        - pattern: nh3.clean(...)
+
+  - id: ts-html-sanitize
+    language: typescript
+    clears: [xss]
+    reason: >
+      DOMPurify.sanitize, the sanitize-html package and lodash's escape
+      return HTML with scripts and event handlers removed or with the
+      special characters turned into entities, and the escape-html package
+      does the same escaping. The packages are matched through their import,
+      under any local name. Call form only.
+    opengrep:
+      pattern-either:
+        - pattern: DOMPurify.sanitize(...)
+        - pattern: dompurify.sanitize(...)
+        - pattern: lodash.escape(...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $FN from "$MOD";
+                    ...
+                - pattern-inside: |
+                    const $FN = require("$MOD");
+                    ...
+            - metavariable-regex:
+                metavariable: $MOD
+                regex: ^(escape-html|sanitize-html)$
+            - pattern: $FN(...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $LIB from "$MOD";
+                    ...
+                - pattern-inside: |
+                    const $LIB = require("$MOD");
+                    ...
+            - metavariable-regex:
+                metavariable: $MOD
+                regex: ^(lodash|lodash-es|underscore)$
+            - pattern: $LIB.escape(...)

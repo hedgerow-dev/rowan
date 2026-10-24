@@ -1265,3 +1265,186 @@ sources:
             - pattern-inside: |
                 {..., redirectToAuthorization: ($URL: $T) => {...}, ...}
         - pattern: $URL
+
+  # Kotlin. Kotlin calls the same JVM APIs as Java, so the Servlet, Spring and
+  # agent sources are Java's in Kotlin syntax: a parameter is `name: Type`, a
+  # function may have an expression body, and a getter is read as a property.
+  # Typed receivers ($R: Type) resolve from a parameter, constructor property
+  # or explicitly typed declaration in the same file. A parameter whose
+  # declared type is a number, boolean, UUID or date (nullable or not) cannot
+  # carry a payload and is left out.
+
+  - id: kt-servlet-request
+    kind: http_input
+    language: kotlin
+    reason: >
+      A servlet's HttpServletRequest (or ServletRequest) carries the query
+      string and form fields, headers, cookies, uploaded parts and the raw
+      body, as in Java. Kotlin reads the getters without arguments as
+      properties (request.queryString, request.inputStream), so both forms
+      are listed.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: '($R: HttpServletRequest).$M(...)'
+                - pattern: '($R: ServletRequest).$M(...)'
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^(?:getParameter|getParameterValues|getParameterMap|getParameterNames|getHeader|getHeaders|getQueryString|getCookies|getInputStream|getReader|getPart|getParts)$
+        - patterns:
+            - pattern-either:
+                - pattern: '($R: HttpServletRequest).$P'
+                - pattern: '($R: ServletRequest).$P'
+            - metavariable-regex:
+                metavariable: $P
+                regex: ^(?:parameterMap|parameterNames|queryString|cookies|inputStream|reader|parts)$
+
+  - id: kt-web-annotated-param
+    kind: http_input
+    language: kotlin
+    reason: >
+      Spring MVC and WebFlux bind @RequestParam, @PathVariable,
+      @RequestHeader and @RequestBody parameters from the request, and JAX-RS
+      binds @QueryParam, @PathParam, @FormParam and @HeaderParam, in Kotlin
+      as in Java. The parameter holds request data from the start of the
+      function, whether it has a block or an expression body and whether or
+      not it is a suspend function.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN $PARAM: $TYPE, ...) { ... }
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN $PARAM: $TYPE, ...): $RET { ... }
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN $PARAM: $TYPE, ...) = $BODY
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN $PARAM: $TYPE, ...): $RET = $BODY
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN(...) $PARAM: $TYPE, ...) { ... }
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN(...) $PARAM: $TYPE, ...): $RET { ... }
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN(...) $PARAM: $TYPE, ...) = $BODY
+            - pattern-inside: |
+                fun $METHOD(..., @$ANN(...) $PARAM: $TYPE, ...): $RET = $BODY
+        - metavariable-regex:
+            metavariable: $ANN
+            regex: ^(?:[\w.]+\.)?(?:RequestParam|PathVariable|RequestHeader|RequestBody|QueryParam|PathParam|FormParam|HeaderParam)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(?!(?:Int|Long|Short|Byte|Double|Float|Boolean|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|Instant)\??$)
+        - pattern: $PARAM
+
+  - id: kt-ktor-call
+    kind: http_input
+    language: kotlin
+    reason: >
+      In a Ktor route handler, `call` is the ApplicationCall: its path
+      parameters (call.parameters), query parameters, headers and cookies,
+      and the body read with receive, receiveText, receiveParameters,
+      receiveMultipart, receiveStream or receiveChannel all come from the
+      client. The receiver must be named call, as Ktor's handler scope names
+      it, so another object's `parameters` is not a source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $CALL.parameters[...]
+            - pattern: $CALL.parameters.$GET(...)
+            - pattern: $CALL.request.queryParameters[...]
+            - pattern: $CALL.request.queryParameters.$GET(...)
+            - pattern: $CALL.request.headers[...]
+            - pattern: $CALL.request.header(...)
+            - pattern: $CALL.request.cookies[...]
+            - pattern: $CALL.receive<$T>()
+            - pattern: $CALL.receiveNullable<$T>()
+            - pattern: $CALL.receive(...)
+            - pattern: $CALL.receiveText()
+            - pattern: $CALL.receiveParameters()
+            - pattern: $CALL.receiveMultipart(...)
+            - pattern: $CALL.receiveStream()
+            - pattern: $CALL.receiveChannel()
+        - metavariable-regex:
+            metavariable: $CALL
+            regex: ^call$
+
+  - id: kt-agent-tool-param
+    kind: tool_param
+    language: kotlin
+    reason: >
+      Spring AI and LangChain4j mark a method the model may call with @Tool,
+      and Spring AI's MCP annotations use @McpTool; the model chooses every
+      argument, so whoever controls the prompt does. ToolContext and
+      InvocationParameters are filled by the application and are left out
+      with the payload-free types.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$ANN
+                fun $METHOD(..., $PARAM: $TYPE, ...) { ... }
+            - pattern-inside: |
+                @$ANN
+                fun $METHOD(..., $PARAM: $TYPE, ...): $RET { ... }
+            - pattern-inside: |
+                @$ANN
+                fun $METHOD(..., $PARAM: $TYPE, ...): $RET = $BODY
+            - pattern-inside: |
+                @$ANN(...)
+                fun $METHOD(..., $PARAM: $TYPE, ...) { ... }
+            - pattern-inside: |
+                @$ANN(...)
+                fun $METHOD(..., $PARAM: $TYPE, ...): $RET { ... }
+            - pattern-inside: |
+                @$ANN(...)
+                fun $METHOD(..., $PARAM: $TYPE, ...): $RET = $BODY
+        - metavariable-regex:
+            metavariable: $ANN
+            regex: ^(?:[\w.]+\.)?(?:Tool|McpTool)$
+        - metavariable-regex:
+            metavariable: $TYPE
+            regex: ^(?!(?:Int|Long|Short|Byte|Double|Float|Boolean|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|Instant|ToolContext|InvocationParameters)\??$)
+        - pattern: $PARAM
+
+  - id: kt-mcp-sdk-tool
+    kind: tool_param
+    language: kotlin
+    reason: >
+      The MCP Kotlin SDK (io.modelcontextprotocol:kotlin-sdk) registers a
+      tool with Server.addTool(...) and a trailing handler lambda whose
+      parameter is the CallToolRequest; its arguments are chosen by the
+      client, in practice the model driving it. A declared CallToolRequest's
+      arguments count too.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-inside: $SERVER.addTool(...) { $REQ -> ... }
+            - pattern: $REQ.arguments
+        - pattern: '($REQ: CallToolRequest).arguments'
+
+  - id: kt-llm-response
+    kind: llm_output
+    language: kotlin
+    reason: >
+      The model's reply, from the same JVM clients as in Java: Spring AI's
+      ChatClient call().content(), chatResponse() or entity(...), a
+      ChatModel's call(...), a ChatResponse's result; LangChain4j's
+      ChatLanguageModel (ChatModel from 1.0) generate(...) and chat(...),
+      and an AiMessage's text(). An attacker can steer it through anything
+      that reached the prompt. Model types are taken from declarations.
+    opengrep:
+      pattern-either:
+        - pattern: $CLIENT.prompt(...). ... .call().content()
+        - pattern: $CLIENT.prompt(...). ... .call().chatResponse()
+        - pattern: $CLIENT.prompt(...). ... .call().entity(...)
+        - pattern: '($R: ChatResponse).result'
+        - pattern: '($R: ChatResponse).getResult()'
+        - patterns:
+            - pattern-either:
+                - pattern: '($M: ChatModel).$CALL(...)'
+                - pattern: '($M: ChatLanguageModel).$CALL(...)'
+            - metavariable-regex:
+                metavariable: $CALL
+                regex: ^(?:call|chat|generate)$
+        - pattern: '($M: AiMessage).text()'

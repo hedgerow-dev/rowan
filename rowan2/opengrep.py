@@ -58,6 +58,7 @@ EXTENSIONS = {
     "javascript": (".js", ".jsx", ".mjs", ".cjs"),
     "go": (".go",),
     "java": (".java",),
+    "kotlin": (".kt", ".kts"),
 }
 _JS_TS = EXTENSIONS["typescript"] + EXTENSIONS["javascript"]
 # A JS or TS file whose lines average more than this many bytes is a minified bundle.

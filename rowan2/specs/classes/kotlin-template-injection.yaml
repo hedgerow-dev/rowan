@@ -1,0 +1,99 @@
+# Kotlin server-side template injection. Kotlin renders templates with the
+# JVM's engines, so the sinks are Java's: template source text handed to
+# Velocity's evaluate, FreeMarker's Template constructor or
+# StringTemplateLoader, Thymeleaf's TemplateEngine.process or Pebble's
+# getLiteralTemplate. Values put into the template's context or model are the
+# safe path and are not sinks. An engine counts when it is declared with its
+# type or held in a local built with its constructor (or Pebble's builder).
+
+id: kotlin-template-injection
+language: kotlin
+cwe: CWE-1336
+base_severity: critical
+sink_class: template
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as template source, and template expressions can
+  call Java methods. Load templates from fixed files and pass the input as a
+  context or model value instead.
+
+sinks:
+  - id: velocity-evaluate
+    reason: >
+      Velocity.evaluate and VelocityEngine.evaluate render their fourth
+      argument as template text; #set and method calls in it run.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Velocity.evaluate($CTX, $OUT, $TAG, $TEMPLATE)
+            - pattern: '($VE: VelocityEngine).evaluate($CTX, $OUT, $TAG, $TEMPLATE)'
+            - patterns:
+                - pattern: $VE.evaluate($CTX, $OUT, $TAG, $TEMPLATE)
+                - pattern-inside: |
+                    val $VE = VelocityEngine(...)
+                    ...
+        - focus-metavariable: $TEMPLATE
+
+  - id: freemarker-template-text
+    reason: >
+      FreeMarker's Template(name, source, configuration) compiles its second
+      argument, a Reader or a String, as template source, and
+      StringTemplateLoader.putTemplate stores the text it is given as one.
+      The name argument is only a label.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Template($NAME, $TEMPLATE, ...)
+            - pattern: '($L: StringTemplateLoader).putTemplate($NAME, $TEMPLATE, ...)'
+            - patterns:
+                - pattern: $L.putTemplate($NAME, $TEMPLATE, ...)
+                - pattern-inside: |
+                    val $L = StringTemplateLoader()
+                    ...
+        - focus-metavariable: $TEMPLATE
+
+  - id: thymeleaf-process
+    reason: >
+      TemplateEngine.process takes the template first. With a
+      StringTemplateResolver that is the template text itself; with a file
+      resolver it names the template, so input there chooses it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($E: TemplateEngine).process($TEMPLATE, ...)'
+            - pattern: '($E: SpringTemplateEngine).process($TEMPLATE, ...)'
+            - pattern: '($E: ITemplateEngine).process($TEMPLATE, ...)'
+            - patterns:
+                - pattern: $E.process($TEMPLATE, ...)
+                - pattern-either:
+                    - pattern-inside: |
+                        val $E = TemplateEngine(...)
+                        ...
+                    - pattern-inside: |
+                        val $E = SpringTemplateEngine(...)
+                        ...
+        - focus-metavariable: $TEMPLATE
+
+  - id: pebble-literal-template
+    reason: >
+      PebbleEngine.getLiteralTemplate compiles the string it is given as
+      template source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($P: PebbleEngine).getLiteralTemplate($TEMPLATE)'
+            - patterns:
+                - pattern: $P.getLiteralTemplate($TEMPLATE)
+                - pattern-inside: |
+                    val $P = PebbleEngine.Builder(). ... .build()
+                    ...
+        - focus-metavariable: $TEMPLATE
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/ssti/http_spring_ktor_templates.kt
+    - kotlin/ssti/tool_llm_thymeleaf_pebble.kt
+  safe:
+    - kotlin/ssti/safe_context_values.kt

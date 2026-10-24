@@ -1,0 +1,200 @@
+# Kotlin unsafe deserialization. Kotlin uses the JVM's deserializers, so the
+# sinks are Java's: ObjectInputStream.readObject with no ObjectInputFilter set,
+# SerializationUtils.deserialize, XMLDecoder, SnakeYAML's Yaml built without
+# SafeConstructor, and a Jackson ObjectMapper with default typing turned on.
+# Kotlin adds idioms around them: ObjectInputStream(...).use { it.readObject() },
+# the filter set as a property (objectInputFilter = ...), and a mapper
+# configured in ObjectMapper().apply { ... }. kotlinx.serialization and Jackson
+# readValue into a fixed class without default typing are typed binding and
+# are not sinks. A mapper or Yaml configured in another file is not seen.
+
+id: kotlin-unsafe-deserialization
+language: kotlin
+cwe: CWE-502
+base_severity: critical
+sink_class: deserialize
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted data is deserialized by a decoder that can create arbitrary
+  classes, which gadget chains turn into code execution. Use JSON binding to a
+  fixed class (kotlinx.serialization, Jackson without default typing), set an
+  allowlisting ObjectInputFilter, or load YAML with SafeConstructor.
+
+sinks:
+  - id: object-input-stream
+    reason: >
+      ObjectInputStream.readObject and readUnshared instantiate whatever
+      classes the stream names, and the stream carries taint from the bytes
+      it wraps. A stream read inside ObjectInputStream(data).use { ... } is
+      the same read. A filter set on the stream first, with
+      setObjectInputFilter or the objectInputFilter property, restricts the
+      classes, so that shape is left out.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: '($OIS: ObjectInputStream).readObject()'
+                - pattern: '($OIS: ObjectInputStream).readUnshared()'
+                - patterns:
+                    - pattern-either:
+                        - pattern: $OIS.readObject()
+                        - pattern: $OIS.readUnshared()
+                    - pattern-inside: |
+                        val $OIS = ObjectInputStream(...)
+                        ...
+            - pattern-not-inside: |
+                $OIS.setObjectInputFilter(...)
+                ...
+            - pattern-not-inside: |
+                $OIS.objectInputFilter = $FILTER
+                ...
+            - focus-metavariable: $OIS
+        - patterns:
+            - pattern-either:
+                - pattern: ObjectInputStream($DATA).readObject()
+                - pattern: ObjectInputStream($DATA).use { ... }
+            - pattern-not: |
+                ObjectInputStream($DATA).use {
+                  ...
+                  $S.objectInputFilter = $FILTER
+                  ...
+                }
+            - pattern-not: |
+                ObjectInputStream($DATA).use {
+                  ...
+                  $S.setObjectInputFilter(...)
+                  ...
+                }
+            - focus-metavariable: $DATA
+
+  - id: serialization-utils
+    reason: >
+      Commons Lang's and Spring's SerializationUtils.deserialize run the
+      bytes through an ObjectInputStream with no filter.
+    opengrep:
+      patterns:
+        - pattern: SerializationUtils.deserialize($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: xml-decoder
+    reason: >
+      java.beans.XMLDecoder runs the method calls the XML describes, on any
+      class.
+    opengrep:
+      patterns:
+        - pattern: XMLDecoder($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: snakeyaml-default-constructor
+    reason: >
+      SnakeYAML's Yaml built without SafeConstructor resolves global tags
+      such as !!javax.script.ScriptEngineManager to classes it instantiates
+      (CVE-2022-1471). SnakeYAML 2.0 rejects global tags by default, which
+      the source alone does not show, so the call is still reported. The
+      Yaml must be built in the call, in a local, or in a property of the
+      same class.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Yaml(...).$LOAD($DATA, ...)
+            - patterns:
+                - pattern: $Y.$LOAD($DATA, ...)
+                - pattern-either:
+                    - pattern-inside: |
+                        val $Y = Yaml(...)
+                        ...
+                    - pattern-inside: |
+                        class $C {
+                          ...
+                          val $Y = Yaml(...)
+                          ...
+                        }
+                    - pattern-inside: |
+                        class $C(...) {
+                          ...
+                          val $Y = Yaml(...)
+                          ...
+                        }
+                    - pattern-inside: |
+                        class $C {
+                          ...
+                          private val $Y = Yaml(...)
+                          ...
+                        }
+                    - pattern-inside: |
+                        class $C(...) {
+                          ...
+                          private val $Y = Yaml(...)
+                          ...
+                        }
+        - metavariable-regex:
+            metavariable: $LOAD
+            regex: ^(?:load|loadAs|loadAll)$
+        - pattern-not: Yaml(SafeConstructor(...), ...).$LOAD(...)
+        - pattern-not-inside: |
+            val $Y = Yaml(SafeConstructor(...), ...)
+            ...
+        - pattern-not-inside: |
+            class $C {
+              ...
+              val $Y = Yaml(SafeConstructor(...), ...)
+              ...
+            }
+        - pattern-not-inside: |
+            class $C(...) {
+              ...
+              val $Y = Yaml(SafeConstructor(...), ...)
+              ...
+            }
+        - pattern-not-inside: |
+            class $C {
+              ...
+              private val $Y = Yaml(SafeConstructor(...), ...)
+              ...
+            }
+        - pattern-not-inside: |
+            class $C(...) {
+              ...
+              private val $Y = Yaml(SafeConstructor(...), ...)
+              ...
+            }
+        - focus-metavariable: $DATA
+
+  - id: jackson-default-typing
+    reason: >
+      An ObjectMapper with enableDefaultTyping or activateDefaultTyping
+      reads a class name from the JSON and instantiates it, which gadget
+      classes on the classpath turn into code execution. The typing must be
+      turned on in the same function, in the call that builds the mapper's
+      local, or inside its apply { } block. readValue<T>(data), the
+      jackson-module-kotlin form, is the same call.
+    opengrep:
+      patterns:
+        - pattern: $OM.readValue($DATA, ...)
+        - pattern-either:
+            - pattern-inside: |
+                $OM.$TYPING(...)
+                ...
+            - pattern-inside: |
+                val $OM = $X.$TYPING(...)
+                ...
+            - pattern-inside: |
+                val $OM = $X.apply {
+                  ...
+                  $TYPING(...)
+                  ...
+                }
+                ...
+        - metavariable-regex:
+            metavariable: $TYPING
+            regex: ^(?:enableDefaultTyping|activateDefaultTyping|enableDefaultTypingAsProperty)$
+        - focus-metavariable: $DATA
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/deserialize/http_spring_ktor_object_stream.kt
+    - kotlin/deserialize/tool_llm_yaml.kt
+  safe:
+    - kotlin/deserialize/safe_filtered_and_typed.kt

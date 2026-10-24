@@ -1,0 +1,106 @@
+# Kotlin OS command injection. Kotlin starts processes through the JVM's
+# ProcessBuilder and Runtime.exec, so the sinks are Java's: the script text
+# handed to a shell with `sh -c` (or cmd /c, powershell -Command), the program
+# name, and a single command string or list that holds both. Kotlin builds the
+# list with listOf or arrayOf as well as List.of and Arrays.asList, and has no
+# `new`. Input as a later element of a fixed program's list is argument
+# injection (CWE-88) and is not reported. A ProcessBuilder held in a local
+# counts when the local is declared with a ProcessBuilder(...) call.
+
+id: kotlin-command-injection
+language: kotlin
+cwe: CWE-78
+base_severity: critical
+sink_class: command
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches a shell command or chooses the program to run. Pass
+  a fixed program and the input as separate ProcessBuilder arguments, with no
+  shell, and allowlist anything that selects behaviour.
+
+sinks:
+  - id: shell-script
+    reason: >
+      A command list of a shell, its command flag and a script ("sh", "-c",
+      script), given to ProcessBuilder, its command(...) method or
+      Runtime.exec as varargs, listOf, arrayOf, List.of or Arrays.asList,
+      runs the script text, so shell metacharacters in it are executed.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: ProcessBuilder($SHELL, $FLAG, $CMD, ...)
+            - pattern: $PB.command($SHELL, $FLAG, $CMD, ...)
+            - pattern: listOf($SHELL, $FLAG, $CMD, ...)
+            - pattern: mutableListOf($SHELL, $FLAG, $CMD, ...)
+            - pattern: arrayOf($SHELL, $FLAG, $CMD, ...)
+            - pattern: List.of($SHELL, $FLAG, $CMD, ...)
+            - pattern: Arrays.asList($SHELL, $FLAG, $CMD, ...)
+        - metavariable-regex:
+            metavariable: $SHELL
+            regex: ^"(?:(?:/usr)?/bin/)?(?:sh|bash|zsh|dash|ash|ksh|cmd|cmd\.exe|powershell|powershell\.exe|pwsh)"$
+        - metavariable-regex:
+            metavariable: $FLAG
+            regex: ^"(?:-[a-z]*c|/c|/C|-Command)"$
+        - focus-metavariable: $CMD
+
+  - id: program-name
+    reason: >
+      The first element of a ProcessBuilder or Runtime.exec command list is
+      the program to run, so input there chooses what executes.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: ProcessBuilder($BIN, $ARG, ...)
+            - patterns:
+                - pattern: $PB.command($BIN, $ARG, ...)
+                - pattern-either:
+                    - pattern: '($PB: ProcessBuilder).command(...)'
+                    - pattern-inside: |
+                        val $PB = ProcessBuilder(...)
+                        ...
+            - patterns:
+                - pattern-either:
+                    - pattern: listOf($BIN, ...)
+                    - pattern: mutableListOf($BIN, ...)
+                    - pattern: List.of($BIN, ...)
+                    - pattern: Arrays.asList($BIN, ...)
+                - pattern-either:
+                    - pattern-inside: ProcessBuilder(...)
+                    - pattern-inside: $PB.command(...)
+            - patterns:
+                - pattern: arrayOf($BIN, ...)
+                - pattern-inside: $RT.exec(...)
+        - focus-metavariable: $BIN
+
+  - id: whole-command
+    reason: >
+      Runtime.exec(String) splits its string on whitespace into the program
+      and its arguments, and Apache Commons Exec's CommandLine.parse does the
+      same. A single list or array handed to ProcessBuilder or Runtime.exec
+      from a variable or expression holds the program as well as its
+      arguments. Input anywhere in these chooses the program or adds
+      arguments to it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: Runtime.getRuntime().exec($CMD, ...)
+            - pattern: '($RT: Runtime).exec($CMD, ...)'
+            - pattern: ProcessBuilder($CMD)
+            - pattern: '($PB: ProcessBuilder).command($CMD)'
+            - pattern: CommandLine.parse($CMD, ...)
+        - pattern-not: $RT.exec(arrayOf(...), ...)
+        - pattern-not: ProcessBuilder(listOf(...))
+        - pattern-not: ProcessBuilder(mutableListOf(...))
+        - pattern-not: ProcessBuilder(List.of(...))
+        - pattern-not: ProcessBuilder(Arrays.asList(...))
+        - pattern-not: $PB.command(listOf(...))
+        - focus-metavariable: $CMD
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - kotlin/command/http_spring_ktor_shell.kt
+    - kotlin/command/tool_spring_ai_program.kt
+  safe:
+    - kotlin/command/safe_fixed_program_args.kt

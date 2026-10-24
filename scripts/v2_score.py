@@ -59,6 +59,7 @@ V2_CLASS_CWES: dict[int, frozenset[int]] = {
     943: frozenset({943}),
     601: frozenset({601}),
     1321: frozenset({1321}),
+    79: frozenset({79}),
 }
 
 CROSS_FILE = "cross-file (expected until the layer lands)"

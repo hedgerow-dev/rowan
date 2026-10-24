@@ -1,0 +1,173 @@
+# TypeScript and JavaScript cross-site scripting. A sink is a place where
+# input becomes HTML a browser parses: the DOM's HTML-parsing properties and
+# methods (innerHTML, outerHTML, insertAdjacentHTML, document.write), React's
+# dangerouslySetInnerHTML, and an Express or Node response body served as
+# HTML.
+#
+# Precision rules. Express's res.send picks text/html for any string, so
+# res.send(value) in an API server is far more often a JSON string or a
+# plain message than a page. A response body counts only when the response
+# is clearly HTML: an earlier res.type, res.set, res.setHeader or
+# res.contentType call in the same handler names text/html, or the body is
+# built from a string or template literal holding an HTML tag from a fixed
+# list of element names (inline, or in a variable assigned from one) and no
+# content type is set first. res.json, res.send of an object and res.render
+# are not sinks. Fastify's reply.send of a string is text/plain, so `reply`
+# is not a receiver here.
+#
+# DOM sources (location.hash, location.search, postMessage data) are not
+# modelled: sources are shared by every class of a language, and in browser
+# code they would also feed the SSRF and redirect classes, which do not
+# apply there. The DOM sinks therefore fire on model output and on request
+# input in server-side rendering. Vue's v-html lives in .vue templates,
+# which Opengrep does not parse.
+
+id: ts-xss
+language: typescript
+cwe: CWE-79
+base_severity: medium
+sink_class: xss
+source_kinds: [http_input, llm_output]
+message: >
+  Untrusted input is written into HTML without escaping, so it can run
+  script in the browser of whoever views the page. Set textContent instead
+  of innerHTML, render it as a React child, escape it (escape-html), or
+  clean it with DOMPurify.sanitize if markup must be kept.
+
+sinks:
+  - id: dom-html
+    reason: >
+      Assigning to innerHTML or outerHTML, insertAdjacentHTML's markup
+      argument, and document.write and writeln parse their input as HTML,
+      including event handler attributes such as <img onerror>.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $EL.innerHTML = $X
+            - pattern: $EL.outerHTML = $X
+            - pattern: $EL.innerHTML += $X
+            - pattern: $EL.insertAdjacentHTML($POS, $X)
+            - pattern: document.write($X, ...)
+            - pattern: document.writeln($X, ...)
+        - focus-metavariable: $X
+
+  - id: react-dangerously-set-inner-html
+    reason: >
+      React inserts the __html value of dangerouslySetInnerHTML into the DOM
+      unparsed by React and unescaped. An object literal with an __html key
+      is that prop's value by React's own convention.
+    opengrep:
+      patterns:
+        - pattern: '{__html: $X}'
+        - focus-metavariable: $X
+
+  - id: express-html-type
+    reason: >
+      An Express or Node response whose content type an earlier call in the
+      same handler set to text/html (res.type("html"), res.set or
+      res.setHeader of Content-Type, res.contentType) sends the body of a
+      later send, write or end as HTML.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $RES.type("$CT");
+                ...
+            - pattern-inside: |
+                $RES.contentType("$CT");
+                ...
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $RES.set("$H", "$CT");
+                        ...
+                    - pattern-inside: |
+                        $RES.setHeader("$H", "$CT");
+                        ...
+                    - pattern-inside: |
+                        $RES.header("$H", "$CT");
+                        ...
+                - metavariable-regex:
+                    metavariable: $H
+                    regex: (?i)^content-type$
+        - metavariable-regex:
+            metavariable: $CT
+            regex: ^(html|text/html)
+        - pattern-either:
+            - pattern: $RES.send($BODY)
+            - pattern: $RES.write($BODY, ...)
+            - pattern: $RES.end($BODY, ...)
+        - metavariable-regex:
+            metavariable: $RES
+            regex: ^(res|resp|response)$
+        - focus-metavariable: $BODY
+
+  - id: express-html-body
+    reason: >
+      Express's res.send serves a string as text/html when no content type
+      was set, and browsers render a Node res.write or res.end body without
+      one as HTML. The body counts only when it is built from an HTML
+      literal (see the header) and the handler sets no content type before
+      it.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $RES.send($BODY)
+            - pattern: $RES.status($S).send($BODY)
+            - pattern: $RES.write($BODY, ...)
+            - pattern: $RES.end($BODY, ...)
+        - metavariable-regex:
+            metavariable: $RES
+            regex: ^(res|resp|response)$
+        - pattern-not-inside: |
+            $RES.type(...);
+            ...
+        - pattern-not-inside: |
+            $RES.contentType(...);
+            ...
+        - pattern-not-inside: |
+            $RES.set("Content-Type", ...);
+            ...
+        - pattern-not-inside: |
+            $RES.setHeader("Content-Type", ...);
+            ...
+        - pattern-not-inside: |
+            $RES.setHeader("content-type", ...);
+            ...
+        - pattern-not-inside: |
+            $RES.header("Content-Type", ...);
+            ...
+        - pattern-not-inside: |
+            $RES.writeHead(...);
+            ...
+        - pattern-either:
+            - patterns:
+                - pattern: $BODY
+                - metavariable-regex:
+                    metavariable: $BODY
+                    regex: (?i)^(?![\w.]+\()[\s\S]*<(!doctype|html|head|body|title|div|span|p|a|b|i|u|em|strong|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|br|hr|img|form|input|textarea|button|label|select|option|script|style|iframe|section|article|nav|header|footer|main)[\s/>]
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        let $BODY = $HTML;
+                        ...
+                    - pattern-inside: |
+                        const $BODY = $HTML;
+                        ...
+                    - pattern-inside: |
+                        var $BODY = $HTML;
+                        ...
+                - metavariable-regex:
+                    metavariable: $HTML
+                    regex: (?i)^(?![\w.]+\()[\s\S]*<(!doctype|html|head|body|title|div|span|p|a|b|i|u|em|strong|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|pre|br|hr|img|form|input|textarea|button|label|select|option|script|style|iframe|section|article|nav|header|footer|main)[\s/>]
+        - focus-metavariable: $BODY
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - ts/xss/http_express_html.ts
+    - ts/xss/llm_dom_sinks.ts
+    - ts/xss/llm_react_dangerous.tsx
+  safe:
+    - ts/xss/safe_escaped_or_not_html.ts
