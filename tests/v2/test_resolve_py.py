@@ -642,3 +642,20 @@ def test_deeply_nested_files_are_left_unparsed_not_a_crash(tmp_path):
     repo = resolve_py._Repo(tmp_path)
     assert repo.files[tmp_path / "deep.py"].tree is None
     assert [s.src.path.name for s in repo.sites] == ["app.py"]
+
+
+def test_the_cache_key_hashes_an_oversized_file_without_holding_it_whole(tmp_path, monkeypatch):
+    # Every importable .py file is in the key, one of any size too: read in chunks.
+    (tmp_path / "ok.py").write_text("x = 1\n")
+    (tmp_path / "big.py").write_text("x = 1\n" * 200_000)
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        assert self.stat().st_size <= opengrep.MAX_TARGET_BYTES, f"read {self.name} whole"
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    first = resolve_py._tree(tmp_path)
+    (tmp_path / "big.py").write_text("x = 2\n" * 200_000)
+    assert resolve_py._tree(tmp_path)["big.py"] != first["big.py"]
+    assert resolve_py._tree(tmp_path)["ok.py"] == first["ok.py"]

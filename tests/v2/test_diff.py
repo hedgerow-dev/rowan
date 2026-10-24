@@ -339,3 +339,24 @@ def test_deletion_in_a_file_too_deep_to_parse_marks_every_line(repo):
     _git(repo, "branch", "-f", "main")
     (repo / "deep.py").write_text("def f():\n    a = 1\n    return a\n" + deep)
     assert changed_lines(repo, "main") == {"deep.py": None}
+
+
+def test_a_file_over_the_size_cap_is_not_read_whole(repo, monkeypatch):
+    # No layer analyzes a source file over the cap, so it is never line-diffed: changed,
+    # it counts as every line; unchanged, it is left out. Either way it is hashed in
+    # chunks, never held whole.
+    big = "x = 1\n" * 200_000
+    (repo / "big.py").write_text(big)
+    (repo / "same.py").write_text(big)
+    _commit(repo)
+    _git(repo, "checkout", "-q", "-b", "next")
+    (repo / "big.py").write_text("x = 2\n" * 200_000)
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        assert self.stat().st_size <= opengrep.MAX_TARGET_BYTES, f"read {self.name} whole"
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    changes = changed_lines(repo, "feature")
+    assert changes == {"big.py": None}

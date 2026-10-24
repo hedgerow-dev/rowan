@@ -75,8 +75,8 @@ def _allowed_roots() -> list[Path]:
 
 # Read by the resolvers at the repo root, and go.work, which picks a Go workspace's
 # modules. Each resolver's deeper reads are its own: the TypeScript resolver reports
-# them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files are
-# resolve_go.module_files.
+# them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files and replace
+# targets are resolve_go.module_files.
 _ROOT_CONFIGS = (*resolve_py.CONFIG_FILES, "tsconfig.json", "jsconfig.json", "go.work")
 
 

@@ -41,6 +41,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from rowan2 import opengrep
+from rowan2.schema import hash_inputs
 
 WINDOW = 256  # definition requests in flight at once
 # The server is taken to be stuck after this long with requests out and no answer. It is
@@ -1318,7 +1319,8 @@ def _unimportable(parent: Path, name: str) -> bool:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # In chunks: a file of any size is never held whole.
+    return hash_inputs([(path.name, path)])
 
 
 def _load(store: Path, env: dict) -> dict | None:

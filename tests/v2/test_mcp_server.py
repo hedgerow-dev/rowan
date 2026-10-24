@@ -6,6 +6,7 @@ only the registration test needs the optional mcp package.
 
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -316,6 +317,28 @@ def test_scan_rescans_when_anything_the_scan_read_changes(tmp_path, monkeypatch)
         assert fake.runs == runs, path.name
         _call(mcp_server.scan, str(repo))
         assert fake.runs == runs, path.name
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks")
+def test_scan_rescans_when_a_go_replace_target_is_retargeted(tmp_path, monkeypatch):
+    # Retargeting a symlink a replace names changes no .go file or go.mod, but changes
+    # which package an import is.
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    for d in ("safe", "vuln"):
+        (repo / d).mkdir(parents=True)
+        (repo / d / "d.go").write_text("package dep\n")
+    (repo / "go.mod").write_text("module example.com/m\n\nreplace example.com/dep => ./link\n")
+    (repo / "main.go").write_text("package main\n")
+    (repo / "link").symlink_to("safe")
+    fake = _FakeScan(monkeypatch)
+    _call(mcp_server.scan, str(repo))
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 1
+    (repo / "link").unlink()
+    (repo / "link").symlink_to("vuln")
+    _call(mcp_server.scan, str(repo))
+    assert fake.runs == 2
 
 
 def test_scan_rescans_when_a_go_module_file_changes(tmp_path, monkeypatch):

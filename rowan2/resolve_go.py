@@ -1411,8 +1411,12 @@ def skipped_modules(root: Path) -> list[str]:
 
 
 def module_files(root: Path, files: list[str]) -> list[str]:
-    """The go.mod and go.sum files governing these .go files, which the edges depend on."""
-    return _modules(root, {str(PurePosixPath(f).parent) for f in files}).files
+    """The go.mod and go.sum files governing these .go files, and the directories their
+    replace directives resolve to: what the edges depend on besides the .go files (a
+    replace target can change with no file changing: a retargeted symlink)."""
+    mods = _modules(root, {str(PurePosixPath(f).parent) for f in files})
+    targets = {d for replaces in mods.replaces.values() for d in replaces.values()}
+    return sorted({*mods.files, *targets})
 
 
 def _env(root: Path, files: list[str]) -> dict:

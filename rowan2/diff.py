@@ -85,7 +85,14 @@ def changed_lines(path: Path, base: str) -> Changes:
             changes[name] = None
             continue
         try:
-            regular = stat.S_ISREG(os.lstat(root / name).st_mode)
+            st = os.lstat(root / name)
+            regular = stat.S_ISREG(st.st_mode)
+            if regular and st.st_size > opengrep.MAX_TARGET_BYTES:
+                # Over the size cap no layer line-diffs it, and it may be gigabytes:
+                # hashed in chunks, and if changed it counts as every line.
+                if blob != _file_blob_id(algorithm, root / name, st.st_size):
+                    changes[name] = None
+                continue
             new = (root / name).read_bytes() if regular else b""
         except OSError:  # deleted in the working tree
             continue
@@ -148,6 +155,16 @@ def _blob_id(algorithm: str, data: bytes) -> str:
     without reading its old version."""
     digest = hashlib.new(algorithm, b"blob %d\0" % len(data))
     digest.update(data)
+    return digest.hexdigest()
+
+
+def _file_blob_id(algorithm: str, path: Path, size: int) -> str:
+    """_blob_id of a file's content, read in chunks. A file that grew since `size` was
+    taken gets an id no blob has, so it counts as changed."""
+    digest = hashlib.new(algorithm, b"blob %d\0" % size)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
     return digest.hexdigest()
 
 
