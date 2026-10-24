@@ -3,6 +3,7 @@
 
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -408,6 +409,18 @@ def test_go_vendor_skipped_only_beside_go_mod(tmp_path):
     for rel in ["go.mod", "main.go", "vendor/dep/dep.go", "web/vendor/lib.go"]:
         _write(tmp_path, rel, "package x\n")
     assert opengrep.discover(tmp_path, {"go"})[1] == ["main.go", "web/vendor/lib.go"]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file modes")
+def test_an_unreadable_directory_is_skipped(tmp_path):
+    _write(tmp_path, "a.py", "x = 1\n")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert opengrep.discover(tmp_path, {"python"})[1] == ["a.py"]
+    finally:
+        locked.chmod(0o755)
 
 
 @needs_opengrep

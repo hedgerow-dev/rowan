@@ -84,7 +84,7 @@ _AMBIGUOUS_NAMESPACES: frozenset[str] = frozenset(
 )
 
 
-def _normalize(name: str) -> str:
+def normalize_name(name: str) -> str:
     """PEP 503-style normalization collapsed to a comparable key.
 
     Lowercase and strip the separators PyPI treats as equivalent
@@ -103,11 +103,11 @@ def import_roots_for_distribution(distribution: str) -> set[str]:
     ``yaml``) by inverting the curated alias map. Used to decide whether a
     dotted symbol named in an advisory belongs to the flagged package.
     """
-    norm = _normalize(distribution)
+    norm = normalize_name(distribution)
     roots = {norm}
     for import_name, dist in _IMPORT_TO_DISTRIBUTION.items():
-        if _normalize(dist) == norm:
-            roots.add(_normalize(import_name))
+        if normalize_name(dist) == norm:
+            roots.add(normalize_name(import_name))
     return roots
 
 
@@ -212,8 +212,8 @@ def find_phantom_dependencies(
     normalizes internally). ``local_modules`` names modules defined inside
     the repo. Returns a stable, sorted list.
     """
-    declared_norm = {_normalize(name) for name in declared_pypi}
-    local_norm = {_normalize(name) for name in local_modules}
+    declared_norm = {normalize_name(name) for name in declared_pypi}
+    local_norm = {normalize_name(name) for name in local_modules}
     stdlib = _stdlib_module_names()
 
     phantoms: list[PhantomDependency] = []
@@ -225,7 +225,7 @@ def find_phantom_dependencies(
             # Private/internal roots (`_pytest`, `_distutils_hack`) are
             # implementation details of other packages, not declarable deps.
             continue
-        norm_import = _normalize(module)
+        norm_import = normalize_name(module)
         if not norm_import or norm_import in local_norm:
             continue
 
@@ -233,7 +233,7 @@ def find_phantom_dependencies(
         # A match under *either* the raw import name or its mapped
         # distribution name clears the import -- the alias map only needs to
         # cover mismatches, and never causes a false "declared" match.
-        candidates = {norm_import, _normalize(distribution)}
+        candidates = {norm_import, normalize_name(distribution)}
         if candidates & declared_norm:
             continue
 

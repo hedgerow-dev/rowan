@@ -83,7 +83,7 @@ _CVE_RE = re.compile(r"^CVE-\d{4}-\d+$")
 
 
 
-def _affected_for(pkg: dict[str, Any], affected: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def affected_for(pkg: dict[str, Any], affected: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The advisory's `affected` entries for this package only (SC-09).
 
     One OSV advisory can list several packages (Go `foo` and `foo/v2`, or
@@ -119,6 +119,7 @@ class SCAPass:
         osv_api_url: str = OSV_API,
         epss_api_url: str = EPSS_API,
         osv_vuln_url: str = OSV_VULN_API,
+        scan_root: Path | None = None,
     ):
         self._osv_api_url = osv_api_url
         self._epss_api_url = epss_api_url
@@ -130,7 +131,7 @@ class SCAPass:
         self._network_semaphore = None
         # Upper bound for the gradle.properties walk in _gradle_properties,
         # and the boundary no file read by _read_text may leave.
-        self._scan_root: Path | None = None
+        self._scan_root: Path | None = scan_root
         # Files _read_text refused to open: path -> reason. Reported as
         # degraded so a skipped companion file is never silent.
         self._skipped_files: dict[str, str] = {}
@@ -282,7 +283,7 @@ class SCAPass:
     # a manifest and one of its lockfiles are present in the same directory,
     # the manifest's loose version ranges add nothing but imprecise, often
     # already-patched duplicate findings -- the lockfile is authoritative.
-    _MANIFEST_LOCKFILES: ClassVar[dict[str, tuple[str, ...]]] = {
+    MANIFEST_LOCKFILES: ClassVar[dict[str, tuple[str, ...]]] = {
         "pyproject.toml": ("uv.lock", "poetry.lock"),
         "Pipfile": ("Pipfile.lock",),
         "package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock"),
@@ -292,6 +293,33 @@ class SCAPass:
         "packages.config": ("packages.lock.json",),
     }
 
+    def extract_packages(self, dep_file: Path) -> list[dict[str, str]]:
+        """The packages a manifest or lockfile lists; [] when it lists none or
+        does not parse."""
+        return self._extract_packages(dep_file)
+
+    def check_manifest(self, dep_file: Path) -> tuple[list[Finding], bool] | None:
+        """The CVE findings for one manifest and whether every package and
+        advisory was checked, or None when the manifest could not be parsed.
+        Asks osv.dev about the packages it lists."""
+        packages = self._extract_packages(dep_file)
+        if not packages:
+            content = self._read_text(dep_file)
+            if content is not None and (
+                not content.strip() or self._declares_no_dependencies(dep_file, content)
+            ):
+                return [], True
+            return None
+        for pkg in packages:
+            pkg["source_file"] = str(dep_file)
+        found, dropped = self._check_vulnerabilities(packages)
+        # Advisories whose full record did not load keep their finding, with less detail.
+        return found, not dropped and not self._hydration_failures
+
+    def advisory(self, vuln_id: str) -> dict[str, Any] | None:
+        """The full OSV record of an advisory check_manifest loaded, or None."""
+        return self._vuln_cache.get(vuln_id)
+
     def _prefer_lockfiles(self, dep_files: list[Path]) -> list[Path]:
         by_dir: dict[Path, set[str]] = {}
         for f in dep_files:
@@ -299,7 +327,7 @@ class SCAPass:
 
         kept: list[Path] = []
         for f in dep_files:
-            lockfiles = self._MANIFEST_LOCKFILES.get(f.name)
+            lockfiles = self.MANIFEST_LOCKFILES.get(f.name)
             usable_lockfiles = {
                 lock_name
                 for lock_name in (by_dir[f.parent] & set(lockfiles or ()))
@@ -1578,7 +1606,7 @@ class SCAPass:
                 # severity); fall back to the minimal querybatch entry if
                 # hydration failed for this id.
                 full = self._vuln_cache.get(vuln.get("id", "")) or vuln
-                affected = _affected_for(pkg, full.get("affected", []))
+                affected = affected_for(pkg, full.get("affected", []))
 
                 confidence = 0.8
                 indeterminate = False

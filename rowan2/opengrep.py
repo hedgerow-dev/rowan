@@ -123,7 +123,7 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
             if not (
                 d.startswith(".")
                 or d in skip
-                or (here / d / "pyvenv.cfg").exists()
+                or os.path.exists(here / d / "pyvenv.cfg")  # Path.exists can raise
                 or (d == "vendor" and (here / "go.mod").is_file())
             )
         ]

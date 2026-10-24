@@ -35,6 +35,7 @@ import sys
 import sysconfig
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import astuple, dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -788,6 +789,18 @@ class Resolver:
         names = {n for _, qualname in funcs for n in _def_names(qualname)}
         edges = self._ask(i for n in names for i in self.by_name.get(n, []))
         return [e for e in edges if (e.callee_file, e.callee) in funcs]
+
+    def calls_named(self, names: list[str], keep: Callable[[str, str], bool]) -> list[CallEdge]:
+        """The edges of the calls written with one of these names, or with a name an
+        import or an `x = y` makes stand for it, in a file where keep(file, name)
+        holds. All are asked at once, as calls_to asks."""
+        self._index()
+        return self._ask(
+            i
+            for name in names
+            for i in self.by_name.get(name, [])
+            if keep(self.repo.rel(self.repo.sites[i].src), name)
+        )
 
     def edges(self) -> list[CallEdge]:
         """Every edge resolved so far."""

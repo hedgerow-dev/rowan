@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import re
 
-from rowan.core.phantom_deps import _normalize, import_roots_for_distribution
+from rowan.core.phantom_deps import import_roots_for_distribution, normalize_name
 
 # Inline `code` spans and ```fenced``` / ~~~fenced~~~ blocks in the advisory
 # markdown. Everything outside these is prose and is ignored.
@@ -77,7 +77,7 @@ def extract_vulnerable_symbols(details: str, package: str) -> list[str]:
     for match in _DOTTED_RE.finditer(code_text):
         dotted = match.group(1)
         head = dotted.split(".", 1)[0]
-        if _normalize(head) not in valid_heads:
+        if normalize_name(head) not in valid_heads:
             continue
         if dotted in seen:
             continue

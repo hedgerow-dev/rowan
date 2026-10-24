@@ -58,10 +58,10 @@ from pathlib import Path, PurePosixPath
 
 from rowan.artifacts import is_dependency_manifest
 from rowan.core.advisory_functions import extract_vulnerable_symbols
-from rowan.core.phantom_deps import _normalize, import_roots_for_distribution
+from rowan.core.phantom_deps import import_roots_for_distribution, normalize_name
 from rowan.core.version_ranges import is_exact_version, spec_overlaps_vulnerable_intervals
 from rowan.core.vuln_functions import get_vulnerable_functions
-from rowan.passes.sca import SCAPass, _affected_for
+from rowan.passes.sca import SCAPass, affected_for
 from rowan2 import opengrep
 from rowan2.crossfile import DepFlow, Stats
 from rowan2.guards import filter_guarded
@@ -124,7 +124,8 @@ def discover(target: Path) -> tuple[Path, list[str]]:
         dirnames[:] = [
             d
             for d in dirnames
-            if not (d.startswith(".") or d in skip or (here / d / "pyvenv.cfg").exists())
+            # os.path.exists: Path.exists raises on a directory it may not search
+            if not (d.startswith(".") or d in skip or os.path.exists(here / d / "pyvenv.cfg"))
         ]
         for name in filenames:
             path = here / name
@@ -146,15 +147,14 @@ def scan_deps(
         return [], None
     if not network:
         return [], _coverage(files, set(files))
-    sca = SCAPass()
-    sca._scan_root = root  # bounds v1's gradle.properties walk
+    sca = SCAPass(scan_root=root)  # bounds v1's gradle.properties walk
     kept = _prefer_lockfiles(sca, root, files)
 
     failed: set[str] = set()
     raw = []  # (manifest, v1 finding)
     for rel in kept:
         try:
-            got = _check(sca, root / rel)
+            got = sca.check_manifest(root / rel)
         except Exception:  # OSV answers and the files are untrusted input to v1 code
             got = None
         if got is None:
@@ -163,10 +163,10 @@ def scan_deps(
         found, complete = got
         if not complete:
             failed.add(rel)
-        raw += [(rel, f) for f in found if _affected(f, sca._vuln_cache)]
+        raw += [(rel, f) for f in found if _affected(f, sca.advisory(f.metadata.get("cve_id")))]
 
     raw = _one_per_vulnerability(raw)
-    symbols = [_symbols(f.metadata, sca._vuln_cache.get(f.metadata.get("cve_id"))) for _, f in raw]
+    symbols = [_symbols(f.metadata, sca.advisory(f.metadata.get("cve_id"))) for _, f in raw]
     # v1's per-package map of risky APIs: curated, but not about any one CVE
     package = [
         [VulnSymbol("", fn, "curated", "high") for fn in _pypi(f, get_vulnerable_functions)]
@@ -216,14 +216,14 @@ def input_hash(base: str, target: Path) -> str:
     if not files:
         return base
     pairs = []
+    cap = SCAPass.MAX_DEP_FILE_BYTES  # v1 reads no file past it, so neither does this
     for rel in files:
-        digest = hashlib.sha256()
         try:
-            with open(root / rel, "rb") as handle:  # lockfiles can be large: in chunks
-                for chunk in iter(lambda h=handle: h.read(1 << 20), b""):
-                    digest.update(chunk)
+            with open(root / rel, "rb") as handle:
+                data = handle.read(cap + 1)
         except OSError:
-            digest = hashlib.sha256(b"unreadable")
+            data = b"unreadable"
+        digest = hashlib.sha256(data if len(data) <= cap else b"too large")
         pairs.append((rel, digest.digest()))
     return hashlib.sha256(f"{base}\0{hash_inputs(pairs)}".encode()).hexdigest()
 
@@ -264,7 +264,7 @@ def _prefer_lockfiles(sca: SCAPass, root: Path, files: list[str]) -> list[str]:
     kept = []
     for rel in files:
         here = PurePosixPath(rel)
-        locks = [(here.parent / n).as_posix() for n in sca._MANIFEST_LOCKFILES.get(here.name, ())]
+        locks = [(here.parent / n).as_posix() for n in sca.MANIFEST_LOCKFILES.get(here.name, ())]
         if not any(lock in present and _parses(sca, root / lock) for lock in locks):
             kept.append(rel)
     return kept
@@ -272,7 +272,7 @@ def _prefer_lockfiles(sca: SCAPass, root: Path, files: list[str]) -> list[str]:
 
 def _parses(sca: SCAPass, path: Path) -> bool:
     try:
-        return bool(sca._extract_packages(path))
+        return bool(sca.extract_packages(path))
     except Exception:  # a hostile lockfile (`[]`, nesting past the recursion limit)
         return False
 
@@ -289,18 +289,18 @@ def _canonical(meta: dict) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", cves[0] if cves else advisory) or "unknown"
 
 
-def _affected(v1, records: dict) -> bool:
-    """False for a known-malicious advisory whose versions leave out the pinned one.
-    OSV is asked about pinned versions, but the answer is not trusted to have checked."""
+def _affected(v1, record) -> bool:
+    """False for a known-malicious advisory whose versions leave out the pinned one,
+    given its OSV record. OSV is asked about pinned versions, but the answer is not
+    trusted to have checked."""
     meta = v1.metadata
     version = str(meta.get("version", ""))
     if not meta.get("malicious") or not is_exact_version(version):
         return True
-    record = records.get(meta.get("cve_id"))
     affected = record.get("affected") if isinstance(record, dict) else None
     entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
     pkg = {"name": str(meta.get("package", "")), "ecosystem": str(meta.get("ecosystem", ""))}
-    entries = _affected_for(pkg, entries) if entries else []
+    entries = affected_for(pkg, entries) if entries else []
     exact = version.removeprefix("==").strip().removeprefix("v")
     listed = [
         str(v).removeprefix("v")
@@ -316,24 +316,6 @@ def _affected(v1, records: dict) -> bool:
         overlap = None
     # With no version data the advisory covers the package as a whole.
     return bool(overlap) or (overlap is None and not listed)
-
-
-def _check(sca: SCAPass, path: Path) -> tuple[list, bool] | None:
-    """v1's findings for one manifest and whether every package and advisory was
-    checked, or None when the manifest could not be parsed."""
-    packages = sca._extract_packages(path)
-    if not packages:
-        content = sca._read_text(path)
-        if content is not None and (
-            not content.strip() or sca._declares_no_dependencies(path, content)
-        ):
-            return [], True
-        return None
-    for pkg in packages:
-        pkg["source_file"] = str(path)
-    found, dropped = sca._check_vulnerabilities(packages)
-    # Advisories whose full record did not load keep their finding, with less detail.
-    return found, not dropped and not sca._hydration_failures
 
 
 def _pypi(v1, functions) -> list[str]:
@@ -364,7 +346,7 @@ def _symbols(meta: dict, record) -> list[VulnSymbol]:
     affected = record.get("affected") if isinstance(record, dict) else None
     entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
     pkg = {"name": name, "ecosystem": "PyPI"}
-    for entry in _affected_for(pkg, entries) if entries else []:
+    for entry in affected_for(pkg, entries) if entries else []:
         for key in ("ecosystem_specific", "database_specific"):
             spec = entry.get(key)
             if not isinstance(spec, dict):
@@ -412,7 +394,7 @@ def _called_as(qualname: str) -> str:
 def _roots(qualname: str, package: str) -> set[str]:
     """The import roots a file must import from to call this function of the package."""
     if "." in qualname:
-        return {_normalize(qualname.split(".")[0])}
+        return {normalize_name(qualname.split(".")[0])}
     return import_roots_for_distribution(package)
 
 
@@ -423,9 +405,9 @@ def _imported(root: Path, rel: str) -> set[str]:
     out = set()
     for node in ast.walk(tree) if tree is not None else ():
         if isinstance(node, ast.Import):
-            out.update(_normalize(a.name.split(".")[0]) for a in node.names)
+            out.update(normalize_name(a.name.split(".")[0]) for a in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            out.add(_normalize(node.module.split(".")[0]))
+            out.add(normalize_name(node.module.split(".")[0]))
     return out
 
 
@@ -452,18 +434,14 @@ def _reaching_edges(
     if not wanted:
         return []
     try:
-        # The resolver's own index of calls by name (calls_to asks every one).
-        resolver._index()
         imports: dict[str, set[str]] = {}  # by file
-        asked = []
-        for name, roots in sorted(wanted.items()):
-            for i in resolver.by_name.get(name, []):
-                rel = resolver.repo.rel(resolver.repo.sites[i].src)
-                if rel not in imports:
-                    imports[rel] = _imported(resolver.root, rel)
-                if imports[rel] & roots:
-                    asked.append(i)
-        resolver._ask(asked)
+
+        def imports_root(rel: str, name: str) -> bool:
+            if rel not in imports:
+                imports[rel] = _imported(resolver.root, rel)
+            return bool(imports[rel] & wanted[name])
+
+        resolver.calls_named(sorted(wanted), imports_root)
         made = {
             (e.file, e.caller)
             for e in resolver.edges()
@@ -501,7 +479,7 @@ def _matches(callee: str, entry: str, package: str, classes: bool = True) -> boo
         return (
             len(parts) > 1
             and parts[-1] == entry
-            and (_normalize(parts[0]) in import_roots_for_distribution(package))
+            and (normalize_name(parts[0]) in import_roots_for_distribution(package))
         )
     if _qualified(parts, entry.split(".")):
         return True
@@ -753,7 +731,7 @@ def _taint_finding(
 
 def _cwe(sca: SCAPass, vuln_id: str) -> str:
     """The advisory's first CWE (GHSA records list them), else CWE-1395."""
-    record = sca._vuln_cache.get(vuln_id)
+    record = sca.advisory(vuln_id)
     specific = record.get("database_specific") if isinstance(record, dict) else None
     ids = specific.get("cwe_ids") if isinstance(specific, dict) else None
     for cwe in ids if isinstance(ids, list) else []:

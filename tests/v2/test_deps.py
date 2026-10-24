@@ -4,6 +4,7 @@ Offline: osv.dev is replaced by fakes of httpx.post (querybatch) and httpx.get (
 full advisory record). The advisory below is made up for the tests."""
 
 import hashlib
+import os
 import subprocess
 import sys
 
@@ -481,6 +482,30 @@ def test_only_calls_in_files_importing_the_package_are_resolved(tmp_path, osv):
         assert {e.file for e in resolver.edges()} == {"app.py"}
     finally:
         resolver.close()
+
+
+def test_input_hash_does_not_read_past_the_size_cap(tmp_path, monkeypatch):
+    # A sparse file of any size costs no disk; v1 skips one over the cap unread.
+    monkeypatch.setattr(v1_sca.SCAPass, "MAX_DEP_FILE_BYTES", 10)
+    manifest = tmp_path / "requirements.txt"
+    manifest.write_text("pyyaml==5.3.1\n")
+    first = deps.input_hash("base", tmp_path)
+    manifest.write_text("pyyaml==6.0.0\n")
+    assert deps.input_hash("base", tmp_path) == first
+    manifest.write_text("a==1\n")
+    assert deps.input_hash("base", tmp_path) != first
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file modes")
+def test_an_unreadable_directory_is_skipped(tmp_path):
+    (tmp_path / "requirements.txt").write_text("pyyaml==5.3.1\n")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert deps.discover(tmp_path) == (tmp_path.resolve(), ["requirements.txt"])
+    finally:
+        locked.chmod(0o755)
 
 
 # Exploitable path: attacker input reaching a vulnerable library function. The
