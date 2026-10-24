@@ -114,6 +114,14 @@ def main():
         "the network and dependencies are listed as not analyzed."
     ),
 )
+@click.option(
+    "--authz",
+    is_flag=True,
+    help=(
+        "Also report Go gin routes marked admin or internal that any logged-in user "
+        "can call (CWE-862). Pattern-only, so medium at most."
+    ),
+)
 def scan(
     path: Path,
     fmt: str,
@@ -123,6 +131,7 @@ def scan(
     no_cache: bool,
     base: str | None,
     sca: bool,
+    authz: bool,
 ):
     """Scan PATH (a file or directory)."""
     changes = None
@@ -132,7 +141,7 @@ def scan(
         except diff.DiffError as exc:
             _fail(str(exc))
     try:
-        result = run_scan(path, load_rules(), python, cache=not no_cache, sca=sca)
+        result = run_scan(path, load_rules(), python, cache=not no_cache, sca=sca, authz=authz)
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 
