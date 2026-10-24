@@ -44,6 +44,11 @@ Evidence tier, per advisory, best first:
 The canonical advisory id (its first CVE alias, else its own id) is in the rule, so a
 finding's id names the vulnerability and does not change with the rest of OSV's data.
 
+With --sca a manifest is also compared with the lockfile beside it (_lock_drift): a
+direct dependency the lockfile does not list installs unpinned, and one it pins outside
+the declared range shows the lockfile is stale. That reads local files only, but stays
+under --sca with the rest: without it nothing in the manifests is parsed.
+
 With --sca the output also depends on osv.dev's data at scan time, so the manifests
 are hashed into input_hash (input_hash below), but advisories can still change.
 """
@@ -59,7 +64,11 @@ from pathlib import Path, PurePosixPath
 from rowan.artifacts import is_dependency_manifest
 from rowan.core.advisory_functions import extract_vulnerable_symbols
 from rowan.core.phantom_deps import import_roots_for_distribution, normalize_name
-from rowan.core.version_ranges import is_exact_version, spec_overlaps_vulnerable_intervals
+from rowan.core.version_ranges import (
+    is_exact_version,
+    range_could_include,
+    spec_overlaps_vulnerable_intervals,
+)
 from rowan.core.vuln_functions import get_vulnerable_functions
 from rowan.passes.sca import SCAPass, affected_for
 from rowan2 import opengrep
@@ -82,6 +91,23 @@ DEFAULT_CWE = "CWE-1395"
 _CWE = re.compile(r"^CWE-[0-9]+$")
 _MAX_SNIPPET = 200
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+# CWE-829: Inclusion of Functionality from Untrusted Control Sphere, the CWE used for
+# third-party code that is not pinned (a CI action by tag, say): what gets installed is
+# whatever the index serves at install time, not what was locked.
+DRIFT_CWE = "CWE-829"
+# The lockfiles a manifest's direct dependencies are compared with: v1's pairs, plus
+# pnpm's lockfile, which v1 parses but does not pair with package.json.
+_DRIFT_LOCKFILES = {
+    "pyproject.toml": SCAPass.MANIFEST_LOCKFILES["pyproject.toml"],
+    "package.json": (*SCAPass.MANIFEST_LOCKFILES["package.json"], "pnpm-lock.yaml"),
+}
+# Operator-and-version constraints only, which range_could_include reads exactly.
+# Wildcards (1.x, 1.2.*), bare or partial versions and `||` are not compared.
+_PLAIN_RANGE = re.compile(
+    r"^\s*(?:(?:>=|<=|==|!=|~=|\^|~|>|<)\s*\d+(?:\.\d+)*"
+    r"(?:\.(?:post|dev)\d*|[-+]?[A-Za-z][0-9A-Za-z.+-]*)?[\s,]*)+$"
+)
 
 try:  # per-CVE vulnerable functions from several sources, when it has landed
     from rowan2.vulndata import VulnSymbol
@@ -205,6 +231,7 @@ def scan_deps(
         _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
         for (rel, f), syms, pkg, found in zip(raw, symbols, package, hits, strict=True)
     ]
+    findings += _lock_drift(sca, root, files)
     return findings, _coverage(kept, failed, stats)
 
 
@@ -271,10 +298,99 @@ def _prefer_lockfiles(sca: SCAPass, root: Path, files: list[str]) -> list[str]:
 
 
 def _parses(sca: SCAPass, path: Path) -> bool:
+    return bool(_packages(sca, path))
+
+
+def _packages(sca: SCAPass, path: Path) -> list[dict]:
     try:
-        return bool(sca.extract_packages(path))
+        return sca.extract_packages(path)
     except Exception:  # a hostile lockfile (`[]`, nesting past the recursion limit)
-        return False
+        return []
+
+
+def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
+    """Findings for the direct dependencies a manifest declares that a lockfile beside
+    it does not list (rule dep-<ecosystem>-unlocked.<package>), or pins only outside the
+    declared range (dep-<ecosystem>-lock-mismatch.<package>): one per package and
+    manifest, at the manifest line naming it, pattern-only and low. Low: the files show
+    the drift, not harm; it takes a bad release of that package to hurt.
+
+    Compared are the dependencies v1's manifest parser reads, which every lockfile here
+    lists too: pyproject.toml's project.dependencies and tool.poetry.dependencies (not
+    optional-dependencies, dependency groups or Poetry groups) and package.json's
+    dependencies and devDependencies. Names compare after normalize_name. Left out: an
+    npm dependency that is no registry range (workspace:, file:, link:, npm: aliases,
+    git and URL specs), which a lockfile lists under another name or not at all, and, as
+    missing, a Python dependency with an environment marker, which uv leaves out when
+    requires-python rules it out. Only a _PLAIN_RANGE range is compared with the locked
+    versions, and it is a mismatch only when none of them is in it. pdm.lock is not
+    compared: v1 does not parse it. Files are read through v1, with its file safety
+    (no symlinks or special files, a size cap), and only those discover() listed."""
+    present = set(files)
+    findings = []
+    for rel in files:
+        here = PurePosixPath(rel)
+        locks: dict[str, dict[str, list[str]]] = {}  # lockfile -> name -> versions
+        for lock_name in _DRIFT_LOCKFILES.get(here.name, ()):
+            lock = (here.parent / lock_name).as_posix()
+            versions: dict[str, list[str]] = {}
+            for pkg in _packages(sca, root / lock) if lock in present else []:
+                key = normalize_name(str(pkg.get("name", "")))
+                versions.setdefault(key, []).append(str(pkg.get("version", "*")))
+            if versions:
+                locks[lock] = versions
+        reported, declared = set(), {}
+        for dep in _packages(sca, root / rel) if locks else []:
+            name, spec = str(dep.get("name", "")), str(dep.get("version", "*"))
+            ecosystem, key = str(dep.get("ecosystem", "")), normalize_name(name)
+            if key in reported or (ecosystem == "npm" and re.search(r"[:/]", spec)):
+                continue
+            missing = [lock for lock, versions in locks.items() if key not in versions]
+            if missing:
+                if ecosystem == "PyPI" and ";" in spec:
+                    continue
+                kind = "unlocked"
+                note = (
+                    f"{name} is declared in {rel} but {', '.join(missing)} does not list it:"
+                    " it installs unpinned, as the index resolves it at install time"
+                )
+                message = f"{name} is a direct dependency the lockfile does not pin"
+            else:
+                wanted = spec.split(";", 1)[0]  # no marker
+                wanted = re.sub(r"^\s*\[[^\]]*\]", "", wanted).strip().strip("()")  # no extras
+                outside = [
+                    (lock, versions[key])
+                    for lock, versions in locks.items()
+                    if _PLAIN_RANGE.match(wanted)
+                    and all(range_could_include(wanted, v) is False for v in versions[key])
+                ]
+                if not outside:
+                    continue
+                kind = "lock-mismatch"
+                lock, pinned = outside[0]
+                note = (
+                    f"{lock} pins {name} {', '.join(sorted(set(pinned)))}, outside {wanted}"
+                    f" declared in {rel}: the lockfile is stale"
+                )
+                message = f"The lockfile pins {name} outside the range the manifest declares"
+            reported.add(key)
+            declared = declared or _words(root / rel)
+            line, text = declared.get(name.lower(), (1, ""))
+            eco = re.sub(r"[^a-z0-9]+", "-", ecosystem.lower()).strip("-") or "unknown"
+            step = FlowStep(
+                file=rel, line=line, snippet=text or f"{name} {spec}", kind=StepKind.sink, note=note
+            )
+            findings.append(
+                Finding(
+                    rule=f"dep-{eco}-{kind}.{re.sub(r'[^A-Za-z0-9@/._-]+', '-', name)}",
+                    cwe=DRIFT_CWE,
+                    base_severity=Severity.low,
+                    evidence_tier=EvidenceTier.pattern_only,
+                    flow=[step],
+                    message=message,
+                )
+            )
+    return findings
 
 
 def _aliases(meta: dict) -> list[str]:
@@ -749,6 +865,17 @@ def _lines(path: Path) -> list[str]:
 def _line(path: Path, line: int) -> str:
     lines = _lines(path)
     return lines[line - 1].strip()[:_MAX_SNIPPET] if line <= len(lines) else ""
+
+
+def _words(path: Path) -> dict[str, tuple[int, str]]:
+    """Each name-like word in a file, lowercased, with the first line it is on and that
+    line's text: one pass for a manifest's many packages, where _declared_at per
+    package costs lines times packages."""
+    found: dict[str, tuple[int, str]] = {}
+    for i, text in enumerate(_lines(path), 1):
+        for word in re.findall(r"[\w.@/-]+", text.lower()):
+            found.setdefault(word, (i, text.strip()[:_MAX_SNIPPET]))
+    return found
 
 
 def _declared_at(path: Path, name: str) -> tuple[int, str]:

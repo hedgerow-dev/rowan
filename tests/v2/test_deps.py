@@ -508,6 +508,110 @@ def test_an_unreadable_directory_is_skipped(tmp_path):
         locked.chmod(0o755)
 
 
+# Manifest vs lockfile drift: a direct dependency the lockfile does not list, or pins
+# outside the manifest's range. Local file comparison only.
+
+
+def _uv_lock(*packages: tuple[str, str]) -> str:
+    return "version = 1\n" + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in packages
+    )
+
+
+def _pyproject(*deps_: str) -> str:
+    listed = "".join(f'    "{d}",\n' for d in deps_)
+    return f'[project]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n{listed}]\n'
+
+
+def _drift(tmp_path, manifest: str, lock: str, lock_name: str = "uv.lock"):
+    name = (
+        "package.json" if lock_name in ("package-lock.json", "pnpm-lock.yaml") else "pyproject.toml"
+    )
+    (tmp_path / name).write_text(manifest)
+    if lock:
+        (tmp_path / lock_name).write_text(lock)
+    findings, _ = deps.scan_deps(tmp_path, None, network=True)
+    return [f for f in findings if "-vulnerable." not in f.rule]
+
+
+def test_a_dependency_missing_from_the_lockfile_is_found(tmp_path, osv):
+    lock = _uv_lock(("app", "0.1.0"), ("click", "8.1.7"))
+    (f,) = _drift(tmp_path, _pyproject("click>=8.0", "filelock>=3.16,<4.0"), lock)
+    assert f.rule == "dep-pypi-unlocked.filelock"
+    assert (f.cwe, f.evidence_tier) == ("CWE-829", EvidenceTier.pattern_only)
+    assert (f.base_severity, f.severity) == (Severity.low, Severity.low)
+    assert (f.sink.file, f.sink.line, f.sink.snippet) == (
+        "pyproject.toml",
+        6,
+        '"filelock>=3.16,<4.0",',
+    )
+    assert "uv.lock does not list it" in f.sink.note
+
+
+def test_a_dependency_in_the_lockfile_is_no_finding(tmp_path, osv):
+    lock = _uv_lock(("app", "0.1.0"), ("click", "8.1.7"))
+    assert _drift(tmp_path, _pyproject("click>=8.0"), lock) == []
+
+
+def test_lockfile_names_are_compared_normalised(tmp_path, osv):
+    lock = _uv_lock(("foo-bar", "1.2.0"))
+    assert _drift(tmp_path, _pyproject("Foo_Bar>=1.0"), lock) == []
+
+
+def test_without_a_lockfile_there_is_no_drift(tmp_path, osv):
+    assert _drift(tmp_path, _pyproject("filelock>=3.16"), "") == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_a_symlinked_lockfile_is_not_read(tmp_path, osv):
+    outside = tmp_path / "outside.lock"
+    outside.write_text(_uv_lock(("click", "8.1.7")))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "uv.lock").symlink_to(outside)
+    # Read through the link, the lock would show filelock missing.
+    assert _drift(repo, _pyproject("filelock>=3.16"), "") == []
+
+
+def test_a_dependency_with_a_marker_is_not_reported_missing(tmp_path, osv):
+    # uv leaves out a dependency whose marker requires-python rules out.
+    lock = _uv_lock(("app", "0.1.0"))
+    assert _drift(tmp_path, _pyproject("tomli>=2.0; python_version < '3.11'"), lock) == []
+
+
+def test_a_lockfile_pin_outside_the_declared_range_is_found(tmp_path, osv):
+    lock = _uv_lock(("click", "7.1.2"), ("rich", "13.7.0"))
+    (f,) = _drift(tmp_path, _pyproject("click>=8.0,<9", "rich>=13"), lock)
+    assert f.rule == "dep-pypi-lock-mismatch.click"
+    assert (f.cwe, f.severity) == ("CWE-829", Severity.low)
+    assert "uv.lock pins click 7.1.2, outside >=8.0,<9" in f.sink.note
+
+
+def test_an_npm_dependency_missing_from_package_lock_is_found(tmp_path, osv):
+    manifest = '{"dependencies": {"left-pad": "^1.3.0", "lodash": "^4.17.0"}}'
+    lock = (
+        '{"lockfileVersion": 3, "packages": {"": {"dependencies": {"lodash": "^4.17.0"}},'
+        ' "node_modules/lodash": {"version": "4.17.21"}}}'
+    )
+    (f,) = _drift(tmp_path, manifest, lock, "package-lock.json")
+    assert f.rule == "dep-npm-unlocked.left-pad"
+    assert "package-lock.json does not list it" in f.sink.note
+
+
+def test_an_npm_workspace_link_is_not_reported_missing(tmp_path, osv):
+    manifest = '{"dependencies": {"lodash": "^4.17.0", "ui": "workspace:*"}}'
+    lock = "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {}\n"
+    assert _drift(tmp_path, manifest, lock, "pnpm-lock.yaml") == []
+
+
+def test_a_drift_finding_id_does_not_depend_on_its_line(tmp_path, osv):
+    lock = _uv_lock(("click", "8.1.7"))
+    (first,) = _drift(tmp_path, _pyproject("click>=8.0", "filelock>=3.16"), lock)
+    (moved,) = _drift(tmp_path, "\n\n" + _pyproject("filelock>=3.16", "click>=8.0"), lock)
+    assert moved.sink.line != first.sink.line
+    assert moved.id == first.id
+
+
 # Exploitable path: attacker input reaching a vulnerable library function. The
 # library is a fake installed into a venv of its own, outside the repo, so the
 # resolver sees it as a library, as it would a real dependency.
