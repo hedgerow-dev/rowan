@@ -1,7 +1,7 @@
 """Bug-class rule specs and the Opengrep taint rules generated from them.
 
-The specs in rules2/ are the single source of truth: sources.yaml and
-sanitizers.yaml are shared, and each rules2/classes/<class>.yaml names its
+The specs in specs/ are the single source of truth: sources.yaml and
+sanitizers.yaml are shared, and each specs/classes/<class>.yaml names its
 sinks and fixtures. `generate` emits one Opengrep taint rule per
 (class, source kind) with id `<class-id>.<source_kind>`, so every result's
 source kind is known from the rule that produced it.
