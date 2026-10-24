@@ -101,14 +101,17 @@ def _scan_dir(
     go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
     if go_edges:
         versions.append(f"tree-sitter-go {resolve_go.version()}")
+    # Java and Kotlin have no call resolver: the in-file scan is all they get.
+    for lang in ("java", "kotlin"):
+        gaps[lang] = crossfile.count_calls(target, opengrep.sources(target, {lang}))
 
     # Calls into repo code are followed by the cross-file layer, in-file scan included.
     # Each language's rules get that language's opaque calls as sanitizers.
-    py_opaque = crossfile.opaque_calls(target, py_edges) if py_edges is not None else set()
+    py_opaque = crossfile.opaque_calls(target, py_edges, ruleset) if py_edges is not None else set()
     ts_opaque = set()
     if ts_edges is not None:
-        ts_opaque = crossfile.opaque_calls(target, ts_edges, "typescript")
-    go_opaque = crossfile.opaque_calls(target, go_edges, "go")
+        ts_opaque = crossfile.opaque_calls(target, ts_edges, ruleset, "typescript")
+    go_opaque = crossfile.opaque_calls(target, go_edges, ruleset, "go")
     sanitizers = {
         "python": crossfile.opaque_sanitizers(py_opaque),
         "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript"),

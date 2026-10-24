@@ -371,6 +371,34 @@ def test_a_name_matched_call_does_not_hide_a_library_sink(tmp_path):
     assert ("main.go", 13, "http_input") in _got(scan(root, load_rules()))
 
 
+@needs_opengrep
+def test_a_name_matched_call_keeps_a_repo_lookup_from_passing_its_argument(tmp_path):
+    # x.GetModel on an unknown x is a guess at Store.GetModel. No sink is called
+    # GetModel, so the guess leaves the name a repo call: the type-resolved lookup
+    # in handler returns a fixed record, not the id it was handed.
+    root = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/app\n\ngo 1.21\n",
+            "main.go": (
+                'package main\n\nimport (\n\t"net/http"\n\n\t"example.com/app/store"\n)\n\n'
+                "var others []interface{ GetModel(string) store.Model }\n\n"
+                "func handler(w http.ResponseWriter, r *http.Request) {\n"
+                '\tid := r.URL.Query().Get("id")\n\ts := &store.Store{}\n'
+                "\tm := s.GetModel(id)\n\thttp.Get(m.URL)\n"
+                '\tfor _, x := range others {\n\t\tx.GetModel("a")\n\t}\n}\n'
+            ),
+            "store/store.go": (
+                "package store\n\ntype Model struct{ URL string }\n\ntype Store struct{}\n\n"
+                'func (s *Store) GetModel(id string) Model { return Model{URL: "https://x.io/"} }\n'
+            ),
+        },
+    )
+    edges = _edges(root)
+    assert [how for *_, how in edges[("main.go", 17)]] == ["name-match"]
+    assert not _got(scan(root, load_rules()))
+
+
 BAD_REPLACES = (
     "module example.com/m\n\n"
     "replace x.io/long => ./" + "a" * 300 + "\n"

@@ -277,10 +277,11 @@ class _Syntax:
     # whose resolver has no type checker and leaves library method calls on values of
     # unknown type unresolved.
     strict_opaque: bool = False
-    # Whether a name-match edge counts against its name in opaque_calls, as a library
-    # call does. In TypeScript and Go it is a guess at a call on a receiver of unknown
-    # type, which may as well be a library's method of that name (database/sql's Exec,
-    # pg's query); in Python it follows an import of the name from repo code.
+    # Whether a name-match edge whose name a sink pattern names counts against it in
+    # opaque_calls, as a library call does. In TypeScript and Go it is a guess at a
+    # call on a receiver of unknown type, which may as well be a library's method of
+    # that name (database/sql's Exec, pg's query); in Python it follows an import of
+    # the name from repo code.
     guessed_receivers: bool = False
     name_match: str = "resolved by import name, not by type"  # the assumption's wording
 
@@ -956,7 +957,27 @@ def _call_names(root: Path, edges: list[CallEdge], syntax: _Syntax) -> set[str]:
     return {t for e in edges if (t := _token(lines, e, syntax))}
 
 
-def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") -> set[str]:
+def _sink_words(ruleset: RuleSet, syntax: _Syntax) -> set[str]:
+    """Every name written in the sink patterns of the classes in this syntax, the
+    method names in their regexes included: the names a library sink call can have."""
+    words = set()
+    stack: list = [
+        s.opengrep for c in ruleset.classes if _SYNTAX.get(c.language) is syntax for s in c.sinks
+    ]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack += node.values()
+        elif isinstance(node, list):
+            stack += node
+        elif isinstance(node, str):
+            words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", node))
+    return words
+
+
+def opaque_calls(
+    root: Path, edges: list[CallEdge], ruleset: RuleSet, language: str = "python"
+) -> set[str]:
     """Names of calls into repo functions, whose pass-through the walk works out from the
     callee instead of assuming it. Left out: names that also call a library somewhere,
     and constructors (an object keeps what it was built from).
@@ -973,11 +994,15 @@ def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") ->
     (strict_opaque) every unresolved call counts against its name.
 
     A name-match edge in TypeScript or Go (guessed_receivers) counts against its name
-    too: it guesses the target of a call whose receiver's type is unknown, and making
-    the name opaque on that guess would hide a library sink of the same name, such as
-    `db.Exec(query)` on a *sql.DB."""
+    too when a sink pattern of the language names it: it guesses the target of a call
+    whose receiver's type is unknown, and making the name opaque on that guess would
+    hide a library sink of the same name, such as `db.Exec(query)` on a *sql.DB. Any
+    other guessed name stays opaque, as in Python: the walk follows the guess with an
+    assumption, and a repo lookup such as GetModel(id) does not hand the id's taint to
+    the record it returns at every call by that name."""
     syntax = _SYNTAX[language]
     lines = _Lines(Path(root).resolve())
+    sink_words = _sink_words(ruleset, syntax) if syntax.guessed_receivers else set()
     repo, other = set(), set()
     for e in edges:
         token = _token(lines, e, syntax)
@@ -988,7 +1013,7 @@ def opaque_calls(root: Path, edges: list[CallEdge], language: str = "python") ->
         ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
         if e.callee_file and e.callee_line and not ctor:
             ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
-        guess = e.how == "name-match" and syntax.guessed_receivers
+        guess = e.how == "name-match" and token in sink_words
         if token:
             (repo if e.callee_file and not ctor and not guess else other).add(token)
     return repo - other
@@ -1985,7 +2010,7 @@ def dep_flows(
         )
     if not classes:
         return {}, Stats(len(unread), 0, frozenset(unread))
-    opaque = opaque_calls(root, edges)
+    opaque = opaque_calls(root, edges, ruleset)
     kinds = {at: set(k) for at, k in search.kinds.items()}
     walk = _Walk(root, ruleset, edges, opaque, timeout, classes)
     walk.sites = sites
@@ -2100,8 +2125,9 @@ _JS_KEYWORDS = frozenset(
 
 def count_calls(root: Path, files: list[str]) -> int:
     """Every call in the files (opengrep.sources()): what goes unfollowed when the
-    resolver cannot run. A TypeScript or JavaScript file is counted without a parser,
-    so by its name tokens followed by a parenthesis: close, not exact."""
+    resolver cannot run, or for Java and Kotlin, has none. A file in any language but
+    Python is counted without a parser, so by its name tokens followed by a
+    parenthesis: close, not exact."""
     n = 0
     for rel in files:
         data = opengrep.read_source(root / rel, root)
