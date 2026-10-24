@@ -105,6 +105,9 @@ def changed_lines(path: Path, base: str) -> Changes:
         if not regular or is_model_artifact(Path(name)):  # now a symlink, or a model
             changes[name] = None
             continue
+        if int(_text(root, "cat-file", "-s", blob)) > opengrep.MAX_TARGET_BYTES:
+            changes[name] = None  # its old version is over the size cap: not read
+            continue
         lines, deleted = _hunks(_git(root, "cat-file", "blob", blob), new)
         changes[name] = lines
         if deleted:

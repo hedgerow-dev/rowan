@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from rowan2 import opengrep
+from rowan2 import diff, opengrep
 from rowan2.cli import main
 from rowan2.diff import DiffError, changed_lines
 
@@ -360,3 +360,22 @@ def test_a_file_over_the_size_cap_is_not_read_whole(repo, monkeypatch):
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     changes = changed_lines(repo, "feature")
     assert changes == {"big.py": None}
+
+
+def test_an_old_version_over_the_size_cap_is_not_read(repo, monkeypatch):
+    # The current file is small, but its version at the base is over the cap: that
+    # blob is never fetched whole, and the file counts as every line changed.
+    (repo / "was_big.py").write_text("x = 1\n" * 200_000)
+    _commit(repo)
+    _git(repo, "checkout", "-q", "-b", "next")
+    (repo / "was_big.py").write_text("x = 1\n")
+    real = diff._git
+
+    def git(cwd, *args):
+        if args[:2] == ("cat-file", "blob"):
+            size = int(real(cwd, "cat-file", "-s", args[2]))
+            assert size <= opengrep.MAX_TARGET_BYTES, "read an oversized blob"
+        return real(cwd, *args)
+
+    monkeypatch.setattr(diff, "_git", git)
+    assert changed_lines(repo, "feature") == {"was_big.py": None}
