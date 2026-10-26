@@ -286,7 +286,30 @@ def test_scan_refuses_an_interpreter_in_any_allowed_root_or_scanned_repo(tmp_pat
     assert fake.runs == 0
     outside = tmp_path / "python"
     outside.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("ROWAN_MCP_PYTHONS", str(outside))
     assert "error" not in _call(mcp_server.scan, str(repo), str(outside))
+    assert fake.runs == 1
+
+
+def test_scan_refuses_an_interpreter_the_operator_did_not_list(tmp_path, monkeypatch):
+    """An agent that can write a file outside every root must not be able to run it."""
+    repo, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
+    repo.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(repo))
+    fake = _FakeScan(monkeypatch)
+    planted = elsewhere / "python"
+    planted.write_text("#!/bin/sh\n", encoding="utf-8")
+    for listed in (None, str(elsewhere / "other-python")):
+        if listed:
+            monkeypatch.setenv("ROWAN_MCP_PYTHONS", listed)
+        else:
+            monkeypatch.delenv("ROWAN_MCP_PYTHONS", raising=False)
+        answer = _call(mcp_server.scan, str(repo), str(planted))
+        assert "ROWAN_MCP_PYTHONS" in answer["error"], listed
+    assert fake.runs == 0
+    monkeypatch.setenv("ROWAN_MCP_PYTHONS", f"{elsewhere / 'other-python'}{os.pathsep}{planted}")
+    assert "error" not in _call(mcp_server.scan, str(repo), str(planted))
     assert fake.runs == 1
 
 

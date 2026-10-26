@@ -73,6 +73,14 @@ def _allowed_roots() -> list[Path]:
     return [r.resolve() for r in roots] or [Path.cwd().resolve()]
 
 
+def _allowed_pythons() -> list[Path]:
+    """`ROWAN_MCP_PYTHONS` (os.pathsep-separated): the interpreters scan(python=...) may
+    run. Empty by default, so a caller cannot make the server run a program of its choice.
+    Compared as named, not resolved: a venv's python is a link to the base interpreter."""
+    raw = os.environ.get("ROWAN_MCP_PYTHONS", "")
+    return [Path(p).expanduser().absolute() for p in raw.split(os.pathsep) if p.strip()]
+
+
 # Read by the resolvers at the repo root, and go.work, which picks a Go workspace's
 # modules. Each resolver's deeper reads are its own: the TypeScript resolver reports
 # them (resolve_ts.dependencies), the Go resolver's go.mod and go.sum files and where
@@ -133,8 +141,8 @@ def scan(path: str, python: str | None = None) -> str:
 
     `path` must be an ABSOLUTE directory path inside the server's allowed roots.
     `python` is optionally the project's interpreter, so calls into installed
-    dependencies resolve; it is run, so one inside an allowed root or a scanned repo
-    is refused.
+    dependencies resolve; it is run, so it must be listed in the server's
+    ROWAN_MCP_PYTHONS, and one inside an allowed root or a scanned repo is refused.
 
     Returns only a summary: finding counts by severity and evidence tier, and
     coverage gaps (files failed, calls unresolved, resource bounds hit). It never
@@ -170,6 +178,13 @@ def scan(path: str, python: str | None = None) -> str:
                     "runs it. Pass an interpreter from outside every allowed root and "
                     "scanned repo."
                 )
+        # Not being in a repo is not enough: an agent that can write a file anywhere
+        # else could name it. Only an interpreter the operator listed is run.
+        if interpreter not in _allowed_pythons():
+            return _error(
+                f"refusing python {python}: it is not listed in ROWAN_MCP_PYTHONS "
+                "(set it in the server's environment to the interpreters it may run)"
+            )
     key = str(interpreter) if interpreter else None
     try:
         ruleset = load_rules()
