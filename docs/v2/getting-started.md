@@ -10,7 +10,7 @@ Every scan says what it could not see.
 ## 1. Install
 
 You need Python 3.10 or newer. v2 is not on PyPI yet; install it from the v2
-checkout we shared with you (branch `v2/m0`). From inside that checkout:
+checkout we shared with you (branch `main`). From inside that checkout:
 
 ```bash
 pipx install ".[mcp]"
@@ -236,7 +236,9 @@ Example config, with absolute paths (`which rowan2-mcp` prints the server's):
 `ROWAN_MCP_ROOTS` lists the folders the server may scan, separated by `:`
 (`;` on Windows); without it, only the server's working directory. Paths
 outside are refused, so a prompt-injected agent cannot read other repos
-through the server. It is a path check, not a sandbox. A `python` inside the scanned repo is refused.
+through the server. It is a path check, not a sandbox. The `python` option of `scan` runs that interpreter, so
+the server accepts only interpreters listed in `ROWAN_MCP_PYTHONS` (same separator, empty by
+default), and refuses one inside the scanned repo or an allowed root.
 
 ## 7. What v2 covers today
 
