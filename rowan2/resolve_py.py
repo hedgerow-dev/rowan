@@ -1171,7 +1171,7 @@ CACHE_FORMAT = 1
 CONFIG_FILES = ("pyproject.toml", "pyrightconfig.json")  # where basedpyright reads settings
 LIBRARY_FILES = (".py", ".pyi", ".pth", "py.typed")
 HOWS = ("type-resolved", "name-match", "unresolved")
-RESOLVER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()  # the code running now
+RESOLVER = opengrep._source_hash(Path(__file__))  # the code running now
 # Run in the project's interpreter, as basedpyright runs it, to learn its search paths.
 # The cwd entry goes before json is imported, so a json.py in the repo is never loaded.
 PROBE = (
@@ -1368,13 +1368,7 @@ def _load(store: Path, env: dict) -> dict | None:
 
 def _save(store: Path, data: dict) -> None:
     """Write atomically; a cache that cannot be written is skipped, not an error."""
-    tmp = store.with_name(f"{store.name}.{os.getpid()}.tmp")
-    try:
-        store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, store)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+    opengrep._write_cache(store, json.dumps(data, separators=(",", ":")))
 
 
 def _reusable(

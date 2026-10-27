@@ -235,7 +235,7 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
 # fingerprinting all of node_modules is not. Any difference is a full miss.
 # ---------------------------------------------------------------------------
 
-RESOLVER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+RESOLVER = opengrep._source_hash(Path(__file__))
 
 _DEPS: dict[Path, dict[str, str]] = {}  # root -> deps of its last resolve_calls
 

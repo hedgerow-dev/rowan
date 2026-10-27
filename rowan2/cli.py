@@ -9,7 +9,7 @@ from typing import NoReturn
 
 import click
 
-from rowan2 import __version__, diff, models, opengrep
+from rowan2 import __version__, crossfile, diff, models, opengrep
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
@@ -100,6 +100,17 @@ def main():
 )
 @click.option("--no-cache", is_flag=True, help="Resolve every call again; ignore the cache.")
 @click.option(
+    "--jobs",
+    type=click.IntRange(min=1),
+    default=6,
+    show_default=True,
+    help=(
+        "Opengrep runs at once (default 6, about 1 GB each on a large repo; "
+        "lower it on small runners). No adaptive cap: a machine-derived "
+        "default would make scan cost vary by host."
+    ),
+)
+@click.option(
     "--diff",
     "base",
     metavar="BASE",
@@ -129,11 +140,13 @@ def scan(
     fail_on: str | None,
     python: Path | None,
     no_cache: bool,
+    jobs: int,
     base: str | None,
     sca: bool,
     authz: bool,
 ):
     """Scan PATH (a file or directory)."""
+    crossfile.set_parallel_runs(jobs)
     changes = None
     if base is not None:
         try:

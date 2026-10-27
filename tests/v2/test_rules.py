@@ -114,6 +114,48 @@ def test_shipped_specs_name_existing_fixtures():
     load_rules(fixtures=FIXTURES_DIR)
 
 
+def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
+    """Spec lint for issue #56, for the shipped specs.
+
+    load_rules already rejects duplicate ids and missing reasons, and with
+    a fixtures dir it rejects missing fixture files; this test makes those
+    checks explicit for the shipped tree and adds the one that was missing:
+    every source and sanitizer entry must reach at least one generated
+    rule, and every class must have at least one generated rule (else its
+    sinks and fixtures are dead). A reason must be more than whitespace:
+    pydantic's min_length=1 alone would accept a single space.
+
+    Limit, stated not hidden: this is generation reachability, not
+    per-entry fixture attribution. A sink that shares a class with others
+    is not proven here to be hit by a vulnerable fixture on its own; that
+    would need one scan per entry (about 130x the fixture scan) and
+    fixture-to-entry tags that do not exist yet. Class-level fixture
+    coverage is already enforced end to end by test_vulnerable_fixture_found
+    and test_safe_fixture_clean.
+    """
+    rules = load_rules(fixtures=FIXTURES_DIR)
+    ids = [s.id for s in rules.sources] + [s.id for s in rules.sanitizers]
+    ids += [c.id for c in rules.classes]
+    assert len(ids) == len(set(ids)), f"duplicate spec ids: {sorted(set(i for i in ids if ids.count(i) > 1))}"
+    for entry in [*rules.sources, *rules.sanitizers]:
+        assert entry.reason.strip(), f"{entry.id} has a blank reason"
+    for cls in rules.classes:
+        assert cls.fixtures.vulnerable, f"{cls.id} has no vulnerable fixtures"
+        assert cls.fixtures.safe, f"{cls.id} has no safe fixtures"
+        for sink in cls.sinks:
+            assert sink.reason.strip(), f"{cls.id} sink {sink.id} has a blank reason"
+    doc = yaml.safe_load(generate(rules))
+    used_sources = {s for r in doc["rules"] for s in r["metadata"]["sources"]}
+    used_sanitizers = {s for r in doc["rules"] for s in r["metadata"]["sanitizers"]}
+    unused_sources = sorted(s.id for s in rules.sources if s.id not in used_sources)
+    unused_sanitizers = sorted(s.id for s in rules.sanitizers if s.id not in used_sanitizers)
+    assert not unused_sources, f"sources in no generated rule: {unused_sources}"
+    assert not unused_sanitizers, f"sanitizers in no generated rule: {unused_sanitizers}"
+    ruled_classes = {r["id"].rsplit(".", 1)[0] for r in doc["rules"]}
+    dead_classes = sorted(c.id for c in rules.classes if c.id not in ruled_classes)
+    assert not dead_classes, f"classes with no generated rule: {dead_classes}"
+
+
 def test_unknown_source_kind_rejected(tmp_path):
     root = _minimal_rules(tmp_path)
     _edit(root / "sources.yaml", "kind: http_input", "kind: cookie_jar")

@@ -25,11 +25,13 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
 """
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -316,23 +318,40 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
     env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOW}
     env.update(LC_ALL="C.UTF-8", LANG="C.UTF-8")
     # List-form argv, no shell; the binary comes from find_opengrep.
-    proc = subprocess.run(  # noqa: S603
+    # The child gets its own process group (POSIX), so a timeout kills the
+    # whole group: subprocess.run would kill only the direct child, and
+    # Opengrep's workers would outlive the scan. On Windows there is no
+    # equivalent here, so only the direct child is killed there; the
+    # timeout is still honoured, but workers may survive (documented limit).
+    proc = subprocess.Popen(  # noqa: S603
         args,
         cwd=root,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        start_new_session=os.name != "nt",
     )
     try:
-        out = json.loads(proc.stdout)
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            # Already gone, or not our group: fall through to the wait below.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.communicate()
+        raise
+    try:
+        out = json.loads(stdout)
     except json.JSONDecodeError:
         out = None
     # 0 is clean, 1 means findings, 2 can still carry a usable partial result.
     if proc.returncode not in (0, 1, 2) or not isinstance(out, dict):
-        raise OpengrepError(f"opengrep exited {proc.returncode}: {proc.stderr.strip()[-500:]}")
+        raise OpengrepError(f"opengrep exited {proc.returncode}: {stderr.strip()[-500:]}")
     rule_errors = [e for e in out.get("errors", []) if not e.get("path")]
     if rule_errors:
         raise OpengrepError(f"opengrep rejected the rules: {rule_errors[0].get('message')}")
@@ -412,9 +431,61 @@ def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind
 # ---------------------------------------------------------------------------
 
 RUNS_FORMAT = 1
-_CODE = hashlib.sha256(
-    Path(__file__).read_bytes() + b"\0" + (Path(__file__).parent / "rules.py").read_bytes()
-).hexdigest()
+
+
+def _source_hash(*paths: Path) -> str:
+    """sha256 of the given source files, joined as the old _CODE layout did.
+
+    The cache key must change when the code changes, which is why it hashes
+    source rather than a version string alone. But a bundled install (zipapp,
+    some bundlers) may have no source on disk, and import must not raise
+    there: fall back to the version, which is the only key a bundled build
+    changes with. Deliberate, not an accident: see issue #39.
+    """
+    try:
+        return hashlib.sha256(b"\0".join(p.read_bytes() for p in paths)).hexdigest()
+    except OSError:
+        return hashlib.sha256(__version__.encode()).hexdigest()
+
+
+_CODE = _source_hash(Path(__file__), Path(__file__).parent / "rules.py")
+
+
+def _write_cache(store: Path, text: str) -> None:
+    """Write `text` to `store` atomically, or skip the write.
+
+    The temp file is made by mkstemp in the same directory (so the final
+    os.replace stays on one filesystem): its name is unpredictable and it
+    is created exclusively at mode 0600, so a planted symlink or file can
+    neither be written through nor block the write. That is deliberate:
+    a predictable `<store>.<pid>.tmp` name lets anyone with write access
+    to the cache directory turn every save into a skipped save by planting
+    that one name. A temp file killed mid-write is orphaned here (its name
+    is never reused), which is one small file per killed scan, not a
+    correctness problem: caches are validated on load and a miss only
+    costs a cold scan. The cache directory is created 0700 when missing,
+    and a pre-existing group- or world-writable directory is refused
+    (POSIX only: Windows reports no such mode bits). A failed write is
+    skipped, never raised, as the callers' finally paths require.
+    """
+    parent = store.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt" and stat.S_IMODE(parent.stat().st_mode) & 0o022:
+            return
+    except OSError:
+        return
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f"{store.name}.", suffix=".tmp")
+    except OSError:
+        return
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, store)
+    except OSError:
+        tmp.unlink(missing_ok=True)
 
 
 class _Runs:
@@ -475,14 +546,12 @@ class _Runs:
 
     def save(self) -> None:
         """Write the answers this scan used, atomically; a failed write is skipped."""
-        tmp = self.store.with_name(f"{self.store.name}.{os.getpid()}.tmp")
-        data = {"format": RUNS_FORMAT, "answers": self.used}
-        try:
-            self.store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp.write_text(json.dumps(data, separators=(",", ":"), sort_keys=True), "utf-8")
-            os.replace(tmp, self.store)
-        except OSError:
-            tmp.unlink(missing_ok=True)
+        data = json.dumps(
+            {"format": RUNS_FORMAT, "answers": self.used},
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        _write_cache(self.store, data)
 
 
 def _reduce(out: dict) -> dict:
