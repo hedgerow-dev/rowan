@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from rowan2 import opengrep
+from rowan2 import crossfile, opengrep
 from rowan2.cli import main
 from rowan2.resolve_py import LangserverError, find_langserver
 
@@ -82,6 +82,36 @@ def test_text_lists_one_line_per_finding():
 
 def test_missing_path_exits_2(tmp_path):
     assert _run("scan", str(tmp_path / "nope")).exit_code == 2
+
+
+def test_jobs_below_1_exits_2():
+    result = _run("scan", str(SAFE), "--jobs", "0")
+    assert result.exit_code == 2
+    assert "Invalid value" in result.output
+
+
+def test_set_parallel_runs_rejects_below_1_and_restores():
+    old = crossfile.PARALLEL_RUNS
+    try:
+        with pytest.raises(ValueError):
+            crossfile.set_parallel_runs(0)
+        crossfile.set_parallel_runs(2)
+        assert crossfile.PARALLEL_RUNS == 2
+        assert crossfile._SLOTS._value == 2
+    finally:
+        crossfile.set_parallel_runs(old)
+
+
+@needs_opengrep
+def test_jobs_option_reaches_crossfile():
+    old = crossfile.PARALLEL_RUNS
+    try:
+        result = _run("scan", str(SAFE), "--jobs", "2")
+        assert result.exit_code == 0, result.stderr
+        assert crossfile.PARALLEL_RUNS == 2
+        assert crossfile._SLOTS._value == 2
+    finally:
+        crossfile.set_parallel_runs(old)
 
 
 def test_engine_failure_exits_2_with_one_line_error(monkeypatch):

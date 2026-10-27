@@ -1440,7 +1440,7 @@ def resolve_calls(root: Path, cache: bool = True) -> tuple[list[CallEdge], dict[
     return edges, tables
 
 
-RESOLVER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+RESOLVER = opengrep._source_hash(Path(__file__))
 
 
 def _store(root: Path) -> Path | None:

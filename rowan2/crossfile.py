@@ -110,6 +110,20 @@ MAX_WRITE_TARGETS = 32
 PARALLEL_RUNS = 6
 _SLOTS = threading.BoundedSemaphore(PARALLEL_RUNS)
 
+
+def set_parallel_runs(n: int) -> None:
+    """Set how many Opengrep runs may go at once (see --jobs, issue #29).
+
+    Call before a scan: the pool size is read when a walk starts, and the
+    semaphore is swapped for the next round. Changing it mid-scan is not
+    supported (a round already holding the old semaphore keeps it).
+    """
+    if n < 1:
+        raise ValueError(f"parallel runs must be at least 1, got {n}")
+    global PARALLEL_RUNS, _SLOTS
+    PARALLEL_RUNS = n
+    _SLOTS = threading.BoundedSemaphore(n)
+
 # Database and ORM reads, as sanitizers for the question "what reaches this function's
 # return value?". A record fetched by an attacker-supplied key, as in
 # `get_job_by_id(job_id)`, is the database's data, not the attacker's: the key picks
@@ -837,9 +851,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
 # ---------------------------------------------------------------------------
 
 ANSWERS_FORMAT = 1
-_CODE = hashlib.sha256(
-    Path(__file__).read_bytes() + b"\0" + Path(opengrep.__file__).read_bytes()
-).hexdigest()
+_CODE = opengrep._source_hash(Path(__file__), Path(opengrep.__file__))
 _ANSWERS: dict[Path, Answers] = {}  # by scan root, while a scan of it saves answers
 
 
@@ -911,15 +923,10 @@ class Answers:
 
     def save(self) -> None:
         """Write the answers this scan used, atomically; a failed write is skipped."""
-        tmp = self.store.with_name(f"{self.store.name}.{os.getpid()}.tmp")
-        try:
-            self.store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with tmp.open("w", encoding="utf-8") as f:
-                for key, line in sorted(self.used.items()):
-                    f.write(f"{key}\t{line}\n")
-            os.replace(tmp, self.store)
-        except OSError:
-            tmp.unlink(missing_ok=True)
+        text = "".join(
+            f"{key}\t{line}\n" for key, line in sorted(self.used.items())
+        )
+        opengrep._write_cache(self.store, text)
 
 
 @contextlib.contextmanager
