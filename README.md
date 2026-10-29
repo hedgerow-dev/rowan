@@ -1,23 +1,26 @@
 # Rowan
 
-[![CI](https://github.com/hedgerow-dev/rowan/actions/workflows/ci.yml/badge.svg)](https://github.com/hedgerow-dev/rowan/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Find security issues in your code and AI/ML projects, with evidence you can review.**
+**Find security issues in AI and agent code, with evidence you can review.**
 
-Rowan reads your project's source code and model files and reports likely
-vulnerabilities: injection, unsafe deserialization, SSRF, leaked secrets,
-risky agent tools, unsafe model loading and more. It never runs your code.
+Rowan follows untrusted input (web requests, LLM output, agent tool arguments,
+stored data) through your code to the place it does harm, across files and
+functions, and shows you the path. It also checks model files and, when you ask,
+your dependencies. It never runs your code.
+
+Every finding says how strong its evidence is (a traced flow, a verified
+artifact, or a pattern match) and lists the assumptions it rests on. Every
+report lists what it could not analyze.
 
 > **Alpha.** Treat every finding as a lead to check, not a confirmed bug.
 > A clean report does not prove a project is secure.
 
 ## Quick start
 
-You need **Python 3.10+** and [pipx](https://pipx.pypa.io), which installs
-command-line tools into their own environment (on macOS: `brew install pipx`,
-then `pipx ensurepath` and open a new terminal).
+You need **Python 3.10+** and [pipx](https://pipx.pypa.io) (on macOS:
+`brew install pipx`, then `pipx ensurepath` and open a new terminal).
 
 **1. Install Rowan:**
 
@@ -25,9 +28,7 @@ then `pipx ensurepath` and open a new terminal).
 pipx install rowan-sast
 ```
 
-Already use uv? `uv tool install rowan-sast` works too. A plain
-`pip install` fails on Homebrew Python by design; see
-[getting started](docs/getting-started.md) for a virtual-environment install.
+Already use uv? `uv tool install rowan-sast` works too.
 
 **2. Install the scan engine** ([Opengrep](https://github.com/opengrep/opengrep)) and check it:
 
@@ -37,7 +38,8 @@ export PATH="$HOME/.local/bin:$PATH"
 rowan self-test
 ```
 
-`self-test` should print `[OK]` three times.
+`self-test` should print `[OK]` three times. The default engine version is
+checked against a SHA-256 built into Rowan.
 
 **3. Scan a project:**
 
@@ -45,76 +47,49 @@ rowan self-test
 rowan scan /path/to/your-project
 ```
 
-Windows, troubleshooting and more detail: [getting started](docs/getting-started.md).
-
-## Let your coding agent do it
-
-Paste this into Claude Code, Codex, Cursor or any agent that can run terminal commands,
-with your project open:
-
-```text
-Install Rowan and scan this project for security issues.
-1. Install it in its own folder (not inside this project) by following
-   https://github.com/hedgerow-dev/rowan/blob/main/docs/getting-started.md
-2. Run `rowan self-test`. If the engine is not [OK], stop and tell me.
-3. Run: rowan scan <this project's absolute path> --no-project-config
-   --no-sca --audit -f json -o <a folder outside this project>/rowan-report.json
-4. If summary.degraded is true, tell me the scan is incomplete and why.
-5. List the High and Critical findings with file:line links. For each one,
-   say whether you checked the code or it is still just a lead.
-6. Do not change any code in this project.
-```
-
-`--no-sca` keeps this first scan offline. Drop it to also check your
-dependencies for known CVEs (this sends package names and versions to OSV).
+More detail, the MCP server and troubleshooting: [getting started](docs/v2/getting-started.md).
 
 ## Common commands
 
 ```bash
-rowan scan PATH                                  # readable report
-rowan scan PATH --audit                          # include low-severity findings
-rowan scan PATH -f json -o report.json           # save a report (also: html, sarif)
-rowan scan PATH --ci --severity high             # CI: exit 1 on high/critical findings
-rowan scan PATH --write-baseline base.json       # record today's findings...
-rowan scan PATH --ci --baseline base.json        # ...then report only new ones
+rowan scan PATH                          # readable report
+rowan scan PATH -f json -o report.json   # save a report (also: sarif)
+rowan scan PATH --fail-on high           # CI: exit 1 on a high or critical finding
+rowan scan PATH --diff origin/main       # only findings touching changed lines
+rowan scan PATH --sca                    # also check dependencies for known CVEs
+rowan scan PATH --python .venv/bin/python  # resolve calls into installed packages
+rowan check-model model.pt               # one model file, without loading it
 ```
 
-With `--ci`, exit code **0** means no findings, **1** means findings, and **2**
-means the scan was incomplete. Reports can contain source code and secrets:
-review them before sharing.
+Reports can contain source code: review them before sharing.
 
 ## What it checks
 
 | Area | Coverage |
 |---|---|
-| Source code | Injection, unsafe deserialization, path traversal, SSRF, XSS, secrets |
-| AI/ML apps | Model loading, agent tools, LLM output handling, prompt files, MCP config |
-| Dataflow | Within-file through Opengrep; cross-file for Python and JS/TS, limited for Go |
-| Dependencies | Known CVEs, reachability hints, CycloneDX SBOM and OpenVEX output |
-| Model files | Pickle, PyTorch, GGUF, SafeTensors, Keras, ONNX, TensorFlow, numpy, joblib (via [Hayward](https://github.com/hedgerow-dev/hayward)) |
+| Python | Command, SQL and NoSQL injection, path traversal, SSRF, code execution, unsafe deserialization, template injection, XSS, XXE, open redirect, and the agent trust boundary (untrusted text reaching a model that can call privileged tools) |
+| TypeScript and JavaScript | The same injection classes, plus prototype pollution |
+| Go | Command and SQL injection, path traversal, SSRF; with `--authz`, admin routes any logged-in user can call |
+| Java and Kotlin | Injection, path traversal, SSRF, deserialization, template and code execution, within one file |
+| Model files | Pickle, PyTorch, GGUF, safetensors, Keras, ONNX, TensorFlow and more, via [Hayward](https://github.com/hedgerow-dev/hayward) |
+| Dependencies | With `--sca`: known CVEs from osv.dev, whether your code calls the vulnerable function, and whether untrusted input reaches it |
 
-Python and JS/TS get the deepest analysis. Java, Kotlin and C# get within-file
-dataflow. Ruby, PHP and Rust get limited pattern checks. The report lists what it
-could not analyze.
-
-The rule catalog has **573 rules across 51 YAML files**.
-That is 358 regex rules and 215 taint rules (Opengrep). See the [rule catalog](docs/rules.md).
+Flows are followed across files and functions in Python, TypeScript, JavaScript
+and Go. Java and Kotlin get within-file analysis only.
 
 ## Privacy
 
-`rowan scan` never calls an LLM or uploads your code. Its only network calls
-are dependency lookups (OSV and FIRST EPSS), which `--no-sca` turns off.
-The experimental `rowan hunt` command does send code to the LLM you configure:
-see the [usage guide](docs/usage.md).
+`rowan scan` never calls an LLM and never uploads your code. Its only network
+call is the dependency lookup, which is off unless you pass `--sca`; it then
+sends package names and versions to osv.dev. `rowan install-engine` downloads
+Opengrep from GitHub.
 
 ## More
 
-- [Getting started](docs/getting-started.md): install, first scan, MCP setup, troubleshooting
-- [Capabilities](docs/capabilities.md): what Rowan finds, how it compares, measured results
-- [Usage guide](docs/usage.md): every option, configuration, baselines, CI and GitHub Action
-- [Contributing](CONTRIBUTING.md) and [architecture](ARCHITECTURE.md)
+- [Getting started](docs/v2/getting-started.md): install, first scan, MCP setup, troubleshooting
 - [Security policy](SECURITY.md): report a vulnerability in Rowan privately
 
 ## License
 
-[MIT](LICENSE). Opengrep is a separate LGPL-2.1 engine and is not bundled.
+[MIT](LICENSE). Opengrep is a separate LGPL-2.1 engine, installed on its own
+and run as a separate program; it is not bundled.
