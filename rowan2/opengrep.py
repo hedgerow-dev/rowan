@@ -142,16 +142,14 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
 def excluded(root: Path, files: list[str]) -> dict[str, bool]:
     """The files of discover()'s list that no layer analyzes, each mapped to whether a
     resource bound is why: a minified bundle or a generated Go or Java file is not
-    source, and Opengrep cannot parse Python with bare \\r line endings (False); a file
-    over MAX_TARGET_BYTES is too large (True). The in-file scan lists them as not
-    analyzed; every other layer leaves them out (sources). This is the one place that
-    decides, so the layers cannot disagree about a file."""
+    source (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
+    them as not analyzed; every other layer leaves them out (sources). This is the one
+    place that decides, so the layers cannot disagree about a file."""
     out = {}
     for rel in files:
         path = root / rel
         if (
             (rel.endswith(_JS_TS) and _minified(path))
-            or (rel.endswith(EXTENSIONS["python"]) and _bare_cr(path))
             or (rel.endswith(".go") and _generated_go(path))
             or (rel.endswith(".java") and _generated_java(root, rel))
         ):
@@ -230,15 +228,23 @@ def _minified(path: Path) -> bool:
     data = read_source(path)
     if data is None:
         return False  # excluded() reports it as too large, without reading it
-    return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
+    lines = len(_LINE_BREAK.findall(data)) + 1  # JavaScript ends a line at a bare \r too
+    return len(data) / lines > MINIFIED_LINE_BYTES
+
+
+# Languages that end a line at a bare \r, which Opengrep does not: Opengrep gets their
+# files with each bare \r as \n (_run). Go treats \r as a space, so its files are left.
+_CR_ENDS_LINES = (*EXTENSIONS["python"], *_JS_TS, ".java", ".kt", ".kts")
+_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+_BARE_CR = re.compile(rb"\r(?!\n)")
 
 
 def _bare_cr(path: Path) -> bool:
-    """A Python file with a bare \\r: Python ends a line there, Opengrep's parser does
-    not, and in taint mode it then reports neither an error nor a result for the file
-    (issue #61). Not analyzed, and reported as such, rather than silently empty."""
+    """A file with a bare \\r, in a language that ends a line there."""
+    if not str(path).endswith(_CR_ENDS_LINES):
+        return False
     data = read_source(path)
-    return data is not None and re.search(rb"\r(?!\n)", data) is not None
+    return data is not None and _BARE_CR.search(data) is not None
 
 
 def _generated_go(path: Path) -> bool:
@@ -301,6 +307,45 @@ def _batches(files: list[str]) -> list[list[str]]:
 
 
 def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: float) -> dict:
+    """One Opengrep run over files (repo-relative). A file with a bare \\r line ending
+    (_bare_cr) is run from a copy, under the same relative path, with each bare \\r as
+    \\n: Opengrep ends lines at \\n only, and in taint mode drops a Python file it then
+    cannot parse with no error (issue #61). The copy has the same bytes at the same
+    offsets, and its lines are the ones the language counts, so the results merge as
+    they are."""
+    bare = [f for f in files if _bare_cr(root / f)]
+    if not bare:
+        return _run_once(binary, rules_file, root, files, timeout)
+    deadline = time.monotonic() + timeout
+    rest = [f for f in files if f not in set(bare)]
+    out = (
+        _run_once(binary, rules_file, root, rest, timeout)
+        if rest
+        else {"results": [], "errors": [], "paths": {"scanned": [], "skipped": []}}
+    )
+    with tempfile.TemporaryDirectory(prefix="rowan2_cr_") as tmp:
+        copied = []
+        for rel in bare:
+            data = read_source(root / rel, root)
+            if data is None:
+                continue  # never scanned, so listed as not analyzed
+            dest = Path(tmp) / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_BARE_CR.sub(b"\n", data))
+            copied.append(rel)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(binary, timeout)
+        more = _run_once(binary, rules_file, Path(tmp), copied, left) if copied else {}
+    paths, more_paths = out.setdefault("paths", {}), more.get("paths", {})
+    for key in ("scanned", "skipped"):
+        paths[key] = [*paths.get(key, []), *more_paths.get(key, [])]
+    out["results"] = [*out.get("results", []), *more.get("results", [])]
+    out["errors"] = [*out.get("errors", []), *more.get("errors", [])]
+    return out
+
+
+def _run_once(binary: str, rules_file: Path, root: Path, files: list[str], timeout: float) -> dict:
     args = [
         binary,
         "scan",

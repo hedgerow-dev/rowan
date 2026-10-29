@@ -124,6 +124,7 @@ def set_parallel_runs(n: int) -> None:
     PARALLEL_RUNS = n
     _SLOTS = threading.BoundedSemaphore(n)
 
+
 # Database and ORM reads, as sanitizers for the question "what reaches this function's
 # return value?". A record fetched by an attacker-supplied key, as in
 # `get_job_by_id(job_id)`, is the database's data, not the attacker's: the key picks
@@ -923,9 +924,7 @@ class Answers:
 
     def save(self) -> None:
         """Write the answers this scan used, atomically; a failed write is skipped."""
-        text = "".join(
-            f"{key}\t{line}\n" for key, line in sorted(self.used.items())
-        )
+        text = "".join(f"{key}\t{line}\n" for key, line in sorted(self.used.items()))
         opengrep._write_cache(self.store, text)
 
 

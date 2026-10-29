@@ -632,28 +632,39 @@ def test_minified_bundles_are_reported_not_analyzed(tmp_path):
 
 
 @needs_opengrep
-def test_python_with_bare_carriage_returns_is_reported_not_analyzed(tmp_path):
-    # Python ends a line at a bare \r; Opengrep's Python parser does not, and in taint
-    # mode it then reports neither an error nor a result. Such a file would vanish
-    # from the scan while counting as parsed (issue #61), so it is listed as not
-    # analyzed instead. \r\n is an ordinary line ending.
-    lines = [
+def test_files_with_bare_carriage_returns_are_analyzed_at_their_real_lines(tmp_path):
+    # Python, JavaScript, Java and Kotlin end a line at a bare \r; Opengrep does not,
+    # and in taint mode it then reports neither an error nor a result for a Python
+    # file (issue #61). Opengrep gets a copy with each bare \r as \n: same bytes, same
+    # offsets, and lines counted as the language counts them.
+    py = [
         "from flask import request",
         "import os",
         "def f():",
         "    os.system(request.args['c'])",
         "",
     ]
-    (tmp_path / "cr.py").write_bytes("\r".join(lines).encode())
-    (tmp_path / "crlf.py").write_bytes("\r\n".join(lines).encode())
-    (tmp_path / "lf.py").write_bytes("\n".join(lines).encode())
+    js = [
+        "const { exec } = require('child_process');",
+        "const app = require('express')();",
+        "app.get('/', (req, res) => {",
+        "  exec(req.query.c);",
+        "});",
+        "",
+    ]
+    for name, nl in (("cr", "\r"), ("crlf", "\r\n"), ("lf", "\n")):
+        (tmp_path / f"{name}.py").write_bytes(nl.join(py).encode())
+        (tmp_path / f"{name}.js").write_bytes(nl.join(js).encode())
     result = opengrep.scan(tmp_path, load_rules())
-    cov = result.coverage["python"]
-    assert cov.failed_files == ["cr.py"]
-    assert cov.files_parsed == 2
-    assert sorted(f.sink.file for f in result.findings) == ["crlf.py", "lf.py"]
-    files = opengrep.discover(tmp_path, {"python"})[1]
-    assert opengrep.excluded(tmp_path, files) == {"cr.py": False}
+    assert result.coverage["python"].failed_files == []
+    assert result.coverage["javascript"].failed_files == []
+    got = sorted((f.sink.file, f.sink.line) for f in result.findings)
+    assert got == [(f"{n}.{e}", 4) for n in ("cr", "crlf", "lf") for e in ("js", "py")]
+    files = opengrep.discover(tmp_path, {"python", "javascript"})[1]
+    assert opengrep.excluded(tmp_path, files) == {}
+    assert sorted(tmp_path.iterdir()) == sorted(  # nothing written into the repo
+        tmp_path / f"{n}.{e}" for n in ("cr", "crlf", "lf") for e in ("js", "py")
+    )
 
 
 def test_every_layer_past_the_in_file_scan_gets_the_same_files(tmp_path):

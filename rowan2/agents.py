@@ -28,10 +28,11 @@ its base severity is that of the privileged action when that is lower.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from rowan2 import crossfile
+from rowan2 import crossfile, opengrep
 from rowan2.resolve_py import CallEdge
 from rowan2.rules import RuleSet
 from rowan2.schema import Assumption, Finding, FlowStep, Severity, StepKind
@@ -156,18 +157,21 @@ class _Index:
     def module(self, rel: str) -> _Module | None:
         return self.by_rel.get(rel)
 
+    def _lines(self, mod: _Module) -> list[bytes]:
+        """The module's lines, split where ast and mod.starts split them."""
+        if mod.rel not in self.lines:
+            data = opengrep.read_source(self.root / mod.rel, self.root) or b""
+            self.lines[mod.rel] = re.split(rb"\r\n|\r|\n", data)
+        return self.lines[mod.rel]
+
     def offset(self, mod: _Module, line: int, column: int) -> int:
         """The byte offset of a 1-based line and character column."""
-        if mod.rel not in self.lines:
-            self.lines[mod.rel] = (self.root / mod.rel).read_bytes().split(b"\n")
-        text = self.lines[mod.rel][line - 1].decode("utf-8", errors="replace")
+        text = self._lines(mod)[line - 1].decode("utf-8", errors="replace")
         return mod.starts[line - 1] + len(text[: column - 1].encode("utf-8"))
 
     def column(self, mod: _Module, node: ast.AST) -> int:
         """The 1-based character column of a node, as Opengrep reports columns."""
-        if mod.rel not in self.lines:
-            self.lines[mod.rel] = (self.root / mod.rel).read_bytes().split(b"\n")
-        raw = self.lines[mod.rel][node.lineno - 1][: node.col_offset]
+        raw = self._lines(mod)[node.lineno - 1][: node.col_offset]
         return len(raw.decode("utf-8", errors="replace")) + 1
 
     def step(self, mod: _Module, node: ast.AST, kind: StepKind, note: str) -> FlowStep:
