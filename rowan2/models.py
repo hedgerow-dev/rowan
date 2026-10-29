@@ -19,7 +19,6 @@ from pathlib import Path
 
 import hayward
 
-from rowan.artifacts import is_model_artifact
 from rowan2 import __version__, opengrep
 from rowan2.schema import (
     EvidenceTier,
@@ -31,6 +30,51 @@ from rowan2.schema import (
     StepKind,
     hash_inputs,
 )
+
+# Vendored from rowan/artifacts.py, Rowan v1 at 0.3.12 plus 59e859a and 7ae928c
+# (MIT, Copyright (c) 2026 Hedgerow.dev).
+# Every extension Hayward's own directory discovery reads, so a model file
+# Hayward can analyse is never left out of Rowan's inventory.
+# v1's tests/test_artifact_inventory.py fails if the two sets drift apart.
+MODEL_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
+    ".pkl",
+    ".pickle",
+    ".pth",
+    ".pt",
+    ".ptl",
+    ".ckpt",
+    ".th",
+    ".mar",
+    ".nemo",
+    ".safetensors",
+    ".gguf",
+    ".h5",
+    ".hdf5",
+    ".keras",
+    ".onnx",
+    ".pb",
+    ".npy",
+    ".npz",
+    ".joblib",
+    ".7z",
+    ".tar",
+    ".tflite",
+    ".skops",
+    ".pmml",
+    ".bin",
+    ".zip",
+    ".json",
+)
+
+
+def is_model_artifact(path: Path) -> bool:
+    """Return whether a path suffix is accepted by model-file discovery."""
+
+    # Preserve Path.rglob("*.ext") discovery semantics: direct scan_file()
+    # accepts upper-case suffixes, but repository discovery historically did
+    # not widen to them on case-sensitive filesystems.
+    return path.suffix in MODEL_ARTIFACT_EXTENSIONS
+
 
 VERIFIED = EvidenceTier.artifact_verified
 PATTERN = EvidenceTier.pattern_only

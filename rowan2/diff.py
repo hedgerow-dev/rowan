@@ -14,8 +14,8 @@ import stat
 import subprocess
 from pathlib import Path
 
-from rowan.artifacts import is_model_artifact
 from rowan2 import opengrep, resolve_ts
+from rowan2.models import is_model_artifact
 from rowan2.schema import Finding
 
 # Changed lines per file, relative to the scan root. None means every line (a new file).

@@ -1,9 +1,10 @@
 """Dependency CVEs: v1's SCA pass behind the v2 schema, with v2's call resolver for
 reachability and v2's walks for exploitability.
 
-v1 (rowan.passes.sca.SCAPass) parses the manifests and lockfiles, asks osv.dev about
-each package and matches versions; its CVE findings are mapped onto v2 findings here,
-and its EPSS, typosquat, install-hook and phantom-dependency checks are not used.
+v1's SCA pass, vendored as rowan2.sca.SCAPass, parses the manifests and lockfiles,
+asks osv.dev about each package and matches versions; its CVE findings are mapped onto
+v2 findings here. Its EPSS, typosquat, install-hook and phantom-dependency checks were
+not vendored.
 
 Checking sends package names and versions to osv.dev, so it runs only when asked
 (`rowan2 scan --sca`). Without it the manifests are found and listed by name in the
@@ -63,20 +64,11 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
 
-from rowan.artifacts import is_dependency_manifest
-from rowan.core.advisory_functions import extract_vulnerable_symbols
-from rowan.core.phantom_deps import import_roots_for_distribution, normalize_name
-from rowan.core.version_ranges import (
-    is_exact_version,
-    range_could_include,
-    spec_overlaps_vulnerable_intervals,
-)
-from rowan.core.vuln_functions import get_vulnerable_functions
-from rowan.passes.sca import SCAPass, affected_for
 from rowan2 import opengrep
 from rowan2.crossfile import DepFlow, Stats
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver
+from rowan2.sca import SCAPass, affected_for, is_dependency_manifest
 from rowan2.schema import (
     Assumption,
     EvidenceTier,
@@ -86,6 +78,15 @@ from rowan2.schema import (
     Severity,
     StepKind,
     hash_inputs,
+)
+from rowan2.versions import (
+    extract_vulnerable_symbols,
+    get_vulnerable_functions,
+    import_roots_for_distribution,
+    is_exact_version,
+    normalize_name,
+    range_could_include,
+    spec_overlaps_vulnerable_intervals,
 )
 
 if sys.version_info >= (3, 11):

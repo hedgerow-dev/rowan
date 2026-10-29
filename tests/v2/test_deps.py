@@ -12,8 +12,8 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-import rowan.passes.sca as v1_sca
 from rowan2 import deps, opengrep
+from rowan2 import sca as v1_sca
 from rowan2.cli import main
 from rowan2.resolve_py import LangserverError, Resolver, find_langserver
 from rowan2.rules import load_rules
