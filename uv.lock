@@ -927,6 +927,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "jsonschema" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
@@ -943,6 +944,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7,<1.0" },
     { name = "hayward", specifier = ">=1.2.5,<2.0" },
     { name = "httpx", specifier = ">=0.27,<1.0" },
+    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.23,<5.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.9,<2.0" },
     { name = "pydantic", specifier = ">=2.0,<3.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0,<9.0" },
