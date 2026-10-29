@@ -147,3 +147,29 @@ def test_engine_version_names_the_resolver_and_its_interpreter():
     assert "; basedpyright " in version
     assert f"; python Python {platform.python_version()};" in version
     assert "; python none;" in json.loads(without.stdout)["engine_version"]
+
+
+def test_install_engine_installs_the_pinned_version_into_dot_local(tmp_path, monkeypatch):
+    # The command self-test and every "Opengrep not found" message point users to.
+    from rowan2 import install_opengrep
+
+    calls = []
+    monkeypatch.setattr(install_opengrep, "install", lambda *a, **k: calls.append((a, k)))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    result = CliRunner().invoke(main, ["install-engine"])
+    assert result.exit_code == 0, result.output
+    assert calls == [((tmp_path / ".local",), {"require_signature": True, "version": None})]
+
+
+def test_install_engine_failure_is_one_line_and_exit_2(monkeypatch):
+    from rowan2 import install_opengrep
+
+    def refuse(*a, **k):
+        raise RuntimeError("cosign is not on PATH\nrefusing an unverified binary")
+
+    monkeypatch.setattr(install_opengrep, "install", refuse)
+    result = CliRunner().invoke(main, ["install-engine", "--version", "latest"])
+    assert result.exit_code == 2
+    assert result.output.strip() == (
+        "rowan: error: cosign is not on PATH refusing an unverified binary"
+    )

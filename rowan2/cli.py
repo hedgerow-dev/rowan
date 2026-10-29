@@ -207,6 +207,43 @@ def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
         sys.exit(1)
 
 
+@main.command("install-engine")
+@click.option(
+    "--prefix",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Install prefix (binary placed in <prefix>/bin). Defaults to ~/.local",
+)
+@click.option(
+    "--version",
+    default=None,
+    help="Release tag (default: the pinned one, verified by a built-in hash). Other tags, or "
+    "'latest', need cosign",
+)
+@click.option(
+    "--allow-unverified",
+    is_flag=True,
+    help="Install even if cosign or the release's signature assets are unavailable. "
+    "NOT recommended.",
+)
+def install_engine(prefix: Path | None, version: str | None, allow_unverified: bool):
+    """Download and install the Opengrep taint-analysis engine.
+
+    The default version is checked against a SHA-256 built into Rowan, so no extra
+    tool is needed. Any other version needs cosign for signature verification; pass
+    --allow-unverified only if you accept that risk."""
+    from rowan2.install_opengrep import install
+
+    try:
+        install(
+            prefix or Path.home() / ".local",
+            require_signature=not allow_unverified,
+            version=version,
+        )
+    except Exception as exc:
+        _fail(str(exc))
+
+
 @main.command("self-test")
 def self_test():
     """Check that the rules load, Opengrep is found, and a known bug is found."""
