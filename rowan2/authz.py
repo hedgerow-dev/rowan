@@ -100,13 +100,13 @@ class _Repo:
         self.funcs: dict[tuple[str, int], object] = {}  # (file, decl line) -> node
         self.by_name: dict[str, list[tuple[str, object]]] = {}
         for rel in opengrep.sources(root, {"go"}):
-            try:
-                data = (root / rel).read_bytes()
-            except OSError:
+            data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
+            if data is None:
                 continue
             tree = self.parser.parse(data)
             self.trees[rel] = tree
-            self.lines[rel] = data.decode("utf-8", errors="replace").splitlines()
+            # rows as tree-sitter counts them: str.splitlines also splits at \f, \v and more
+            self.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
             self.offsets[rel] = _Offsets(data)
             self.imports[rel] = _import_names(tree.root_node)
             for node in _walk(tree.root_node):

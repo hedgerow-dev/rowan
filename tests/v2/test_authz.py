@@ -316,3 +316,19 @@ def test_scan_reports_the_rule_only_with_the_flag(tmp_path):
     assert authz.RULE not in {f.rule for f in scan(root, rules).findings}
     found = [f for f in scan(root, rules, authz=True).findings if f.rule == authz.RULE]
     assert [(f.sink.file, f.sink.line) for f in found] == [("router.go", 16)]
+
+
+def test_line_table_counts_rows_as_tree_sitter_does(tmp_path):
+    # tree-sitter ends a row at \n only; str.splitlines also splits at a form feed or
+    # vertical tab, which would shift every later line and read the wrong one.
+    routes = (
+        "        // a note\x0cwith a form feed\n"
+        '        v1.POST("/tenant/import", r.h.ImportFile) // Internal API only'
+    )
+    root = _app(tmp_path, routes)
+    (root / "handlers.go").write_text("// header\x0bwith a vertical tab\n" + HANDLERS)
+    edges, _ = resolve_go.resolve_calls(root, cache=False)
+    [f] = authz.scan_go(root, edges)
+    for step in f.flow:
+        rows = (root / step.file).read_text().split("\n")
+        assert step.snippet == rows[step.line - 1].strip()
