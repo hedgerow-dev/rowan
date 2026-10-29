@@ -13,6 +13,12 @@ no model decides anything, and every download is cached under .cache/vuln_symbol
 
 Downloaded patches and files are untrusted data. They are only parsed (ast.parse,
 never executed) and are cached under hashed names, never under paths they supply.
+
+When: before every release, and at least monthly between them, with --refresh-osv so
+the export is current. The header's osv_snapshot is the pack's age. An advisory
+published after it gets no symbols: it is still reported (osv.dev is asked live), but
+only pattern-only, and its note says the advisory is newer than the pack. Review the
+diff of the header's counts before committing: a large drop means fetches failed.
 """
 
 from __future__ import annotations

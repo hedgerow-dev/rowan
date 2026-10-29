@@ -875,3 +875,20 @@ def test_a_snippet_is_never_read_through_a_symlinked_directory(tmp_path):
     assert deps._line(repo, repo / "pkg" / "secret.py", 1) == ""
     assert deps._declared_at(repo, repo / "pkg" / "secret.py", "TOKEN") == (1, "")
     assert deps._words(repo, repo / "pkg" / "secret.py") == {}
+
+
+@needs_langserver
+@pytest.mark.parametrize(
+    ("published", "said"), [("2099-01-01T00:00:00Z", True), ("2001-01-01T00:00:00Z", False)]
+)
+def test_an_advisory_newer_than_the_pack_says_so(tmp_path, osv, published, said):
+    # A function unknown because the advisory came out after the vulnerable-function
+    # data was built is a different gap from one no source names: the note says which.
+    osv[ADVISORY["id"]] = {
+        **ADVISORY,
+        "details": "Unsafe loading runs code.",
+        "published": published,
+    }
+    (f,) = _scan(_repo(tmp_path, CALLS_LOAD))[0]
+    assert "CVE-specific function unknown" in f.sink.note
+    assert ("newer than Rowan's vulnerable-function data" in f.sink.note) is said

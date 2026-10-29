@@ -31,6 +31,12 @@ def _load() -> dict:
     return json.loads(_DATA.read_text(encoding="utf-8"))
 
 
+def snapshot() -> str:
+    """When the OSV export the pack was built from was taken (RFC 3339): an advisory
+    published after it cannot be in the pack."""
+    return str(_load()["header"]["osv_snapshot"])
+
+
 def symbols(ecosystem: str, package: str, advisory_ids: Iterable[str]) -> list[VulnSymbol]:
     """The known vulnerable functions of `package` for these advisories (any of an
     advisory's ids or aliases), sorted; [] when none are known."""

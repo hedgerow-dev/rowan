@@ -60,6 +60,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path, PurePosixPath
 
 from rowan.artifacts import is_dependency_manifest
@@ -117,6 +118,7 @@ _PLAIN_RANGE = re.compile(
 
 try:  # per-CVE vulnerable functions from several sources, when it has landed
     from rowan2.vulndata import VulnSymbol
+    from rowan2.vulndata import snapshot as vulndata_snapshot
     from rowan2.vulndata import symbols as vulndata_symbols
 except ImportError:
     vulndata_symbols = None
@@ -536,6 +538,22 @@ def _packed(package: str, ids: list[str]) -> list[VulnSymbol]:
         return []
 
 
+def _newer_than_pack(record) -> str:
+    """ "; the advisory is newer than ..." when OSV says it was published after the
+    pack's snapshot, so the pack cannot know its functions; "" otherwise, or when
+    either date is missing or malformed. Rebuilding the pack closes this gap."""
+    if vulndata_symbols is None or not isinstance(record, dict):
+        return ""
+    try:  # by day: both are RFC 3339, and a day is precise enough to say why
+        published = date.fromisoformat(str(record["published"])[:10])
+        taken = date.fromisoformat(vulndata_snapshot()[:10])
+    except (KeyError, ValueError, OSError, TypeError, AttributeError):
+        return ""
+    if published <= taken:
+        return ""
+    return f"; the advisory is newer than Rowan's vulnerable-function data ({taken})"
+
+
 def _called_as(qualname: str) -> str:
     """The name a call to this function is written with: a constructor's class name."""
     parts = qualname.split(".")
@@ -773,6 +791,8 @@ def _finding(
             )
         else:
             why = "CVE-specific function unknown"
+        if why.endswith("CVE-specific function unknown"):
+            why += _newer_than_pack(sca.advisory(str(meta.get("cve_id", ""))))
         flow = [declared.model_copy(update={"note": f"{advisory}; {why}"})]
 
     return Finding(
