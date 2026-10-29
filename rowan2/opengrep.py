@@ -142,14 +142,16 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
 def excluded(root: Path, files: list[str]) -> dict[str, bool]:
     """The files of discover()'s list that no layer analyzes, each mapped to whether a
     resource bound is why: a minified bundle or a generated Go or Java file is not
-    source (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
-    them as not analyzed; every other layer leaves them out (sources). This is the one
-    place that decides, so the layers cannot disagree about a file."""
+    source, and Opengrep cannot parse Python with bare \\r line endings (False); a file
+    over MAX_TARGET_BYTES is too large (True). The in-file scan lists them as not
+    analyzed; every other layer leaves them out (sources). This is the one place that
+    decides, so the layers cannot disagree about a file."""
     out = {}
     for rel in files:
         path = root / rel
         if (
             (rel.endswith(_JS_TS) and _minified(path))
+            or (rel.endswith(EXTENSIONS["python"]) and _bare_cr(path))
             or (rel.endswith(".go") and _generated_go(path))
             or (rel.endswith(".java") and _generated_java(root, rel))
         ):
@@ -229,6 +231,14 @@ def _minified(path: Path) -> bool:
     if data is None:
         return False  # excluded() reports it as too large, without reading it
     return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
+
+
+def _bare_cr(path: Path) -> bool:
+    """A Python file with a bare \\r: Python ends a line there, Opengrep's parser does
+    not, and in taint mode it then reports neither an error nor a result for the file
+    (issue #61). Not analyzed, and reported as such, rather than silently empty."""
+    data = read_source(path)
+    return data is not None and re.search(rb"\r(?!\n)", data) is not None
 
 
 def _generated_go(path: Path) -> bool:
