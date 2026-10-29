@@ -136,7 +136,9 @@ def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
     rules = load_rules(fixtures=FIXTURES_DIR)
     ids = [s.id for s in rules.sources] + [s.id for s in rules.sanitizers]
     ids += [c.id for c in rules.classes]
-    assert len(ids) == len(set(ids)), f"duplicate spec ids: {sorted(set(i for i in ids if ids.count(i) > 1))}"
+    assert len(ids) == len(set(ids)), (
+        f"duplicate spec ids: {sorted(set(i for i in ids if ids.count(i) > 1))}"
+    )
     for entry in [*rules.sources, *rules.sanitizers]:
         assert entry.reason.strip(), f"{entry.id} has a blank reason"
     for cls in rules.classes:

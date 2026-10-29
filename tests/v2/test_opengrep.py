@@ -24,9 +24,10 @@ def test_source_hash_matches_the_old_layout(tmp_path):
 
 
 def test_source_hash_falls_back_to_version_when_source_is_missing(tmp_path):
-    assert opengrep._source_hash(tmp_path / "missing.py") == hashlib.sha256(
-        __version__.encode()
-    ).hexdigest()
+    assert (
+        opengrep._source_hash(tmp_path / "missing.py")
+        == hashlib.sha256(__version__.encode()).hexdigest()
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX-only")
