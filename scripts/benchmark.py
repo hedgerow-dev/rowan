@@ -45,9 +45,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hayward import ModelFileScanner
 
-from rowan.config import ScanConfig
-from rowan.core.finding_clusters import cluster_findings
-from rowan.pipeline import ScanPipeline
+# v1 (rowan-sast 0.4.2 from PyPI) is imported where a scan runs, so the
+# grading helpers that v2_score.py and its tests use import without it.
 
 PROJECT_ROOT = Path(__file__).parent.parent
 GROUND_TRUTH = PROJECT_ROOT / "benchmark" / "ground_truth"
@@ -58,11 +57,12 @@ _REPORT_VOLUME = {"scans": 0, "raw_findings": 0, "review_clusters": 0}
 
 def _record_report_volume(result, target: Path) -> None:
     """Track presentation volume without changing a benchmark's score."""
+    from rowan.core.finding_clusters import cluster_findings
+
     _REPORT_VOLUME["scans"] += 1
     _REPORT_VOLUME["raw_findings"] += len(result.findings)
-    _REPORT_VOLUME["review_clusters"] += len(
-        cluster_findings(result.findings, str(target))
-    )
+    _REPORT_VOLUME["review_clusters"] += len(cluster_findings(result.findings, str(target)))
+
 
 # A repo's total finding count is allowed to grow by this much (in absolute
 # finding count) before a clean-code run is flagged as a regression. Catches
@@ -164,6 +164,9 @@ def _scan_dir_checked(target: Path, **config_kwargs) -> tuple[list, dict[str, st
     # view. The ScanConfig default report_view is "full", so these scans see
     # every finding; a caller can pass report_view="actionable" to grade the
     # view itself (as the FP-reduction recall checks do).
+    from rowan.config import ScanConfig
+    from rowan.pipeline import ScanPipeline
+
     config = ScanConfig(target=target, no_sca=True, **config_kwargs)
     result = ScanPipeline(config).run()
     _record_report_volume(result, target)
@@ -201,7 +204,9 @@ def _score_vuln_cases(findings: list, manifest: dict) -> list[VulnCaseResult]:
         file_name = Path(case["file"]).name
         case_findings = findings_by_file.get(file_name, [])
         if "expected_rule_id" in case:
-            matched = [f for f in case_findings if case["expected_rule_id"] in f.reported_rule_ids()]
+            matched = [
+                f for f in case_findings if case["expected_rule_id"] in f.reported_rule_ids()
+            ]
             expected_desc = f"rule_id={case['expected_rule_id']}"
             match_mode = "rule_id" if matched else "none"
         elif "expected_category" in case:
@@ -949,10 +954,9 @@ def _score_distinct_findings(
                 and "AUTHZ-BOLA-001" in finding.reported_rule_ids()
                 and vuln["authz_model"] in finding_authz_models
             )
-            ai_match = (
-                bool(vuln.get("ai_native_rule"))
-                and str(vuln["ai_native_rule"]).lower() in {r.lower() for r in finding.reported_rule_ids()}
-            )
+            ai_match = bool(vuln.get("ai_native_rule")) and str(vuln["ai_native_rule"]).lower() in {
+                r.lower() for r in finding.reported_rule_ids()
+            }
             if not (class_match or authz_match or ai_match):
                 continue
             if sink_distance is not None:
@@ -967,14 +971,17 @@ def _score_distinct_findings(
                 # root merely because several vulnerabilities share a module.
                 path_symbols = _taint_path_symbols(vuln.get("taint_path", []))
                 cf = _cf_caller_callee(identity)
-                if cf is not None and path_symbols and not all(
-                    symbol in path_symbols for symbol in cf
+                if (
+                    cf is not None
+                    and path_symbols
+                    and not all(symbol in path_symbols for symbol in cf)
                 ):
                     continue
                 # Same bar as the recall oracle: off the sink window, only a
                 # finding inside a declared hop function counts (RT-11).
                 if not _in_declared_hop(
-                    finding.file_path, finding.start_line,
+                    finding.file_path,
+                    finding.start_line,
                     _taint_path_hops(vuln.get("taint_path", [])),
                 ):
                     continue
@@ -1054,8 +1061,12 @@ def _score_distinct_findings(
                 and expected_cwe not in finding.cwe_ids
             ):
                 cwe_mismatches.append(
-                    {**_finding_record(finding), "vulnerability_id": vuln_id,
-                     "expected_cwe": expected_cwe, "sink_distance": distance}
+                    {
+                        **_finding_record(finding),
+                        "vulnerability_id": vuln_id,
+                        "expected_cwe": expected_cwe,
+                        "sink_distance": distance,
+                    }
                 )
 
     duplicates_by_vulnerability = {
@@ -1067,7 +1078,9 @@ def _score_distinct_findings(
     per_rule: dict[str, dict[str, int]] = {}
 
     def bump(bucket: dict, key: str, metric: str, amount: int = 1) -> None:
-        row = bucket.setdefault(key, {"findings": 0, "distinct_tp": 0, "duplicates": 0, "decoy_fp": 0})
+        row = bucket.setdefault(
+            key, {"findings": 0, "distinct_tp": 0, "duplicates": 0, "decoy_fp": 0}
+        )
         row[metric] += amount
 
     for finding in findings:
@@ -1093,7 +1106,9 @@ def _score_distinct_findings(
         "false_positive_decoys": len(decoy_hits),
         "duplicate_findings": sum(max(0, len(v) - 1) for v in assignments.values()),
         "duplicates_by_vulnerability": duplicates_by_vulnerability,
-        "unmatched_findings": [_finding_record(f) for i, f in enumerate(findings) if i not in assigned],
+        "unmatched_findings": [
+            _finding_record(f) for i, f in enumerate(findings) if i not in assigned
+        ],
         "category_mismatches": category_mismatches,
         "cwe_mismatches": cwe_mismatches,
         "per_engine": dict(sorted(per_engine.items())),
@@ -1162,7 +1177,7 @@ def _taint_path_hops(taint_path: list) -> set[tuple[str, str]]:
         marks = list(_HOP_FILE_RE.finditer(text))
         for index, mark in enumerate(marks):
             end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
-            rest = re.sub(r'"[^"]*"', "", text[mark.end():end])
+            rest = re.sub(r'"[^"]*"', "", text[mark.end() : end])
             while True:
                 stripped = re.sub(r"\([^()]*\)", "", rest)
                 if stripped == rest:
@@ -1388,8 +1403,11 @@ def run_vuln_app(with_semgrep: bool = True) -> dict | None:
             # authz_model above -- so an exact rule_id hit is scored directly
             # rather than falling through to a permanent MISS.
             ours_hit = ours_hit or any(
-                _ai_native_hit(ai_native_index, s.get("file", ""), s.get("line_hint"), ai_native_rule)
-                for s in sinks if s.get("file")
+                _ai_native_hit(
+                    ai_native_index, s.get("file", ""), s.get("line_hint"), ai_native_rule
+                )
+                for s in sinks
+                if s.get("file")
             )
         semgrep_hit = None
         if semgrep_index is not None:
@@ -1538,7 +1556,11 @@ def _ai_native_hit(
 
 
 def _ai_native_false_positive(
-    index: list[tuple[str, int, str]], app_dir: Path, decoy_file: str, decoy_symbol: str, rule_id: str
+    index: list[tuple[str, int, str]],
+    app_dir: Path,
+    decoy_file: str,
+    decoy_symbol: str,
+    rule_id: str,
 ) -> bool:
     """True if a finding with EXACTLY `rule_id` lands inside decoy_symbol's own
     function body -- reuses _function_line_range, the same AST-based anchor
@@ -1582,7 +1604,8 @@ def _score_ai_native(
         sinks = raw_sink if isinstance(raw_sink, list) else [raw_sink]
         hit = any(
             _ai_native_hit(ai_native_index, s.get("file", ""), s.get("line_hint"), rule_id)
-            for s in sinks if s.get("file")
+            for s in sinks
+            if s.get("file")
         )
         bucket = per_rule.setdefault(rule_id, {"tp": 0, "fn": 0, "fp": 0, "decoys": 0})
         bucket["tp" if hit else "fn"] += 1
@@ -1593,8 +1616,12 @@ def _score_ai_native(
         loc = d.get("location", {})
         bucket = per_rule.setdefault(rule_id, {"tp": 0, "fn": 0, "fp": 0, "decoys": 0})
         bucket["decoys"] += 1
-        if loc.get("file") and loc.get("symbol") and _ai_native_false_positive(
-            ai_native_index, app_dir, loc["file"], loc["symbol"], rule_id
+        if (
+            loc.get("file")
+            and loc.get("symbol")
+            and _ai_native_false_positive(
+                ai_native_index, app_dir, loc["file"], loc["symbol"], rule_id
+            )
         ):
             bucket["fp"] += 1
             fp_ids.append(d.get("id", "?"))
@@ -1808,9 +1835,7 @@ def run_clean_code(
             findings, degraded = _scan_dir_retrying(repo_path, taint_jobs=taint_jobs)
             if not degraded:
                 total = len(findings)
-                high_critical = sum(
-                    1 for f in findings if f.severity.value in ("high", "critical")
-                )
+                high_critical = sum(1 for f in findings if f.severity.value in ("high", "critical"))
         if not resumed:
             if degraded:
                 # Never record a partial scan: it yields fewer findings, so it
@@ -2009,9 +2034,7 @@ def run_authz_cases() -> dict | None:
         case_dir = corpus_dir / case["dir"]
         if not case_dir.is_dir():
             continue
-        findings, degraded = _scan_dir_retrying(
-            case_dir, enable_authz=True, enable_multiagent=True
-        )
+        findings, degraded = _scan_dir_retrying(case_dir, enable_authz=True, enable_multiagent=True)
         if degraded:
             return {"degraded": degraded, "rows": []}
 
@@ -2038,9 +2061,7 @@ def run_authz_cases() -> dict | None:
         else:
             prohibited = set(case.get("rules", []))
             firing = sorted(
-                (path, line, rule_id)
-                for path, line, rule_id in indexed
-                if rule_id in prohibited
+                (path, line, rule_id) for path, line, rule_id in indexed if rule_id in prohibited
             )
             found = bool(firing)
             detail = {"firing": firing}
@@ -2421,7 +2442,8 @@ def run_ai_cases(corpus_dir: Path = AI_CASES_DIR) -> dict | None:
             expected = case["expected_rule_id"]
             case_findings = by_file.get(Path(case["file"]).name, [])
             matched = [
-                f for f in case_findings
+                f
+                for f in case_findings
                 if expected.lower() in {r.lower() for r in f.reported_rule_ids()}
             ]
             results.append(
@@ -2492,7 +2514,8 @@ def _brace_scope_line_range(path: Path, symbol: str) -> tuple[int, int] | None:
         decl_re = re.compile(
             r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*"
             r"(?:public|private|protected|static|final|synchronized|abstract)\b.*\b"
-            + re.escape(symbol) + r"\s*\("
+            + re.escape(symbol)
+            + r"\s*\("
         )
     start_idx = next((i for i, line in enumerate(lines) if decl_re.search(line)), None)
     if start_idx is None:
@@ -2512,7 +2535,10 @@ def _brace_scope_line_range(path: Path, symbol: str) -> tuple[int, int] | None:
 
 
 def _ai_app_hit(
-    index: list[tuple[str, int, str]], sink_file: str, line_hint: int | None, expected_rule_ids: list[str]
+    index: list[tuple[str, int, str]],
+    sink_file: str,
+    line_hint: int | None,
+    expected_rule_ids: list[str],
 ) -> bool:
     """True if a finding with one of `expected_rule_ids` lands in sink_file
     within AI_APPS_SINK_WINDOW lines of line_hint."""
@@ -2582,7 +2608,9 @@ def run_ai_apps() -> dict | None:
     degraded on every attempt."""
     if not AI_APPS_DIR.is_dir():
         return None
-    app_dirs = sorted(p for p in AI_APPS_DIR.iterdir() if p.is_dir() and (p / "ground_truth.yaml").exists())
+    app_dirs = sorted(
+        p for p in AI_APPS_DIR.iterdir() if p.is_dir() and (p / "ground_truth.yaml").exists()
+    )
     if not app_dirs:
         return None
 
@@ -2600,7 +2628,9 @@ def run_ai_apps() -> dict | None:
             apps[app_key] = {"degraded": degraded, "display_name": display_name}
             continue
 
-        index = [(f.file_path, f.start_line, r) for f in findings for r in sorted(f.reported_rule_ids())]
+        index = [
+            (f.file_path, f.start_line, r) for f in findings for r in sorted(f.reported_rule_ids())
+        ]
 
         rows = []
         for v in gt.get("vulnerabilities", []):
@@ -2674,14 +2704,19 @@ def main() -> int:
         "--update-baseline", action="store_true", help="write current results as the new baseline"
     )
     parser.add_argument(
-        "--clean-code-repo", action="append", default=[], metavar="NAME",
+        "--clean-code-repo",
+        action="append",
+        default=[],
+        metavar="NAME",
         help="scan only this clean-code repository (repeatable)",
     )
     parser.add_argument(
         "--resume", action="store_true", help="reuse completed clean-code repository scans"
     )
     parser.add_argument(
-        "--taint-jobs", type=int, default=None,
+        "--taint-jobs",
+        type=int,
+        default=None,
         help="maximum Opengrep CPU workers per batch (use 2 for a quieter benchmark)",
     )
     parser.add_argument(
@@ -2797,8 +2832,8 @@ def main() -> int:
         else:
             for row in report["rows"]:
                 expected_hit = row["expected"] == "detect"
-                status = "OK  " if row["found"] == expected_hit else (
-                    "MISS" if expected_hit else "FP  "
+                status = (
+                    "OK  " if row["found"] == expected_hit else ("MISS" if expected_hit else "FP  ")
                 )
                 print(f"  [{status}] {row['dir']} ({row['item']})")
             print(
@@ -2880,7 +2915,9 @@ def main() -> int:
             }
             for r in sorted(report["rows"], key=lambda x: (x["expected"], x["dir"])):
                 status = status_for[(r["expected"], r["found"])]
-                print(f"  [{status}] {r['dir']} ({r['defect']}) lines={r['lines']} cf={r['any_cf']}")
+                print(
+                    f"  [{status}] {r['dir']} ({r['defect']}) lines={r['lines']} cf={r['any_cf']}"
+                )
             for d in report["skipped"]:
                 print(f"  [SKIP] {d} (tree-sitter not installed)")
             print(
@@ -2888,7 +2925,9 @@ def main() -> int:
                 f"{_fmt_recall({'recall': report['recall'], 'hits': report['hits'], 'total': report['vulns']})}"
                 f"   <- gates CI"
             )
-            print(f"  negative false positives: {report['false_positives']} (expected 0)   <- gates CI")
+            print(
+                f"  negative false positives: {report['false_positives']} (expected 0)   <- gates CI"
+            )
             if not report["ok"]:
                 ok = False
             baseline_out["cross_file_recall"] = report["recall"]
@@ -2896,7 +2935,11 @@ def main() -> int:
 
     for name, heading, runner in (
         ("framework_cases", "paired framework vulnerability contracts", run_framework_cases),
-        ("framework_source_cases", "version-pinned implementation pairs", run_framework_source_cases),
+        (
+            "framework_source_cases",
+            "version-pinned implementation pairs",
+            run_framework_source_cases,
+        ),
         ("ts_agent_cases", "paired TypeScript agent-boundary contracts", run_ts_agent_cases),
         ("py_agent_cases", "paired Python MCP tool contracts", run_py_agent_cases),
     ):
@@ -2917,11 +2960,15 @@ def main() -> int:
             for r in report["results"]:
                 status = "OK  " if r.found else "MISS"
                 pool_tag = "" if r.pool == "regression" else f" [{r.pool}]"
-                print(f"  [{status}]{pool_tag} {r.file} (expected {r.expected}) matched={r.matched_rule_ids}")
+                print(
+                    f"  [{status}]{pool_tag} {r.file} (expected {r.expected}) matched={r.matched_rule_ids}"
+                )
             scores = report["scores"]
             reg, hold, overall = scores["regression"], scores["holdout"], scores["overall"]
             print(f"  regression recall: {_fmt_recall(reg)}   <- gates CI")
-            print(f"  holdout recall:    {_fmt_recall(hold)}   <- may only rise without --update-baseline")
+            print(
+                f"  holdout recall:    {_fmt_recall(hold)}   <- may only rise without --update-baseline"
+            )
             print(f"  overall recall:    {_fmt_recall(overall)}")
             if reg["recall"] is not None and reg["recall"] < 1.0:
                 ok = False
@@ -2962,12 +3009,18 @@ def main() -> int:
                 print(f"  --- {name} ---")
                 for r in sorted(app["rows"], key=lambda x: (x["tier"], x["id"])):
                     status = "OK  " if r["hit"] else "MISS"
-                    print(f"    [{status}] tier {r['tier']} {r['id']} {r['title'][:56]} expected={r['expected']}")
+                    print(
+                        f"    [{status}] tier {r['tier']} {r['id']} {r['title'][:56]} expected={r['expected']}"
+                    )
                 for tier in sorted(app["by_tier"]):
                     b = app["by_tier"][tier]
                     print(f"    tier {tier} recall: {b['hits']}/{b['total']}")
-                print(f"    overall recall: {_fmt_recall({'recall': app['recall'], 'hits': app['hits'], 'total': app['total']})}")
-                print(f"    decoy false positives: {len(app['decoy_fp_ids'])}/{app['decoy_total']} (expected 0)")
+                print(
+                    f"    overall recall: {_fmt_recall({'recall': app['recall'], 'hits': app['hits'], 'total': app['total']})}"
+                )
+                print(
+                    f"    decoy false positives: {len(app['decoy_fp_ids'])}/{app['decoy_total']} (expected 0)"
+                )
                 if app["decoy_fp_ids"]:
                     print(f"      {app['decoy_fp_ids']}")
                 total_decoy_fps += len(app["decoy_fp_ids"])
@@ -3154,14 +3207,10 @@ def main() -> int:
                         print(f"  REGRESSION: {key}={current} {direction} baseline {previous}")
                         ok = False
                 baseline_out["vuln_app_distinct_tp"] = distinct["distinct_true_positives"]
-                baseline_out["vuln_app_distinct_decoy_fps"] = distinct[
-                    "false_positive_decoys"
-                ]
+                baseline_out["vuln_app_distinct_decoy_fps"] = distinct["false_positive_decoys"]
                 baseline_out["vuln_app_raw_duplicates"] = distinct["duplicate_findings"]
                 baseline_out["vuln_app_unmatched_findings"] = len(distinct["unmatched_findings"])
-                baseline_out["vuln_app_category_mismatches"] = len(
-                    distinct["category_mismatches"]
-                )
+                baseline_out["vuln_app_category_mismatches"] = len(distinct["category_mismatches"])
                 baseline_out["vuln_app_cwe_mismatches"] = len(distinct["cwe_mismatches"])
 
             authz = report.get("authz_bola")
@@ -3196,13 +3245,27 @@ def main() -> int:
                 print("\n  --- AI-native categories per-rule recall/precision (#183/#197) ---")
                 for rule_id in sorted(ai_native["per_rule"]):
                     b = ai_native["per_rule"][rule_id]
-                    recall_s = f"{b['recall'] * 100:.0f}% ({b['tp']}/{b['tp'] + b['fn']})" if b["recall"] is not None else "n/a"
-                    precision_s = f"{b['precision'] * 100:.0f}% ({b['tp']}/{b['tp'] + b['fp']})" if b["precision"] is not None else "n/a"
-                    print(f"    {rule_id:18} recall={recall_s:16} precision={precision_s:16} decoys={b['decoys']}")
+                    recall_s = (
+                        f"{b['recall'] * 100:.0f}% ({b['tp']}/{b['tp'] + b['fn']})"
+                        if b["recall"] is not None
+                        else "n/a"
+                    )
+                    precision_s = (
+                        f"{b['precision'] * 100:.0f}% ({b['tp']}/{b['tp'] + b['fp']})"
+                        if b["precision"] is not None
+                        else "n/a"
+                    )
+                    print(
+                        f"    {rule_id:18} recall={recall_s:16} precision={precision_s:16} decoys={b['decoys']}"
+                    )
                 if ai_native["overall_recall"] is not None:
-                    print(f"  overall ai_native recall:    {ai_native['overall_recall'] * 100:.1f}%")
+                    print(
+                        f"  overall ai_native recall:    {ai_native['overall_recall'] * 100:.1f}%"
+                    )
                 if ai_native["overall_precision"] is not None:
-                    print(f"  overall ai_native precision: {ai_native['overall_precision'] * 100:.1f}%")
+                    print(
+                        f"  overall ai_native precision: {ai_native['overall_precision'] * 100:.1f}%"
+                    )
                 if ai_native["false_positive_decoy_ids"]:
                     print(f"  FALSE POSITIVES on decoys: {ai_native['false_positive_decoy_ids']}")
                 baseline_out["ai_native_recall"] = ai_native["overall_recall"]

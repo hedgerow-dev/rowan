@@ -7,7 +7,7 @@ v2 findings here. Its EPSS, typosquat, install-hook and phantom-dependency check
 not vendored.
 
 Checking sends package names and versions to osv.dev, so it runs only when asked
-(`rowan2 scan --sca`). Without it the manifests are found and listed by name in the
+(`rowan scan --sca`). Without it the manifests are found and listed by name in the
 `dependencies` coverage entry as not analyzed: nothing is parsed and nothing touches
 the network. With it, a manifest that cannot be parsed is a coverage gap.
 

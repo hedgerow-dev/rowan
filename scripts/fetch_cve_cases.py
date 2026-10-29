@@ -58,8 +58,10 @@ def fetch_case(case: dict, *, force: bool) -> bool:
         _git("fetch", "origin", cwd=checkout)
     checkout_res = _git("checkout", "--detach", commit, cwd=checkout)
     if checkout_res.returncode != 0:
-        print(f"  [FAIL]  {cid}: checkout {commit[:12]} failed: "
-              f"{checkout_res.stderr.strip()[:200]}", file=sys.stderr)
+        print(
+            f"  [FAIL]  {cid}: checkout {commit[:12]} failed: {checkout_res.stderr.strip()[:200]}",
+            file=sys.stderr,
+        )
         return False
     print(f"  [fetch] {cid}: pinned to {commit[:12]}")
     return True
@@ -76,8 +78,11 @@ def main() -> int:
     if args.id:
         cases = [c for c in cases if c["id"] == args.id]
     if not cases:
-        print("No CVE cases to fetch (empty manifest or --id not found). "
-              "See benchmark/ground_truth/cve_cases/README.md.", file=sys.stderr)
+        print(
+            "No CVE cases to fetch (empty manifest or --id not found). "
+            "See benchmark/ground_truth/cve_cases/README.md.",
+            file=sys.stderr,
+        )
         return 0
 
     failures = sum(0 if fetch_case(c, force=args.force) else 1 for c in cases)

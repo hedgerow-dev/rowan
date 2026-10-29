@@ -41,7 +41,9 @@ def main() -> int:
         urllib.request.urlretrieve(entry["url"], dest)  # noqa: S310 -- fixed HTTPS URLs from the manifest
         actual = sha256_of(dest)
         if actual != entry["sha256"]:
-            print(f"    HASH MISMATCH for {entry['name']}: expected {entry['sha256']}, got {actual}")
+            print(
+                f"    HASH MISMATCH for {entry['name']}: expected {entry['sha256']}, got {actual}"
+            )
             dest.unlink(missing_ok=True)
             ok = False
         else:

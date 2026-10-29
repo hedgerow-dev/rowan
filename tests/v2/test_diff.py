@@ -1,4 +1,4 @@
-"""Tests for PR mode: `rowan2 scan PATH --diff BASE` (rowan2.diff and the CLI)."""
+"""Tests for PR mode: `rowan scan PATH --diff BASE` (rowan2.diff and the CLI)."""
 
 import json
 import subprocess

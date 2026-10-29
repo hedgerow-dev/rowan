@@ -17,8 +17,10 @@ v1 is scored by scanning only the Python entry directories in-process with
 benchmark.py's own `_scan_dir_retrying` (the exact config its benchmark uses),
 because benchmark/baseline.json holds aggregates that cannot be split per entry.
 
-Usage:
-    uv run python scripts/v2_score.py [--corpus NAME ...] [--clean-code-root DIR]
+Usage (v1 is rowan-sast 0.4.2 from PyPI, in a throwaway uv env, since this
+project is also rowan-sast; v2 is this checkout's .venv/bin/rowan):
+    uv sync && uv run --no-project --with rowan-sast==0.4.2 python scripts/v2_score.py \
+        [--corpus NAME ...] [--clean-code-root DIR]
 
 Writes benchmark/results/v2/<corpus>.json and prints a summary table.
 """
@@ -28,7 +30,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -174,14 +175,16 @@ _V2_VERSIONS: set[tuple[str, str]] = set()
 
 
 def rowan2_json(target: Path) -> dict:
-    """Run whatever `rowan2 scan TARGET -f json` does at run time, so the
+    """Run whatever `rowan scan TARGET -f json` (v2) does at run time, so the
     score follows the CLI as the scan behind it changes."""
-    binary = shutil.which("rowan2") or str(Path(sys.executable).parent / "rowan2")
+    binary = str(PROJECT_ROOT / ".venv" / "bin" / "rowan")
     proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
         [binary, "scan", str(target), "-f", "json"], capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"rowan2 scan {target} exited {proc.returncode}: {proc.stderr.strip()}")
+        raise RuntimeError(
+            f"{binary} scan {target} exited {proc.returncode}: {proc.stderr.strip()}"
+        )
     doc = json.loads(proc.stdout)
     _V2_VERSIONS.add((doc["engine_version"], doc["rules_version"]))
     for cov in doc.get("coverage", {}).values():

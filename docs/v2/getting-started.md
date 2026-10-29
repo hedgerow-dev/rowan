@@ -4,7 +4,7 @@ Rowan v2 gives deterministic evidence for AI and agent code: the same input give
 Every High or Critical finding carries a computed flow from untrusted input to the dangerous call.
 Every scan says what it could not see.
 
-> **Preview** (`rowan2 2.0.0.dev0`). It installs next to v1: v1 is `rowan`, v2 is `rowan2`.
+> **Preview** (`rowan-sast 2.0.0`). v2 replaces v1: the command is still `rowan`.
 > A finding is evidence to check, and a quiet scan is not proof that a project is safe.
 
 ## 1. Install
@@ -21,7 +21,7 @@ server (section 6). Then install the Opengrep engine and check the setup:
 
 ```bash
 rowan install-engine
-rowan2 self-test
+rowan self-test
 ```
 
 `self-test` should print `[OK]` three times. `install-engine` checks the
@@ -32,7 +32,7 @@ TypeScript compiler ships inside the package. No other runtime is needed.
 ## 2. Your first scan
 
 ```bash
-rowan2 scan /absolute/path/to/your-project
+rowan scan /absolute/path/to/your-project
 ```
 
 The scan reads your files. It does not run your project's code, unless you pass `--python`.
@@ -79,7 +79,7 @@ as not analyzed; the scan still finishes.
 ### In a pull request
 
 ```bash
-rowan2 scan . --diff origin/main --fail-on high
+rowan scan . --diff origin/main --fail-on high
 ```
 
 `--diff BASE` reports only findings whose flow (source, any step, or sink) is on a
@@ -98,7 +98,7 @@ coverage is for the whole repo; findings filtered to 1 changed files
 ```
 
 `--fail-on` applies to the filtered findings. If PATH is not in a git repo, or BASE
-is unknown, the scan exits 2 (`rowan2: error: unknown git ref 'nope'`). In CI, fetch
+is unknown, the scan exits 2 (`rowan: error: unknown git ref 'nope'`). In CI, fetch
 BASE first (for example `git fetch origin main`, with enough history to find where
 the branch started). `--diff` asks `git` only about commits, the index and stored
 files, and reads the working tree itself, so programs named in the repo's own
@@ -107,7 +107,7 @@ clone, a base-version file that is not downloaded is an error, not a fetch.
 
 ## 3. Reading a finding
 
-From the checkout, run `rowan2 scan tests/v2/fixtures/rules/command -f text`.
+From the checkout, run `rowan scan tests/v2/fixtures/rules/command -f text`.
 Trimmed output:
 
 ```text
@@ -138,7 +138,7 @@ assumption lowers it by one level. Pattern-only evidence is capped at Medium.
 So a High or Critical always rests on computed evidence.
 
 **Assumptions** are things the analysis took on trust. From
-`rowan2 scan tests/v2/fixtures/crossfile_ts/name_match -f json`, trimmed:
+`rowan scan tests/v2/fixtures/crossfile_ts/name_match -f json`, trimmed:
 
 ```json
 "assumptions": [
@@ -186,10 +186,10 @@ Coverage:
 
 "No findings" only means something for code that was read, so every scan says which code that was.
 
-## 5. Model files: `rowan2 check-model`
+## 5. Model files: `rowan check-model`
 
 ```bash
-rowan2 check-model model.pkl
+rowan check-model model.pkl
 ```
 
 ```text
@@ -202,11 +202,11 @@ Coverage:
 
 It checks one file (pickle, PyTorch, safetensors, GGUF, ONNX, Keras and more) without
 loading it, using [Hayward](https://github.com/hedgerow-dev/hayward). Same `-f`, `-o`
-and `--fail-on` options. `rowan2 scan` also checks model files it finds.
+and `--fail-on` options. `rowan scan` also checks model files it finds.
 
 ## 6. Using it from an agent (MCP)
 
-`rowan2-mcp` is an MCP server with four tools:
+`rowan-mcp` is an MCP server with four tools:
 
 - `scan(path, python)`: scans a repo and returns counts and coverage gaps. **It never lists findings.**
 - `check_flow(file, line)`: does untrusted input reach a sink in this statement? A yes comes with the flow.
@@ -218,13 +218,13 @@ list anchored on it and missed other bugs. The agent forms its own hypotheses
 ("this tool argument reaches a shell") and asks `check_flow`. If the answer
 says the file was not fully analyzed, "no flow found" is not evidence of safety.
 
-Example config, with absolute paths (`which rowan2-mcp` prints the server's):
+Example config, with absolute paths (`which rowan-mcp` prints the server's):
 
 ```json
 {
   "mcpServers": {
-    "rowan2": {
-      "command": "/absolute/path/to/rowan2-mcp",
+    "rowan": {
+      "command": "/absolute/path/to/rowan-mcp",
       "env": {
         "ROWAN_MCP_ROOTS": "/absolute/path/to/your-project"
       }
@@ -266,14 +266,14 @@ Django models, LangChain vector stores, LangGraph state, Celery tasks).
 - Template injection and XSS, XXE, open redirect, NoSQL injection, hardcoded secrets.
 - Unsafe deserialization in TypeScript and JavaScript.
 - v1 features: baselines, HTML reports, `hunt`, and the
-  authorization (BOLA/IDOR) pass. Use `rowan` for those.
+  authorization (BOLA/IDOR) pass. They stay in v1 (`rowan-sast` 0.4.x).
 
 ## 8. Troubleshooting
 
 | Symptom | What to do |
 |---|---|
-| `rowan2: command not found` | Add the folder `pipx environment --value PIPX_BIN_DIR` (or `uv tool dir --bin`) prints to your `PATH`. |
-| `self-test`: `opengrep found` fails | Run `rowan install-engine`, then `rowan2 self-test` again. |
+| `rowan: command not found` | Add the folder `pipx environment --value PIPX_BIN_DIR` (or `uv tool dir --bin`) prints to your `PATH`. |
+| `self-test`: `opengrep found` fails | Run `rowan install-engine`, then `rowan self-test` again. |
 | No Python cross-file flows | Check that `engine_version` in the JSON names `basedpyright`. If not, set `ROWAN2_PYRIGHT` to the path of `basedpyright-langserver`. |
 | Many calls unresolved | Pass `--python` with your project's interpreter. |
 | MCP refuses a path | Use an absolute path inside `ROWAN_MCP_ROOTS`; restart the server after changing its config. |

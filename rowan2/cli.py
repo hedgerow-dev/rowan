@@ -33,7 +33,7 @@ def _one_line(text: object) -> str:
 
 
 def _fail(message: str) -> NoReturn:
-    click.echo(f"rowan2: error: {_one_line(message)}", err=True)
+    click.echo(f"rowan: error: {_one_line(message)}", err=True)
     sys.exit(2)
 
 
@@ -79,7 +79,7 @@ def _render(result: ScanResult, fmt: str, note: str | None = None) -> str:
 
 
 @click.group()
-@click.version_option(__version__, prog_name="rowan2")
+@click.version_option(__version__, prog_name="rowan")
 def main():
     """Rowan v2: deterministic evidence for AI and agent code."""
 

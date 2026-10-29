@@ -10,7 +10,7 @@ Every reply is JSON text with sorted keys, so the same question about the same s
 gets the same bytes.
 
 Requires the optional `mcp` dependency: pip install "rowan[mcp]".
-Run with: rowan2-mcp
+Run with: rowan-mcp
 """
 
 import ast
@@ -397,7 +397,7 @@ def build_server():
     """A FastMCP server with the four tools. Raises ImportError without mcp."""
     from mcp.server.fastmcp import FastMCP
 
-    server = FastMCP("rowan2")
+    server = FastMCP("rowan")
     for tool in (scan, check_flow, explain, coverage):
         server.tool()(tool)
     return server

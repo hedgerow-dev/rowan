@@ -1,4 +1,4 @@
-"""Opt-in authorization check (`rowan2 scan --authz`): a Go gin route that is marked
+"""Opt-in authorization check (`rowan scan --authz`): a Go gin route that is marked
 admin or internal but reachable by any logged-in user (CWE-862).
 
 A route is reported when all of these hold:
