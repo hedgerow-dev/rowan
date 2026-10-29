@@ -708,3 +708,31 @@ def guarded_path_join_then_realpath_open_same_join(p):
     if not real.startswith(BASE_DIR + os.sep):
         raise PermissionError(p)
     return open(os.path.join(BASE_DIR, p))  # sink: os.path.join(BASE_DIR, p)
+
+
+# Shapes added in the 2026-10-29 review (#35): each looks like a guard and is not.
+
+
+def kept_first_word_allowlist(cmd):
+    if cmd.split()[0] not in ALLOWED_HOSTS:  # only the first word is checked
+        return None
+    return run(cmd)  # sink: cmd
+
+
+def kept_assert_swallowed(name):
+    try:
+        assert re.fullmatch(NAME_PATTERN, name)
+    except AssertionError:
+        pass
+    return open_file(name)  # sink: name
+
+
+def kept_check_result_ignored(name):
+    re.fullmatch(NAME_PATTERN, name)
+    return open_file(name)  # sink: name
+
+
+def kept_dead_check(name):
+    if not re.fullmatch(NAME_PATTERN, name) and False:
+        return None
+    return open_file(name)  # sink: name
