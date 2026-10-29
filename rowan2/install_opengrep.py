@@ -173,11 +173,16 @@ def verify_signature(binary_path: Path, sig_path: Path, cert_path: Path) -> None
     # this), all other arguments are fixed strings or paths we downloaded.
     result = subprocess.run(  # noqa: S603
         [  # noqa: S607
-            "cosign", "verify-blob",
-            "--certificate", str(cert_path),
-            "--signature", str(sig_path),
-            "--certificate-identity-regexp", _COSIGN_IDENTITY_REGEXP,
-            "--certificate-oidc-issuer", _COSIGN_OIDC_ISSUER,
+            "cosign",
+            "verify-blob",
+            "--certificate",
+            str(cert_path),
+            "--signature",
+            str(sig_path),
+            "--certificate-identity-regexp",
+            _COSIGN_IDENTITY_REGEXP,
+            "--certificate-oidc-issuer",
+            _COSIGN_OIDC_ISSUER,
             str(binary_path),
         ],
         capture_output=True,
@@ -219,12 +224,16 @@ def _verify_with_cosign(
             "a verified install."
         )
         if require_signature:
-            raise RuntimeError(f"{msg}\nRefusing to install unverified. Pass --allow-unverified to override.")
+            raise RuntimeError(
+                f"{msg}\nRefusing to install unverified. Pass --allow-unverified to override."
+            )
         print(f"WARNING: {msg}", file=sys.stderr)
     elif not (sig_url and cert_url):
         msg = f"no .sig/.cert assets found for {asset_name!r} in release {tag}"
         if require_signature:
-            raise RuntimeError(f"{msg}.\nRefusing to install unverified. Pass --allow-unverified to override.")
+            raise RuntimeError(
+                f"{msg}.\nRefusing to install unverified. Pass --allow-unverified to override."
+            )
         print(f"WARNING: {msg} -- skipping signature verification.", file=sys.stderr)
     else:
         sig_path = tmp / f"{asset_name}.sig"
@@ -295,16 +304,30 @@ def install(prefix: Path, require_signature: bool = True, version: str | None = 
     print(f"Installed: {binary_path}")
     print(f"Version: {tag}")
     if str(dest) not in os.environ.get("PATH", ""):
-        print(f"\nNote: add {dest} to your PATH if it isn't already:\n  export PATH=\"{dest}:$PATH\"")
+        print(
+            f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
+        )
     return binary_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Install the Opengrep binary for Rowan taint analysis")
-    parser.add_argument("--prefix", type=Path, default=Path.home() / ".local", help="Install prefix (binary goes to <prefix>/bin)")
-    parser.add_argument("--version", default=None, help=f"Release tag (default {PINNED_VERSION}, hash-verified); other tags or 'latest' need cosign")
+    parser = argparse.ArgumentParser(
+        description="Install the Opengrep binary for Rowan taint analysis"
+    )
     parser.add_argument(
-        "--allow-unverified", action="store_true",
+        "--prefix",
+        type=Path,
+        default=Path.home() / ".local",
+        help="Install prefix (binary goes to <prefix>/bin)",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help=f"Release tag (default {PINNED_VERSION}, hash-verified); other tags or 'latest' need cosign",
+    )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
         help="Install even if cosign or the release's signature assets are unavailable. NOT recommended.",
     )
     args = parser.parse_args()
