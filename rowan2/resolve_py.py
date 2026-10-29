@@ -1077,6 +1077,37 @@ class _Classes:
                     if base is not None and base != (src, q):
                         self.parents.setdefault((src, q), []).append(base)
                         self.children.setdefault(base, []).append((src, q))
+        # A typing.Protocol is implemented without being named as a base: every repo class
+        # with all of its methods, its own or inherited, may be the object at run time, as
+        # crewai's LanceDBStorage and QdrantEdgeStorage implement its StorageBackend. A
+        # protocol of one method is left out: a name like `execute` or `parse` alone
+        # matches unrelated classes (crewai's UpdateHandler.execute and StepExecutor).
+        every = [(src, q) for src in repo.files.values() for q in src.classes]
+        protocols = [c for c in every if self._is_protocol(*c)]
+        methods = {c: self._methods(c) for c in every if protocols and c not in protocols}
+        for proto in protocols:
+            wanted = {m for m in proto[0].classes[proto[1]][1] if not m.startswith("__")}
+            for cls, have in methods.items() if len(wanted) > 1 else ():
+                if wanted <= have and cls not in self.children.get(proto, []):
+                    self.children.setdefault(proto, []).append(cls)
+
+    def _is_protocol(self, src: _Source, q: str) -> bool:
+        for names in src.classes[q][0]:
+            if names[-1] != "Protocol":
+                continue
+            if names[:-1] in (["typing"], ["typing_extensions"]):
+                return True
+            bound = src.bindings.get("Protocol", []) if len(names) == 1 else []
+            if any(b[0] == "import" and b[1] in ("typing", "typing_extensions") for b in bound):
+                return True
+        return False
+
+    def _methods(self, cls: _Class) -> set[str]:
+        """A class's method names, its own and its repo base classes'."""
+        out: set[str] = set()
+        for src, q in [cls, *self._closure(cls, self.parents)]:
+            out |= src.classes[q][1].keys()
+        return out
 
     def _base(self, src: _Source, names: list[str]) -> _Class | None:
         hit = self.repo.name_match(src, names, loose=True)
