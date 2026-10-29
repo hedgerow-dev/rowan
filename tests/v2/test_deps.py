@@ -861,3 +861,17 @@ def test_exploitable_path_output_is_deterministic(fake_app, fake_osv):
     first, _ = _dep_scan(fake_app)
     second, _ = _dep_scan(fake_app)
     assert to_canonical_json(first) == to_canonical_json(second)
+
+
+def test_a_snippet_is_never_read_through_a_symlinked_directory(tmp_path):
+    # A path that passes through a directory symlink out of the repo is not read,
+    # even when its last component is a regular file.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("TOKEN = 'do-not-leak'\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pkg").symlink_to(outside, target_is_directory=True)
+    assert deps._line(repo, repo / "pkg" / "secret.py", 1) == ""
+    assert deps._declared_at(repo, repo / "pkg" / "secret.py", "TOKEN") == (1, "")
+    assert deps._words(repo, repo / "pkg" / "secret.py") == {}

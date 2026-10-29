@@ -389,7 +389,7 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
                 )
                 message = f"The lockfile pins {name} outside the range the manifest declares"
             reported.add(key)
-            declared = declared or _words(root / rel)
+            declared = declared or _words(root, root / rel)
             line, text = declared.get(name.lower(), (1, ""))
             eco = re.sub(r"[^a-z0-9]+", "-", ecosystem.lower()).strip("-") or "unknown"
             step = FlowStep(
@@ -684,7 +684,7 @@ def _finding(
     cves = sorted(a for a in _aliases(meta) if a.startswith("CVE-"))
     if cves and cves[0] != advisory:
         advisory += f" ({cves[0]})"
-    line, text = _declared_at(root / rel, name)
+    line, text = _declared_at(root, root / rel, name)
     declared = FlowStep(
         file=rel, line=line, snippet=text or f"{name} {version}", kind=StepKind.sink
     )
@@ -748,7 +748,7 @@ def _finding(
             file=call.file,
             line=call.line,
             column=call.col + 1,
-            snippet=_line(root / call.file, call.line) or str(call.callee),
+            snippet=_line(root, root / call.file, call.line) or str(call.callee),
             kind=StepKind.sink,
             note=note,
         )
@@ -891,32 +891,34 @@ def _cwe(sca: SCAPass, vuln_id: str) -> str:
     return DEFAULT_CWE
 
 
-def _lines(path: Path) -> list[str]:
-    data = opengrep.read_source(path) or b""
+def _lines(root: Path, path: Path) -> list[str]:
+    """The lines of a repo file: nothing for one read_source would not read from root
+    (a symlink, or a path through a symlinked directory)."""
+    data = opengrep.read_source(path, root) or b""
     text = data.decode("utf-8", errors="replace")
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def _line(path: Path, line: int) -> str:
-    lines = _lines(path)
+def _line(root: Path, path: Path, line: int) -> str:
+    lines = _lines(root, path)
     return lines[line - 1].strip()[:_MAX_SNIPPET] if line <= len(lines) else ""
 
 
-def _words(path: Path) -> dict[str, tuple[int, str]]:
+def _words(root: Path, path: Path) -> dict[str, tuple[int, str]]:
     """Each name-like word in a file, lowercased, with the first line it is on and that
     line's text: one pass for a manifest's many packages, where _declared_at per
     package costs lines times packages."""
     found: dict[str, tuple[int, str]] = {}
-    for i, text in enumerate(_lines(path), 1):
+    for i, text in enumerate(_lines(root, path), 1):
         for word in re.findall(r"[\w.@/-]+", text.lower()):
             found.setdefault(word, (i, text.strip()[:_MAX_SNIPPET]))
     return found
 
 
-def _declared_at(path: Path, name: str) -> tuple[int, str]:
+def _declared_at(root: Path, path: Path, name: str) -> tuple[int, str]:
     """The first line naming the package, and its text; (1, "") when none does."""
     pattern = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
-    for i, text in enumerate(_lines(path), 1):
+    for i, text in enumerate(_lines(root, path), 1):
         if pattern.search(text):
             return i, text.strip()[:_MAX_SNIPPET]
     return 1, ""
