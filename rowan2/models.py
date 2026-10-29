@@ -153,7 +153,8 @@ def discover_models(target: Path) -> list[str]:
         dirnames[:] = [
             d
             for d in dirnames
-            if not (d.startswith(".") or d in skip or (here / d / "pyvenv.cfg").exists())
+            # os.path.exists: Path.exists raises on a directory it may not search
+            if not (d.startswith(".") or d in skip or os.path.exists(here / d / "pyvenv.cfg"))
         ]
         for name in filenames:
             path = here / name

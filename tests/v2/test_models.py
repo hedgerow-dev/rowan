@@ -9,10 +9,12 @@ import json
 import os
 import pickle
 import struct
+import sys
 import zipfile
 from pathlib import Path
 
 import hayward
+import pytest
 from click.testing import CliRunner
 
 from rowan2 import models
@@ -234,3 +236,17 @@ def test_directory_scan_includes_model_findings(tmp_path):
     assert [f.rule for f in result.findings] == ["model-pickle-denied-callable"]
     assert result.coverage["models"].files_parsed == 1
     assert "hayward" in result.engine_version
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file modes")
+def test_an_unreadable_directory_does_not_stop_model_discovery(tmp_path):
+    # Path.exists raises on a directory it may not search; the other discoveries
+    # already use os.path.exists for the virtualenv check.
+    (tmp_path / "model.pkl").write_bytes(pickle.dumps({"a": 1}))
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert models.discover_models(tmp_path) == ["model.pkl"]
+    finally:
+        locked.chmod(0o755)

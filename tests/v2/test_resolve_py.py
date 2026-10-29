@@ -659,3 +659,16 @@ def test_the_cache_key_hashes_an_oversized_file_without_holding_it_whole(tmp_pat
     (tmp_path / "big.py").write_text("x = 2\n" * 200_000)
     assert resolve_py._tree(tmp_path)["big.py"] != first["big.py"]
     assert resolve_py._tree(tmp_path)["ok.py"] == first["ok.py"]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file modes")
+def test_an_unreadable_directory_does_not_stop_the_cache_tree(tmp_path):
+    # Path.exists raises on a directory it may not search.
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert list(resolve_py._tree(tmp_path)) == ["a.py"]
+    finally:
+        locked.chmod(0o755)

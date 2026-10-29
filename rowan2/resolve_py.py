@@ -1315,7 +1315,12 @@ def _tree(root: Path) -> dict[str, str]:
 def _unimportable(parent: Path, name: str) -> bool:
     """No import can pass through a dot-directory or bytecode cache, and a virtualenv's
     packages are reached only as the interpreter's own search path."""
-    return name.startswith(".") or name == "__pycache__" or (parent / name / "pyvenv.cfg").exists()
+    # os.path.exists: Path.exists raises on a directory it may not search
+    return (
+        name.startswith(".")
+        or name == "__pycache__"
+        or os.path.exists(parent / name / "pyvenv.cfg")
+    )
 
 
 def _sha256(path: Path) -> str:
