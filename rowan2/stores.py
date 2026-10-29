@@ -189,9 +189,8 @@ def _parse(root: Path, rel: str) -> _Module | None:
     tree = None if data is None else opengrep.parse_python(data)
     if tree is None:
         return None
-    starts = [0]
-    for line in data.split(b"\n")[:-1]:
-        starts.append(starts[-1] + len(line) + 1)
+    # ast ends a line at \r\n, \r or \n, as crossfile's line tables do
+    starts = [0] + [m.end() for m in re.finditer(rb"\r\n|\r|\n", data)]
     parts = list(Path(rel).with_suffix("").parts)  # as rowan2.resolve_py names modules
     name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
     mod = _Module(rel, name, tree, starts)

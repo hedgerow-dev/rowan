@@ -6,6 +6,7 @@ safe case per store kind. A vulnerable case marks each expected sink line with
 `# expect: store`; a case without markers must stay clean.
 """
 
+import ast
 import re
 from functools import cache
 from pathlib import Path
@@ -221,3 +222,16 @@ def test_deep_or_odd_files_are_left_out_not_a_crash(tmp_path):
         },
     )
     assert [w.file for w in writes] == ["app/views.py"]
+
+
+@pytest.mark.parametrize("newline", [b"\r", b"\r\n", b"\n"])
+def test_byte_spans_hold_for_every_line_ending(tmp_path, newline):
+    # ast ends a line at \r, \r\n or \n; a span computed from \n alone would point past
+    # the line table for a file using \r, and crash the scan.
+    lines = [b"import os", b"", b"def f(name):", b"    return os.path.join('a', name)", b""]
+    (tmp_path / "m.py").write_bytes(newline.join(lines))
+    mod = stores._parse(tmp_path, "m.py")
+    call = next(n for n in ast.walk(mod.tree) if isinstance(n, ast.Call))
+    start, end = mod.span(call)
+    data = (tmp_path / "m.py").read_bytes()
+    assert data[start:end] == b"os.path.join('a', name)"
