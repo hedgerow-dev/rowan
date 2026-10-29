@@ -125,9 +125,9 @@ def set_parallel_runs(n: int) -> None:
     _SLOTS = threading.BoundedSemaphore(n)
 
 
-# Database and ORM reads, as sanitizers for the question "what reaches this function's
-# return value?". A record fetched by an attacker-supplied key, as in
-# `get_job_by_id(job_id)`, is the database's data, not the attacker's: the key picks
+# Database and ORM reads, as sanitizers for the questions "what reaches this function's
+# return value?" and "what reaches this call's argument?". A record fetched by an
+# attacker-supplied key, as in `get_job_by_id(job_id)`, is the database's data, not the attacker's: the key picks
 # a row, it does not write one. What an attacker stored earlier is a different taint
 # ("store") with its own sources. Without this, Opengrep's argument-to-result
 # pass-through marks every lookup helper as returning its parameter. The receiver must
@@ -139,54 +139,64 @@ _DB_HANDLE = (
     r"(?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|engine|session"
     r"|sess|tx|txn|transaction)|.*\.cursor\(\))$"
 )
-_DB_READS = (
-    {
-        "patterns": [
-            {
-                "pattern-either": [
-                    {"pattern": f"$DB.{m}(...)"}
-                    for m in (
-                        "execute",
-                        "exec",  # SQLModel's Session.exec
-                        "scalar",
-                        "scalars",
-                        "query",
-                        "fetchone",
-                        "fetchall",
-                        "fetchmany",
-                        "fetch",
-                        "fetchrow",
-                        "fetchval",
-                    )
-                ]
-            },
-            {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}},
-        ]
-    },
-    {
-        "patterns": [
-            {"pattern": "$DB.get($MODEL, ...)"},
-            {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}},
-            {
-                "metavariable-regex": {
-                    "metavariable": "$MODEL",
-                    "regex": r"^([A-Za-z_]\w*\.)*[A-Z][a-z]\w*$",
-                }
-            },
-        ]
-    },
-    {
-        "patterns": [
-            {"pattern": "$M.objects.$F(...)"},
-            {
-                "metavariable-regex": {
-                    "metavariable": "$F",
-                    "regex": r"^a?(get|filter|exclude|all|first|last|values|values_list|in_bulk)$",
-                }
-            },
-        ]
-    },
+_DB_READ_METHODS = (
+    "execute",
+    "exec",  # SQLModel's Session.exec
+    "scalar",
+    "scalars",
+    "query",
+    "fetchone",
+    "fetchall",
+    "fetchmany",
+    "fetch",
+    "fetchrow",
+    "fetchval",
 )
+
+
+_DB_GET = {
+    "patterns": [
+        {"pattern": "$DB.get($MODEL, ...)"},
+        {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}},
+        {
+            "metavariable-regex": {
+                "metavariable": "$MODEL",
+                "regex": r"^([A-Za-z_]\w*\.)*[A-Z][a-z]\w*$",
+            }
+        },
+    ]
+}
+_DJANGO_READS = {
+    "patterns": [
+        {"pattern": "$M.objects.$F(...)"},
+        {
+            "metavariable-regex": {
+                "metavariable": "$F",
+                "regex": r"^a?(get|filter|exclude|all|first|last|values|values_list|in_bulk)$",
+            }
+        },
+    ]
+}
+
+
+def _db_reads(asked: frozenset[str] = frozenset(), exact: bool = False) -> tuple[dict, ...]:
+    """The database reads as sanitizer patterns. For an argument question the calls
+    asked about are left out, since a repo wrapper such as `db.query(name)` is what the
+    question follows, and `exact` keeps the asked argument nested inside a read, as
+    `session.execute(apply_owner(stmt, owner))` (opaque_sanitizers)."""
+    methods = [m for m in _DB_READ_METHODS if m not in asked]
+    out = []
+    if methods:
+        either = {"pattern-either": [{"pattern": f"$DB.{m}(...)"} for m in methods]}
+        handle = {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}}
+        out.append({"patterns": [either, handle]})
+    if "get" not in asked:
+        out.append(_DB_GET)
+    out.append(_DJANGO_READS)
+    return tuple({**p, "exact": True} if exact else p for p in out)
+
+
+_DB_READS = _db_reads()
 
 _BUILTIN_METHODS = frozenset(
     name
@@ -2618,7 +2628,12 @@ class _Walk:
                 for i, batch in enumerate(self.batches(arg_names)):
                     sinks = _arg_sinks(batch, self.syntax)
                     files = sorted({path for name in batch for path, _ in arg_names[name]})
-                    rules = self.rules(f"xf-flow{i}", cls, sinks, files, real=True, asked=batch)
+                    # A row read by the key and handed on as an argument is the
+                    # database's, as when it is returned (_DB_READS).
+                    reads = _db_reads(frozenset(batch), exact=True)
+                    rules = self.rules(
+                        f"xf-flow{i}", cls, sinks, files, real=True, asked=batch, extra=reads
+                    )
                     groups.append((files, rules))
                 if ret_names:
                     # Return values get rules of their own, with database reads as

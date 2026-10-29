@@ -30,6 +30,18 @@ sources:
       FastAPI (and Flask 2 shortcut routes) bind path and query parameters to
       the handler's typed arguments. Only string-like annotations count, so
       injected dependencies (Depends, Request, Session) are not sources.
+      `str` or `bytes` may be wrapped in Annotated[...] (FastAPI's documented
+      form for Query, Path, Header, Body, Form and Cookie), Optional[...],
+      Union[..., None], `| None` or a list, nested in any order. int, bool,
+      UUID and Literal parameters are not sources: FastAPI has already
+      rejected a value that is not one of them. `Annotated[str, Depends(...)]`
+      is an injected value, not client input. `Any` and unannotated
+      parameters are left out. Real FastAPI handlers rarely have them: letta,
+      langflow, open-webui and chainlit have two between them, an unused
+      deprecated path parameter and open-webui's `db=None` session slot.
+      Unannotated arguments of a `@mock.patch(...)` test (`patch` resolves
+      like a PATCH route) are mocks, so taking them would add false
+      positives for almost no recall.
     opengrep:
       patterns:
         - pattern-either:
@@ -44,10 +56,46 @@ sources:
         - metavariable-regex:
             metavariable: $METHOD
             regex: ^(get|post|put|patch|delete|api_route)$
-        - metavariable-regex:
-            metavariable: $TYPE
-            regex: ^(str|bytes|Optional\[str\]|str \| None|list\[str\]|List\[str\])$
-        - pattern: $PARAM
+        # A nested `patterns` binds $PARAM and $TYPE again (see
+        # py-fastapi-body-model). A `def` pattern also matches `async def`.
+        # metavariable-pattern finds its pattern anywhere inside $TYPE, so a
+        # bare `str` is checked by regex and only wrapped forms by pattern,
+        # so a `str` dict key does not make `dict[str, int]` a source.
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: ^(str|bytes)$
+                - pattern: $PARAM
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-pattern:
+                    metavariable: $TYPE
+                    patterns:
+                      - pattern-either:
+                          - pattern: Annotated[$T, ...]
+                          - pattern: Optional[$T]
+                          - pattern: Union[$T, None]
+                          - pattern: Union[None, $T]
+                          - pattern: $T | None
+                          - pattern: None | $T
+                          - pattern: list[$T]
+                          - pattern: List[$T]
+                      - metavariable-regex:
+                          metavariable: $T
+                          regex: ^(str|bytes)$
+                - pattern: $PARAM
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+              ...
 
   - id: py-starlette-request
     kind: http_input
@@ -207,8 +255,9 @@ sources:
     reason: >
       Django puts uploaded files in the uppercase FILES MultiValueDict of the
       HttpRequest, the same attribute shape as GET and POST. The raw
-      `request.body` is left out because `.body` is too common an attribute
-      name (email and HTTP client messages have one) to match by shape.
+      `request.body` is too common an attribute name (email and HTTP client
+      messages have one) to match by shape here; py-django-request-body
+      takes it where the receiver is known to be the HttpRequest.
     opengrep:
       pattern: $REQ.FILES
 
@@ -219,6 +268,8 @@ sources:
       A FastAPI handler argument annotated UploadFile is a file the client
       uploaded; its read() returns the client's bytes. py-fastapi-route-param
       only takes string-like annotations, so uploads need their own source.
+      The annotation is unwrapped the same way, so
+      `Annotated[UploadFile, File()]`, FastAPI's documented form, counts.
     opengrep:
       patterns:
         - pattern-either:
@@ -233,10 +284,38 @@ sources:
         - metavariable-regex:
             metavariable: $METHOD
             regex: ^(get|post|put|patch|delete|api_route)$
-        - metavariable-regex:
-            metavariable: $TYPE
-            regex: ^(UploadFile|Optional\[UploadFile\]|UploadFile \| None|list\[UploadFile\]|List\[UploadFile\])$
-        - pattern: $PARAM
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: ^UploadFile$
+                - pattern: $PARAM
+            - patterns:
+                - pattern-inside: |
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - metavariable-pattern:
+                    metavariable: $TYPE
+                    patterns:
+                      - pattern-either:
+                          - pattern: Annotated[$T, ...]
+                          - pattern: Optional[$T]
+                          - pattern: Union[$T, None]
+                          - pattern: Union[None, $T]
+                          - pattern: $T | None
+                          - pattern: None | $T
+                          - pattern: list[$T]
+                          - pattern: List[$T]
+                      - metavariable-regex:
+                          metavariable: $T
+                          regex: ^UploadFile$
+                - pattern: $PARAM
+        - pattern-not-inside: |
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
 
   - id: py-http-server-handler
     kind: http_input
@@ -617,6 +696,216 @@ sources:
             - pattern-either:
                 - pattern: $CLIENT.receive_response()
                 - pattern: $CLIENT.receive_messages()
+
+  - id: py-openai-responses
+    kind: llm_output
+    language: python
+    reason: >
+      The OpenAI SDK's Responses API, client.responses.create, returns the
+      model's reply as output_text and as output items. Real callers often
+      pass the request as **kwargs, so there is no model= to key on; instead
+      the client must be built from openai.OpenAI, AsyncOpenAI, AzureOpenAI or
+      AsyncAzureOpenAI in the same scope, at module level, or as an attribute
+      set in a method of the same class. A forms or survey API's
+      responses.create on any other client does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: openai.OpenAI
+              - pattern: openai.AsyncOpenAI
+              - pattern: openai.AzureOpenAI
+              - pattern: openai.AsyncAzureOpenAI
+        - pattern: $CLIENT.responses.create(...)
+
+  - id: py-anthropic-messages-stream
+    kind: llm_output
+    language: python
+    reason: >
+      The Anthropic SDK's streaming helper, `with client.messages.stream(...)
+      as stream`, yields the model's reply through text_stream,
+      get_final_text and get_final_message (beta.messages.stream too). The
+      client must be built from anthropic.Anthropic, AsyncAnthropic or the
+      Client alias in the same scope, at module level, or as an attribute set
+      in a method of the same class, so a chat service's messages.stream
+      does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: anthropic.Anthropic
+              - pattern: anthropic.AsyncAnthropic
+              - pattern: anthropic.Client
+              - pattern: anthropic.AsyncClient
+        - pattern-either:
+            - pattern: $CLIENT.messages.stream(...)
+            - pattern: $CLIENT.beta.messages.stream(...)
+
+  - id: py-litellm-completion
+    kind: llm_output
+    language: python
+    reason: >
+      litellm.completion and litellm.acompletion call any provider's model
+      and return an OpenAI-shaped reply whose choices hold the model's text.
+      Import-qualified, so another module's completion function (shell
+      tab-completion helpers, for one) does not match.
+    opengrep:
+      pattern-either:
+        - pattern: litellm.completion(...)
+        - pattern: litellm.acompletion(...)
+
+  - id: py-ollama-chat
+    kind: llm_output
+    language: python
+    reason: >
+      The ollama library's chat and generate, as module functions or on an
+      ollama.Client or AsyncClient, return the local model's reply. The
+      module functions are import-qualified, and a client must be built from
+      ollama.Client or AsyncClient in the same scope, at module level, or as
+      an attribute set in a method of the same class, because chat and
+      generate are common method names (a Slack client's chat, for one).
+    opengrep:
+      pattern-either:
+        - pattern: ollama.chat(...)
+        - pattern: ollama.generate(...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    $CLIENT = $CTOR(...)
+                    ...
+                - pattern-inside: |
+                    class $CLASS(...):
+                      ...
+                      def $INIT(...):
+                        ...
+                        $CLIENT = $CTOR(...)
+                      ...
+            - metavariable-pattern:
+                metavariable: $CTOR
+                pattern-either:
+                  - pattern: ollama.Client
+                  - pattern: ollama.AsyncClient
+            - pattern-either:
+                - pattern: $CLIENT.chat(...)
+                - pattern: $CLIENT.generate(...)
+
+  - id: py-google-genai
+    kind: llm_output
+    language: python
+    reason: >
+      The Google GenAI SDK's client.models.generate_content and
+      generate_content_stream (and their client.aio twins) return the
+      model's reply as text and candidates. The client must be built from
+      google.genai.Client in the same scope, at module level, or as an
+      attribute set in a method of the same class, so another SDK's
+      models.generate_content does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = google.genai.Client(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = google.genai.Client(...)
+                  ...
+        - pattern-either:
+            - pattern: $CLIENT.models.generate_content(...)
+            - pattern: $CLIENT.models.generate_content_stream(...)
+            - pattern: $CLIENT.aio.models.generate_content(...)
+            - pattern: $CLIENT.aio.models.generate_content_stream(...)
+
+  - id: py-bedrock-runtime
+    kind: llm_output
+    language: python
+    reason: >
+      AWS Bedrock's runtime client returns the model's reply from converse
+      and converse_stream, and as a JSON body from invoke_model and
+      invoke_model_with_response_stream. The client must be built by
+      boto3.client("bedrock-runtime") in the same scope, at module level, or
+      as an attribute set in a method of the same class, so other boto3
+      service clients and other libraries' invoke_model do not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = boto3.client("bedrock-runtime", ...)
+                ...
+            - pattern-inside: |
+                $CLIENT = boto3.client(..., service_name="bedrock-runtime", ...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = boto3.client("bedrock-runtime", ...)
+                  ...
+        - pattern-either:
+            - pattern: $CLIENT.converse(...)
+            - pattern: $CLIENT.converse_stream(...)
+            - pattern: $CLIENT.invoke_model(...)
+            - pattern: $CLIENT.invoke_model_with_response_stream(...)
+
+  - id: py-cohere-chat
+    kind: llm_output
+    language: python
+    reason: >
+      The Cohere SDK's chat and chat_stream return the model's reply (text
+      in v1, message.content in v2). The client must be built from
+      cohere.Client, ClientV2, AsyncClient or AsyncClientV2 in the same
+      scope, at module level, or as an attribute set in a method of the same
+      class, because chat is a common method name.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: cohere.Client
+              - pattern: cohere.ClientV2
+              - pattern: cohere.AsyncClient
+              - pattern: cohere.AsyncClientV2
+        - pattern-either:
+            - pattern: $CLIENT.chat(...)
+            - pattern: $CLIENT.chat_stream(...)
 
   # TypeScript and JavaScript. `language: typescript` runs on .js files too
   # (rowan2.rules.OPENGREP_LANGUAGES). Opengrep ignores `async` and the
@@ -1448,3 +1737,116 @@ sources:
                 metavariable: $CALL
                 regex: ^(?:call|chat|generate)$
         - pattern: '($M: AiMessage).text()'
+
+  - id: py-drf-request
+    kind: http_input
+    language: python
+    reason: >
+      Django REST Framework hands a view the client's parsed body as
+      request.data and the query string as request.query_params, beside
+      Django's body, headers, META and COOKIES. `.data` and `.body` are
+      common attribute names, so the request must be the `request`
+      parameter of a method, or `self.request`, in a class whose base
+      resolves to rest_framework's APIView or one of its generics or
+      viewsets classes, or the `request` parameter of a function decorated
+      with rest_framework.decorators.api_view. The cost is recall: a view
+      that subclasses the project's own base view is not a source until the
+      resolver can tell the class.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-inside: |
+                class $CLS(..., $BASE, ...):
+                  ...
+            - metavariable-pattern:
+                metavariable: $BASE
+                pattern-either:
+                  - pattern: rest_framework.views.APIView
+                  - pattern: rest_framework.generics.$VIEW
+                  - pattern: rest_framework.viewsets.$VIEW
+            - pattern-either:
+                - patterns:
+                    - pattern-inside: |
+                        def $METHOD(self, request, ...):
+                          ...
+                    - pattern-either:
+                        - pattern: request.data
+                        - pattern: request.query_params
+                        - pattern: request.body
+                        - pattern: request.headers
+                        - pattern: request.META
+                        - pattern: request.COOKIES
+                - pattern: self.request.data
+                - pattern: self.request.query_params
+                - pattern: self.request.body
+                - pattern: self.request.headers
+                - pattern: self.request.META
+                - pattern: self.request.COOKIES
+        - patterns:
+            - pattern-inside: |
+                @rest_framework.decorators.api_view(...)
+                def $FUNC(request, ...):
+                  ...
+            - pattern-either:
+                - pattern: request.data
+                - pattern: request.query_params
+                - pattern: request.body
+                - pattern: request.headers
+                - pattern: request.META
+                - pattern: request.COOKIES
+
+  - id: py-django-request-body
+    kind: http_input
+    language: python
+    reason: >
+      Django views read JSON bodies as json.loads(request.body), and headers,
+      the WSGI environ and cookies from request.headers, request.META and
+      request.COOKIES. `.body` and `.headers` are common attribute names
+      (email messages, HTTP client requests and responses have them), so the
+      receiver must be a parameter annotated django.http.HttpRequest, or an
+      unannotated parameter named `request` in a module that imports django,
+      Django's own naming for a view's first argument. A `request` annotated
+      with any other type, such as a requests.PreparedRequest, is not a
+      source.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $MOD
+                    ...
+                - pattern-inside: |
+                    import $MOD.$SUB
+                    ...
+                - pattern-inside: |
+                    from $MOD import $NAME
+                    ...
+                - pattern-inside: |
+                    from $MOD.$SUB import $NAME
+                    ...
+                - pattern-inside: |
+                    from $MOD.$SUB.$SUB2 import $NAME
+                    ...
+            - metavariable-regex:
+                metavariable: $MOD
+                regex: ^django$
+            - pattern-inside: |
+                def $FUNC(..., request, ...):
+                  ...
+            - pattern-not-inside: |
+                def $FUNC(..., request: $TYPE, ...):
+                  ...
+            - pattern-either:
+                - pattern: request.body
+                - pattern: request.headers
+                - pattern: request.META
+                - pattern: request.COOKIES
+        - patterns:
+            - pattern-inside: |
+                def $FUNC(..., $REQ: django.http.HttpRequest, ...):
+                  ...
+            - pattern-either:
+                - pattern: $REQ.body
+                - pattern: $REQ.headers
+                - pattern: $REQ.META
+                - pattern: $REQ.COOKIES

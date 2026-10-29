@@ -85,6 +85,20 @@ _ENTRY = {
     "kickoff_for_each",
     "Task",
     "query",
+    # Raw SDK clients (litellm, ollama, Google GenAI, Bedrock, Cohere). These names
+    # are common, but a call only counts here when a prompt sink matched inside it,
+    # and those sinks require the client's own import or constructor.
+    "completion",
+    "acompletion",
+    "chat",
+    "chat_stream",
+    "generate",
+    "generate_content",
+    "generate_content_stream",
+    "converse",
+    "converse_stream",
+    "invoke_model",
+    "invoke_model_with_response_stream",
 }
 _MAX_DEPTH = 4
 

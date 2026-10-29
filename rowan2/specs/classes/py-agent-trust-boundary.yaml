@@ -49,16 +49,15 @@ sinks:
   - id: openai-messages
     reason: >
       The OpenAI SDK takes the conversation as messages= (chat completions,
-      beta parse) or input= (responses). The `model=` requirement of the
-      llm_output source is not repeated: these method chains are specific
-      enough on their own.
+      beta parse). The `model=` requirement of the llm_output source is not
+      repeated: these method chains are specific enough on their own. The
+      Responses API is the openai-responses sink.
     opengrep:
       patterns:
         - pattern-either:
             - pattern: $CLIENT.chat.completions.create(..., messages=$IN, ...)
             - pattern: $CLIENT.chat.completions.parse(..., messages=$IN, ...)
             - pattern: $CLIENT.beta.chat.completions.parse(..., messages=$IN, ...)
-            - pattern: $CLIENT.responses.create(..., input=$IN, ...)
         - focus-metavariable: $IN
 
   - id: anthropic-messages
@@ -119,6 +118,210 @@ sinks:
                 - pattern: claude_agent_sdk.query($IN, ...)
             - focus-metavariable: $IN
 
+  - id: openai-responses
+    reason: >
+      The OpenAI Responses API takes the conversation as input=. As the
+      py-openai-responses source requires, the client must be built from
+      openai.OpenAI, AsyncOpenAI, AzureOpenAI or AsyncAzureOpenAI in the same
+      scope, at module level, or in a method of the same class, so a forms
+      API's responses.create does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: openai.OpenAI
+              - pattern: openai.AsyncOpenAI
+              - pattern: openai.AzureOpenAI
+              - pattern: openai.AsyncAzureOpenAI
+        - pattern-either:
+            - pattern: $CLIENT.responses.create(..., input=$IN, ...)
+        - focus-metavariable: $IN
+
+  - id: anthropic-messages-stream
+    reason: >
+      The Anthropic SDK's streaming helper takes the conversation as
+      messages=. The client must be built from an anthropic client class, as
+      the py-anthropic-messages-stream source requires, so a chat service's
+      messages.stream does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: anthropic.Anthropic
+              - pattern: anthropic.AsyncAnthropic
+              - pattern: anthropic.Client
+              - pattern: anthropic.AsyncClient
+        - pattern-either:
+            - pattern: $CLIENT.messages.stream(..., messages=$IN, ...)
+            - pattern: $CLIENT.beta.messages.stream(..., messages=$IN, ...)
+        - focus-metavariable: $IN
+
+  - id: litellm-messages
+    reason: >
+      litellm.completion and acompletion take the conversation as messages=
+      or as the second positional argument. Import-qualified, as the
+      py-litellm-completion source is.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: litellm.completion(..., messages=$IN, ...)
+            - pattern: litellm.completion($MODEL, $IN, ...)
+            - pattern: litellm.acompletion(..., messages=$IN, ...)
+            - pattern: litellm.acompletion($MODEL, $IN, ...)
+        - focus-metavariable: $IN
+
+  - id: ollama-prompt
+    reason: >
+      ollama's chat takes messages= and generate takes prompt= (or either as
+      the second positional argument), as module functions or on a client.
+      Module functions are import-qualified and a client must be built from
+      ollama.Client or AsyncClient, as the py-ollama-chat source requires,
+      because chat and generate are common method names.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: ollama.chat(..., messages=$IN, ...)
+                - pattern: ollama.chat($MODEL, $IN, ...)
+                - pattern: ollama.generate(..., prompt=$IN, ...)
+                - pattern: ollama.generate($MODEL, $IN, ...)
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    $CLIENT = $CTOR(...)
+                    ...
+                - pattern-inside: |
+                    class $CLASS(...):
+                      ...
+                      def $INIT(...):
+                        ...
+                        $CLIENT = $CTOR(...)
+                      ...
+            - metavariable-pattern:
+                metavariable: $CTOR
+                pattern-either:
+                  - pattern: ollama.Client
+                  - pattern: ollama.AsyncClient
+            - pattern-either:
+                - pattern: $CLIENT.chat(..., messages=$IN, ...)
+                - pattern: $CLIENT.chat($MODEL, $IN, ...)
+                - pattern: $CLIENT.generate(..., prompt=$IN, ...)
+                - pattern: $CLIENT.generate($MODEL, $IN, ...)
+            - focus-metavariable: $IN
+
+  - id: google-genai-contents
+    reason: >
+      The Google GenAI SDK's generate_content and generate_content_stream
+      take the prompt as contents=. The client must be built from
+      google.genai.Client, as the py-google-genai source requires.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = google.genai.Client(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = google.genai.Client(...)
+                  ...
+        - pattern-either:
+            - pattern: $CLIENT.models.generate_content(..., contents=$IN, ...)
+            - pattern: $CLIENT.models.generate_content_stream(..., contents=$IN, ...)
+            - pattern: $CLIENT.aio.models.generate_content(..., contents=$IN, ...)
+            - pattern: $CLIENT.aio.models.generate_content_stream(..., contents=$IN, ...)
+        - focus-metavariable: $IN
+
+  - id: bedrock-runtime-prompt
+    reason: >
+      AWS Bedrock's runtime client takes the conversation as messages= on
+      converse and converse_stream, and the request as body= on invoke_model
+      and invoke_model_with_response_stream. The client must be built by
+      boto3.client("bedrock-runtime"), as the py-bedrock-runtime source
+      requires.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = boto3.client("bedrock-runtime", ...)
+                ...
+            - pattern-inside: |
+                $CLIENT = boto3.client(..., service_name="bedrock-runtime", ...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = boto3.client("bedrock-runtime", ...)
+                  ...
+        - pattern-either:
+            - pattern: $CLIENT.converse(..., messages=$IN, ...)
+            - pattern: $CLIENT.converse_stream(..., messages=$IN, ...)
+            - pattern: $CLIENT.invoke_model(..., body=$IN, ...)
+            - pattern: $CLIENT.invoke_model_with_response_stream(..., body=$IN, ...)
+        - focus-metavariable: $IN
+
+  - id: cohere-chat
+    reason: >
+      The Cohere SDK's chat and chat_stream take the conversation as
+      messages= (v2) or message= (v1). The client must be built from a cohere
+      client class, as the py-cohere-chat source requires, because chat is a
+      common method name.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $CLIENT = $CTOR(...)
+                ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = $CTOR(...)
+                  ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: cohere.Client
+              - pattern: cohere.ClientV2
+              - pattern: cohere.AsyncClient
+              - pattern: cohere.AsyncClientV2
+        - pattern-either:
+            - pattern: $CLIENT.chat(..., messages=$IN, ...)
+            - pattern: $CLIENT.chat(..., message=$IN, ...)
+            - pattern: $CLIENT.chat_stream(..., messages=$IN, ...)
+            - pattern: $CLIENT.chat_stream(..., message=$IN, ...)
+        - focus-metavariable: $IN
+
 # Paths are relative to tests/v2/fixtures/rules. The sink marked `# expect:`
 # is the privileged tool's own sink (or the sink the reply reaches), since
 # that is where a finding of this class ends; its source kind is the kind
@@ -132,8 +335,17 @@ fixtures:
     - agent/cross_file/langchain_fetch_and_shell
     - agent/cross_file/openai_tool_loop
     - agent/cross_file/pydantic_ai_decorator_tool
+    - agent/cross_file/openai_responses_tool_loop
+    - agent/cross_file/anthropic_stream_tool_loop
+    - agent/cross_file/litellm_tool_loop
+    - agent/cross_file/ollama_tool_loop
+    - agent/cross_file/google_genai_tool_loop
+    - agent/cross_file/bedrock_tool_loop
+    - agent/cross_file/cohere_tool_loop
   safe:
     - agent/cross_file/safe_no_privileged_tool
     - agent/cross_file/safe_constant_prompt
     - agent/cross_file/safe_sanitized_tool
     - agent/safe_prompt_without_agent.py
+    - agent/safe_sdk_clients_without_tools.py
+    - agent/cross_file/safe_lookalike_model_methods

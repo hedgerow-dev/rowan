@@ -73,11 +73,23 @@ fixtures:
     - command/http_flask_os_system.py
     - command/http_fastapi_shell_true.py
     - command/http_django_popen.py
+    - command/http_fastapi_annotated_params.py
+    - command/http_drf_views.py
+    - command/http_django_body_meta.py
     - command/tool_langchain_decorator.py
     - command/tool_basetool_run.py
     - command/llm_openai_os_system.py
     - command/llm_anthropic_shell.py
     - command/llm_langchain_invoke.py
+    - command/llm_openai_tool_call_args.py
+    - command/llm_anthropic_tool_use_input.py
+    - command/llm_openai_responses.py
+    - command/llm_anthropic_stream.py
+    - command/llm_litellm.py
+    - command/llm_ollama.py
+    - command/llm_google_genai.py
+    - command/llm_bedrock.py
+    - command/llm_cohere.py
     # Cross-file flows, copied from benchmark/ground_truth/cross_file. Found
     # only when the call resolver runs (rowan2.crossfile).
     - command/cross_file/aliased_from_import
@@ -99,6 +111,14 @@ fixtures:
     - command/safe_list_form.py
     - command/safe_constant_command.py
     - command/safe_unrelated_receivers.py
+    - command/safe_fastapi_typed_params.py
+    - command/safe_unrelated_data_body.py
+    - command/safe_responses_create_unrelated.py
+    - command/safe_messages_stream_unrelated.py
+    - command/safe_completion_unrelated.py
+    - command/safe_chat_generate_unrelated.py
+    - command/safe_generate_content_unrelated.py
+    - command/safe_invoke_model_unrelated.py
     # Copied from benchmark/ground_truth/cross_file. Every file there holds
     # either the source or the sink, never both, so these check that the
     # cross-file layer does not join flows that do not exist.

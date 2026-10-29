@@ -326,7 +326,7 @@ def test_every_spec_sink_callee_is_an_entry():
             for key, value in node.items():
                 if key == "pattern":
                     callees.add(re.search(r"([A-Za-z_]\w*)\(", value).group(1))
-                else:
+                elif key != "metavariable-pattern":  # names a client constructor
                     walk(value)
         elif isinstance(node, list):
             for item in node:

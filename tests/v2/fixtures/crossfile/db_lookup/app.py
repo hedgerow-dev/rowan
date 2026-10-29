@@ -2,7 +2,17 @@ import os
 
 from fastapi import FastAPI
 
-from store import find_owner, get_by_owner, get_job, get_job_by_name, job_label
+from store import (
+    JobDb,
+    announce_by_id,
+    find_owner,
+    get_by_owner,
+    get_job,
+    get_job_by_name,
+    job_label,
+    rerun_by_id,
+    run_filtered,
+)
 
 app = FastAPI()
 
@@ -35,3 +45,27 @@ def echo_label(job_id: str):
 async def run_for_owner(owner: str):
     job = await get_by_owner(owner)
     os.system(job.command)
+
+
+@app.post("/jobs/{job_id}/rerun")
+async def rerun_job(job_id: str):
+    # The row found by the key is handed on, as an argument, to a helper that
+    # runs its command: still the database's value, not the caller's.
+    await rerun_by_id(job_id)
+
+
+@app.post("/jobs/{job_id}/announce")
+def announce_job(job_id: str):
+    # The key itself is handed on: the caller's value.
+    announce_by_id(job_id)
+
+
+@app.get("/jobs/by-name/{name}")
+def list_named(name: str):
+    db = JobDb()
+    return db.query(name).fetchall()
+
+
+@app.get("/jobs/filtered/{owner}")
+def filtered(owner: str):
+    return run_filtered(owner)

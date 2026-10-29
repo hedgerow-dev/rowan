@@ -166,6 +166,7 @@ fixtures:
     - deserialize/http_flask_pickle_upload.py
     - deserialize/http_flask_yaml_config.py
     - deserialize/http_fastapi_upload.py
+    - deserialize/http_fastapi_upload_annotated.py
     - deserialize/http_django_numpy_upload.py
     - deserialize/tool_langchain_torch_load.py
     - deserialize/tool_basetool_dill.py
