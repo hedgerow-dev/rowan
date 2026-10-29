@@ -39,7 +39,24 @@ class _Cached:
 # Resolved repo root -> its latest scan. A rescan replaces the entry when anything the
 # scan read (source, model and config files, and the TypeScript compiler's other
 # inputs) or the interpreter changed.
+#
+# Bounded: only the most recently scanned repos are kept (insertion order, oldest
+# first). A long-lived server that scans many repos must not grow without bound,
+# and stale entries must not keep making relative-path calls fail as ambiguous.
+# Five is a handful, not a measurement: an agent normally works in one repo at a
+# time, and a dropped repo is simply rescanned on demand, its old finding ids
+# then no longer resolving in explain.
+_MAX_CACHED_SCANS = 5
 _CACHE: dict[Path, _Cached] = {}
+
+
+def _remember(root: Path, cached: _Cached) -> None:
+    """Keep `cached` as the most recently scanned repo, dropping the oldest past
+    the bound. Re-scanning a cached repo refreshes it, including a cache hit."""
+    _CACHE.pop(root, None)
+    _CACHE[root] = cached
+    while len(_CACHE) > _MAX_CACHED_SCANS:
+        _CACHE.pop(next(iter(_CACHE)))
 
 
 def _json(doc: dict) -> str:
@@ -147,6 +164,8 @@ def scan(path: str, python: str | None = None) -> str:
     Returns only a summary: finding counts by severity and evidence tier, and
     coverage gaps (files failed, calls unresolved, resource bounds hit). It never
     lists findings. Calling it again on an unchanged repo returns the cached scan.
+    Only the five most recently scanned repos are kept; scanning a sixth drops
+    the oldest, whose finding ids then no longer resolve in explain.
     """
     target = Path(path).expanduser()
     roots = _allowed_roots()
@@ -199,7 +218,9 @@ def scan(path: str, python: str | None = None) -> str:
             result = run_scan(root, ruleset, interpreter)
             # Taken after the scan: only then does the resolver know what it read.
             deps = resolve_ts.dependencies(root)
-            _CACHE[root] = _Cached(result, states, key, languages, deps)
+            _remember(root, _Cached(result, states, key, languages, deps))
+        else:
+            _remember(root, cached)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
         return _error(f"scan failed: {type(exc).__name__}: {exc}")
     return _json(_summary(root, _CACHE[root].result))

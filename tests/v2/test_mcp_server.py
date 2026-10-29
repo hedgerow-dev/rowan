@@ -526,3 +526,61 @@ def test_a_changed_javascript_file_is_never_served_from_the_old_scan(tmp_path, m
     assert "changed since the scan" in _call(mcp_server.check_flow, str(app), 5)["error"]
     assert _call(mcp_server.scan, str(tmp_path))["input_hash"] != first["input_hash"]
     assert _call(mcp_server.check_flow, str(app), 5)["flow_found"] is False
+
+
+@needs_opengrep
+def test_scan_evicts_oldest_after_max_cached_scans(scanned):
+    repo, _, _ = scanned
+    line = _line_of(repo / "http_flask_os_system.py", "os.system")
+    answer = _call(mcp_server.check_flow, str(repo / "http_flask_os_system.py"), line)
+    assert answer["flow_found"]
+    finding_id = answer["flows"][0]["id"]
+    new_roots = []
+    for i in range(mcp_server._MAX_CACHED_SCANS):
+        new = repo.parent / f"evict-{i}"
+        new.mkdir()
+        shutil.copy(COMMAND_DIR / "safe_list_form.py", new / "safe_list_form.py")
+        summary = _call(mcp_server.scan, str(new))
+        assert "error" not in summary, summary
+        new_roots.append(new.resolve())
+    assert repo.resolve() not in mcp_server._CACHE
+    assert set(new_roots) == set(mcp_server._CACHE)
+    assert "no finding" in _call(mcp_server.explain, finding_id)["error"]
+
+
+def test_rescan_refreshes_recency(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repos = []
+    for i in range(mcp_server._MAX_CACHED_SCANS):
+        repo = tmp_path / f"repo-{i}"
+        repo.mkdir()
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        states, languages = mcp_server._inputs(repo.resolve())
+        result = ScanResult(
+            engine_version="test",
+            rules_version="test",
+            input_hash="0" * 64,
+            findings=[],
+        )
+        mcp_server._CACHE[repo.resolve()] = mcp_server._Cached(
+            result, states, None, languages, resolve_ts.dependencies(repo.resolve())
+        )
+        repos.append(repo.resolve())
+    # A cache-hit rescan of the oldest refreshes it to most recent.
+    summary = _call(mcp_server.scan, str(repos[0]))
+    assert "error" not in summary, summary
+    new_repo = tmp_path / "repo-new"
+    new_repo.mkdir()
+    (new_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server,
+        "run_scan",
+        lambda *args, **kwargs: ScanResult(
+            engine_version="test", rules_version="test", input_hash="0" * 64, findings=[]
+        ),
+    )
+    summary = _call(mcp_server.scan, str(new_repo))
+    assert "error" not in summary, summary
+    assert repos[0] in mcp_server._CACHE  # refreshed, so it survives
+    assert repos[1] not in mcp_server._CACHE  # now the oldest, so it is dropped
+    assert new_repo.resolve() in mcp_server._CACHE
