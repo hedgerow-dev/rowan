@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts
 from rowan2.authz import scan_go as scan_authz
+from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
@@ -29,8 +30,9 @@ def scan(
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
     into, so it gets the in-file scan only. `sca` checks dependencies against osv.dev
-    (rowan2.deps); without it nothing goes over the network. `authz` adds the Go gin
-    route check (rowan2.authz), on directories only, since it needs the route table."""
+    (rowan2.deps); without it nothing goes over the network. `authz` adds the Go gin and
+    Python FastAPI and Flask route check (rowan2.authz), on directories only, since it
+    needs the route table."""
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
@@ -196,7 +198,7 @@ def _scan_dir(
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
     if authz:
-        findings = [*findings, *scan_authz(target, go_edges)]
+        findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
     skipped = 0
     if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()

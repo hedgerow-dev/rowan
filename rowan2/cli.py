@@ -129,8 +129,8 @@ def main():
     "--authz",
     is_flag=True,
     help=(
-        "Also report Go gin routes marked admin or internal that any logged-in user "
-        "can call (CWE-862). Pattern-only, so medium at most."
+        "Also report Go gin, FastAPI and Flask routes marked admin or internal that "
+        "any logged-in user can call (CWE-862). Pattern-only, so medium at most."
     ),
 )
 def scan(
