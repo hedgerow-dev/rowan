@@ -334,8 +334,9 @@ class _Sites(ast.NodeVisitor):
 # another thread or after the response: FastAPI and Starlette's run_in_threadpool and
 # BackgroundTasks.add_task, and asyncio.to_thread (name -> position of the callable).
 # open-webui hands request input to repo code through run_in_threadpool
-# (`run_in_threadpool(validate_url, req.url)`), letta through asyncio.to_thread. The call is followed as a call of the callable, with the arguments
-# after it bound to its parameters (rowan2.crossfile's index does the same).
+# (`run_in_threadpool(validate_url, req.url)`), letta through asyncio.to_thread. The
+# call is followed as a call of the callable, with the arguments after it bound to its
+# parameters (rowan2.crossfile's index does the same).
 RUNNERS = {"run_in_threadpool": 0, "add_task": 0, "to_thread": 0}
 
 

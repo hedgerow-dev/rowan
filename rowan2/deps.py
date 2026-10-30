@@ -602,7 +602,8 @@ def unmodelled_packages(root: Path, files: list[str], ruleset: RuleSet) -> dict[
     for rel in files:
         parts = PurePosixPath(rel).with_suffix("").parts
         for i, name in enumerate(parts):
-            if "/".join(parts[:i]) not in packages:
+            # A top-level name is importable even when the scan root is a package.
+            if i == 0 or "/".join(parts[:i]) not in packages:
                 local.add(name)
     known = _spec_packages(ruleset) | local | _IRRELEVANT | set(sys.stdlib_module_names)
     counts: dict[str, int] = {}

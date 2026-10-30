@@ -913,3 +913,12 @@ def test_unmodelled_packages_lists_third_party_imports_no_spec_names(tmp_path):
     _unmodelled_repo(tmp_path)
     files = ["app/__init__.py", "app/helpers.py", "app/main.py", "tool.py"]
     assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 2}
+
+
+def test_unmodelled_packages_scan_root_that_is_a_package(tmp_path):
+    # The scan root's own __init__.py does not make its modules third-party.
+    (tmp_path / "__init__.py").write_text("")
+    (tmp_path / "helper.py").write_text("x = 1\n")
+    (tmp_path / "main.py").write_text("import helper\nimport sanic\n")
+    files = ["__init__.py", "helper.py", "main.py"]
+    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 1}
