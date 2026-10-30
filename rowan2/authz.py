@@ -1,5 +1,5 @@
-"""Opt-in authorization check (`rowan scan --authz`): a Go gin route that is marked
-admin or internal but reachable by any logged-in user (CWE-862).
+"""Opt-in authorization check (`rowan scan --authz`): a Go gin, FastAPI or Flask route
+that is marked admin or internal but reachable by any logged-in user (CWE-862).
 
 A route is reported when all of these hold:
 
@@ -20,13 +20,24 @@ one. Middleware calls are followed through rowan2.resolve_go's edges; handlers a
 method values, so they are found by name, and when several functions share the name
 any gate among them suppresses the finding (assumption "name-match-handler").
 
+Python (scan_py) applies the same rules on the `ast` of FastAPI and Flask apps. The
+chain is what the route depends on: `Depends(f)` and `Security(f)` in the handler's
+parameters (also through an `Annotated` alias such as `CurrentUser`), `dependencies=`
+on the route, its APIRouter and each include_router() that mounts it, and for Flask
+the view's decorators (`@login_required`) and its blueprint's before_request hooks.
+A dependency is followed into its own dependencies and into the repo functions it
+calls, a few deep, by name; a role gate anywhere there suppresses the route. Input is
+a handler parameter that is not a dependency, or Flask's `request.args`, `.form`...
+
 Everything here is syntax, so the evidence tier is pattern-only and severity at most
 medium. A gate the handler delegates to a service it calls is not seen.
 """
 
 from __future__ import annotations
 
+import ast
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -513,3 +524,452 @@ def _import_names(root) -> set[str]:
         path = _string(node.child_by_field_name("path")) or ""
         names.add(_text(alias) if alias is not None else path.rsplit("/", 1)[-1])
     return names
+
+
+# ---------------------------------------------------------------------------
+# Python: FastAPI and Flask
+# ---------------------------------------------------------------------------
+
+PY_RULE = "py-privileged-route-login-only"
+# Not "session": in FastAPI `Depends(get_session)` is the database.
+PY_LOGIN = re.compile(r"(?i)auth|jwt|token|login|current_?(active_?)?user|verified_?user")
+ROUTERS = {"FastAPI": "fastapi", "APIRouter": "fastapi", "Flask": "flask", "Blueprint": "flask"}
+PY_METHODS = frozenset(["get", "post", "put", "patch", "delete", "api_route", "route"])
+FLASK_INPUT = frozenset(["args", "form", "json", "get_json", "files", "values", "data", "get_data"])
+REQUEST_INPUT = frozenset(["json", "form", "body", "query_params", "path_params", "stream"])
+NOT_INPUT = frozenset(["Request", "Response", "BackgroundTasks", "WebSocket", "HTTPConnection"])
+
+
+@dataclass
+class _PyRouter:
+    kind: str  # "fastapi" or "flask"
+    prefix: str
+    deps: list  # [(file, expr)]: what each route of the router depends on
+
+
+@dataclass
+class _PyRepo:
+    trees: dict = field(default_factory=dict)
+    lines: dict = field(default_factory=dict)
+    imports: dict = field(default_factory=dict)  # file -> {local name: dotted target}
+    modules: dict = field(default_factory=dict)  # file -> dotted module name
+    funcs: dict = field(default_factory=dict)  # name -> [(file, def)], a class by __call__
+    aliases: dict = field(default_factory=dict)  # `CurrentUser = Annotated[.., Depends()]`
+    routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
+    # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
+    mounts: dict = field(default_factory=dict)
+
+
+def scan_py(root: Path) -> list[Finding]:
+    """The rule's findings for the FastAPI and Flask apps under root."""
+    root = Path(root).resolve()
+    repo = _PyRepo()
+    for rel in opengrep.sources(root, {"python"}):
+        name = rel.rsplit("/", 1)[-1]
+        # A test's app is not what is deployed.
+        if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
+            continue
+        if {"tests", "test"} & set(rel.split("/")[:-1]):
+            continue
+        data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
+        if data is None:
+            continue
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # the repo's own invalid escapes
+                tree = ast.parse(data)
+        except (SyntaxError, ValueError):
+            continue
+        repo.trees[rel] = tree
+        repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
+        repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        _py_index(repo, rel, tree)
+    includes = []
+    for rel, tree in repo.trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in ("include_router", "register_blueprint") and node.args:
+                    includes.append((rel, node))
+    for rel, call in includes:
+        parent = None
+        if isinstance(call.func.value, ast.Name):
+            key = (rel, call.func.value.id)
+            parent = key if key in repo.routers else None
+        prefix = _py_kwarg_str(call, "prefix", "url_prefix")
+        deps = [(rel, d) for d in _py_dep_list(call)]
+        for child in _py_router_keys(repo, rel, call.args[0]):
+            repo.mounts.setdefault(child, []).append((parent, prefix, deps))
+
+    findings = []
+    for rel, tree in sorted(repo.trees.items()):
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for deco in fn.decorator_list:
+                route = _py_route(repo, rel, deco)
+                if route is None:
+                    continue
+                key, method, path = route
+                # Reported only if every place the router is mounted leaves it unguarded.
+                found = [
+                    _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key])
+                    for prefix, deps in _py_contexts(repo, key, 0)
+                ]
+                if found and all(found):
+                    findings.append(found[0])
+    return findings
+
+
+def _py_index(repo: _PyRepo, rel: str, tree) -> None:
+    imports = repo.imports.setdefault(rel, {})
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                top = a.name.split(".")[0]  # `import a.b` binds a
+                imports[a.asname or top] = a.name if a.asname else top
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            for a in node.names:
+                imports[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            repo.funcs.setdefault(node.name, []).append((rel, node))
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    if item.name == "__call__":
+                        repo.funcs.setdefault(node.name, []).append((rel, item))
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+            if not isinstance(target, ast.Name):
+                continue
+            ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
+            if ctor in ROUTERS:
+                deps = [(rel, d) for d in _py_dep_list(value)]
+                prefix = _py_kwarg_str(value, "prefix", "url_prefix")
+                repo.routers[(rel, target.id)] = _PyRouter(ROUTERS[ctor], prefix, deps)
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if isinstance(node.targets[0], ast.Name):
+                for d in ast.walk(node.value):
+                    if _py_depends(d) is not None:
+                        alias = repo.aliases.setdefault(node.targets[0].id, [])
+                        alias.append((rel, _py_depends(d)))
+    # Flask's before_request hooks run ahead of every route of their blueprint.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            for deco in node.decorator_list:
+                if (
+                    isinstance(deco, ast.Attribute)
+                    and deco.attr in ("before_request", "before_app_request")
+                    and isinstance(deco.value, ast.Name)
+                    and (rel, deco.value.id) in repo.routers
+                ):
+                    hook = ast.Name(id=node.name, lineno=node.lineno, col_offset=0)
+                    repo.routers[(rel, deco.value.id)].deps.append((rel, hook))
+
+
+def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
+    """The routers an include_router() argument names: a local one, `admin.router` with
+    admin an imported module, or a router imported by name."""
+    if isinstance(expr, ast.Name):
+        if (rel, expr.id) in repo.routers:
+            return [(rel, expr.id)]
+        target = repo.imports.get(rel, {}).get(expr.id)
+        if target is None or "." not in target:
+            return []
+        module, var = target.rsplit(".", 1)
+    elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        module = repo.imports.get(rel, {}).get(expr.value.id)
+        var = expr.attr
+        if module is None:
+            return []
+    else:
+        return []
+    return [
+        (f, var)
+        for f, m in repo.modules.items()
+        if (m == module or m.endswith("." + module)) and (f, var) in repo.routers
+    ]
+
+
+def _py_contexts(repo: _PyRepo, key, depth: int) -> list[tuple[str, list]]:
+    """Each (path prefix, dependencies) a router's routes get, one per way it is mounted."""
+    router = repo.routers[key]
+    mounts = repo.mounts.get(key, [])
+    if not mounts or depth >= MAX_HELPER_DEPTH:
+        return [(router.prefix, list(router.deps))]
+    out = []
+    for parent, prefix, deps in mounts:
+        outer = _py_contexts(repo, parent, depth + 1) if parent is not None else [("", [])]
+        for p_prefix, p_deps in outer:
+            out.append((p_prefix + prefix + router.prefix, p_deps + deps + router.deps))
+    return out
+
+
+def _py_route(repo: _PyRepo, rel: str, deco):
+    """(router key, method, path) for a `@router.post("/p")` decorator, else None."""
+    if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)):
+        return None
+    if deco.func.attr not in PY_METHODS or not isinstance(deco.func.value, ast.Name):
+        return None
+    key = (rel, deco.func.value.id)
+    if key not in repo.routers:
+        return None
+    path = deco.args[0] if deco.args else None
+    path = _py_str(path) if path is not None else _py_kwarg_str(deco, "path", "rule")
+    method = deco.func.attr.upper()
+    if method in ("ROUTE", "API_ROUTE"):
+        methods = next((k.value for k in deco.keywords if k.arg == "methods"), None)
+        names = [_py_str(e) for e in getattr(methods, "elts", [])]
+        method = "/".join(n.upper() for n in names if n) or "GET"
+    return key, method, path
+
+
+def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router) -> Finding | None:
+    segments = [s.lstrip("_").lower() for s in path.split("/") if s and s[0] not in "{<"]
+    marked = any(s.startswith(("admin", "internal")) for s in segments)
+    comments = [repo.lines[rel][n - 1].partition("#")[2] for n in (deco.lineno, fn.lineno)]
+    if not marked and not any(MARK_COMMENT.search(c) for c in comments):
+        return None
+    deps = ctx_deps + [(rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
+    # Flask's guards are decorators on the view: @login_required, @admin_required.
+    deps += [
+        (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
+    ]
+    gated, login = _py_follow(repo, deps, 0, set())
+    if gated or login is None or _py_has_gate(repo, rel, fn):
+        return None
+    if not _py_reads_input(repo, fn, router.kind, path):
+        return None
+
+    l_rel, l_expr = login
+    name = _py_name(l_expr)
+    flow = [
+        FlowStep(
+            file=l_rel,
+            line=l_expr.lineno,
+            snippet=repo.lines[l_rel][l_expr.lineno - 1].strip(),
+            kind=StepKind.propagate,
+            note=f"the route's only check: {name} (login, no role)",
+        ),
+        FlowStep(
+            file=rel,
+            line=fn.lineno,
+            snippet=repo.lines[rel][fn.lineno - 1].strip(),
+            kind=StepKind.propagate,
+            note="handler reads request input and checks no role or permission",
+        ),
+        FlowStep(
+            file=rel,
+            line=deco.lineno,
+            snippet=repo.lines[rel][deco.lineno - 1].strip(),
+            kind=StepKind.sink,
+            note=f"{method} {path} is marked admin or internal",
+        ),
+    ]
+    return Finding(
+        rule=PY_RULE,
+        cwe="CWE-862",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        flow=flow,
+        message=(
+            f"{method} {path} is marked admin or internal but any logged-in user can "
+            f"call it: its only dependency check is {name} and the handler {fn.name} "
+            "checks no role or permission."
+        ),
+    )
+
+
+def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, object]:
+    """(gated, login): whether any of deps, or what they depend on, is a role gate (by
+    its name, or by a check in its body), and the first login dependency among them."""
+    login = None
+    for d_rel, expr in deps:
+        if not isinstance(expr, ast.Name | ast.Attribute | ast.Call):
+            return True, None  # a lambda or the like: it may be a gate
+        name = _py_name(expr)
+        if PRIV_CALL.search(name):
+            return True, None
+        if login is None and PY_LOGIN.search(name):
+            login = (d_rel, expr)
+        if name in seen or depth >= MAX_HELPER_DEPTH:
+            continue
+        seen.add(name)
+        # When several functions share the name, a gate in any of them counts.
+        for f_rel, f in repo.funcs.get(name, []):
+            if _py_calls_gate(repo, f_rel, f, 0, set()):
+                return True, None
+            gated, inner = _py_follow(repo, _py_param_deps(repo, f_rel, f), depth + 1, seen)
+            if gated:
+                return True, None
+            login = login or inner
+    return False, login
+
+
+def _py_calls_gate(repo: _PyRepo, rel: str, fn, depth: int, seen: set) -> bool:
+    """A gate in a dependency's body or in a repo function it calls, found by name a few
+    calls deep: litellm's user_api_key_auth checks the route against the caller's role
+    in a helper. When several functions share a name, a gate in any of them counts."""
+    if _py_has_gate(repo, rel, fn):
+        return True
+    if depth >= MAX_HELPER_DEPTH:
+        return False
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and _py_name(node.func) not in seen:
+            seen.add(_py_name(node.func))
+            for f_rel, f in repo.funcs.get(_py_name(node.func), []):
+                if _py_calls_gate(repo, f_rel, f, depth + 1, seen):
+                    return True
+    return False
+
+
+def _py_param_deps(repo: _PyRepo, rel: str, fn) -> list:
+    """What a function's parameters depend on: `u = Depends(f)`, `Annotated[U, Depends(f)]`,
+    or an alias of that (`u: CurrentUser`)."""
+    out = []
+    for arg, default in _py_params(fn):
+        target = _py_depends(default) if default is not None else None
+        if target is not None:
+            out.append((rel, target))
+        out += _py_annotation_deps(repo, rel, arg.annotation)
+    return out
+
+
+def _py_annotation_deps(repo: _PyRepo, rel: str, ann) -> list:
+    if ann is None:
+        return []
+    if isinstance(ann, ast.Name | ast.Attribute) and _py_name(ann) in repo.aliases:
+        return list(repo.aliases[_py_name(ann)])
+    return [(rel, _py_depends(n)) for n in ast.walk(ann) if _py_depends(n) is not None]
+
+
+def _py_dep_list(call) -> list:
+    """The callables of a `dependencies=[Depends(f), ...]` keyword."""
+    for k in call.keywords:
+        if k.arg == "dependencies" and isinstance(k.value, ast.List | ast.Tuple):
+            return [_py_depends(e) for e in k.value.elts if _py_depends(e) is not None]
+    return []
+
+
+def _py_depends(node):
+    """f for `Depends(f)` or `Security(f, ...)`, else None."""
+    if not (isinstance(node, ast.Call) and _py_name(node.func) in ("Depends", "Security")):
+        return None
+    if node.args:
+        return node.args[0]
+    return next((k.value for k in node.keywords if k.arg == "dependency"), None)
+
+
+def _py_has_gate(repo: _PyRepo, rel: str, fn) -> bool:
+    """A call named for a privilege, or a test on a privilege field (`not u.is_superuser`,
+    `u.role != "admin"`). A comparison with a plain role (`role in {"user", "admin"}`)
+    admits ordinary users, so it is not one."""
+    modules = {n for n, t in repo.imports.get(rel, {}).items() if n == t.rsplit(".", 1)[-1]}
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and PRIV_CALL.search(_py_name(node.func)):
+            # A zero-argument function of an imported module asks about the server.
+            f = node.func
+            package = isinstance(f, ast.Attribute) and _py_name(f.value) in modules
+            if not (package and not node.args and not node.keywords):
+                return True
+        elif isinstance(node, ast.If | ast.IfExp | ast.Assert | ast.While):
+            if _py_privilege_test(node.test):
+                return True
+    return False
+
+
+def _py_privilege_test(test) -> bool:
+    compares = [n for n in ast.walk(test) if isinstance(n, ast.Compare)]
+    for node in compares:
+        sides = [node.left, *node.comparators]
+        if not any(_py_mentions(s) for s in sides):
+            continue
+        strings = [
+            n.value
+            for s in sides
+            for n in ast.walk(s)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+        if all(PRIV_FIELD.search(s) for s in strings):
+            return True
+    # Outside a comparison, any privilege field tested (`not user.is_superuser`).
+    inside = {id(n) for c in compares for n in ast.walk(c)}
+    return any(id(n) not in inside and _py_mentions(n, deep=False) for n in ast.walk(test))
+
+
+def _py_mentions(node, deep: bool = True) -> bool:
+    return any(
+        (isinstance(n, ast.Attribute) and PRIV_FIELD.search(n.attr))
+        or (isinstance(n, ast.Name) and PRIV_FIELD.search(n.id))
+        for n in (ast.walk(node) if deep else [node])
+    )
+
+
+def _py_reads_input(repo: _PyRepo, fn, kind: str, path: str) -> bool:
+    """Whether the handler takes request input: a FastAPI parameter that is not a
+    dependency, or Flask's request object or a path variable."""
+    if kind == "flask":
+        if "<" in path:
+            return True
+        return any(
+            isinstance(n, ast.Attribute)
+            and n.attr in FLASK_INPUT
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "request"
+            for n in ast.walk(fn)
+        )
+    for arg, default in _py_params(fn):
+        if arg.arg in ("self", "cls") or (default is not None and _py_depends(default)):
+            continue
+        ann = arg.annotation
+        if ann is not None and any(_py_depends(n) is not None for n in ast.walk(ann)):
+            continue
+        name = _py_name(ann) if ann is not None else ""
+        if name == "Request":
+            if any(
+                isinstance(n, ast.Attribute)
+                and n.attr in REQUEST_INPUT
+                and isinstance(n.value, ast.Name)
+                and n.value.id == arg.arg
+                for n in ast.walk(fn)
+            ):
+                return True
+            continue
+        if name in NOT_INPUT or name in repo.aliases:
+            continue
+        return True
+    return False
+
+
+def _py_params(fn) -> list:
+    """(parameter, default or None) for each parameter of a function."""
+    args = fn.args
+    positional = args.posonlyargs + args.args
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    return [
+        *zip(positional, defaults, strict=True),
+        *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+    ]
+
+
+def _py_name(node) -> str:
+    """The last name of an expression: `f`, `a.f`, `f(...)`."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _py_str(node) -> str:
+    """A string literal's value; an f-string's literal parts with `{}` for each field."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    return ""
+
+
+def _py_kwarg_str(call, *names: str) -> str:
+    return next((_py_str(k.value) for k in call.keywords if k.arg in names), "")

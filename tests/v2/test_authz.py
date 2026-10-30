@@ -332,3 +332,292 @@ def test_line_table_counts_rows_as_tree_sitter_does(tmp_path):
     for step in f.flow:
         rows = (root / step.file).read_text().split("\n")
         assert step.snippet == rows[step.line - 1].strip()
+
+
+# ---------------------------------------------------------------------------
+# Python: FastAPI and Flask
+# ---------------------------------------------------------------------------
+
+# get_current_user turns away pending accounts by role (open-webui's shape): that is
+# a login check, not a role gate, since ordinary users pass it.
+PY_DEPS = """from typing import Annotated
+
+from fastapi import Depends, HTTPException
+
+
+class User:
+    id: str
+    role: str
+    is_superuser: bool
+
+
+def get_current_user(token: str = "") -> User:
+    user = lookup(token)
+    if user.role not in {"user", "admin"}:
+        raise HTTPException(401)
+    return user
+
+
+def get_admin_user(user: User = Depends(get_current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(403)
+    return user
+
+
+def check_owner(user: User = Depends(get_current_user)) -> User:
+    if not user.is_superuser:
+        raise HTTPException(403)
+    return user
+
+
+def get_db():
+    yield None
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+"""
+
+PY_ROUTER = """from fastapi import APIRouter, Depends
+
+from app.deps import CurrentUser, User, check_owner, get_admin_user, get_current_user, get_db
+
+router = APIRouter(prefix="/admin"%s)
+
+%s
+"""
+
+PY_MAIN = """from fastapi import FastAPI
+
+from app.routers import admin
+
+app = FastAPI()
+app.include_router(admin.router, prefix="/api/v1"%s)
+"""
+
+EXPECT_PY = re.compile(r"#.*\bexpect\b")
+
+
+def _py_app(tmp_path: Path, routes: str, router_kw: str = "", include_kw: str = "") -> Path:
+    (tmp_path / "app" / "routers").mkdir(parents=True)
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "routers" / "__init__.py").write_text("")
+    (tmp_path / "app" / "deps.py").write_text(PY_DEPS)
+    (tmp_path / "app" / "routers" / "admin.py").write_text(PY_ROUTER % (router_kw, routes))
+    (tmp_path / "app" / "main.py").write_text(PY_MAIN % include_kw)
+    return tmp_path
+
+
+def _py_expected(root: Path) -> set[tuple[str, int]]:
+    marks = set()
+    for f in sorted(root.rglob("*.py")):
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            if EXPECT_PY.search(line):
+                marks.add((f.relative_to(root).as_posix(), n))
+    return marks
+
+
+def _py_found(root: Path) -> set[tuple[str, int]]:
+    return {(f.sink.file, f.sink.line) for f in authz.scan_py(root)}
+
+
+LOGIN_ROUTE = """@router.post("/users/{user_id}/role")  # expect
+def set_role(user_id: str, role: str, user: User = Depends(get_current_user)):
+    return {"id": user_id, "role": role}
+"""
+
+
+def test_py_admin_route_with_login_only_is_reported(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE)
+    assert _py_found(root) == _py_expected(root) == {("app/routers/admin.py", 7)}
+
+
+def test_py_finding_shape(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE)
+    [f] = authz.scan_py(root)
+    assert f.rule == "py-privileged-route-login-only"
+    assert f.cwe == "CWE-862"
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.severity == Severity.medium
+    assert "/api/v1/admin/users/{user_id}/role" in f.message
+    assert [(s.file, s.line) for s in f.flow] == [
+        ("app/routers/admin.py", 8),
+        ("app/routers/admin.py", 8),
+        ("app/routers/admin.py", 7),
+    ]
+
+
+def test_py_annotated_alias_and_router_level_login(tmp_path):
+    routes = """@router.get("/audit")  # expect
+def audit(q: str, user: CurrentUser):
+    return q
+
+
+@router.delete("/cache/{key}")  # expect
+def drop(key: str):
+    return key
+"""
+    root = _py_app(tmp_path, routes, router_kw=", dependencies=[Depends(get_current_user)]")
+    assert _py_found(root) == _py_expected(root)
+
+
+def test_py_comment_marks_a_route(tmp_path):
+    root = _py_app(tmp_path, "")
+    other = """from fastapi import APIRouter
+
+from app.deps import CurrentUser
+
+router = APIRouter()
+
+
+@router.post("/reindex")  # Internal API only expect
+def reindex(collection: str, user: CurrentUser):
+    return collection
+
+
+@router.post("/search")
+def search(q: str, user: CurrentUser):
+    return q
+"""
+    (root / "app" / "routers" / "tools.py").write_text(other)
+    assert _py_found(root) == _py_expected(root) == {("app/routers/tools.py", 8)}
+
+
+def test_py_role_gate_in_route_dependency(tmp_path):
+    routes = """@router.post("/users/{user_id}/role")
+def set_role(user_id: str, user: User = Depends(get_admin_user)):
+    return user_id
+
+
+@router.post("/users/{user_id}/flag", dependencies=[Depends(get_admin_user)])
+def flag(user_id: str, user: CurrentUser):
+    return user_id
+
+
+@router.post("/users/{user_id}/owner")
+def owner(user_id: str, user: User = Depends(check_owner)):
+    return user_id
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == set()
+
+
+def test_py_role_gate_on_the_router(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE, router_kw=", dependencies=[Depends(get_admin_user)]")
+    assert _py_found(root) == set()
+
+
+def test_py_role_gate_on_include_router(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE, include_kw=", dependencies=[Depends(get_admin_user)]")
+    assert _py_found(root) == set()
+
+
+def test_py_role_gate_in_handler_body(tmp_path):
+    routes = """@router.post("/users/{user_id}/role")
+def set_role(user_id: str, user: User = Depends(get_current_user)):
+    if not user.is_superuser:
+        raise PermissionError()
+    return user_id
+
+
+@router.post("/users/{user_id}/other")
+def other(user_id: str, user: CurrentUser):
+    if user.role != "admin":
+        raise PermissionError()
+    return user_id
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == set()
+
+
+def test_py_role_gate_in_a_helper_the_dependency_calls(tmp_path):
+    # litellm's shape: the key check looks the route up against the caller's role in
+    # a helper, so an unlisted route is admin-only.
+    routes = """def _check_route(route, role):
+    if route not in ALLOWED and role != "admin":
+        raise PermissionError()
+
+
+def user_api_key_auth(request: Request):
+    _check_route(request.url.path, lookup(request))
+
+
+@router.patch("/users/{user_id}/role", dependencies=[Depends(user_api_key_auth)])
+def set_role(user_id: str):
+    return user_id
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == set()
+
+
+def test_py_route_with_no_login_is_not_reported(tmp_path):
+    routes = """@router.post("/users/{user_id}/role")
+def set_role(user_id: str, db=Depends(get_db)):
+    return user_id
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == set()
+
+
+def test_py_unmarked_route_is_not_reported(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE.replace("  # expect", ""))
+    (root / "app" / "routers" / "admin.py").write_text(
+        (root / "app" / "routers" / "admin.py").read_text().replace('"/admin"', '"/users"')
+    )
+    assert _py_found(root) == set()
+
+
+def test_py_handler_without_request_input_is_not_reported(tmp_path):
+    routes = """@router.post("/purge")
+def purge(user: User = Depends(get_current_user)):
+    return None
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == set()
+
+
+def test_py_test_files_do_not_count(tmp_path):
+    root = _py_app(tmp_path, "")
+    (root / "app" / "routers" / "test_admin.py").write_text(PY_ROUTER % ("", LOGIN_ROUTE))
+    assert _py_found(root) == set()
+
+
+FLASK_APP = """from flask import Blueprint, request
+from flask_login import login_required
+
+from app.auth import admin_required
+
+bp = Blueprint("admin", __name__, url_prefix="/admin")
+
+
+@bp.route("/users/<int:uid>", methods=["POST"])  # expect
+@login_required
+def set_role(uid):
+    return request.form["role"]
+
+
+@bp.route("/settings", methods=["POST"])
+@login_required
+@admin_required
+def settings():
+    return request.form["x"]
+
+
+@bp.route("/ping")
+def ping():
+    return request.args["x"]
+"""
+
+
+def test_py_flask_login_required_admin_route(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "views.py").write_text(FLASK_APP)
+    assert _py_found(tmp_path) == _py_expected(tmp_path) == {("app/views.py", 9)}
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_reports_the_py_rule_only_with_the_flag(tmp_path):
+    root = _py_app(tmp_path, LOGIN_ROUTE)
+    rules = load_rules()
+    assert authz.PY_RULE not in {f.rule for f in scan(root, rules).findings}
+    found = [f for f in scan(root, rules, authz=True).findings if f.rule == authz.PY_RULE]
+    assert [(f.sink.file, f.sink.line) for f in found] == [("app/routers/admin.py", 7)]
