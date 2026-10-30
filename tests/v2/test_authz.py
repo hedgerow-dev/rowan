@@ -621,3 +621,107 @@ def test_scan_reports_the_py_rule_only_with_the_flag(tmp_path):
     assert authz.PY_RULE not in {f.rule for f in scan(root, rules).findings}
     found = [f for f in scan(root, rules, authz=True).findings if f.rule == authz.PY_RULE]
     assert [(f.sink.file, f.sink.line) for f in found] == [("app/routers/admin.py", 7)]
+
+
+def _one_file(tmp_path: Path, source: str) -> Path:
+    (tmp_path / "app.py").write_text(source)
+    return tmp_path
+
+
+APP_HEAD = """from fastapi import Depends, FastAPI, HTTPException, Security
+
+app = FastAPI()
+
+
+def get_current_user(): ...
+
+
+"""
+
+
+def test_py_deeply_nested_file_is_skipped(tmp_path):
+    root = _one_file(tmp_path, "x = " + "+".join(["1"] * 200_000) + "\n")
+    (root / "nest.py").write_text(
+        "def f():\n"
+        + "".join("    " * (i + 1) + "if x:\n" for i in range(150))
+        + "    " * 151
+        + "pass\n"
+    )
+    assert _py_found(root) == set()
+
+
+def test_py_security_scopes_are_a_gate(tmp_path):
+    root = _one_file(
+        tmp_path,
+        APP_HEAD + '@app.post("/admin/users")\n'
+        'def f(name: str, user=Security(get_current_user, scopes=["admin"])): ...\n',
+    )
+    assert _py_found(root) == set()
+
+
+ROLE_CHECKER = """class RoleChecker:
+    def __init__(self, roles):
+        self.roles = roles
+
+    def __call__(self, user=Depends(get_current_user)):
+        if user.kind not in self.roles:
+            raise HTTPException(403)
+
+
+"""
+
+
+def test_py_callable_instance_dependency_is_followed(tmp_path):
+    root = _one_file(
+        tmp_path,
+        APP_HEAD + ROLE_CHECKER + 'allow = RoleChecker(["admin"])\n\n\n'
+        '@app.post("/admin/users", dependencies=[Depends(allow)])\n'
+        "def f(name: str, user=Depends(get_current_user)): ...\n",
+    )
+    assert _py_found(root) == set()
+    other = (root / "app.py").read_text().replace("RoleChecker", "Checker")
+    (root / "app.py").write_text(other.replace("Depends(allow)", 'Depends(Checker(["admin"]))'))
+    assert _py_found(root) == set()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Not a deny: the privilege test only logs or notifies.
+        "    item = db.get(iid)\n    if item.owner_id != user.id:\n        log('x')\n",
+        '    if body.role == "admin":\n        notify()\n',
+        # Assigning a role is what the endpoint does, not a check on the caller.
+        "    crud.assign_role(iid, role)\n",
+    ],
+)
+def test_py_privilege_mention_that_does_not_deny_is_not_a_gate(tmp_path, body):
+    source = (
+        APP_HEAD + '@app.post("/admin/items/{iid}")  # expect\n'
+        "def f(iid: int, role: str, body: dict, user=Depends(get_current_user)):\n" + body
+    )
+    root = _one_file(tmp_path, source)
+    assert _py_found(root) == _py_expected(root) == {("app.py", 9)}
+
+
+def test_py_login_that_checks_a_role_is_present_is_not_a_gate(tmp_path):
+    source = APP_HEAD.replace(
+        "def get_current_user(): ...",
+        "def get_current_user(token: str):\n"
+        "    payload = decode(token)\n"
+        "    if payload.role is None:\n"
+        "        raise HTTPException(401)\n"
+        "    return payload",
+    )
+    source += '@app.post("/admin/users")  # expect\ndef f(name: str, user=Depends(get_current_user)): ...\n'
+    root = _one_file(tmp_path, source)
+    assert _py_found(root) == _py_expected(root)
+
+
+def test_py_api_route_methods_not_literal(tmp_path):
+    root = _one_file(
+        tmp_path,
+        APP_HEAD + '@app.api_route("/admin/x", methods=METHODS)\n'
+        "def f(name: str, user=Depends(get_current_user)): ...\n",
+    )
+    [f] = authz.scan_py(root)
+    assert f.message.startswith("ANY /admin/x")

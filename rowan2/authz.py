@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import ast
 import re
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -537,6 +536,10 @@ ROUTERS = {"FastAPI": "fastapi", "APIRouter": "fastapi", "Flask": "flask", "Blue
 PY_METHODS = frozenset(["get", "post", "put", "patch", "delete", "api_route", "route"])
 FLASK_INPUT = frozenset(["args", "form", "json", "get_json", "files", "values", "data", "get_data"])
 REQUEST_INPUT = frozenset(["json", "form", "body", "query_params", "path_params", "stream"])
+# Words that make a privilege-named call a check rather than an action on a role.
+PREDICATE = frozenset(
+    ["is", "has", "can", "require", "requires", "check", "ensure", "verify", "enforce"]
+)
 NOT_INPUT = frozenset(["Request", "Response", "BackgroundTasks", "WebSocket", "HTTPConnection"])
 
 
@@ -555,6 +558,7 @@ class _PyRepo:
     modules: dict = field(default_factory=dict)  # file -> dotted module name
     funcs: dict = field(default_factory=dict)  # name -> [(file, def)], a class by __call__
     aliases: dict = field(default_factory=dict)  # `CurrentUser = Annotated[.., Depends()]`
+    instances: dict = field(default_factory=dict)  # `allow = RoleChecker(...)` -> classes
     routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
@@ -574,11 +578,8 @@ def scan_py(root: Path) -> list[Finding]:
         data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
         if data is None:
             continue
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")  # the repo's own invalid escapes
-                tree = ast.parse(data)
-        except (SyntaxError, ValueError):
+        tree = opengrep.parse_python(data)
+        if tree is None:
             continue
         repo.trees[rel] = tree
         repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
@@ -648,12 +649,17 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
                 prefix = _py_kwarg_str(value, "prefix", "url_prefix")
                 repo.routers[(rel, target.id)] = _PyRouter(ROUTERS[ctor], prefix, deps)
     for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            if isinstance(node.targets[0], ast.Name):
-                for d in ast.walk(node.value):
-                    if _py_depends(d) is not None:
-                        alias = repo.aliases.setdefault(node.targets[0].id, [])
-                        alias.append((rel, _py_depends(d)))
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        if not isinstance(node.targets[0], ast.Name):
+            continue
+        var = node.targets[0].id
+        if isinstance(node.value, ast.Call) and _py_name(node.value.func) not in ROUTERS:
+            repo.instances.setdefault(var, []).append(_py_name(node.value.func))
+        for d in ast.walk(node.value):
+            target = _py_depends(d)
+            if target is not None:
+                repo.aliases.setdefault(var, []).append((rel, target))
     # Flask's before_request hooks run ahead of every route of their blueprint.
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -720,8 +726,12 @@ def _py_route(repo: _PyRepo, rel: str, deco):
     method = deco.func.attr.upper()
     if method in ("ROUTE", "API_ROUTE"):
         methods = next((k.value for k in deco.keywords if k.arg == "methods"), None)
-        names = [_py_str(e) for e in getattr(methods, "elts", [])]
-        method = "/".join(n.upper() for n in names if n) or "GET"
+        if methods is None:
+            method = "GET"
+        elif isinstance(methods, ast.List | ast.Tuple | ast.Set):
+            method = "/".join(_py_str(e).upper() for e in methods.elts if _py_str(e)) or "ANY"
+        else:
+            method = "ANY"  # a variable: not known here
     return key, method, path
 
 
@@ -789,7 +799,11 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
         if not isinstance(expr, ast.Name | ast.Attribute | ast.Call):
             return True, None  # a lambda or the like: it may be a gate
         name = _py_name(expr)
-        if PRIV_CALL.search(name):
+        if name == "Security":
+            return True, None  # Security(f, scopes=[...]) asks for a scope (_py_depends)
+        # `allow = RoleChecker(["admin"])`: an instance runs its class's __call__.
+        names = [name, *repo.instances.get(name, [])]
+        if any(PRIV_CALL.search(n) for n in names):
             return True, None
         if login is None and PY_LOGIN.search(name):
             login = (d_rel, expr)
@@ -797,7 +811,7 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
             continue
         seen.add(name)
         # When several functions share the name, a gate in any of them counts.
-        for f_rel, f in repo.funcs.get(name, []):
+        for f_rel, f in [d for n in names for d in repo.funcs.get(n, [])]:
             if _py_calls_gate(repo, f_rel, f, 0, set()):
                 return True, None
             gated, inner = _py_follow(repo, _py_param_deps(repo, f_rel, f), depth + 1, seen)
@@ -853,45 +867,66 @@ def _py_dep_list(call) -> list:
 
 
 def _py_depends(node):
-    """f for `Depends(f)` or `Security(f, ...)`, else None."""
+    """f for `Depends(f)` or `Security(f, ...)`, else None. A Security() that names
+    scopes is itself returned: the caller's token must hold them, so it is a gate."""
     if not (isinstance(node, ast.Call) and _py_name(node.func) in ("Depends", "Security")):
         return None
+    scopes = next((k.value for k in node.keywords if k.arg == "scopes"), None)
+    if _py_name(node.func) == "Security" and getattr(scopes, "elts", None):
+        return node
     if node.args:
         return node.args[0]
     return next((k.value for k in node.keywords if k.arg == "dependency"), None)
 
 
 def _py_has_gate(repo: _PyRepo, rel: str, fn) -> bool:
-    """A call named for a privilege, or a test on a privilege field (`not u.is_superuser`,
-    `u.role != "admin"`). A comparison with a plain role (`role in {"user", "admin"}`)
-    admits ordinary users, so it is not one."""
+    """A predicate call named for a privilege (`require_role(u, "admin")`, `is_admin(u)`),
+    or a test on a privilege field that denies (`if not u.is_superuser: raise`,
+    `if u.role != "admin": abort(403)`, an assert). A call that acts on a role
+    (`assign_role`) and a test that only logs are not one."""
     modules = {n for n, t in repo.imports.get(rel, {}).items() if n == t.rsplit(".", 1)[-1]}
     for node in ast.walk(fn):
         if isinstance(node, ast.Call) and PRIV_CALL.search(_py_name(node.func)):
+            if not PREDICATE & set(_words(_py_name(node.func))):
+                continue
             # A zero-argument function of an imported module asks about the server.
             f = node.func
             package = isinstance(f, ast.Attribute) and _py_name(f.value) in modules
             if not (package and not node.args and not node.keywords):
                 return True
-        elif isinstance(node, ast.If | ast.IfExp | ast.Assert | ast.While):
+        elif isinstance(node, ast.Assert) or (isinstance(node, ast.If) and _py_denies(node)):
             if _py_privilege_test(node.test):
                 return True
     return False
 
 
+def _py_denies(node: ast.If) -> bool:
+    """Whether an if's body ends the request: raise, return or abort()."""
+    return any(
+        isinstance(n, ast.Raise | ast.Return)
+        or (isinstance(n, ast.Call) and _py_name(n.func).startswith("abort"))
+        for stmt in node.body
+        for n in ast.walk(stmt)
+    )
+
+
+def _words(name: str) -> list[str]:
+    """`require_role` and `RequireRole` -> ["require", "role"]."""
+    return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
+
+
 def _py_privilege_test(test) -> bool:
+    """A test on a privilege field. A comparison with None is a presence test, and one
+    with a plain role (`role in {"user", "admin"}`) admits ordinary users."""
     compares = [n for n in ast.walk(test) if isinstance(n, ast.Compare)]
     for node in compares:
         sides = [node.left, *node.comparators]
         if not any(_py_mentions(s) for s in sides):
             continue
-        strings = [
-            n.value
-            for s in sides
-            for n in ast.walk(s)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-        ]
-        if all(PRIV_FIELD.search(s) for s in strings):
+        consts = [n.value for s in sides for n in ast.walk(s) if isinstance(n, ast.Constant)]
+        if None in consts:
+            continue
+        if all(PRIV_FIELD.search(c) for c in consts if isinstance(c, str)):
             return True
     # Outside a comparison, any privilege field tested (`not user.is_superuser`).
     inside = {id(n) for c in compares for n in ast.walk(c)}
@@ -912,13 +947,7 @@ def _py_reads_input(repo: _PyRepo, fn, kind: str, path: str) -> bool:
     if kind == "flask":
         if "<" in path:
             return True
-        return any(
-            isinstance(n, ast.Attribute)
-            and n.attr in FLASK_INPUT
-            and isinstance(n.value, ast.Name)
-            and n.value.id == "request"
-            for n in ast.walk(fn)
-        )
+        return _reads_attr(fn, "request", FLASK_INPUT)
     for arg, default in _py_params(fn):
         if arg.arg in ("self", "cls") or (default is not None and _py_depends(default)):
             continue
@@ -927,19 +956,24 @@ def _py_reads_input(repo: _PyRepo, fn, kind: str, path: str) -> bool:
             continue
         name = _py_name(ann) if ann is not None else ""
         if name == "Request":
-            if any(
-                isinstance(n, ast.Attribute)
-                and n.attr in REQUEST_INPUT
-                and isinstance(n.value, ast.Name)
-                and n.value.id == arg.arg
-                for n in ast.walk(fn)
-            ):
+            if _reads_attr(fn, arg.arg, REQUEST_INPUT):
                 return True
             continue
         if name in NOT_INPUT or name in repo.aliases:
             continue
         return True
     return False
+
+
+def _reads_attr(fn, var: str, attrs: frozenset) -> bool:
+    """Whether fn reads one of attrs off the name var (`request.form`)."""
+    return any(
+        isinstance(n, ast.Attribute)
+        and n.attr in attrs
+        and isinstance(n.value, ast.Name)
+        and n.value.id == var
+        for n in ast.walk(fn)
+    )
 
 
 def _py_params(fn) -> list:
