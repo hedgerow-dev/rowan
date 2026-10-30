@@ -189,10 +189,19 @@ class LanguageCoverage(_Frozen):
     calls_unresolved: Count
     bounds_hit: Count
     failed_files: list[RepoPath] = []
+    unmodelled_packages: dict[str, Count] = Field(
+        default={},
+        description="Python only: third-party packages the files import that no source, "
+        "sink or sanitizer spec names, each with the number of files importing it. "
+        "A flow through one of them is not seen.",
+    )
 
     @model_validator(mode="after")
     def _sort(self):
         object.__setattr__(self, "failed_files", sorted(self.failed_files))
+        object.__setattr__(
+            self, "unmodelled_packages", dict(sorted(self.unmodelled_packages.items()))
+        )
         return self
 
 

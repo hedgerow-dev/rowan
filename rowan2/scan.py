@@ -172,6 +172,10 @@ def _scan_dir(
         if lang in stats:
             data["calls_unresolved"] += stats[lang].calls_unresolved
             data["bounds_hit"] += stats[lang].bounds_hit
+        if lang == "python":
+            data["unmodelled_packages"] = deps.unmodelled_packages(
+                target, by_lang["python"], ruleset
+            )
         coverage[lang] = LanguageCoverage(**data)
     # Model files carry no dataflow, so they skip the cross-file layer and guard check.
     model_findings, model_coverage = models.scan_models(target)

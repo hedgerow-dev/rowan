@@ -68,6 +68,7 @@ from rowan2 import opengrep
 from rowan2.crossfile import DepFlow, Stats
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver
+from rowan2.rules import RuleSet
 from rowan2.sca import SCAPass, affected_for, is_dependency_manifest
 from rowan2.schema import (
     Assumption,
@@ -570,14 +571,67 @@ def _roots(qualname: str, package: str) -> set[str]:
 
 def _imported(root: Path, rel: str) -> set[str]:
     """The normalized top-level modules a file imports from, in any scope."""
+    return {normalize_name(name) for name in _import_roots(root, rel)}
+
+
+def _import_roots(root: Path, rel: str) -> set[str]:
+    """The top-level modules a file imports from, in any scope, as written."""
     data = opengrep.read_source(root / rel, root)
     tree = None if data is None else opengrep.parse_python(data)
     out = set()
     for node in ast.walk(tree) if tree is not None else ():
         if isinstance(node, ast.Import):
-            out.update(normalize_name(a.name.split(".")[0]) for a in node.names)
+            out.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            out.add(normalize_name(node.module.split(".")[0]))
+            out.add(node.module.split(".")[0])
+    return out
+
+
+# Third-party packages that hold no source, sink or sanitizer worth modelling.
+_IRRELEVANT = frozenset({"annotated_types", "attr", "attrs", "pytest", "typing_extensions"})
+
+
+def unmodelled_packages(root: Path, files: list[str], ruleset: RuleSet) -> dict[str, int]:
+    """The third-party packages the Python `files` import that no spec names, each with
+    the number of files importing it. Left out: the standard library, the repo's own
+    modules (a directory or module whose parent is not a package, so it can be a
+    top-level import) and _IRRELEVANT. A package counts as named when a Python spec's
+    pattern names something in it (werkzeug.utils.secure_filename names werkzeug)."""
+    packages = {os.path.dirname(f) for f in files if os.path.basename(f) == "__init__.py"}
+    local = set()
+    for rel in files:
+        parts = PurePosixPath(rel).with_suffix("").parts
+        for i, name in enumerate(parts):
+            if "/".join(parts[:i]) not in packages:
+                local.add(name)
+    known = _spec_packages(ruleset) | local | _IRRELEVANT | set(sys.stdlib_module_names)
+    counts: dict[str, int] = {}
+    for rel in files:
+        for name in _import_roots(root, rel) - known:
+            counts[name] = counts.get(name, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _spec_packages(ruleset: RuleSet) -> set[str]:
+    """The first name of every dotted name in a Python spec's patterns, plus each word
+    of a plain `^(a|b)$` regex, which is how a spec matches a module by name."""
+    specs = [s.opengrep for s in (*ruleset.sources, *ruleset.sanitizers) if s.language == "python"]
+    specs += [s.opengrep for c in ruleset.classes if c.language == "python" for s in c.sinks]
+    # Stores are Python only; a regex there escapes its dots, and `imports` names a module.
+    specs += [s.shapes for s in ruleset.stores]
+    out = {name for s in ruleset.stores for name in s.shapes.get("imports", [])}
+    todo: list = list(specs)
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            todo.extend(item.values())
+        elif isinstance(item, list):
+            todo.extend(item)
+        elif isinstance(item, str):
+            out.update(re.findall(r"(?<![\w$.\\])([A-Za-z_]\w*)\\?\.\w", item))
+            plain = re.fullmatch(r"\^\(([\w|]+)\)\$", item)
+            if plain:
+                out.update(plain.group(1).split("|"))
     return out
 
 

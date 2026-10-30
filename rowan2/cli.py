@@ -55,6 +55,12 @@ def _text(result: ScanResult, note: str | None = None) -> str:
             f"{cov.calls_unresolved} calls not followed across files"
         )
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
+        if cov.unmodelled_packages:
+            names = ", ".join(
+                f"{name} ({n} file{'s' if n > 1 else ''})"
+                for name, n in cov.unmodelled_packages.items()
+            )
+            lines.append(f"    unmodelled packages: {names}")
     # Coverage keys that are not source languages (models) have no extension list.
     exts = ", ".join(ext for lang in result.coverage for ext in opengrep.EXTENSIONS.get(lang, ()))
     skipped = ", ".join(sorted(opengrep.SKIP_DIRS))
