@@ -33,7 +33,7 @@ def scan(
     route check (rowan2.authz), on directories only, since it needs the route table."""
     target = Path(path).resolve()
     if target.is_file():
-        result = opengrep.scan(path, ruleset, timeout)
+        result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
         kept = filter_guarded(target.parent, result.findings)[0]
         kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
@@ -121,7 +121,9 @@ def _scan_dir(
         "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript"),
         "go": crossfile.opaque_sanitizers(go_opaque, "go"),
     }
-    result = opengrep.scan(path, ruleset, timeout, sanitizers, cache=cache)
+    result = opengrep.scan(
+        path, ruleset, timeout, sanitizers, cache=cache, jobs=crossfile.PARALLEL_RUNS
+    )
     version = "; ".join([result.engine_version, *versions, models.RULES_VERSION])
 
     new = []

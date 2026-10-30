@@ -298,7 +298,7 @@ def test_opengrep_runs_split_the_file_list_under_the_argv_budget(tmp_path, monke
     files = [f"{'d' * 40}/m{i}.py" for i in range(30)]
     batches = []
 
-    def run(binary, rules_file, root, batch, timeout):
+    def run(binary, rules_file, root, batch, timeout, jobs):
         batches.append(batch)
         hit = {"path": batch[0], "start": {"offset": 0}, "end": {"offset": 1}}
         return {"results": [{**hit, "extra": {"metadata": {"rowan_kind": "http_input"}}}]}
@@ -311,7 +311,7 @@ def test_opengrep_runs_split_the_file_list_under_the_argv_budget(tmp_path, monke
     assert [f for b in batches for f in b] == files
     assert sorted(path for path, _, _ in kinds) == sorted(b[0] for b in batches)
 
-    def slow(binary, rules_file, root, batch, timeout):
+    def slow(binary, rules_file, root, batch, timeout, jobs):
         if len(batches) > 1:
             raise subprocess.TimeoutExpired("opengrep", timeout)
         batches.append(batch)

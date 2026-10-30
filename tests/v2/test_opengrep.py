@@ -39,7 +39,7 @@ def test_run_timeout_kills_the_whole_process_group(tmp_path):
     rules_file = tmp_path / "rules.yaml"
     rules_file.write_text("rules: []", encoding="utf-8")
     with pytest.raises(subprocess.TimeoutExpired):
-        opengrep._run(str(fake), rules_file, tmp_path, ["a.py"], timeout=1)
+        opengrep._run(str(fake), rules_file, tmp_path, ["a.py"], timeout=1, jobs=1)
     worker = int(pidfile.read_text(encoding="utf-8").strip())
     for _ in range(20):
         try:

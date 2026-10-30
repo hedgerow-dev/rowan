@@ -814,7 +814,9 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
         for batch in opengrep._batches(files):
             left = deadline - time.monotonic()
             try:
-                out = opengrep._run(binary, rules_file, root, batch, left) if left > 0 else None
+                # One core each: PARALLEL_RUNS of these go at once, so --jobs bounds
+                # the cores as well as the runs.
+                out = opengrep._run(binary, rules_file, root, batch, left, 1) if left > 0 else None
             except subprocess.TimeoutExpired:
                 out = None
             if out is None:

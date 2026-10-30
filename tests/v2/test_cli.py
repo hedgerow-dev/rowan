@@ -103,15 +103,26 @@ def test_set_parallel_runs_rejects_below_1_and_restores():
 
 
 @needs_opengrep
-def test_jobs_option_reaches_crossfile():
+def test_jobs_option_reaches_crossfile_and_opengrep(monkeypatch):
+    # Opengrep's own default is every core: each run must get its share (issue #29).
+    jobs = []
+    real = opengrep._run_once
+
+    def spy(binary, rules_file, root, files, timeout, n):
+        jobs.append(n)
+        return real(binary, rules_file, root, files, timeout, n)
+
+    monkeypatch.setattr(opengrep, "_run_once", spy)
     old = crossfile.PARALLEL_RUNS
     try:
-        result = _run("scan", str(SAFE), "--jobs", "2")
+        result = _run("scan", str(SAFE), "--jobs", "2", "--no-cache")
         assert result.exit_code == 0, result.stderr
         assert crossfile.PARALLEL_RUNS == 2
         assert crossfile._SLOTS._value == 2
     finally:
         crossfile.set_parallel_runs(old)
+    assert 2 in jobs  # the in-file scan, one run at a time
+    assert set(jobs) <= {1, 2}  # cross-file runs, up to 2 side by side, 1 core each
 
 
 def test_engine_failure_exits_2_with_one_line_error(monkeypatch):

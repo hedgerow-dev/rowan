@@ -306,7 +306,9 @@ def _batches(files: list[str]) -> list[list[str]]:
     return batches
 
 
-def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: float) -> dict:
+def _run(
+    binary: str, rules_file: Path, root: Path, files: list[str], timeout: float, jobs: int
+) -> dict:
     """One Opengrep run over files (repo-relative). A file with a bare \\r line ending
     (_bare_cr) is run from a copy, under the same relative path, with each bare \\r as
     \\n: Opengrep ends lines at \\n only, and in taint mode drops a Python file it then
@@ -315,11 +317,11 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
     they are."""
     bare = [f for f in files if _bare_cr(root / f)]
     if not bare:
-        return _run_once(binary, rules_file, root, files, timeout)
+        return _run_once(binary, rules_file, root, files, timeout, jobs)
     deadline = time.monotonic() + timeout
     rest = [f for f in files if f not in set(bare)]
     out = (
-        _run_once(binary, rules_file, root, rest, timeout)
+        _run_once(binary, rules_file, root, rest, timeout, jobs)
         if rest
         else {"results": [], "errors": [], "paths": {"scanned": [], "skipped": []}}
     )
@@ -336,7 +338,7 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
         left = deadline - time.monotonic()
         if left <= 0:
             raise subprocess.TimeoutExpired(binary, timeout)
-        more = _run_once(binary, rules_file, Path(tmp), copied, left) if copied else {}
+        more = _run_once(binary, rules_file, Path(tmp), copied, left, jobs) if copied else {}
     paths, more_paths = out.setdefault("paths", {}), more.get("paths", {})
     for key in ("scanned", "skipped"):
         paths[key] = [*paths.get(key, []), *more_paths.get(key, [])]
@@ -345,7 +347,9 @@ def _run(binary: str, rules_file: Path, root: Path, files: list[str], timeout: f
     return out
 
 
-def _run_once(binary: str, rules_file: Path, root: Path, files: list[str], timeout: float) -> dict:
+def _run_once(
+    binary: str, rules_file: Path, root: Path, files: list[str], timeout: float, jobs: int
+) -> dict:
     args = [
         binary,
         "scan",
@@ -364,6 +368,10 @@ def _run_once(binary: str, rules_file: Path, root: Path, files: list[str], timeo
         str(MAX_MEMORY_MIB),
         "--max-target-bytes",
         str(MAX_TARGET_BYTES),
+        # Opengrep's own default is every core, so runs side by side (crossfile) or
+        # scans side by side would each take the whole machine.
+        "-j",
+        str(jobs),
         # Opengrep 1.31 does not know .mts and .cts; this runs every listed file through
         # the rules' own languages. Files with known extensions are unaffected.
         "--scan-unknown-extensions",
@@ -664,12 +672,14 @@ def scan(
     timeout: int = 600,
     sanitizers: dict[str, list[dict]] | None = None,
     cache: bool = False,
+    jobs: int = 6,
 ) -> ScanResult:
     """Scan a file or directory. Paths in the result are relative to the
     directory (or to the file's parent) and use POSIX separators. `sanitizers` maps a
     class language to patterns added to that language's rules (rowan2.crossfile uses
     them to stop calls into repo code passing taint through); the rules version is that
-    of the specs alone. `cache` reuses and saves batch answers (_Runs)."""
+    of the specs alone. `cache` reuses and saves batch answers (_Runs). `jobs` is the
+    cores Opengrep may use (--jobs)."""
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
@@ -711,7 +721,7 @@ def scan(
             if parsed is None:
                 left = deadline - time.monotonic()
                 try:
-                    out = _run(binary, rules_file, root, batch, left) if left > 0 else None
+                    out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
                 except subprocess.TimeoutExpired:
                     out = None
                 if out is None:

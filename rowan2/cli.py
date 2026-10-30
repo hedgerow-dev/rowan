@@ -105,9 +105,9 @@ def main():
     default=6,
     show_default=True,
     help=(
-        "Opengrep runs at once (default 6, about 1 GB each on a large repo; "
-        "lower it on small runners). No adaptive cap: a machine-derived "
-        "default would make scan cost vary by host."
+        "Cores, and Opengrep runs at once, a scan may use (default 6, about "
+        "1 GB per run on a large repo; lower it on small runners). No adaptive "
+        "cap: a machine-derived default would make scan cost vary by host."
     ),
 )
 @click.option(

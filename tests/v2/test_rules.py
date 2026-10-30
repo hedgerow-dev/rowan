@@ -401,9 +401,9 @@ def test_file_list_is_split_under_the_argv_budget(monkeypatch):
     batches = []
     real_run = opengrep._run
 
-    def run(binary, rules_file, root, files, timeout):
+    def run(binary, rules_file, root, files, timeout, jobs):
         batches.append(files)
-        return real_run(binary, rules_file, root, files, timeout)
+        return real_run(binary, rules_file, root, files, timeout, jobs)
 
     monkeypatch.setattr(opengrep, "ARGV_BYTES", budget, raising=False)
     monkeypatch.setattr(opengrep, "_run", run)
