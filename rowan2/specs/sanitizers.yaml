@@ -74,7 +74,10 @@ sanitizers:
       hash plus the uploaded file's extension, is part of that last component,
       so it holds no separator either. Only a Path constructed in the
       expression counts, because `.name` on any other object is just an
-      attribute.
+      attribute. The os.path form of .suffix is the extension half of
+      os.path.splitext, by index or tuple unpacking, as in a random file name
+      plus the upload's extension. The root half keeps any directory part and
+      stays tainted.
     opengrep:
       pattern-either:
         - pattern: pathlib.Path(...).name
@@ -83,6 +86,13 @@ sanitizers:
         - pattern: pathlib.Path(...).suffix
         - pattern: pathlib.PurePath(...).suffix
         - pattern: pathlib.PurePosixPath(...).suffix
+        - pattern: os.path.splitext(...)[1]
+        - pattern: os.path.splitext(...)[-1]
+        - patterns:
+            - pattern-inside: |
+                $ROOT, $EXT = os.path.splitext(...)
+                ...
+            - pattern: $EXT
 
   - id: py-hash-hexdigest
     language: python

@@ -77,6 +77,7 @@ fixtures:
     - command/http_drf_views.py
     - command/http_django_body_meta.py
     - command/http_gradio_handlers.py
+    - command/http_gradio_state_param.py
     - command/http_streamlit_widgets.py
     - command/http_chainlit_on_message.py
     - command/tool_langchain_decorator.py

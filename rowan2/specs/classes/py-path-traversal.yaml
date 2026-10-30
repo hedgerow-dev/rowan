@@ -163,6 +163,7 @@ fixtures:
     - path/http_flask_open.py
     - path/http_fastapi_file_response.py
     - path/http_django_shutil.py
+    - path/http_streamlit_splitext_root.py
     - path/tool_langchain_files.py
     - path/tool_basetool_extract.py
     - path/llm_openai_write_file.py
@@ -181,6 +182,7 @@ fixtures:
     - path/safe_tool_injected_context.py
     - path/safe_pathlib_name.py
     - path/safe_pathlib_suffix.py
+    - path/safe_splitext_extension.py
     - path/safe_helper_guard.py
     - path/safe_unrelated_self_path.py
     - path/safe_pathlib_ops.py

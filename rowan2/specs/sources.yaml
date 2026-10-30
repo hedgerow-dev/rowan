@@ -511,10 +511,14 @@ sources:
       file must import gradio, so another toolkit's `.click(handler)` does
       not match. Not covered: handlers defined in one file and wired in
       another, bound methods (`btn.click(self.run)`), lambdas, and gr.on or
-      .load wiring. Inputs are matched to parameters by position in
-      `inputs=`, which the pattern does not read, so every parameter is a
-      source, including one fed from gr.State, a server-side session value
-      (FastChat's `state` is one such false positive).
+      .load wiring. A parameter annotated gr.State or defaulting to
+      gr.State() holds a server-side session value and is not a source.
+      Gradio matches other gr.State inputs to parameters by their position in
+      `inputs=`, which the pattern does not read, so those are still taken as
+      sources (FastChat's `state`, annotated with its own State class, is one
+      such false positive). Opengrep cannot link the parameter to a
+      `state = gr.State()` assigned in another function either: it treats the
+      two names as different variables.
     opengrep:
       patterns:
         - pattern-either:
@@ -526,6 +530,13 @@ sources:
                 ...
         - pattern-inside: |
             def $F(..., $PARAM, ...):
+              ...
+        # A parameter fed from gr.State holds a server-side session value.
+        - pattern-not-inside: |
+            def $F(..., $PARAM: gradio.State, ...):
+              ...
+        - pattern-not-inside: |
+            def $F(..., $PARAM=gradio.State(...), ...):
               ...
         # Each wiring form checks the name it binds: $UI or $EVENT.
         - pattern-either:
