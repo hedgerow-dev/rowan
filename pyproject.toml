@@ -82,6 +82,8 @@ ignore = [
 testpaths = ["tests"]
 python_files = "test_*.py"
 python_functions = "test_*"
-addopts = "-v"
+# Each test file runs on one worker, so module fixtures such as test_rules'
+# fixture_scan scan once, not once per worker.
+addopts = "-v --dist loadfile"
 # An xfail that starts passing must be noticed and removed (RT-15).
 xfail_strict = true

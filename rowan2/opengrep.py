@@ -26,6 +26,7 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
 
 import ast
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -421,6 +422,7 @@ def _run_once(
     return out
 
 
+@functools.cache
 def _version(binary: str) -> str:
     proc = subprocess.run(  # noqa: S603
         [binary, "--version"], capture_output=True, text=True, timeout=30
