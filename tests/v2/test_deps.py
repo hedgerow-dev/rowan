@@ -892,3 +892,24 @@ def test_an_advisory_newer_than_the_pack_says_so(tmp_path, osv, published, said)
     (f,) = _scan(_repo(tmp_path, CALLS_LOAD))[0]
     assert "CVE-specific function unknown" in f.sink.note
     assert ("newer than Rowan's vulnerable-function data" in f.sink.note) is said
+
+
+def _unmodelled_repo(root):
+    """sanic is the one third-party package no spec models: fastapi and aiohttp are,
+    os is the standard library, typing_extensions is allow-listed, and app.helpers and
+    the relative import are the repo's own."""
+    (root / "app").mkdir()
+    (root / "app" / "__init__.py").write_text("")
+    (root / "app" / "helpers.py").write_text("import os\nimport sanic\n")
+    (root / "app" / "main.py").write_text(
+        "import aiohttp\nfrom fastapi import FastAPI\nfrom sanic import Sanic\n"
+        "from typing_extensions import Self\nfrom app import helpers\nfrom . import helpers\n"
+        "import tool\n"
+    )
+    (root / "tool.py").write_text("import json\n")
+
+
+def test_unmodelled_packages_lists_third_party_imports_no_spec_names(tmp_path):
+    _unmodelled_repo(tmp_path)
+    files = ["app/__init__.py", "app/helpers.py", "app/main.py", "tool.py"]
+    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 2}

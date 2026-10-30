@@ -183,6 +183,12 @@ Coverage:
   Flows through them are not seen.
 - **Not analyzed:** file types and folders never read. `.gitignore` is not
   used, so test and example folders are scanned.
+- **unmodelled packages** (`unmodelled_packages` in JSON and SARIF, Python only, folder
+  scans only): third-party packages the code imports that no source, sink or sanitizer
+  names, with how many files import each, such as `unmodelled packages: sanic (2 files)`.
+  Input arriving through one of them is not seen. The standard library, the repo's own
+  modules and a few pure-data packages are left out. Names are import names (`jwt`,
+  not `PyJWT`), and a package counts as modelled if any spec names it at all.
 
 "No findings" only means something for code that was read, so every scan says which code that was.
 

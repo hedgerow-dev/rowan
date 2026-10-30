@@ -205,6 +205,16 @@
           "minimum": 0,
           "title": "Files Parsed",
           "type": "integer"
+        },
+        "unmodelled_packages": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Python only: third-party packages the files import that no source, sink or sanitizer spec names, each with the number of files importing it. A flow through one of them is not seen.",
+          "title": "Unmodelled Packages",
+          "type": "object"
         }
       },
       "required": [
