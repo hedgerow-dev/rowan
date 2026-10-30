@@ -180,6 +180,7 @@ fixtures:
     - path/safe_flask_send_from_directory.py
     - path/safe_tool_injected_context.py
     - path/safe_pathlib_name.py
+    - path/safe_pathlib_suffix.py
     - path/safe_helper_guard.py
     - path/safe_unrelated_self_path.py
     - path/safe_pathlib_ops.py

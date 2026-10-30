@@ -70,13 +70,32 @@ sanitizers:
     reason: >
       The .name of a pathlib path built from input, as in
       ROOT / Path(name).name, is its last component, the pathlib form of
-      os.path.basename. Only a Path constructed in the expression counts,
-      because `.name` on any other object is just an attribute.
+      os.path.basename. Its .suffix, as in a stored upload named by content
+      hash plus the uploaded file's extension, is part of that last component,
+      so it holds no separator either. Only a Path constructed in the
+      expression counts, because `.name` on any other object is just an
+      attribute.
     opengrep:
       pattern-either:
         - pattern: pathlib.Path(...).name
         - pattern: pathlib.PurePath(...).name
         - pattern: pathlib.PurePosixPath(...).name
+        - pattern: pathlib.Path(...).suffix
+        - pattern: pathlib.PurePath(...).suffix
+        - pattern: pathlib.PurePosixPath(...).suffix
+
+  - id: py-hash-hexdigest
+    language: python
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    reason: >
+      A hash's hexdigest(), as in a stored file named by the sha256 of its
+      content, is only the characters 0-9 and a-f, so it cannot carry a path
+      separator, a quote or any other metacharacter whatever was hashed.
+      hashlib and hmac objects are the ones with this method, and code often
+      builds them in steps (h = hashlib.sha256(); h.update(chunk)), so any
+      receiver counts.
+    opengrep:
+      pattern: $H.hexdigest()
 
   - id: py-url-fixed-host-concat
     language: python
