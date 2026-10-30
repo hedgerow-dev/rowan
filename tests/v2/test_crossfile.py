@@ -89,6 +89,7 @@ def _files(finding) -> list[str]:
         "fields_attacks",
         "protocol_dispatch",
         "protocol_dispatch_safe",
+        "runners",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):

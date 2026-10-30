@@ -70,6 +70,7 @@ from rowan2.resolve_py import (
     _dotted,
     _module_name,
     _unsubscript,
+    run_target,
 )
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
 from rowan2.schema import (
@@ -710,7 +711,23 @@ def _index(root: Path, rel: str) -> _File:
             else:
                 key, receiver = (f.lineno, char_col(f.lineno, f.col_offset)), None
                 token = f.id if isinstance(f, ast.Name) else None
-            args = [None if isinstance(x, ast.Starred) else span(x) for x in node.args]
+            positional = node.args
+            target = run_target(node)
+            if target is not None:
+                # A call of the callable it is handed (resolve_py.RUNNERS): keyed at the
+                # callable's name, where its edge is, with the arguments after it.
+                if isinstance(target, ast.Attribute):
+                    line = target.end_lineno or target.lineno
+                    col = (target.end_col_offset or 0) - len(target.attr.encode("utf-8"))
+                    key = line, char_col(line, col)
+                    receiver = target.value.id if isinstance(target.value, ast.Name) else None
+                else:
+                    key, receiver = (
+                        (target.lineno, char_col(target.lineno, target.col_offset)),
+                        None,
+                    )
+                positional = node.args[node.args.index(target) + 1 :]
+            args = [None if isinstance(x, ast.Starred) else span(x) for x in positional]
             keywords = {k.arg: span(k.value) for k in node.keywords if k.arg}
             star = None in args or any(k.arg is None for k in node.keywords)
             call = _Call(span(node), key, token, receiver, args, keywords, star)

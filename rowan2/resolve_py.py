@@ -315,7 +315,41 @@ class _Sites(ast.NodeVisitor):
             )
             site = _Site(caller, self.src, line, col, col16, token, _dotted(f), dispatch)
             self.out.append(site)
+            target = run_target(node)
+            if target is not None:  # the callable it calls, as if called right there
+                if isinstance(target, ast.Attribute):
+                    line, col_bytes = target.end_lineno or target.lineno, _attr_col(target)
+                    name = target.attr
+                else:
+                    line, col_bytes, name = target.lineno, target.col_offset, target.id
+                col, col16 = _cols(self.src.lines, line, col_bytes)
+                dispatch = isinstance(target, ast.Attribute)
+                self.out.append(
+                    _Site(caller, self.src, line, col, col16, name, _dotted(target), dispatch)
+                )
         self.generic_visit(node)
+
+
+# Library calls that call the callable handed to them with the arguments after it, in
+# another thread or after the response: FastAPI and Starlette's run_in_threadpool and
+# BackgroundTasks.add_task, and asyncio.to_thread (name -> position of the callable).
+# open-webui hands request input to repo code through run_in_threadpool
+# (`run_in_threadpool(validate_url, req.url)`), letta through asyncio.to_thread. The call is followed as a call of the callable, with the arguments
+# after it bound to its parameters (rowan2.crossfile's index does the same).
+RUNNERS = {"run_in_threadpool": 0, "add_task": 0, "to_thread": 0}
+
+
+def run_target(node: ast.Call) -> ast.Name | ast.Attribute | None:
+    """The function or method a RUNNERS call calls, when it is named by a name."""
+    f = node.func
+    name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+    at = RUNNERS.get(name or "")
+    if at is None or len(node.args) <= at:
+        return None
+    if any(isinstance(a, ast.Starred) for a in node.args[: at + 1]):
+        return None
+    target = node.args[at]
+    return target if isinstance(target, (ast.Name, ast.Attribute)) else None
 
 
 def _dotted(node: ast.expr) -> list[str] | None:
