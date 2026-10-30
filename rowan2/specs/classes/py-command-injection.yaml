@@ -76,6 +76,9 @@ fixtures:
     - command/http_fastapi_annotated_params.py
     - command/http_drf_views.py
     - command/http_django_body_meta.py
+    - command/http_gradio_handlers.py
+    - command/http_streamlit_widgets.py
+    - command/http_chainlit_on_message.py
     - command/tool_langchain_decorator.py
     - command/tool_basetool_run.py
     - command/llm_openai_os_system.py
@@ -113,6 +116,10 @@ fixtures:
     - command/safe_unrelated_receivers.py
     - command/safe_fastapi_typed_params.py
     - command/safe_unrelated_data_body.py
+    - command/safe_gradio_unwired.py
+    - command/safe_click_not_gradio.py
+    - command/safe_streamlit_fixed_choice.py
+    - command/safe_chainlit_app_message.py
     - command/safe_responses_create_unrelated.py
     - command/safe_messages_stream_unrelated.py
     - command/safe_completion_unrelated.py

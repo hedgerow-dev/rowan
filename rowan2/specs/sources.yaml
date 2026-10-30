@@ -499,6 +499,109 @@ sources:
             - pattern: $REQ.headers
             - pattern: $REQ.cookies
 
+  - id: py-gradio-handler
+    kind: http_input
+    language: python
+    reason: >
+      Gradio calls an event handler with the values of its input components,
+      which the browser sends. A function's parameters are sources when the
+      same file wires it to Gradio after defining it: gr.Interface or
+      gr.ChatInterface with it as `fn` (keyword or first positional), or an
+      event listener such as .click, .submit or .change with it as `fn`. The
+      file must import gradio, so another toolkit's `.click(handler)` does
+      not match. Not covered: handlers defined in one file and wired in
+      another, bound methods (`btn.click(self.run)`), lambdas, and gr.on or
+      .load wiring. Inputs are matched to parameters by position in
+      `inputs=`, which the pattern does not read, so every parameter is a
+      source, including one fed from gr.State, a server-side session value
+      (FastChat's `state` is one such false positive).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import gradio
+                ...
+            - pattern-inside: |
+                from gradio import $NAME
+                ...
+        - pattern-inside: |
+            def $F(..., $PARAM, ...):
+              ...
+        # Each wiring form checks the name it binds: $UI or $EVENT.
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        def $F(...):
+                          ...
+                        ...
+                        <... gradio.$UI($F, ...) ...>
+                    - pattern-inside: |
+                        def $F(...):
+                          ...
+                        ...
+                        <... gradio.$UI(..., fn=$F, ...) ...>
+                - metavariable-regex:
+                    metavariable: $UI
+                    regex: ^(Interface|ChatInterface)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        def $F(...):
+                          ...
+                        ...
+                        <... $COMPONENT.$EVENT($F, ...) ...>
+                    - pattern-inside: |
+                        def $F(...):
+                          ...
+                        ...
+                        <... $COMPONENT.$EVENT(..., fn=$F, ...) ...>
+                - metavariable-regex:
+                    metavariable: $EVENT
+                    regex: ^(click|submit|change|input|upload|select|release|then|success)$
+        - pattern: $PARAM
+
+  - id: py-streamlit-widget
+    kind: http_input
+    language: python
+    reason: >
+      Streamlit's free-text widgets return what the user typed or uploaded:
+      text_input, text_area and chat_input return the text, file_uploader the
+      uploaded file with its client-chosen name. Called on st or st.sidebar.
+      Widgets that return one of the app's own values (selectbox over a fixed
+      list, checkbox, slider, number_input) are left out: they cannot carry
+      a payload.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: streamlit.$WIDGET(...)
+            - pattern: streamlit.sidebar.$WIDGET(...)
+        - metavariable-regex:
+            metavariable: $WIDGET
+            regex: ^(text_input|text_area|chat_input|file_uploader)$
+
+  - id: py-chainlit-on-message
+    kind: http_input
+    language: python
+    reason: >
+      Chainlit passes each chat message the user sends to the @cl.on_message
+      handler; its content is the user's text and its elements their
+      uploads. The decorator must resolve to chainlit.on_message. A
+      cl.Message the app builds itself is not a parameter and is not a
+      source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @chainlit.on_message
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @chainlit.on_message
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+        - pattern: $PARAM
+
   - id: py-hf-hub-download
     kind: file
     language: python
