@@ -31,6 +31,7 @@ CASES = [
     "lookup_result",
     "multi_returns",
     "struct_fields",
+    "reply_url",
 ]
 
 needs_opengrep = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")

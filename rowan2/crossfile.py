@@ -515,6 +515,8 @@ def _rule(
     opaque: set[str],
     extra: tuple[dict, ...] = (),
     opaque_args: set[str] = frozenset(),
+    asked: set[str] = frozenset(),
+    in_args: set[str] = frozenset(),
 ) -> dict:
     syntax = _SYNTAX[cls.language]
     sanitizers = sorted(
@@ -538,7 +540,7 @@ def _rule(
         "pattern-sinks": sinks,
     }
     patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, cls.language)]
-    patterns += _opaque_arg_sanitizers(opaque_args, syntax)
+    patterns += _opaque_arg_sanitizers(opaque_args, syntax, asked, in_args)
     patterns += extra
     if patterns:
         rule["pattern-sanitizers"] = patterns
@@ -1094,7 +1096,12 @@ def opaque_sanitizers(opaque: set[str], language: str = "python") -> list[dict]:
     return [{**p, "exact": True} for p in _calls(opaque, _SYNTAX[language])]
 
 
-def _opaque_arg_sanitizers(names: set[str], syntax: _Syntax) -> list[dict]:
+def _opaque_arg_sanitizers(
+    names: set[str],
+    syntax: _Syntax,
+    asked: set[str] = frozenset(),
+    in_args: set[str] = frozenset(),
+) -> list[dict]:
     """For calls into repo functions whose results are sources of the same rule: their
     arguments and receiver are clean where they are passed, so the result carries
     none of their taint, only its own as a source (a sanitizer on the call itself
@@ -1106,10 +1113,51 @@ def _opaque_arg_sanitizers(names: set[str], syntax: _Syntax) -> list[dict]:
     direct argument of a sanitized call, so an argument that is itself a call with
     arguments, which may be a sink's (`get_model(open(path))`, `save(build(name))`
     with build asked about), is left as it was: there the call still passes taint
-    through. A call without arguments, as in `get_model(name.String())`, is cleared."""
+    through. A call without arguments, as in `get_model(name.String())`, is cleared.
+    So is a call to one of these repo functions (`in_args`, those called in an
+    argument) with no call asked about in it, as in `create(url, build_input(prompt))`
+    (issue #13): it holds no argument sink, and its result is a source of its own, so
+    create's result does not carry it as well."""
     head = [{"pattern-either": [{"pattern": c} for c in (*syntax.args, "$A.$N(...)")]}]
-    tail = [{"focus-metavariable": "$A"}, _NOT_A_CALL_WITH_ARGS]
-    return [{**p, "exact": True} for p in _by_name(names, "$N", head, tail)]
+    out = []
+    for p in _by_name(names, "$N", head, [{"focus-metavariable": "$A"}]):
+        out.append({"patterns": [*p["patterns"], _NOT_A_CALL_WITH_ARGS], "exact": True})
+        # The asked names are one regex that cannot be split, so a longer list than a
+        # chunk leaves these calls as they were.
+        inner = sorted(in_args) if len(asked) <= CHUNK else []
+        for i in range(0, len(inner), CHUNK):
+            only = _repo_call_only(inner[i : i + CHUNK], asked)
+            out.append({"patterns": [*p["patterns"], *only], "exact": True})
+    return out
+
+
+# A name called as the start of an argument: `build` in `create(url, build(x))`.
+_ARG_CALL = re.compile(rb"[(,]\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _repo_call_only(names: list[str], asked: set[str]) -> list[dict]:
+    """$A is one call by one of these names (`build(x)`, `self.build(x)`), with no call
+    by an asked name inside it."""
+    alt = "|".join(re.escape(n) for n in names)
+    out = [
+        {
+            "metavariable-regex": {
+                "metavariable": "$A",
+                "regex": rf"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:{alt})\s*\([\s\S]*\)\s*$",
+            }
+        }
+    ]
+    if asked:
+        no = "|".join(re.escape(n) for n in sorted(asked))
+        out.append(
+            {
+                "metavariable-regex": {
+                    "metavariable": "$A",
+                    "regex": rf"^(?![\s\S]*\b(?:{no})\s*\()",
+                }
+            }
+        )
+    return out
 
 
 # Text that is not a call with an argument: no "(" followed, after any space, by
@@ -2167,6 +2215,7 @@ class _Walk:
         self.kinds: dict[tuple[str, int, int], set[SourceKind]] = {}  # real source spans
         self.files: dict[str, _File] = {}
         self.words: dict[str, set[str]] = {}  # by file, built on first use
+        self.arg_calls: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
         self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
         self.py_fields = _PyFields(self)
@@ -2402,6 +2451,17 @@ class _Walk:
             out |= self.words[rel]
         return out
 
+    def called_in_args(self, files: list[str]) -> set[str]:
+        """The names called as the start of an argument in these files, as `build` in
+        `create(url, build(x))`: the calls _opaque_arg_sanitizers may clear."""
+        out = set()
+        for rel in files:
+            if rel not in self.arg_calls:
+                data = opengrep.read_source(self.root / rel, self.root) or b""
+                self.arg_calls[rel] = {m.decode() for m in _ARG_CALL.findall(data)}
+            out |= self.arg_calls[rel]
+        return out
+
     def rules(
         self,
         prefix: str,
@@ -2437,6 +2497,8 @@ class _Walk:
                 opaque - call_names if name == "calls" else opaque,
                 extra,
                 opaque & call_names if name == "calls" else set(),
+                asked,
+                opaque & call_names & self.called_in_args(files),
             )
             for name, sources in groups.items()
             if sources
