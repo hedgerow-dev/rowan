@@ -2660,6 +2660,12 @@ class _Walk:
         asked += [(key[:4], targets) for key, targets in sorted(fields.items())]
         for key, targets in asked:
             for hit in self.answers.get(key, []):
+                # A caller that exits unless the argument passed a closed-shape check
+                # hands the callee only checked values, as a helper does its result.
+                if key in args and guarded(
+                    self.guard_repo, list(hit.steps), self.classes[key[0]].cwe
+                ):
+                    continue
                 # An argument's sources are in its own function, so they share its context.
                 for target in targets:
                     node = self.origin(hit, target[5], target[6] if target[1] == "arg" else "")

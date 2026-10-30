@@ -194,7 +194,13 @@ class Repo:
         return None
 
     def raiser(
-        self, rel: str, name: str, cwe: str, depth: int = 0, direct: bool = True
+        self,
+        rel: str,
+        name: str,
+        cwe: str,
+        depth: int = 0,
+        direct: bool = True,
+        method: int = 0,
     ) -> frozenset[int]:
         """The positional parameters that function `name`, as seen from `rel`,
         raises on unless they pass a closed-shape check, on every path through it:
@@ -207,20 +213,24 @@ class Repo:
         A call `validate_in_root(ROOT, p)` as a statement is then a guard on p.
         The check may also be a call to another such function, inside a `try`
         whose handlers all raise again (translating the error), up to three
-        functions deep. `direct` as for predicate."""
-        key = ("raise", rel, name, cwe, direct)
+        functions deep. `direct` as for predicate. A `method` line names the
+        call `self.name(...)` on that line instead (_find_method), whose
+        parameters are counted after self."""
+        key = ("raise", rel, name, cwe, direct, method)
         if key not in self.predicates:
             self.predicates[key] = frozenset()  # a recursive function checks nothing
-            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct)
+            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct, method)
         return self.predicates[key]
 
-    def _raiser(self, rel: str, name: str, cwe: str, depth: int, direct: bool) -> frozenset[int]:
-        found = self._find_def(rel, name)
+    def _raiser(
+        self, rel: str, name: str, cwe: str, depth: int, direct: bool, method: int
+    ) -> frozenset[int]:
+        found = self._find_method(rel, name, method) if method else self._find_def(rel, name)
         if found is None:
             return frozenset()
         home, func = found
         consts = _module_strings(self.tree(home))
-        params = [a.arg for a in func.args.posonlyargs + func.args.args]
+        params = [a.arg for a in func.args.posonlyargs + func.args.args][1 if method else 0 :]
         return frozenset(
             i
             for i, param in enumerate(params)
@@ -273,18 +283,62 @@ class Repo:
         return False
 
     def checking_call(self, stmt: ast.stmt, rel: str, ctx: "_Ctx", depth: int) -> bool:
-        """`stmt` is a call, as a statement, to a function that raises unless the
-        argument it gets from ctx's names passes a check (see raiser)."""
-        if depth > 2 or not isinstance(stmt, ast.Expr):
+        """`stmt` is a call, as a statement or the value of an assignment, to a
+        function that raises unless the argument it gets from ctx's names passes a
+        check (see raiser). An assignment to one of those names (`x = clean(x)`)
+        is not one: x is then what the function returned, not what it checked."""
+        if depth > 2 or not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)):
             return False
-        call = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else []
+        targets = [stmt.target] if isinstance(stmt, ast.AnnAssign) else targets
+        if any(isinstance(n, ast.Name) and n.id in ctx.names for t in targets for n in ast.walk(t)):
+            return False
+        awaited = isinstance(stmt.value, ast.Await)
+        call = stmt.value.value if awaited else stmt.value
+        if not isinstance(call, ast.Call):
+            return False
+        func = call.func
+        if isinstance(func, ast.Name):
+            name, method = func.id, False
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "self"
+        ):
+            name, method = func.attr, True
+        else:
+            return False
+        found = self._find_method(rel, name, stmt.lineno) if method else self._find_def(rel, name)
+        # An async function's body runs only when its call is awaited.
+        if found is None or (isinstance(found[1], ast.AsyncFunctionDef) and not awaited):
             return False
         for direct in (True, False):
-            checked = self.raiser(rel, call.func.id, ctx.cwe, depth, direct)
+            checked = self.raiser(rel, name, ctx.cwe, depth, direct, stmt.lineno if method else 0)
             if any(i < len(call.args) and _checked_arg(call.args[i], ctx, direct) for i in checked):
                 return True
         return False
+
+    def _find_method(self, rel: str, name: str, line: int) -> tuple[str, ast.FunctionDef] | None:
+        """For a call `self.name(...)` on `line` of `rel`, the undecorated `def name`
+        in the class whose method holds the call. One the class inherits is not
+        looked for, and a subclass may override it, so a check found there holds
+        for this class's own instances."""
+        tree = self.tree(rel)
+        classes = [
+            n
+            for n in (ast.walk(tree) if tree else [])
+            if isinstance(n, ast.ClassDef) and n.lineno <= line <= n.end_lineno
+        ]
+        if not classes:
+            return None
+        found = [
+            s
+            for s in max(classes, key=lambda c: c.lineno).body
+            if isinstance(s, _FUNCS) and s.name == name
+        ]
+        if len(found) != 1 or found[0].decorator_list:
+            return None
+        return rel, found[0]
 
     def _find_def(self, rel: str, name: str) -> tuple[str, ast.FunctionDef] | None:
         """The module-level `def name` that `name` means in `rel`: one there, or
@@ -590,12 +644,14 @@ def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
     or when the guard also holds wherever the value is used (a shape check)."""
     tree = repo.tree(flow[-1].file)
     kind = _check(repo, tree, flow, cwe)[0] if tree else None
-    if kind is None or kind == "candidate":
+    # The receiver may decode a name with no "/" or ".." in it into one that has
+    # them; a path built from such names ("built") it cannot.
+    if kind is None or kind in ("candidate", "separator"):
         return False
     if cwe != "CWE-22" or _returns_absolute(tree, flow[-1]):
         return True
     kind = _check(repo, tree, flow, cwe, any_use=True)[0]
-    return kind is not None and kind != "candidate"
+    return kind not in (None, "candidate", "separator")
 
 
 def _returns_absolute(tree: ast.Module, step: FlowStep) -> bool:
@@ -611,7 +667,11 @@ def _returns_absolute(tree: ast.Module, step: FlowStep) -> bool:
         return False
 
     def absolute(expr: ast.expr) -> bool:
-        if isinstance(expr, ast.Call) and _call_name(expr) == "str" and len(expr.args) == 1:
+        if (
+            isinstance(expr, ast.Call)
+            and _call_name(expr) in ("str", "Path")
+            and len(expr.args) == 1
+        ):
             return absolute(expr.args[0])
         if isinstance(expr, ast.Call):
             return _call_name(expr) in _ABSOLUTE
@@ -650,7 +710,98 @@ def _check(
     direct = not any_use and _sink_direct(flow[-1].snippet, var)
     consts = _module_strings(tree)
     file = flow[-1].file
-    return _guard(repo, func, var, sink_line, cwe, consts, colls, file, joins=joins, direct=direct)
+    # The names the value came through here: a base read from one confines nothing.
+    tainted = frozenset(s.snippet for s in flow if s.file == file and s.snippet.isidentifier())
+    found = _guard(
+        repo,
+        func,
+        var,
+        sink_line,
+        cwe,
+        consts,
+        colls,
+        file,
+        joins=joins,
+        direct=direct,
+        tainted=tainted,
+    )
+    # No "/", "\\" or ".." in the value says nothing once a call decodes it at the
+    # sink: open(join(BASE, unquote(name))) climbs with "%2e%2e%2f".
+    if found[0] == "separator" and _decoded(flow[-1].snippet, var):
+        found = (None, 0)
+    leaves = _origins(func, var, sink_line) if cwe == "CWE-22" else set()
+    on_flow = any(step.file == file and step.snippet in leaves for step in flow)
+    if found[0] not in (None, "candidate") or not on_flow:
+        return found
+    # A path built from checked names (`path = self._dir / f"{flow_id}.json"`): checks
+    # on each name that hold wherever it is used (direct False) cover the path.
+    kinds = [
+        _guard(repo, func, name, sink_line, cwe, consts, colls, file, direct=False, tainted=tainted)
+        for name in sorted(leaves)
+    ]
+    return ("built", kinds[-1][1]) if all(k[0] not in (None, "candidate") for k in kinds) else found
+
+
+def _decoded(snippet: str, var: str) -> bool:
+    """`var` sits inside a call in the sink expression other than a path join or
+    normalization, which may decode or rewrite it."""
+    try:
+        expr = ast.parse(snippet.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return True
+    return any(
+        isinstance(c, ast.Call)
+        and _join_base(c) is None
+        and _call_name(c) not in _NORMALIZERS
+        and any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(c))
+        for c in ast.walk(expr)
+    )
+
+
+def _origins(func: ast.AST, var: str, sink_line: int, depth: int = 0) -> set[str]:
+    """The local names `var` is built from: `var` is stored once, on the sink's
+    path, from an expression without a call on a local name, whose local names
+    (self or cls as the receiver of an attribute such as self._dir aside) are not
+    stored again before the sink. A name built
+    the same way counts as the names it is built from, up to three deep. Empty
+    when `var` is not built so."""
+    local = _locals(func)
+    for stmt in _dominating(func.body, sink_line)[1]:
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == var
+            and _stores(func, var) == 1
+        ):
+            continue
+        # A call may decode or rewrite what it is handed (`BASE / unquote(fid)`),
+        # so a local name inside one leaves the value not built from it.
+        if any(
+            isinstance(n, ast.Name) and n.id in local
+            for c in ast.walk(stmt.value)
+            if isinstance(c, ast.Call)
+            for n in ast.walk(c)
+        ):
+            return set()
+        names = {
+            n.id
+            for n in ast.walk(stmt.value)
+            if isinstance(n, ast.Name)
+            and n.id in local
+            and not (
+                n.id in ("self", "cls")
+                and any(isinstance(a, ast.Attribute) and a.value is n for a in ast.walk(stmt.value))
+            )
+        }
+        out = set()
+        for name in names:
+            if name == var or _reassigned(func, name, stmt.end_lineno, sink_line):
+                return set()
+            inner = _origins(func, name, sink_line, depth + 1) if depth < 2 else set()
+            out |= inner or {name}
+        return out
+    return set()
 
 
 def _guard(
@@ -665,6 +816,7 @@ def _guard(
     value: ast.expr | None = None,
     joins: frozenset[str] = frozenset(),
     direct: bool = True,
+    tainted: frozenset[str] = frozenset(),
 ) -> tuple[str | None, int]:
     """The guard on `var` that protects line `sink_line` of `func`: (kind or
     "candidate", guard line), or (None, 0). With `repo` None the function is a
@@ -688,19 +840,23 @@ def _guard(
         derived = _derived(func, before, names, sink_line, joins, joins_only=repo is not None)
         names |= derived
         jnames = frozenset(derived) if repo is not None else frozenset()
-        collapsed = None
+        collapsed, bases = None, frozenset()
         if cwe == "CWE-22":
             collapsed = _collapsed(func, before, names, sink_line)
-        return _Ctx(names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames)
+            bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
+        return _Ctx(
+            names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames, bases
+        )
 
     if value is not None:
         kind = _classify(ast.UnaryOp(op=ast.Not(), operand=value), ctx_before(sink_line))
         if kind:
             return kind, sink_line
     for stmt in dominating:
-        if isinstance(stmt, ast.Expr):
-            call = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
-            callee = call.func if isinstance(call, ast.Call) else None
+        held = stmt.value if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) else None
+        call = held.value if isinstance(held, ast.Await) else held
+        if isinstance(call, ast.Call):
+            callee = call.func
             if repo is None or (isinstance(callee, ast.Name) and callee.id in local):
                 continue
             if repo.checking_call(stmt, file, ctx_before(stmt.lineno), 0) and not _reassigned(
@@ -767,11 +923,12 @@ def _dominating(block: list[ast.stmt], sink_line: int) -> tuple[bool, list[ast.s
     """Return (found, statements that run before the sink on its path): the
     earlier siblings in `block`, plus, recursively, the earlier siblings in
     whichever nested block holds the sink. A branch or loop that does not hold
-    the sink is never looked into."""
+    the sink is never looked into; a `try` whose handlers all leave is
+    (_completed)."""
     before: list[ast.stmt] = []
     for stmt in block:
         if not stmt.lineno <= sink_line <= stmt.end_lineno:
-            before.append(stmt)
+            before.extend(_completed(stmt))
             continue
         nested: list[ast.stmt] = []
         if isinstance(stmt, (ast.If, *_LOOPS)):
@@ -790,6 +947,17 @@ def _dominating(block: list[ast.stmt], sink_line: int) -> tuple[bool, list[ast.s
                     break
         return True, before + nested
     return False, []
+
+
+def _completed(stmt: ast.stmt) -> list[ast.stmt]:
+    """`stmt`, or past a `try` whose handlers all leave, the statements of its
+    body and else, which then ran to the end:
+    `try: real = os.path.realpath(p) except OSError: raise`."""
+    if not (isinstance(stmt, ast.Try) and stmt.handlers and not stmt.finalbody):
+        return [stmt]
+    if not all(_exits(h.body) for h in stmt.handlers):
+        return [stmt]
+    return [s for sub in (*stmt.body, *stmt.orelse) for s in _completed(sub)]
 
 
 def _exits(body: list[ast.stmt]) -> bool:
@@ -912,6 +1080,42 @@ def _local_bindings(func: ast.AST) -> frozenset[str]:
     return frozenset(names)
 
 
+def _absolute_names(
+    func: ast.AST, before: list[ast.stmt], names: set[str], sink_line: int
+) -> set[str]:
+    """Names assigned on the check's path from realpath, abspath or resolve() of
+    something that reads none of `names`, directly or through names assigned
+    earlier on the path, maybe inside str() or Path(), and not assigned again
+    before the sink. A base made from the checked value or its source
+    (`root = os.path.realpath(os.path.dirname(p))`) confines nothing."""
+    reads: dict[str, set[str]] = {}  # name -> every name its value reads, transitively
+    out = set()
+    for stmt in before:
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            continue
+        value = stmt.value
+        read = {n.id for n in ast.walk(value) if isinstance(n, ast.Name)}
+        read |= {r for n in read for r in reads.get(n, ())}
+        reads[stmt.targets[0].id] = read
+        if not isinstance(value, ast.Call):
+            continue
+        if _call_name(value) in ("str", "Path") and len(value.args) == 1:
+            value = value.args[0]
+        if (
+            isinstance(value, ast.Call)
+            and _call_name(value) in _ABSOLUTE
+            and stmt.targets[0].id not in names
+            and not read & names
+            and not _reassigned(func, stmt.targets[0].id, stmt.end_lineno, sink_line)
+        ):
+            out.add(stmt.targets[0].id)
+    return out
+
+
 def _collapsed(func: ast.AST, before: list[ast.stmt], names: set[str], sink_line: int) -> set[str]:
     """Names in `names` assigned from realpath, abspath, normpath or resolve()
     on the guard's path (`full = os.path.realpath(p)`) and not assigned again
@@ -997,12 +1201,35 @@ class _Ctx:
     # only when that is the value the sink reads (_same_value).
     direct: bool = True
     jnames: frozenset[str] = frozenset()  # names assigned from the join the sink reads
+    # Names other than the tainted ones assigned once from realpath, abspath or
+    # resolve(): absolute, `..`-free bases a prefix check may be made against.
+    bases: frozenset[str] = frozenset()
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
     names = ctx.names
     if ctx.cwe == "CWE-601" and _relative_path(test, ctx):
         return "relative"
+    if ctx.cwe == "CWE-22" and _no_separators(test, ctx):
+        return "separator"
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
+        # `if p != base and not p.startswith(base + os.sep): exit`: afterwards p is
+        # the base itself, or passed the check against it.
+        for equal, other in (test.values, test.values[::-1]):
+            if (
+                isinstance(equal, ast.Compare)
+                and len(equal.ops) == 1
+                and isinstance(equal.ops[0], ast.NotEq)
+                and _is_subject(equal.left, names)
+                and isinstance(equal.comparators[0], ast.Name)
+                and equal.comparators[0].id in ctx.bases
+                and any(
+                    isinstance(n, ast.Name) and n.id == equal.comparators[0].id
+                    for n in ast.walk(other)
+                )
+            ):
+                return _classify(other, ctx)
+        return None
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
         # `if A or B: exit` means both A and B are false afterwards.
         for value in test.values:
@@ -1176,8 +1403,26 @@ def _prefix(call: ast.Call, ctx: _Ctx) -> bool:
     arg = call.args[0]
     choices = arg.elts if isinstance(arg, ast.Tuple) and arg.elts else [arg]
     if ctx.cwe == "CWE-22":
-        return all(_ends_with_sep(c, ctx.consts) and not _only_seps(c, ctx.consts) for c in choices)
+        return all(
+            (_ends_with_sep(c, ctx.consts) and not _only_seps(c, ctx.consts))
+            or _base_with_sep(c, ctx)
+            for c in choices
+        )
     return all(_URL_PREFIX.match(_str_value(c, ctx.consts) or "") for c in choices)
+
+
+def _base_with_sep(expr: ast.expr, ctx: _Ctx) -> bool:
+    """`base + os.sep` (or + "/"), base a name assigned from realpath, abspath or
+    resolve() (_Ctx.bases): an absolute directory, so the prefix ends at its
+    boundary. langflow's _get_safe_flow_path checks against
+    os.path.realpath(str(base_dir)) + os.sep."""
+    return (
+        isinstance(expr, ast.BinOp)
+        and isinstance(expr.op, ast.Add)
+        and isinstance(expr.left, ast.Name)
+        and expr.left.id in ctx.bases
+        and _only_seps(expr.right, ctx.consts)
+    )
 
 
 def _ends_with_sep(expr: ast.expr, consts: dict[str, str]) -> bool:
@@ -1363,6 +1608,39 @@ def _relative_path(test: ast.expr, ctx: _Ctx) -> bool:
         return False
     tree = ctx.repo.tree(ctx.file)
     return tree is not None and not _imports(tree, ("flask", "werkzeug"))
+
+
+def _no_separators(test: ast.expr, ctx: _Ctx) -> bool:
+    """Exiting on `test` leaves "/" and "\\" out of x, and ".." out of it or x
+    not starting with ".": a single name that cannot climb, wherever it is joined
+    (langflow's `if "/" in flow_id or "\\" in flow_id or flow_id.startswith("."):
+    raise`). One missing half lets "..\\x", "../x" or ".." through."""
+    seen: dict[str, set[str]] = {}
+    for fact, value in _facts(test, False):
+        if value:
+            continue
+        if (
+            isinstance(fact, ast.Compare)
+            and len(fact.ops) == 1
+            and isinstance(fact.ops[0], ast.In)
+            and isinstance(fact.comparators[0], ast.Name)
+            and fact.comparators[0].id in ctx.names
+            and isinstance(fact.left, ast.Constant)
+            and fact.left.value in ("/", "\\", "..")
+        ):
+            seen.setdefault(fact.comparators[0].id, set()).add(fact.left.value)
+        elif (
+            isinstance(fact, ast.Call)
+            and isinstance(fact.func, ast.Attribute)
+            and fact.func.attr == "startswith"
+            and isinstance(fact.func.value, ast.Name)
+            and fact.func.value.id in ctx.names
+            and len(fact.args) == 1
+            and isinstance(fact.args[0], ast.Constant)
+            and fact.args[0].value == "."
+        ):
+            seen.setdefault(fact.func.value.id, set()).add("..")
+    return any(found == {"/", "\\", ".."} for found in seen.values())
 
 
 def _imports(tree: ast.Module, packages: tuple[str, ...]) -> bool:

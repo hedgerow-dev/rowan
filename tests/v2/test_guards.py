@@ -255,6 +255,28 @@ def test_scan_follows_helper_guards(tmp_path):
     ]
 
 
+@pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_langserver(),
+    reason="needs Opengrep and a basedpyright-langserver",
+)
+def test_scan_helper_cases(tmp_path):
+    """Each kept_* route in scan_helpers.py gives a finding and no guarded_* one does."""
+    shutil.copy(FIXTURES / "scan_helpers.py", tmp_path / "app.py")
+    tree = ast.parse((tmp_path / "app.py").read_text(encoding="utf-8"))
+    routes = [
+        f
+        for f in tree.body
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and f.name.startswith(("guarded_", "kept_"))
+    ]
+
+    def route(line: int) -> str:
+        return next((f.name for f in routes if f.lineno <= line <= f.end_lineno), f"line {line}")
+
+    found = sorted({route(f.flow[0].line) for f in scan(tmp_path, load_rules()).findings})
+    assert found == sorted(f.name for f in routes if f.name.startswith("kept_"))
+
+
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_scan_applies_the_guard_check(tmp_path):
     app = tmp_path / "app.py"

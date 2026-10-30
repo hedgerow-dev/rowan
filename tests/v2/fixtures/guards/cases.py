@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 from config import IMPORTED_HOSTS
 from flask import abort
@@ -736,3 +737,143 @@ def kept_dead_check(name):
     if not re.fullmatch(NAME_PATTERN, name) and False:
         return None
     return open_file(name)  # sink: name
+
+
+# A name with no separator and no "..", checked by rejecting them (langflow
+# lfx/cli/flow_store.py:95, services/storage/local.py:49).
+
+
+def guarded_path_no_separators_join(name):
+    if "/" in name or "\\" in name or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def guarded_path_no_separators_leading_dot(name):
+    if "/" in name or "\\" in name or name.startswith("."):
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_separators_without_dots(name):
+    # ".." passes, and climbs one level.
+    if "/" in name or "\\" in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_dots_without_backslash(name):
+    if "/" in name or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_no_separators_other_name(name, other):
+    if "/" in other or "\\" in other or ".." in other:
+        raise ValueError(other)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_separators_and(name):
+    if "/" in name and "\\" in name and ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+# A check after a `try` whose handlers all leave (langflow api/v1/flows_helpers.py
+# _get_safe_flow_path), and against a base resolved at run time.
+
+
+def guarded_path_realpath_in_try(p):
+    try:
+        real = os.path.realpath(p)
+    except OSError as e:
+        raise ValueError(p) from e
+    if not real.startswith(BASE_DIR + "/"):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def kept_path_check_in_swallowing_try(p):
+    real = os.path.realpath(p)
+    try:
+        if not real.startswith(BASE_DIR + "/"):
+            raise ValueError(p)
+    except ValueError:
+        pass
+    return open(real)  # sink: real
+
+
+def guarded_path_runtime_base_or_equal(p, base):
+    root = os.path.realpath(base)
+    real = os.path.realpath(p)
+    if real != root and not real.startswith(root + os.sep):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def kept_path_runtime_base_not_resolved(p, base):
+    # base may be "" (prefix "/") or hold "..".
+    real = os.path.realpath(p)
+    if real != base and not real.startswith(base + os.sep):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def kept_path_runtime_base_other_equal(p, base, other):
+    root = os.path.realpath(base)
+    real = os.path.realpath(p)
+    if real != other and not real.startswith(root + os.sep):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def kept_path_base_from_checked_value(p):
+    # The base is the value's own directory, so every value is under it.
+    real = os.path.realpath(p)
+    root = os.path.realpath(os.path.dirname(real))
+    if real != root and not real.startswith(root + os.sep):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def clean_name(name):
+    if "/" in name or "\\" in name or ".." in name:
+        raise ValueError(name)
+    return unquote(name)
+
+
+def kept_path_checked_then_rebound_by_helper(name):
+    # The helper checks name, then returns it decoded: "%2e%2e%2fetc" passes.
+    name = clean_name(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_built_through_decoding_call(name):
+    if "/" in name or "\\" in name or ".." in name:
+        raise ValueError(name)
+    path = BASE_DIR + "/" + unquote(name)
+    return open(path)  # sink: path
+
+
+def kept_path_no_separators_decoded_at_sink(name):
+    # "%2e%2e%2fetc%2fpasswd" has no "/" or "..", then decodes into them.
+    if "/" in name or "\\" in name or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, unquote(name)))  # sink: os.path.join(BASE_DIR, unquote(name))
+
+
+def kept_path_base_from_source_dirname(p):
+    real = os.path.realpath(p)
+    parent = os.path.dirname(p)
+    root = os.path.realpath(parent)
+    if real != root and not real.startswith(root + os.sep):
+        raise ValueError(p)
+    return open(real)  # sink: real
+
+
+def kept_path_built_with_unchecked_field(flow_id, req):
+    if "/" in flow_id or "\\" in flow_id or ".." in flow_id:
+        raise ValueError(flow_id)
+    path = BASE_DIR + "/" + flow_id + "/" + req.filename
+    return open(path)  # sink: path
