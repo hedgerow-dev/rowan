@@ -3,6 +3,7 @@ import os
 from fastapi import FastAPI
 
 from store import (
+    JobCache,
     JobDb,
     announce_by_id,
     find_owner,
@@ -69,3 +70,20 @@ def list_named(name: str):
 @app.get("/jobs/filtered/{owner}")
 def filtered(owner: str):
     return run_filtered(owner)
+
+
+@app.get("/sessions/{key}")
+def load_session(key: str):
+    # The cached value is found by the key; it is what was stored, not the caller's.
+    return JobCache().load(key)
+
+
+@app.get("/sessions/{key}/or-key")
+def load_or_key(key: str):
+    # The key is the default, so a miss hands it back.
+    return JobCache().load_or_key(key)
+
+
+@app.get("/sessions/{key}/touch")
+def touch_session(key: str):
+    JobCache().touch(key)

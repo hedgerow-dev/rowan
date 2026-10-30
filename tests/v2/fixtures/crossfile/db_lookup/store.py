@@ -1,4 +1,5 @@
 import os
+import pickle
 import sqlite3
 
 from sqlalchemy import create_engine, select, text
@@ -77,3 +78,20 @@ def run_filtered(owner):
 
 def owner_clause(query, owner):
     return query.where(text("owner = '" + owner + "'"))  # expect: http_input
+
+
+class JobCache:
+    def __init__(self):
+        self._cache = {}
+
+    def load(self, key):
+        item = self._cache.get(key)
+        return pickle.loads(item["value"])
+
+    def load_or_key(self, key):
+        return pickle.loads(self._cache.get(key, key))  # expect: http_input
+
+    def touch(self, key):
+        # Reading the entry leaves the key itself the caller's.
+        self._cache.get(key)
+        os.system("touch " + key)  # expect: http_input

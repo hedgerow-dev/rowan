@@ -166,6 +166,14 @@ _DB_GET = {
         },
     ]
 }
+# A cache read by key, as in `self._cache.get(key)`, is the same: the key picks an
+# entry. One argument only, since get(key, default) hands the default back on a miss.
+_CACHE_GET = {
+    "patterns": [
+        {"pattern": "$C.get($K)"},
+        {"metavariable-regex": {"metavariable": "$C", "regex": r"(?i)^(.*[._])?_?cache$"}},
+    ]
+}
 _DJANGO_READS = {
     "patterns": [
         {"pattern": "$M.objects.$F(...)"},
@@ -191,7 +199,7 @@ def _db_reads(asked: frozenset[str] = frozenset(), exact: bool = False) -> tuple
         handle = {"metavariable-regex": {"metavariable": "$DB", "regex": _DB_HANDLE}}
         out.append({"patterns": [either, handle]})
     if "get" not in asked:
-        out.append(_DB_GET)
+        out += [_DB_GET, _CACHE_GET]
     out.append(_DJANGO_READS)
     return tuple({**p, "exact": True} if exact else p for p in out)
 
@@ -2505,7 +2513,13 @@ class _Walk:
             return  # Opengrep given no files would scan the whole directory
         rules = []
         for cls in self.classes.values():
-            rules += self.rules("xf-sink", cls, self.sinks(cls), files, real=real)
+            # A cache entry read by a parameter and handed to a sink in the same
+            # function is the cache's, as when it is returned (_CACHE_GET). Not the
+            # database reads: here they lose the key passed on beside a row
+            # (announce_by_id in the db_lookup fixture), cause not yet known.
+            rules += self.rules(
+                "xf-sink", cls, self.sinks(cls), files, real=real, extra=(_CACHE_GET,)
+            )
         hits = self.ask(files, rules)
         if hits is None:
             self.bounded.add(("round 0",))
