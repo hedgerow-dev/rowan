@@ -56,7 +56,7 @@ def _expected(case: str) -> set[tuple[str, int, str]]:
 
 def test_every_store_kind_has_a_vulnerable_and_a_safe_case():
     kinds = {c.split("_")[0] for c in CASES}
-    assert kinds == {"orm", "vector", "graph", "queue"}
+    assert kinds == {"orm", "vector", "graph", "queue", "mcp"}
     for case in CASES:
         assert _expected(case) or case.endswith("_safe"), case
 
@@ -235,3 +235,74 @@ def test_byte_spans_hold_for_every_line_ending(tmp_path, newline):
     start, end = mod.span(call)
     data = (tmp_path / "m.py").read_bytes()
     assert data[start:end] == b"os.path.join('a', name)"
+
+
+def test_mcp_tool_indexes_cross_module_decorator_and_dynamic_call(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/server.py": "from mcp.server.fastmcp import FastMCP\nmcp = FastMCP('demo')\n",
+            "app/tools.py": (
+                "from mcp.server.fastmcp import Context\n"
+                "from app.server import mcp\n\n"
+                "@mcp.tool()\n"
+                "def exec_cmd(ctx: Context, cmd: str) -> str:\n"
+                "    return cmd\n"
+            ),
+            "app/client.py": (
+                "async def invoke(session, tool_name, payload):\n"
+                "    await session.call_tool('exec_cmd', {'cmd': payload})\n"
+                "    await session.call_tool(tool_name, arguments={'cmd': payload})\n"
+            ),
+        },
+    )
+    assert [r.key for r in reads] == [stores.Key("mcp_tool", "exec_cmd", frozenset({"#0", "cmd"}))]
+    assert [w.key for w in writes] == [
+        stores.Key("mcp_tool", "exec_cmd", frozenset({"cmd"})),
+        stores.Key("mcp_tool", None, frozenset({"cmd"})),
+    ]
+    assert stores.match(writes[0].key, reads[0].key) == "exact"
+    assert stores.match(writes[1].key, reads[0].key) == "guess"
+
+
+@needs_engines
+def test_mcp_tool_decorator_and_dynamic_tool_name_stitching(tmp_path):
+    for rel, text in {
+        "app/__init__.py": "",
+        "app/server.py": (
+            "import os\n"
+            "from mcp.server.fastmcp import FastMCP\n\n"
+            "mcp = FastMCP('demo')\n\n"
+            "@mcp.tool()\n"
+            "def exec_cmd(cmd: str) -> str:\n"
+            "    os.system(cmd)\n"
+            "    return 'ok'\n"
+        ),
+        "app/client.py": (
+            "from flask import Flask, request\n\n"
+            "app = Flask(__name__)\n\n"
+            "@app.post('/run')\n"
+            "async def run_dynamic(session, tool_name: str):\n"
+            "    await session.call_tool(tool_name, {'cmd': request.form['cmd']})\n"
+            "    return {'ok': True}\n"
+        ),
+    }.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    res = scan(tmp_path, load_rules())
+    store_findings = [f for f in res.findings if f.source_kind == SourceKind.store]
+    assert len(store_findings) == 1
+    f = store_findings[0]
+    assert f.rule == "py-command-injection.store"
+    assert f.flow[0].file == "app/client.py"
+    assert f.flow[-1].file == "app/server.py"
+    notes = [(s.file, s.note) for s in f.flow if s.note]
+    assert notes == [
+        ("app/client.py", "stored in mcp-tool ?[cmd]"),
+        ("app/server.py", "read back from mcp-tool exec_cmd[#0|cmd]"),
+    ]
+    assert [a.kind for a in f.assumptions] == ["store-key-match"]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high

@@ -118,3 +118,18 @@ stores:
       tasks: ['^(celery\.)?shared_task$', '^\w+\.task$']
       sends: [send_task]
       enqueues: [delay, apply_async]
+
+  - id: mcp-tool
+    kind: mcp_tool
+    reason: >
+      An MCP client dispatches a tool invocation by tool name (call_tool),
+      serializing the arguments dict across the MCP session to the tool
+      function registered on an MCP server (@mcp.tool or mcp.add_tool), with
+      no direct call edge between client and server. The key is the tool name
+      (the decorator or registration name=, else the function name) and the
+      parameter name.
+    shapes:
+      servers: ['^(fastmcp(\.\w+)*|mcp\.server(\.\w+)*)\.(FastMCP|Server)$']
+      decorators: [tool]
+      registers: [add_tool]
+      calls: [call_tool]

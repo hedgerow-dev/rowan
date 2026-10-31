@@ -52,6 +52,12 @@ ROLES = {
         "sends",  # dispatch by task name: (name, args, kwargs)
         "enqueues",  # dispatch on the task function itself
     },
+    "mcp_tool": {
+        "servers",  # regexes: a qualified call building an MCP server receiver
+        "decorators",  # decorator methods registering a tool on a server receiver
+        "registers",  # methods registering a tool function on a server receiver
+        "calls",  # client methods dispatching a tool call by name and arguments
+    },
 }
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "stores.yaml"
@@ -62,7 +68,7 @@ class Store(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
-    kind: Literal["orm", "vector", "graph_state", "queue"]
+    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool"]
     reason: Annotated[str, Field(min_length=1)]
     shapes: dict[str, list[str]]
 
@@ -72,7 +78,7 @@ class Store(BaseModel):
             raise ValueError(
                 f"store {self.id}: {self.kind} shapes must be {sorted(ROLES[self.kind])}"
             )
-        for role in ("fields", "stores", "tasks"):
+        for role in ("fields", "stores", "tasks", "servers"):
             for regex in self.shapes.get(role, []):
                 re.compile(regex)
         return self
@@ -691,6 +697,148 @@ class _Indexer:
                         self.write(mod, v, Key("queue", name, names), store, "dict")
             else:
                 self.write(mod, kwargs, Key("queue", name, None), store, shape, site)
+
+    # -- mcp_tool -------------------------------------------------------------
+
+    def _mcp_tool(self, store: Store) -> None:
+        server_res = [re.compile(r) for r in store.shapes["servers"]]
+        s = {role: set(names) for role, names in store.shapes.items()}
+        local: dict[str, set[str]] = {m.name: set() for m in self.repo.mods.values()}
+        shared: set[str] = set()
+
+        def is_build(mod: _Module, expr: ast.AST | None) -> bool:
+            if not isinstance(expr, ast.Call):
+                return False
+            qual = self.repo.qualify(mod, expr.func)
+            return bool(qual) and any(r.match(qual) for r in server_res)
+
+        def is_server(mod: _Module, expr: ast.AST | None) -> bool:
+            text = _dotted(expr)
+            if text in local[mod.name]:
+                return True
+            qual = self.repo.canonical(self.repo.qualify(mod, expr))
+            return bool(qual) and qual in shared
+
+        for _ in range(2):
+            for mod in self.repo.mods.values():
+                for node in ast.walk(mod.tree):
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                        target_node, value = node.targets[0], node.value
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        target_node, value = node.target, node.value
+                    else:
+                        continue
+                    target = _dotted(target_node)
+                    if target is None:
+                        continue
+                    if is_build(mod, value) or is_server(mod, value):
+                        local[mod.name].add(target)
+                        if node in mod.tree.body and "." not in target:
+                            shared.add(f"{mod.name}.{target}")
+
+        if not any(local.values()):
+            return
+
+        def is_context_param(p: ast.arg) -> bool:
+            ann = p.annotation
+            while isinstance(ann, ast.Subscript):
+                head = (_dotted(ann.value) or "").rsplit(".", 1)[-1]
+                if head in ("Annotated", "Optional", "Union") and isinstance(ann.slice, ast.Tuple):
+                    ann = ann.slice.elts[0] if ann.slice.elts else ann.value
+                elif head in ("Annotated", "Optional"):
+                    ann = ann.slice
+                else:
+                    ann = ann.value
+            dotted = _dotted(ann) or ""
+            return dotted == "Context" or dotted.endswith(".Context")
+
+        has_tools = False
+
+        def add_tool(fmod: _Module, func: ast.AST, cls: ast.ClassDef | None, name: str) -> None:
+            nonlocal has_tools
+            has_tools = True
+            idx = 0
+            for p in _positional(func, cls is not None):
+                if is_context_param(p):
+                    continue
+                key = Key("mcp_tool", name, frozenset({f"#{idx}", p.arg}))
+                self.read(fmod, p, key, store, "param", p.arg)
+                idx += 1
+            for p in func.args.kwonlyargs:
+                if is_context_param(p):
+                    continue
+                key = Key("mcp_tool", name, frozenset({p.arg}))
+                self.read(fmod, p, key, store, "param", p.arg)
+
+        for mod in self.repo.mods.values():
+            for func, cls in _functions(mod.tree):
+                for dec in func.decorator_list:
+                    call = dec if isinstance(dec, ast.Call) else None
+                    callee = call.func if call else dec
+                    if not (
+                        isinstance(callee, ast.Attribute)
+                        and callee.attr in s["decorators"]
+                        and is_server(mod, callee.value)
+                    ):
+                        continue
+                    kws = {kw.arg: kw.value for kw in call.keywords} if call else {}
+                    first_arg = mod.string(call.args[0]) if call and call.args else None
+                    name = mod.string(kws.get("name")) or first_arg or func.name
+                    add_tool(mod, func, cls, name)
+            for node in ast.walk(mod.tree):
+                if not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in s["registers"]
+                    and is_server(mod, node.func.value)
+                ):
+                    continue
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                fn_expr = kws.get("fn") or (node.args[0] if node.args else None)
+                found = self.repo.definition(self.repo.qualify(mod, fn_expr))
+                if not (found and isinstance(found[1], _FUNCS)):
+                    continue
+                fmod, fnode = found
+                second_arg = mod.string(node.args[1]) if len(node.args) >= 2 else None
+                name = mod.string(kws.get("name")) or second_arg or fnode.name
+                add_tool(fmod, fnode, None, name)
+
+        if not has_tools:
+            return
+
+        for mod in self.repo.mods.values():
+            dec_ids = {id(d) for f, _ in _functions(mod.tree) for d in f.decorator_list}
+            for node in ast.walk(mod.tree):
+                if not (
+                    isinstance(node, ast.Call)
+                    and id(node) not in dec_ids
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in s["calls"]
+                ):
+                    continue
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                name_expr = kws.get("name") or (node.args[0] if node.args else None)
+                if name_expr is None:
+                    continue
+                name = mod.string(name_expr)
+                arg_info = None
+                if "arguments" in kws:
+                    arg_info = (kws["arguments"], "kwarg", "arguments")
+                elif len(node.args) >= 2:
+                    arg_info = (node.args[1], "arg", f"{node.func.attr}#1")
+                if arg_info is None:
+                    continue
+                args_node, shape, site = arg_info
+                if isinstance(args_node, ast.Dict):
+                    for k, v in zip(args_node.keys, args_node.values, strict=True):
+                        if k is not None:
+                            key = mod.string(k)
+                            names = frozenset({key}) if key else None
+                            self.write(mod, v, Key("mcp_tool", name, names), store, "dict")
+                        else:
+                            self.write(mod, v, Key("mcp_tool", name, None), store, shape, site)
+                else:
+                    self.write(mod, args_node, Key("mcp_tool", name, None), store, shape, site)
 
 
 class _OrmFunction:
