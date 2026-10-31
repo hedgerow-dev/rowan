@@ -55,7 +55,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -1935,8 +1935,6 @@ class _PyFields:
             node = self.tree(e.callee_file).funcs.get(g.qualname) if g else None
             if node is None:
                 return None  # a class without __init__ keeps the value as a field
-            if any((_dotted(d) or [""])[-1] == "classmethod" for d in node.decorator_list):
-                g = replace(g, positional=g.positional[1:], static=True)  # cls is bound
             names = bind(g, c)
             if not names and (node.args.vararg or node.args.kwarg):
                 return None
