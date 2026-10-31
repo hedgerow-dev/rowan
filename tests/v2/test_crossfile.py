@@ -384,3 +384,43 @@ def test_classmethod_binding_and_go_pointer_field_mutation(tmp_path):
     func = fields.tree().named_children[3]
     uses = fields.uses(func, "b")
     assert "Safe" in uses.writes
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_cross_module_mcp_and_pydantic_ai_sources(tmp_path):
+    (tmp_path / "srv.py").write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "from pydantic_ai import Agent\n\n"
+        'mcp = FastMCP("x")\n'
+        'agent = Agent("openai:gpt-4o")\n'
+        "other = object()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools.py").write_text(
+        "import os\n"
+        "from mcp.server.fastmcp import Context\n"
+        "from pydantic_ai import RunContext\n"
+        "from srv import agent, mcp, other\n\n"
+        "@mcp.tool()\n"
+        "def run_mcp(cmd: str, ctx: Context):\n"
+        "    os.system(cmd)\n"
+        "    os.system(str(ctx))\n\n"
+        "@agent.tool\n"
+        "def run_agent_tool(ctx: RunContext[int], cmd: str):\n"
+        "    os.system(cmd)\n"
+        "    os.system(str(ctx))\n\n"
+        "def run_agent_output(prompt: str):\n"
+        "    res = agent.run_sync(prompt)\n"
+        "    os.system(res.output)\n\n"
+        "@other.tool()\n"
+        "def not_a_tool(cmd: str):\n"
+        "    os.system(cmd)\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert ("py-command-injection.tool_param", "tools.py", 8) in found
+    assert ("py-command-injection.tool_param", "tools.py", 13) in found
+    assert ("py-command-injection.llm_output", "tools.py", 18) in found
+    # Context / RunContext parameters and unrelated @other.tool() decorators do not fire
+    assert not any(line in (9, 14, 22) for _, _, line in found)

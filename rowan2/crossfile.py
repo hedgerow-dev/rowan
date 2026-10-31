@@ -2229,6 +2229,7 @@ class _Walk:
                 self.down.setdefault(caller, set()).add(callee)
         self.near: set[tuple[str, str]] = set()  # may hold a value from a real source
         self.kinds: dict[tuple[str, int, int], set[SourceKind]] = {}  # real source spans
+        self.extra_call_names: set[str] = set()
         self.files: dict[str, _File] = {}
         self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.arg_calls: dict[str, set[str]] = {}  # by file, built on first use
@@ -2582,6 +2583,13 @@ class _Walk:
         if self.ask(files, _kind_rules(self.ruleset, kinds, self.language)) is None:
             self.bounded.add(("source search",))
             return []
+        if self.language == "python":
+            extra_kinds, extra_calls = _cross_module_sources(self.root, files)
+            for at, ks in extra_kinds.items():
+                matched = ks & kinds
+                if matched:
+                    self.kinds.setdefault(at, set()).update(matched)
+            self.extra_call_names |= extra_calls
         if not self.kinds:
             return []  # no real source anywhere, so no chain can start
         return files
@@ -2649,7 +2657,9 @@ class _Walk:
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
         repo = [e for e in near if e.callee_file]
         unresolved = [e for e in near if e.how == "unresolved"]
-        self.call_names = _call_names(self.root, repo + unresolved, self.syntax)
+        self.call_names = (
+            _call_names(self.root, repo + unresolved, self.syntax) | self.extra_call_names
+        )
 
     def batches(self, asked: dict[str, set[tuple[str, str]]]) -> list[set[str]]:
         """Split the call names asked about into groups that each get a rule of their
@@ -3210,6 +3220,7 @@ def analyze(
         files, accesses = search.files, (search.writes, search.reads)
         walk.kinds = {at: set(k) for at, k in search.kinds.items()}
         walk.bounded |= search.bounded
+        walk.extra_call_names |= search.extra_call_names
     stored, unresolved, bounded = [], set(), 0
     if language == "python":  # the store specs are Python's
         # The store walks need only the source search, so they run beside the call walk.
@@ -3343,6 +3354,108 @@ def dep_flows(
 # ---------------------------------------------------------------------------
 
 
+_MCP_CTORS = frozenset(
+    {
+        "fastmcp.FastMCP",
+        "mcp.server.FastMCP",
+        "mcp.server.fastmcp.FastMCP",
+        "mcp.server.Server",
+        "mcp.server.lowlevel.Server",
+    }
+)
+_PYDANTIC_AI_CTORS = frozenset({"pydantic_ai.Agent", "pydantic_ai.agent.Agent"})
+
+
+def _cross_module_sources(
+    root: Path, files: list[str]
+) -> tuple[dict[tuple[str, int, int], set[SourceKind]], set[str]]:
+    """Tool parameters and agent run calls whose MCP server or Pydantic AI agent
+    was constructed in another repo module and imported here (issue #44)."""
+    repo = stores._Repo(root, files)
+    objs: dict[str, str] = {}
+    multi: set[str] = set()
+    for mod in repo.mods.values():
+        for stmt in mod.tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target, value = stmt.target, stmt.value
+            else:
+                continue
+            if not isinstance(target, ast.Name):
+                continue
+            key = f"{mod.name}.{target.id}"
+            kind = None
+            if isinstance(value, ast.Call):
+                ctor = repo.qualify(mod, value.func)
+                if ctor in _MCP_CTORS:
+                    kind = "mcp"
+                elif ctor in _PYDANTIC_AI_CTORS:
+                    kind = "pydantic_ai"
+            if key in objs and objs[key] != kind:
+                multi.add(key)
+            elif kind is not None:
+                objs[key] = kind
+            else:
+                multi.add(key)
+    for k in multi:
+        objs.pop(k, None)
+    if not objs:
+        return {}, set()
+
+    def resolve_kind(mod: stores._Module, expr: ast.AST | None) -> str | None:
+        cur_mod, cur_expr = mod, expr
+        for _ in range(4):
+            qual = repo.canonical(repo.qualify(cur_mod, cur_expr))
+            if not qual:
+                return None
+            if qual in objs:
+                return objs[qual]
+            modname, _, name = qual.rpartition(".")
+            next_mod = repo.module(modname) if modname else None
+            if next_mod is None or name not in next_mod.imports:
+                return None
+            cur_mod = next_mod
+            cur_expr = ast.Name(id=name)
+        return None
+
+    kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
+    call_names: set[str] = set()
+    for mod in repo.mods.values():
+        for func, cls in stores._functions(mod.tree):
+            for dec in func.decorator_list:
+                callee = dec.func if isinstance(dec, ast.Call) else dec
+                if not isinstance(callee, ast.Attribute):
+                    continue
+                kind = resolve_kind(mod, callee.value)
+                if kind == "mcp" and callee.attr in ("tool", "call_tool"):
+                    skip_type = "Context"
+                elif kind == "pydantic_ai" and callee.attr in ("tool", "tool_plain"):
+                    skip_type = "RunContext"
+                else:
+                    continue
+                params = stores._positional(func, cls is not None) + list(func.args.kwonlyargs)
+                for p in params:
+                    if p.annotation is not None:
+                        ann = _dotted(_unsubscript(p.annotation)) or []
+                        if ann and ann[-1] == skip_type:
+                            continue
+                    start = mod.starts[p.lineno - 1] + p.col_offset
+                    name_end = start + len(p.arg.encode("utf-8"))
+                    kinds.setdefault((mod.rel, start, name_end), set()).add(SourceKind.tool_param)
+                    kinds.setdefault((mod.rel, *mod.span(p)), set()).add(SourceKind.tool_param)
+        for node in ast.walk(mod.tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("run", "run_sync", "run_stream")
+                and resolve_kind(mod, node.func.value) == "pydantic_ai"
+            ):
+                kinds.setdefault((mod.rel, *mod.span(node)), set()).add(SourceKind.llm_output)
+                call_names.add(node.func.attr)
+    return kinds, call_names
+
+
 @dataclass(frozen=True)
 class Search:
     """What demand() finds before it resolves anything, for analyze() to reuse: the
@@ -3354,6 +3467,7 @@ class Search:
     bounded: frozenset[tuple]
     writes: list[stores.Access]
     reads: list[stores.Access]
+    extra_call_names: frozenset[str] = frozenset()
 
 
 class Demand(list):
@@ -3407,7 +3521,14 @@ def demand(
             starts.add((path, qualname))
     edges = Demand(resolver)
     edges.reach(starts)
-    return edges, Search(files, walk.kinds, frozenset(walk.bounded), writes, reads)
+    return edges, Search(
+        files,
+        walk.kinds,
+        frozenset(walk.bounded),
+        writes,
+        reads,
+        frozenset(walk.extra_call_names),
+    )
 
 
 _JS_CALL = re.compile(rb"[A-Za-z_$][A-Za-z0-9_$]*\s*\(")

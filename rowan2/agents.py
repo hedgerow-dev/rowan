@@ -323,6 +323,18 @@ class _Index:
             seen.add((mod.rel, scope, dotted))
             for fn, dec in self.tables(mod).decorated.get(dotted, []):
                 out.append((mod, dec, fn, dotted, ""))
+            if scope is None:
+                target = self.repo.canonical(f"{mod.name}.{dotted}")
+                for mod2 in self.repo.mods.values():
+                    if mod2 is mod:
+                        continue
+                    for alias, entries in self.tables(mod2).decorated.items():
+                        head, _, rest = alias.partition(".")
+                        q = mod2.imports.get(head)
+                        q = f"{q}.{rest}" if q and rest else q
+                        if q and self.repo.canonical(q) == target:
+                            for fn, dec in entries:
+                                out.append((mod2, dec, fn, dotted, ""))
             values = self._values(mod, dotted, scope)
             if values:
                 for value in values:
