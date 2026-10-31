@@ -10,7 +10,7 @@ from pathlib import Path
 from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts
 from rowan2.authz import scan_go as scan_authz
 from rowan2.authz import scan_py as scan_authz_py
-from rowan2.guards import filter_guarded
+from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
 from rowan2.schema import Finding, LanguageCoverage, ScanResult
@@ -46,6 +46,7 @@ def scan(
         if suppressed is not None:
             suppressed += dropped
         kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
+        kept = with_near_misses(target.parent, kept)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
         coverage = _with_bounds(dict(result.coverage), bounds)
         dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
@@ -212,6 +213,7 @@ def _scan_dir(
     finally:
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
+    findings = with_near_misses(target, findings)
     if authz:
         findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
     skipped = 0

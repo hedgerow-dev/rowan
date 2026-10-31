@@ -693,3 +693,57 @@ def test_guard_only_line_map_moves_continuation_lines_too():
     assert line_map[4] == 6  # the call
     assert line_map[5] == 7  # its argument, on a continuation line
     assert line_map[6] == 8  # the closing parenthesis starts no node
+
+
+def test_explain_near_misses_scheme_only_url_checks_and_non_exiting_branches(tmp_path):
+    from rowan2.guards import explain_near_misses
+
+    (tmp_path / "app.py").write_text(
+        "from urllib.parse import urlparse\n\n"
+        "def scheme_parsed(u):\n"
+        "    parsed = urlparse(u)\n"
+        '    if parsed.scheme not in ("http", "https"):\n'
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def scheme_inline(u):\n"
+        '    if urlparse(u).scheme != "https":\n'
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def logs_only(u):\n"
+        '    if u not in ("https://ok.example/a",):\n'
+        '        log.warning("unexpected url")\n'
+        "    return requests.get(u)\n",
+        encoding="utf-8",
+    )
+    cases = [
+        (_finding("app.py", 3, "u", 7, "requests.get(u)"), 5, "url-scheme-only"),
+        (_finding("app.py", 9, "u", 12, "requests.get(u)"), 10, "url-scheme-only"),
+        (_finding("app.py", 14, "u", 17, "requests.get(u)"), 15, "non-exiting-branch"),
+    ]
+    for finding, expected_line, expected_kind in cases:
+        misses = explain_near_misses(tmp_path, finding)
+        assert [(m["line"], m["kind"]) for m in misses] == [(expected_line, expected_kind)]
+
+
+def test_a_finding_carries_its_near_miss_guard_as_a_flow_step(tmp_path):
+    (tmp_path / "app.py").write_text(
+        'BLOCKED = ("http://169.254.169.254",)\n\n'
+        "def fetch(u):\n"
+        "    if u in BLOCKED:\n"
+        "        return None\n"
+        "    return requests.get(u)\n",
+        encoding="utf-8",
+    )
+    from rowan2.guards import with_near_misses
+
+    finding = _finding("app.py", 3, "u", 6, "requests.get(u)")
+    (kept,) = with_near_misses(tmp_path, [finding])
+    assert [s.line for s in kept.flow] == [3, 4, 6]
+    step = kept.flow[1]
+    assert step.kind == StepKind.propagate
+    assert step.snippet == "if u in BLOCKED:"
+    assert step.note.startswith("near-miss guard (blocklist-membership): ")
+    assert kept.id == finding.id
+    # Given again (the MCP fast path re-checks kept findings), it gets no second one.
+    (again,) = with_near_misses(tmp_path, [kept])
+    assert again.flow == kept.flow

@@ -51,7 +51,7 @@ from pathlib import Path
 
 from rowan2 import opengrep, resolve_ts
 from rowan2.resolve_py import CallEdge
-from rowan2.schema import Finding, FlowStep
+from rowan2.schema import EvidenceTier, Finding, FlowStep, StepKind
 
 # Calls that name the same file as their one argument. A join is not one: join(BASE, x)
 # names a file under BASE, x one under the working directory (_join_base).
@@ -126,6 +126,40 @@ def filter_guarded(
     return kept, suppressed
 
 
+_NEAR_MISS = "near-miss guard"
+
+
+def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
+    """The findings, each Python one with a step before its sink for every check in its
+    function that did not guard it (explain_near_misses), so every output shows why.
+    A finding given again keeps the steps it has: one per guard line."""
+    repo = Repo(Path(root))
+    return [_with_near_misses(root, repo, f) for f in findings]
+
+
+def _with_near_misses(root: Path, repo: "Repo", finding: Finding) -> Finding:
+    if finding.evidence_tier != EvidenceTier.taint_flow:
+        return finding  # a pattern match has no flow for a guard to miss
+    misses = explain_near_misses(root, finding, repo)
+    have = {s.line for s in finding.flow if (s.note or "").startswith(_NEAR_MISS)}
+    misses = [m for m in misses if m["line"] not in have]
+    if not misses:
+        return finding
+    data = opengrep.read_source(Path(root) / finding.sink.file, Path(root)) or b""
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    steps = [
+        FlowStep(
+            file=finding.sink.file,
+            line=m["line"],
+            snippet=lines[m["line"] - 1].strip() if m["line"] <= len(lines) else "",
+            kind=StepKind.propagate,
+            note=f"{_NEAR_MISS} ({m['kind']}): {m['reason']}",
+        )
+        for m in misses
+    ]
+    return finding.model_copy(update={"flow": [*finding.flow[:-1], *steps, finding.flow[-1]]})
+
+
 def guard_only_line_map(old_source: str, new_source: str) -> dict[int, int] | None:
     """If `new_source` differs from `old_source` only by early-exit `if` guards,
     return `{old_lineno: new_lineno}` for every statement/expression; else None."""
@@ -192,13 +226,13 @@ def _is_pure_guard_if(stmt: ast.AST) -> bool:
     return True
 
 
-def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
+def explain_near_misses(root: Path, finding: Finding, repo: "Repo | None" = None) -> list[dict]:
     """Why dominating or enclosing checks in the sink's function did not guard
     `finding`. Each entry is {"line": int, "kind": str, "reason": str}, ordered
     by line."""
     if not finding.flow or not finding.sink.file.endswith(".py"):
         return []
-    repo = Repo(Path(root))
+    repo = repo or Repo(Path(root))
     file = finding.sink.file
     tree = repo.tree(file)
     if tree is None:
@@ -221,6 +255,7 @@ def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
     tainted = frozenset(
         s.snippet for s in finding.flow if s.file == file and s.snippet.isidentifier()
     )
+    parsed = _parsed_urls(func, var)
 
     ctx_before = functools.partial(
         _ctx_before,
@@ -263,7 +298,22 @@ def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
                     )
                     seen_lines.add(stmt.lineno)
             continue
-        if not (isinstance(stmt, ast.If) and _exits(stmt.body)):
+        if not isinstance(stmt, ast.If):
+            continue
+        if not _exits(stmt.body):
+            # A check that would hold, but whose branch goes on to the sink.
+            if not stmt.orelse and _classify(stmt.test, ctx):
+                out.append(
+                    {
+                        "line": stmt.lineno,
+                        "kind": "non-exiting-branch",
+                        "reason": (
+                            f"check on '{var}' at line {stmt.lineno} does not return, raise "
+                            f"or exit when it fails, so '{var}' still reaches line {sink_line}"
+                        ),
+                    }
+                )
+                seen_lines.add(stmt.lineno)
             continue
         kind = _classify(stmt.test, ctx)
         if kind and (
@@ -293,7 +343,7 @@ def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
             )
             seen_lines.add(stmt.lineno)
         elif kind is None:
-            miss = _diagnose_test(stmt.test, stmt.lineno, var, sink_line, ctx)
+            miss = _diagnose_test(stmt.test, stmt.lineno, var, sink_line, ctx, parsed)
             if miss is not None:
                 out.append(miss)
                 seen_lines.add(stmt.lineno)
@@ -315,13 +365,62 @@ def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
                 }
             )
         elif kind is None:
-            miss = _diagnose_test(neg, stmt.lineno, var, sink_line, ctx)
+            miss = _diagnose_test(neg, stmt.lineno, var, sink_line, ctx, parsed)
             if miss is not None:
                 out.append(miss)
     return sorted(out, key=lambda d: d["line"])
 
 
-def _diagnose_test(test: ast.expr, line: int, var: str, sink_line: int, ctx: "_Ctx") -> dict | None:
+_URL_PARSERS = frozenset({"urlparse", "urlsplit"})
+_URL_HOST_PARTS = frozenset({"hostname", "netloc", "host"})
+
+
+def _parsed_urls(func: ast.AST, var: str) -> frozenset[str]:
+    """The names `func` assigns from urlparse(var) or urlsplit(var)."""
+    return frozenset(
+        n.targets[0].id
+        for n in ast.walk(func)
+        if isinstance(n, ast.Assign)
+        and len(n.targets) == 1
+        and isinstance(n.targets[0], ast.Name)
+        and isinstance(n.value, ast.Call)
+        and _call_name(n.value) in _URL_PARSERS
+        and len(n.value.args) == 1
+        and isinstance(n.value.args[0], ast.Name)
+        and n.value.args[0].id == var
+    )
+
+
+def _scheme_only(test: ast.expr, names: frozenset[str], parsed: frozenset[str]) -> bool:
+    """`test` reads the scheme of the parsed value and nothing of its host."""
+    attrs = [n for n in ast.walk(test) if isinstance(n, ast.Attribute)]
+    if any(a.attr in _URL_HOST_PARTS for a in attrs):
+        return False
+    for a in attrs:
+        if a.attr != "scheme":
+            continue
+        base = a.value
+        if isinstance(base, ast.Name) and base.id in parsed:
+            return True
+        if (
+            isinstance(base, ast.Call)
+            and _call_name(base) in _URL_PARSERS
+            and len(base.args) == 1
+            and isinstance(base.args[0], ast.Name)
+            and base.args[0].id in names
+        ):
+            return True
+    return False
+
+
+def _diagnose_test(
+    test: ast.expr,
+    line: int,
+    var: str,
+    sink_line: int,
+    ctx: "_Ctx",
+    parsed: frozenset[str] = frozenset(),
+) -> dict | None:
     """Identify why `test` (whose true branch exits) failed `_classify`."""
     if ctx.cwe == "CWE-22" and not ctx.direct:
         kind = _classify(test, replace(ctx, direct=True))
@@ -449,6 +548,15 @@ def _diagnose_test(test: ast.expr, line: int, var: str, sink_line: int, ctx: "_C
                         f"{sorted(blocked)}, leaving {missing} unblocked"
                     ),
                 }
+    if ctx.cwe == "CWE-918" and _scheme_only(test, frozenset(ctx.names), parsed):
+        return {
+            "line": line,
+            "kind": "url-scheme-only",
+            "reason": (
+                f"URL check on '{var}' at line {line} restricts the scheme but not the "
+                "host, so any host is still reachable"
+            ),
+        }
     if _is_predicate(test, ctx.names):
         return {
             "line": line,

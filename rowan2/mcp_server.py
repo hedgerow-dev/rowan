@@ -20,7 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rowan2 import agents, models, opengrep, resolve_go, resolve_py, resolve_ts
-from rowan2.guards import explain_near_misses, filter_guarded, guard_only_line_map
+from rowan2.guards import (
+    explain_near_misses,
+    filter_guarded,
+    guard_only_line_map,
+    with_near_misses,
+)
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import EvidenceTier, Finding, FlowStep, ScanResult, Severity
@@ -444,6 +449,7 @@ def _fast_guard_recheck(
         else:
             remapped.append(f)
     kept, _ = filter_guarded(root, remapped, scanned=py_scanned)
+    kept = with_near_misses(root, kept)
     source_files = [p for p, lang in sorted(languages.items()) if lang != "models"]
     new_hash = opengrep.hash_inputs((p, root / p) for p in source_files)
     result = ScanResult(
