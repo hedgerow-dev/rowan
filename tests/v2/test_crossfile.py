@@ -8,6 +8,7 @@ basedpyright-langserver; without one (or without Opengrep) everything skips.
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from functools import cache
@@ -197,6 +198,29 @@ def test_rescan_reuses_saved_opengrep_answers(monkeypatch):
     assert to_canonical_json(scan(FIXTURES / "two_hop", rules, cache=False)) == cold
 
 
+@needs_engines
+def test_rescan_after_an_edit_reruns_only_the_edited_file(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    shutil.copytree(FIXTURES / "two_hop", repo)
+    rules = load_rules()
+    scan(repo, rules)
+    service = next(p for p in sorted(repo.glob("*.py")))
+    service.write_text(service.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+
+    ran: list[list[str]] = []
+    real = crossfile._run_opengrep
+
+    def recording(binary, root, files, text, timeout):
+        ran.append(list(files))
+        return real(binary, root, files, text, timeout)
+
+    monkeypatch.setattr(crossfile, "_run_opengrep", recording)
+    warm = to_canonical_json(scan(repo, rules))
+    assert ran and all(files == [service.name] for files in ran), ran
+    monkeypatch.setattr(crossfile, "_run_opengrep", real)
+    assert warm == to_canonical_json(scan(repo, rules, cache=False))
+
+
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_saved_in_file_runs_replay_coverage_gaps(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
@@ -237,16 +261,19 @@ def test_saved_in_file_runs_replay_coverage_gaps(monkeypatch, tmp_path):
 
 def test_saved_answers_are_keyed_by_file_content(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("y = 1\n", encoding="utf-8")
     answers = crossfile.Answers(tmp_path, tmp_path / "store.jsonl")
-    before = answers.key(sys.executable, ["a.py"], "rules")
-    assert before == crossfile.Answers(tmp_path, tmp_path / "s").key(
-        sys.executable, ["a.py"], "rules"
-    )
-    assert before != answers.key(sys.executable, ["a.py"], "other rules")
+
+    def key(store, rules="rules", files=("a.py",)):
+        return store.file_keys(sys.executable, list(files), rules)["a.py"]
+
+    before = key(answers)
+    assert before == key(crossfile.Answers(tmp_path, tmp_path / "s"))
+    assert before != key(answers, "other rules")
+    # A file's key is its own: the other files in the run do not change it.
+    assert before == key(crossfile.Answers(tmp_path, tmp_path / "s"), files=("a.py", "b.py"))
     (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
-    assert before != crossfile.Answers(tmp_path, tmp_path / "s").key(
-        sys.executable, ["a.py"], "rules"
-    )
+    assert before != key(crossfile.Answers(tmp_path, tmp_path / "s"))
     # A round trip through the store gives the same answer back.
     step = FlowStep(file="a.py", line=1, column=1, snippet="x", kind=StepKind.source)
     answer = ([crossfile._Hit("c", ("a.py", 0, 1), ("a.py", 2, 3), (step,))], {})

@@ -826,16 +826,45 @@ class _Hit:
 def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
     """(taint hits, real source spans -> kinds) for these rules, or None on a timeout.
     The files go in batches that fit on a command line (opengrep._batches), all within
-    the one timeout. An answer saved by an earlier scan (Answers) is taken instead."""
+    the one timeout. Each file's answer saved by an earlier scan (Answers) is taken
+    instead, so after an edit only the edited files run: Opengrep's taint is in-file,
+    so a file's answer does not depend on the others run with it."""
     text = yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
     saved = _ANSWERS.get(root)
-    key = saved.key(binary, files, text) if saved else None
-    if saved and key and (got := saved.get(key)) is not None:
-        return got
-    got = _run_opengrep(binary, root, files, text, timeout)
-    if saved and key and got is not None:
-        saved.put(key, got)
-    return got
+    if saved is None:
+        return _run_opengrep(binary, root, files, text, timeout)
+    keys = saved.file_keys(binary, files, text)
+    hits: list[_Hit] = []
+    kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
+    misses = []
+    for rel in files:
+        got = saved.get(keys[rel]) if keys[rel] else None
+        if got is None:
+            misses.append(rel)
+        else:
+            hits += got[0]
+            for at, ks in got[1].items():
+                kinds.setdefault(at, set()).update(ks)
+    if misses:
+        got = _run_opengrep(binary, root, misses, text, timeout)
+        if got is None:
+            return None
+        for rel in misses:
+            if keys[rel]:
+                saved.put(keys[rel], _file_answer(got, rel))
+        hits += got[0]
+        for at, ks in got[1].items():
+            kinds.setdefault(at, set()).update(ks)
+    return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
+
+
+def _file_answer(answer, rel: str):
+    """The part of a run's (hits, kinds) found in the file `rel`."""
+    hits, kinds = answer
+    return (
+        [h for h in hits if h.sink[0] == rel],
+        {at: ks for at, ks in kinds.items() if at[0] == rel},
+    )
 
 
 def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout: int):
@@ -896,7 +925,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
 # file holds about one scan's worth.
 # ---------------------------------------------------------------------------
 
-ANSWERS_FORMAT = 1
+ANSWERS_FORMAT = 2  # 2: one answer per file
 _CODE = opengrep._source_hash(Path(__file__), Path(opengrep.__file__))
 _ANSWERS: dict[Path, Answers] = {}  # by scan root, while a scan of it saves answers
 
@@ -916,13 +945,16 @@ class Answers:
         except (OSError, ValueError):
             self.old = {}
 
-    def key(self, binary: str, files: list[str], rules: str) -> str | None:
+    def file_keys(self, binary: str, files: list[str], rules: str) -> dict[str, str | None]:
+        """Each file's key for a run of these rules: the rules and code hashed once,
+        then the file's path and bytes. None for all when the binary cannot be read."""
         try:
             st = os.stat(binary)
         except OSError:
-            return None
+            return dict.fromkeys(files)
         h = hashlib.sha256(f"{ANSWERS_FORMAT}\0{_CODE}\0{binary}\0{st.st_size}\0".encode())
         h.update(f"{st.st_mtime_ns}\0{len(rules)}\0".encode() + rules.encode())
+        keys: dict[str, str | None] = {}
         for rel in files:
             with self.lock:
                 digest = self.hashes.get(rel)
@@ -931,8 +963,10 @@ class Answers:
                 digest = "-" if data is None else hashlib.sha256(data).hexdigest()
                 with self.lock:
                     self.hashes[rel] = digest
-            h.update(f"\0{rel}\0{digest}".encode())
-        return h.hexdigest()
+            one = h.copy()
+            one.update(f"\0{rel}\0{digest}".encode())
+            keys[rel] = one.hexdigest()
+        return keys
 
     def get(self, key: str):
         with self.lock:
