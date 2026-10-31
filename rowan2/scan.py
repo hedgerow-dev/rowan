@@ -214,7 +214,7 @@ def _scan_dir(
         flows = None
         if reach is not None and search is not None:
             flows = functools.partial(crossfile.dep_flows, target, ruleset, timeout, search)
-        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca, flows, go_edges)
+        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca, flows, go_edges, ts_edges)
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
     finally:

@@ -4,6 +4,7 @@ Offline: osv.dev is replaced by fakes of httpx.post (querybatch) and httpx.get (
 full advisory record). The advisory below is made up for the tests."""
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from rowan2 import deps, opengrep, resolve_go
+from rowan2 import deps, opengrep, resolve_go, resolve_ts
 from rowan2 import sca as v1_sca
 from rowan2.cli import main
 from rowan2.resolve_py import LangserverError, Resolver, find_langserver
@@ -1001,3 +1002,97 @@ def test_discovery_leaves_out_excluded_manifests(tmp_path):
     (tmp_path / "examples" / "requirements.txt").write_text("pyyaml==5.3.1\n")
     with opengrep.excluding(["examples"]):
         assert deps.discover(tmp_path)[1] == ["requirements.txt"]
+
+
+def _have_node() -> bool:
+    try:
+        resolve_ts.find_node()
+    except resolve_ts.ResolverError:
+        return False
+    return True
+
+
+needs_node = pytest.mark.skipif(not _have_node(), reason="no Node runtime (set ROWAN2_NODE)")
+
+# A made-up npm advisory: OSV's npm records name no vulnerable functions, so a call
+# into the package is the most that can be shown.
+NPM_ADVISORY = {
+    "id": "GHSA-0000-0000-0001",
+    "summary": "vulnlib renders untrusted markup",
+    "aliases": ["CVE-2099-0003"],
+    "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"}],
+    "affected": [
+        {
+            "package": {"name": "vulnlib", "ecosystem": "npm"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}],
+        }
+    ],
+}
+NPM_RENDERS = (
+    'import { render } from "vulnlib";\nexport function f(x: string) {\n  return render(x);\n}\n'
+)
+
+
+def _npm_repo(tmp_path, code: str, name: str = "vulnlib", types: str = "vulnlib"):
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {name: "1.1.0"}}))
+    pkg = tmp_path / "node_modules" / types
+    pkg.mkdir(parents=True)
+    (pkg / "package.json").write_text(json.dumps({"name": types, "version": "1.1.0"}))
+    (pkg / "index.d.ts").write_text("export declare function render(s: string): string;\n")
+    (tmp_path / "app.ts").write_text(code)
+    return tmp_path
+
+
+def _scan_npm(repo):
+    edges, _ = resolve_ts.resolve_calls(repo, cache=False)
+    return deps.scan_deps(repo, None, network=True, ts_edges=edges)
+
+
+@needs_node
+def test_a_called_npm_package_says_its_api_is_in_use(tmp_path, osv):
+    osv[NPM_ADVISORY["id"]] = NPM_ADVISORY
+    (f,) = _scan_npm(_npm_repo(tmp_path, NPM_RENDERS))[0]
+    assert f.rule == "dep-npm-vulnerable.CVE-2099-0003"
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.sink.file == "package.json"
+    assert "package API in use (vulnlib/index.render, app.ts:3)" in f.sink.note
+    assert "CVE-specific function unknown" in f.sink.note
+
+
+@needs_node
+def test_a_scoped_npm_package_called_through_its_types_says_its_api_is_in_use(tmp_path, osv):
+    entry = {
+        **NPM_ADVISORY["affected"][0],
+        "package": {"name": "@acme/vulnlib", "ecosystem": "npm"},
+    }
+    osv[NPM_ADVISORY["id"]] = {**NPM_ADVISORY, "affected": [entry]}
+    code = NPM_RENDERS.replace('"vulnlib"', '"@acme/vulnlib"')
+    repo = _npm_repo(tmp_path, code, name="@acme/vulnlib", types="@types/acme__vulnlib")
+    (f,) = _scan_npm(repo)[0]
+    assert "package API in use (@types/acme__vulnlib/index.render, app.ts:3)" in f.sink.note
+
+
+@needs_node
+def test_an_uncalled_npm_package_is_pattern_only(tmp_path, osv):
+    osv[NPM_ADVISORY["id"]] = NPM_ADVISORY
+    code = "export function f(x: string) {\n  return x.trim();\n}\n"
+    (f,) = _scan_npm(_npm_repo(tmp_path, code))[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert "package API in use" not in f.sink.note
+    assert "CVE-specific function unknown" in f.sink.note
+
+
+def test_without_ts_edges_an_npm_finding_says_reachability_is_not_checked(tmp_path, osv):
+    osv[NPM_ADVISORY["id"]] = NPM_ADVISORY
+    (f,) = deps.scan_deps(_npm_repo(tmp_path, NPM_RENDERS), None, network=True)[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert "reachability is not checked for npm packages" in f.sink.note
+
+
+@needs_node
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_with_sca_checks_npm_package_reachability(tmp_path, osv):
+    osv[NPM_ADVISORY["id"]] = NPM_ADVISORY
+    result = scan(_npm_repo(tmp_path, NPM_RENDERS), load_rules(), sca=True, cache=False)
+    (f,) = [f for f in result.findings if f.rule.startswith("dep-npm-vulnerable")]
+    assert "package API in use (vulnlib/index.render, app.ts:3)" in f.sink.note

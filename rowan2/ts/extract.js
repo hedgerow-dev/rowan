@@ -898,10 +898,13 @@ function target(decl, name, ctor) {
       return { file: null, qualname: `${libraryModule(sf.fileName)}.${cls}.constructor`, line, inRepo: false };
     }
   }
-  if (fn.body === undefined) return null; // an overload signature or an abstract method
+  const sf = fn.getSourceFile();
+  // An overload signature or an abstract method, unless it is a package's declaration
+  // (a .d.ts in node_modules): the call lands in that package, which rowan2.deps asks.
+  const packaged = sf.isDeclarationFile && sf.fileName.split("/").includes("node_modules");
+  if (fn.body === undefined && !packaged) return null;
   const known = declared.get(fn);
   if (known !== undefined) return { ...known, inRepo: true };
-  const sf = fn.getSourceFile();
   const [line] = new Offsets(sf).lineCol(fn.getStart(sf));
   const qual = functionName(fn) ?? name;
   return { file: null, qualname: `${libraryModule(sf.fileName)}.${qual}`, line, inRepo: false };

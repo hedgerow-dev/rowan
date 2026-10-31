@@ -185,13 +185,15 @@ def scan_deps(
     network: bool,
     flows: Flows | None = None,
     go_edges: list[CallEdge] | None = None,
+    ts_edges: list[CallEdge] | None = None,
 ) -> tuple[list[Finding], LanguageCoverage | None]:
     """Findings and the `dependencies` coverage entry (None when there are no
     manifests). `network=False` reads nothing: every manifest is listed as not
     analyzed. `resolver` answers the reachability questions for Python packages, and
-    `go_edges` (rowan2.resolve_go) for Go modules; None means no call is resolved.
-    `flows` answers the exploitability question, for Python only; None means it is
-    not asked."""
+    `go_edges` (rowan2.resolve_go) for Go modules, and `ts_edges` (rowan2.resolve_ts)
+    for npm packages, which show only that the package is called; None means no call
+    is resolved. `flows` answers the exploitability question, for Python only; None
+    means it is not asked."""
     root, files = discover(target)
     if not files:
         return [], None
@@ -258,6 +260,8 @@ def scan_deps(
     findings = [
         _finding(root, rel, f, sca, go_edges, syms, pkg, found, None)
         if _is_go(f)
+        else _finding(root, rel, f, sca, ts_edges, syms, pkg, found, None)
+        if _is_npm(f)
         else _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
         for (rel, f), syms, pkg, found in zip(raw, symbols, package, hits, strict=True)
     ]
@@ -495,6 +499,27 @@ def _affected(v1, record) -> bool:
 
 def _is_go(v1) -> bool:
     return str(v1.metadata.get("ecosystem", "")).lower() == "go"
+
+
+def _is_npm(v1) -> bool:
+    return str(v1.metadata.get("ecosystem", "")).lower() == "npm"
+
+
+def _npm_hits(edges: list[CallEdge] | None, package: str) -> list[CallEdge]:
+    """The calls that land in this npm package's declarations, in order: its own
+    (`pkg/index.render`, `@scope/pkg/...`) or DefinitelyTyped's (`@types/pkg/...`,
+    `@types/scope__pkg/...`). Library targets only."""
+    prefixes = (f"{package}/", f"@types/{package.removeprefix('@').replace('/', '__')}/")
+    return sorted(
+        (
+            e
+            for e in edges or []
+            if e.how == "type-resolved"
+            and e.callee_file is None
+            and str(e.callee).startswith(prefixes)
+        ),
+        key=_at,
+    )
 
 
 def _pypi(v1, functions) -> list[str]:
@@ -859,9 +884,10 @@ def _finding(
             sink,
         ]
     else:
-        package_hits = _hits(edges, package_symbols, name)
+        npm = ecosystem.lower() == "npm"
+        package_hits = _npm_hits(edges, name) if npm else _hits(edges, package_symbols, name)
         cve_functions = [s.qualname for s in symbols]
-        if ecosystem.lower() not in ("pypi", "go"):
+        if ecosystem.lower() not in ("pypi", "go") and not (npm and edges is not None):
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
             why = "calls were not resolved, so reachability was not checked"

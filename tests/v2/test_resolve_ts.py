@@ -357,3 +357,30 @@ def test_variadic_rest_parameters_are_recorded_in_table(tmp_path):
     )
     _, tables = resolve_calls(tmp_path, cache=False)
     assert tables["a.ts"]["variadic"] == [["a.run", "rest"]]
+
+
+@needs_node
+@pytest.mark.parametrize("pkg", ["vulnlib", "@types/vulnlib"])
+def test_a_call_into_a_library_declaration_is_a_library_edge(tmp_path, pkg):
+    # A .d.ts declaration has no body; the call still lands in the package. (A plain
+    # .js file in node_modules is not loaded by the compiler, so that call stays as it was.)
+    where = tmp_path / "node_modules" / pkg
+    where.mkdir(parents=True)
+    (where / "package.json").write_text(json.dumps({"name": pkg, "version": "1.0.0"}))
+    (where / "index.d.ts").write_text("export declare function render(s: string): string;\n")
+    (tmp_path / "app.ts").write_text(
+        'import { render } from "vulnlib";\nexport function f(x: string) {\n  return render(x);\n}\n'
+    )
+    edges, _ = resolve_calls(tmp_path, cache=False)
+    assert [(e.callee, e.callee_file, e.how) for e in edges if e.line == 3] == [
+        (f"{pkg}/index.render", None, "type-resolved")
+    ]
+
+
+@needs_node
+def test_a_repo_overload_signature_still_resolves_to_nothing(tmp_path):
+    (tmp_path / "a.ts").write_text(
+        "export declare function ext(s: string): string;\nexport function f() {\n  return ext('x');\n}\n"
+    )
+    edges, _ = resolve_calls(tmp_path, cache=False)
+    assert [(e.callee, e.how) for e in edges if e.line == 3] == [(None, "unresolved")]
