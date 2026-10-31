@@ -650,6 +650,16 @@ def _reduce(out: dict) -> dict:
     }
 
 
+def _slice_part(part: dict, rel: str) -> dict:
+    """The slice of a _reduce()d run belonging to one repo-relative file `rel`."""
+    return {
+        "results": [r for r in part["results"] if r["path"] == rel],
+        "errors": [e for e in part["errors"] if e["path"] == rel],
+        "scanned": [p for p in part["scanned"] if p == rel],
+        "skipped": [s for s in part["skipped"] if s["path"] == rel],
+    }
+
+
 def _parse(part: dict, rules: dict) -> tuple:
     """(findings, paths of results without a trace, errors and skips as (path, a bound
     was hit), paths scanned) of a _reduce()d run. Raises on any other shape."""
@@ -723,10 +733,26 @@ def scan(
     timed_out: set[str] = set()
     runs = _Runs.open(root) if cache else None
     deadline = time.monotonic() + timeout
+    to_scan = [p for p in files if p not in left_out]
+    misses: list[str] = []
+    if runs:
+        for rel in to_scan:
+            fkey = runs.key(binary, run_yaml, [rel])
+            parsed = runs.get(fkey, rules) if fkey else None
+            if parsed is None:
+                misses.append(rel)
+            else:
+                findings += parsed[0]
+                untraced += parsed[1]
+                errors += parsed[2]
+                skipped += parsed[3]
+                scanned.update(parsed[4])
+    else:
+        misses = to_scan
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches([p for p in files if p not in left_out]):
+        for batch in _batches(misses):
             key = runs.key(binary, run_yaml, batch) if runs else None
             parsed = runs.get(key, rules) if runs and key else None
             if parsed is None:
@@ -742,6 +768,10 @@ def scan(
                 parsed = _parse(part, rules)
                 if runs and key:
                     runs.put(key, part)
+                    for rel in batch:
+                        fkey = runs.key(binary, run_yaml, [rel])
+                        if fkey:
+                            runs.put(fkey, _slice_part(part, rel))
             findings += parsed[0]
             untraced += parsed[1]
             errors += parsed[2]

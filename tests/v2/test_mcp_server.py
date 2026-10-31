@@ -492,7 +492,13 @@ def test_tools_register_over_mcp():
     import asyncio
 
     tools = asyncio.run(mcp_server.build_server().list_tools())
-    assert sorted(t.name for t in tools) == ["check_flow", "coverage", "explain", "scan"]
+    assert sorted(t.name for t in tools) == [
+        "check_flow",
+        "coverage",
+        "explain",
+        "recheck",
+        "scan",
+    ]
 
 
 @needs_opengrep
@@ -584,3 +590,80 @@ def test_rescan_refreshes_recency(tmp_path, monkeypatch):
     assert repos[0] in mcp_server._CACHE  # refreshed, so it survives
     assert repos[1] not in mcp_server._CACHE  # now the oldest, so it is dropped
     assert new_repo.resolve() in mcp_server._CACHE
+
+
+def test_check_flow_and_explain_report_near_miss_guards(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    app = tmp_path / "app.py"
+    app.write_text(
+        "import os\n"
+        'BLOCKED = ("ls",)\n'
+        "def run(x3):\n"
+        "    if x3 in BLOCKED:\n"
+        "        return\n"
+        "    os.system(x3)\n",
+        encoding="utf-8",
+    )
+    finding = Finding(
+        rule="py-command-injection",
+        cwe="CWE-78",
+        base_severity="high",
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="app.py", line=3, snippet="x3", kind=StepKind.source),
+            FlowStep(file="app.py", line=6, snippet="os.system(x3)", kind=StepKind.sink),
+        ],
+        message="shell command from input",
+    )
+    result = ScanResult(
+        engine_version="test",
+        rules_version="test",
+        input_hash="0" * 64,
+        findings=[finding],
+    )
+    hashes, languages = mcp_server._inputs(tmp_path.resolve())
+    mcp_server._CACHE[tmp_path.resolve()] = mcp_server._Cached(result, hashes, None, languages, {})
+    answer = _call(mcp_server.check_flow, "app.py", 6)
+    assert answer["flow_found"] is True
+    assert len(answer["near_miss_guards"]) == 1
+    assert answer["near_miss_guards"][0]["line"] == 4
+    assert answer["near_miss_guards"][0]["kind"] == "blocklist-membership"
+    explained = _call(mcp_server.explain, finding.id)
+    assert explained["near_miss_guards"] == answer["near_miss_guards"]
+
+
+@needs_opengrep
+def test_recheck_verifies_edited_file_and_reports_rechecked_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    vuln = repo / "http_flask_os_system.py"
+    safe = repo / "safe_list_form.py"
+    shutil.copy(COMMAND_DIR / "http_flask_os_system.py", vuln)
+    shutil.copy(COMMAND_DIR / "safe_list_form.py", safe)
+    _call(mcp_server.scan, str(repo))
+    sink_line = _line_of(vuln, "os.system")
+    assert _call(mcp_server.check_flow, str(vuln), sink_line)["flow_found"] is True
+
+    # Edit vuln to add an allowlist guard before os.system("ping -c 1 " + host)
+    text = vuln.read_text(encoding="utf-8")
+    guarded_text = text.replace(
+        '    os.system("ping -c 1 " + host)',
+        '    if host not in ("127.0.0.1", "localhost"):\n        return "denied"\n    os.system("ping -c 1 " + host)',
+    )
+    vuln.write_text(guarded_text, encoding="utf-8")
+    new_sink_line = _line_of(vuln, "os.system")
+
+    # check_flow alone refuses the stale file, while recheck refreshes and answers in one step
+    assert (
+        "changed since the scan" in _call(mcp_server.check_flow, str(vuln), new_sink_line)["error"]
+    )
+    rechecked = _call(mcp_server.recheck, str(vuln), new_sink_line)
+    assert "error" not in rechecked, rechecked
+    assert rechecked["rechecked"] == ["http_flask_os_system.py"]
+    assert rechecked["flow_found"] is False
+
+    # Calling recheck again with no further edits does not re-run the scan
+    noop = _call(mcp_server.recheck, str(vuln))
+    assert noop["rechecked"] == []

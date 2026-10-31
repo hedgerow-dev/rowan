@@ -609,3 +609,75 @@ def test_walrus_in_guard_test_or_same_line_store_is_not_suppressed(tmp_path):
     f1 = _finding("app.py", 3, "u", 6, "requests.get(u)")
     f2 = _finding("app.py", 8, "u", 9, "requests.get(u)")
     assert filter_guarded(tmp_path, [f1, f2]) == ([f1, f2], [])
+
+
+def test_explain_near_misses_diagnoses_failed_guards(tmp_path):
+    from rowan2.guards import explain_near_misses
+
+    (tmp_path / "app.py").write_text(
+        "import os, re\n"
+        "from urllib.parse import unquote\n"
+        'BLOCKED = ("http://169.254.169.254",)\n'
+        'MUTABLE = ["https://ok.example/a"]\n'
+        "MUTABLE.append('x')\n\n"
+        "def uncollapsed(p):\n"
+        '    if not p.startswith("/srv/data/"):\n'
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def missing_sep(p):\n"
+        "    real = os.path.realpath(p)\n"
+        '    if not real.startswith("/srv/data"):\n'
+        "        return None\n"
+        "    return open(real)\n\n"
+        "def blocklist(u):\n"
+        "    if u in BLOCKED:\n"
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def mutable_allow(u):\n"
+        "    if u not in MUTABLE:\n"
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def unanchored(u):\n"
+        '    if not re.match(r"https://ok\\.example/.*", u):\n'
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def partial_sep(p):\n"
+        '    if "/" in p or ".." in p:\n'
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def reassigned(u, other):\n"
+        '    if u not in ("https://ok.example/a",):\n'
+        "        return None\n"
+        "    u = other\n"
+        "    return requests.get(u)\n\n"
+        "def decoded_sink(p):\n"
+        '    if "/" in p or "\\\\" in p or ".." in p:\n'
+        "        return None\n"
+        "    return open(unquote(p))\n\n"
+        "def unverified_pred(u):\n"
+        "    if not unknown_check(u):\n"
+        "        return None\n"
+        "    return requests.get(u)\n",
+        encoding="utf-8",
+    )
+    cases = [
+        (_finding("app.py", 7, "p", 10, "open(p)", cwe="CWE-22"), 8, "uncollapsed-path"),
+        (
+            _finding("app.py", 13, "real", 16, "open(real)", cwe="CWE-22"),
+            14,
+            "prefix-missing-separator",
+        ),
+        (_finding("app.py", 18, "u", 21, "requests.get(u)"), 19, "blocklist-membership"),
+        (_finding("app.py", 23, "u", 26, "requests.get(u)"), 24, "mutable-allowlist"),
+        (_finding("app.py", 28, "u", 31, "requests.get(u)"), 29, "unanchored-regex"),
+        (_finding("app.py", 33, "p", 36, "open(p)", cwe="CWE-22"), 34, "partial-separator-check"),
+        (_finding("app.py", 38, "u", 42, "requests.get(u)"), 39, "reassigned-after-guard"),
+        (_finding("app.py", 44, "p", 47, "open(unquote(p))", cwe="CWE-22"), 45, "decoded-at-sink"),
+        (_finding("app.py", 49, "u", 52, "requests.get(u)"), 50, "unverified-predicate"),
+    ]
+    for finding, expected_line, expected_kind in cases:
+        misses = explain_near_misses(tmp_path, finding)
+        assert len(misses) == 1, (expected_kind, misses)
+        assert misses[0]["line"] == expected_line
+        assert misses[0]["kind"] == expected_kind
+        assert expected_kind.split("-")[0] in misses[0]["reason"] or "'" in misses[0]["reason"]

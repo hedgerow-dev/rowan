@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rowan2 import models, opengrep, resolve_go, resolve_py, resolve_ts
+from rowan2.guards import explain_near_misses
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
 from rowan2.schema import EvidenceTier, Finding, ScanResult, Severity
@@ -320,6 +321,14 @@ def check_flow(file: str, line: int) -> str:
         lo, hi = _statement_lines(source, line)
     matches = [f for f in cached.result.findings if f.sink.file == rel and lo <= f.sink.line <= hi]
     proven = [f for f in matches if f.evidence_tier == EvidenceTier.taint_flow]
+    near_misses: list[dict] = []
+    seen_misses: set[tuple[int, str]] = set()
+    for f in matches:
+        for miss in explain_near_misses(root, f):
+            key = (miss["line"], miss["kind"])
+            if key not in seen_misses:
+                seen_misses.add(key)
+                near_misses.append(miss)
     full = _fully_analyzed(cached, rel)
     unresolved = sum(cov.calls_unresolved for cov in cached.result.coverage.values())
     where = f"{rel} lines {lo}-{hi}" if lo != hi else f"{rel} line {lo}"
@@ -341,9 +350,53 @@ def check_flow(file: str, line: int) -> str:
             "flow_found": bool(proven),
             "flows": [f.model_dump(mode="json") for f in proven],
             "unproven": [_unproven(f) for f in matches if f not in proven],
+            "near_miss_guards": near_misses,
             "file_fully_analyzed": full,
             "repo_calls_unresolved": unresolved,
             "answer": answer,
+        }
+    )
+
+
+def recheck(file: str, line: int | None = None) -> str:
+    """Re-verify an edited file (and optionally a sink line in it) in a scanned repo.
+
+    Refreshes the cached scan incrementally for the repository containing `file`,
+    leveraging per-file engine and resolver caches for unchanged files. When `line`
+    is given, immediately returns the `check_flow(file, line)` answer (plus
+    `rechecked` and `input_hash`); otherwise returns the updated scan summary.
+    """
+    if line is not None and line < 1:
+        return _error("line must be 1 or more")
+    located = _locate(file)
+    if isinstance(located, str):
+        return _error(located)
+    root, cached, _ = located
+    try:
+        ruleset = load_rules()
+        states, languages = _inputs(root)
+        deps = resolve_ts.dependencies(root)
+        changed = sorted(
+            (set(states) ^ set(cached.file_hashes))
+            | {k for k in states if k in cached.file_hashes and states[k] != cached.file_hashes[k]}
+        )
+        if changed or deps != cached.deps:
+            interpreter = Path(cached.python) if cached.python else None
+            result = run_scan(root, ruleset, interpreter)
+            deps = resolve_ts.dependencies(root)
+            _remember(root, _Cached(result, states, cached.python, languages, deps))
+        else:
+            _remember(root, cached)
+    except (opengrep.OpengrepError, ValueError, OSError) as exc:
+        return _error(f"recheck failed: {type(exc).__name__}: {exc}")
+    if line is None:
+        return _json({**_summary(root, _CACHE[root].result), "rechecked": changed})
+    flow_doc = json.loads(check_flow(file, line))
+    return _json(
+        {
+            **flow_doc,
+            "rechecked": changed,
+            "input_hash": _CACHE[root].result.input_hash,
         }
     )
 
@@ -356,7 +409,11 @@ def explain(finding_id: str) -> str:
     for root in sorted(_CACHE):
         for f in _CACHE[root].result.findings:
             if f.id == finding_id:
-                doc = {"root": str(root), "proven": f.evidence_tier == EvidenceTier.taint_flow}
+                doc = {
+                    "root": str(root),
+                    "proven": f.evidence_tier == EvidenceTier.taint_flow,
+                    "near_miss_guards": explain_near_misses(root, f),
+                }
                 if not doc["proven"]:
                     doc["note"] = UNPROVEN_NOTE
                 return _json({**doc, "finding": f.model_dump(mode="json")})
@@ -394,11 +451,11 @@ def coverage() -> str:
 
 
 def build_server():
-    """A FastMCP server with the four tools. Raises ImportError without mcp."""
+    """A FastMCP server with the five tools. Raises ImportError without mcp."""
     from mcp.server.fastmcp import FastMCP
 
     server = FastMCP("rowan")
-    for tool in (scan, check_flow, explain, coverage):
+    for tool in (scan, recheck, check_flow, explain, coverage):
         server.tool()(tool)
     return server
 

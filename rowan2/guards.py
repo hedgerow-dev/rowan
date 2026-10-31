@@ -45,7 +45,7 @@ form of each function (see the section at the end of this file).
 import ast
 import contextlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rowan2 import opengrep, resolve_ts
@@ -123,6 +123,283 @@ def filter_guarded(
             candidates.append((finding, line))
         (suppressed if kind and kind != "candidate" else kept).append(finding)
     return kept, suppressed
+
+
+def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
+    """Why dominating or enclosing checks in the sink's function did not guard
+    `finding`. Each entry is {"line": int, "kind": str, "reason": str}, ordered
+    by line."""
+    if not finding.flow or not finding.sink.file.endswith(".py"):
+        return []
+    repo = Repo(Path(root))
+    file = finding.sink.file
+    tree = repo.tree(file)
+    if tree is None:
+        return []
+    sink_line = finding.flow[-1].line
+    func = _enclosing_function(tree, sink_line)
+    if func is None:
+        return []
+    var = _sink_var(func, finding.flow)
+    if var is None:
+        return []
+    found_dom, dominating = _dominating(func.body, sink_line)
+    if not found_dom:
+        return []
+    colls = repo.constant_colls(file)
+    joins = _sink_joins(finding.flow[-1].snippet, var)
+    direct = _sink_direct(finding.flow[-1].snippet, var)
+    consts = _module_strings(tree)
+    local = _local_bindings(func)
+    tainted = frozenset(
+        s.snippet for s in finding.flow if s.file == file and s.snippet.isidentifier()
+    )
+
+    def ctx_before(line: int) -> "_Ctx":
+        before = [s for s in dominating if s.end_lineno < line]
+        names = {var} | _aliases(func, before, var, sink_line)
+        derived = _derived(func, before, names, sink_line, joins, joins_only=True)
+        names |= derived
+        jnames = frozenset(derived)
+        collapsed, bases = None, frozenset()
+        if finding.cwe == "CWE-22":
+            collapsed = _collapsed(func, before, names, sink_line)
+            bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
+        return _Ctx(
+            names,
+            collapsed,
+            finding.cwe,
+            consts,
+            repo,
+            file,
+            colls,
+            local,
+            joins,
+            direct,
+            jnames,
+            bases,
+        )
+
+    out: list[dict] = []
+    seen_lines: set[int] = set()
+    for stmt in dominating:
+        ctx = ctx_before(stmt.lineno)
+        held = stmt.value if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) else None
+        call = held.value if isinstance(held, ast.Await) else held
+        if isinstance(call, ast.Call):
+            callee = call.func
+            if not (isinstance(callee, ast.Name) and callee.id in local):
+                if repo.checking_call(stmt, file, ctx, 0) and _reassigned(
+                    func, var, stmt.end_lineno, sink_line
+                ):
+                    out.append(
+                        {
+                            "line": stmt.lineno,
+                            "kind": "reassigned-after-guard",
+                            "reason": (
+                                f"helper guard on '{var}' at line {stmt.lineno} does not hold "
+                                f"because '{var}' is reassigned before line {sink_line}"
+                            ),
+                        }
+                    )
+                    seen_lines.add(stmt.lineno)
+            continue
+        if not (isinstance(stmt, ast.If) and _exits(stmt.body)):
+            continue
+        kind = _classify(stmt.test, ctx)
+        if kind and (
+            _stores(stmt.test, var) or _reassigned(func, var, stmt.body[-1].end_lineno, sink_line)
+        ):
+            out.append(
+                {
+                    "line": stmt.lineno,
+                    "kind": "reassigned-after-guard",
+                    "reason": (
+                        f"{kind} guard on '{var}' at line {stmt.lineno} does not hold "
+                        f"because '{var}' is reassigned before line {sink_line}"
+                    ),
+                }
+            )
+            seen_lines.add(stmt.lineno)
+        elif kind == "separator" and _decoded(finding.flow[-1].snippet, var):
+            out.append(
+                {
+                    "line": stmt.lineno,
+                    "kind": "decoded-at-sink",
+                    "reason": (
+                        f"separator guard on '{var}' at line {stmt.lineno} is bypassed "
+                        f"because the sink decodes or transforms '{var}' at line {sink_line}"
+                    ),
+                }
+            )
+            seen_lines.add(stmt.lineno)
+        elif kind is None:
+            miss = _diagnose_test(stmt.test, stmt.lineno, var, sink_line, ctx)
+            if miss is not None:
+                out.append(miss)
+                seen_lines.add(stmt.lineno)
+    for stmt in _enclosing_ifs(func.body, sink_line):
+        if stmt.lineno in seen_lines:
+            continue
+        ctx = ctx_before(stmt.lineno)
+        neg = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
+        kind = _classify(neg, ctx)
+        if kind and _reassigned(func, var, stmt.lineno - 1, sink_line):
+            out.append(
+                {
+                    "line": stmt.lineno,
+                    "kind": "reassigned-after-guard",
+                    "reason": (
+                        f"{kind} guard on '{var}' at line {stmt.lineno} does not hold "
+                        f"because '{var}' is reassigned before line {sink_line}"
+                    ),
+                }
+            )
+        elif kind is None:
+            miss = _diagnose_test(neg, stmt.lineno, var, sink_line, ctx)
+            if miss is not None:
+                out.append(miss)
+    return sorted(out, key=lambda d: d["line"])
+
+
+def _diagnose_test(test: ast.expr, line: int, var: str, sink_line: int, ctx: "_Ctx") -> dict | None:
+    """Identify why `test` (whose true branch exits) failed `_classify`."""
+    if ctx.cwe == "CWE-22" and not ctx.direct:
+        kind = _classify(test, replace(ctx, direct=True))
+        if kind:
+            return {
+                "line": line,
+                "kind": "mismatched-path-subject",
+                "reason": (
+                    f"containment check on '{var}' at line {line} checks '{var}' before "
+                    f"joining, not the joined path read at line {sink_line}"
+                ),
+            }
+    if ctx.cwe == "CWE-22" and ctx.collapsed is not None:
+        kind = _classify(test, replace(ctx, direct=True, collapsed=None))
+        if kind:
+            return {
+                "line": line,
+                "kind": "uncollapsed-path",
+                "reason": (
+                    f"{kind} check on '{var}' at line {line} does not collapse '..' first "
+                    "(normalize with os.path.realpath or Path.resolve before checking)"
+                ),
+            }
+    inner, negated = _unwrap(test)
+    if (
+        negated
+        and isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "startswith"
+        and _is_subject(inner.func.value, ctx.names | ctx.jnames, ctx.joins, ctx.names)
+    ):
+        if ctx.cwe == "CWE-22":
+            return {
+                "line": line,
+                "kind": "prefix-missing-separator",
+                "reason": (
+                    f"startswith check on '{var}' at line {line} lacks a trailing path "
+                    "separator ('/' or os.sep) or constant base, allowing sibling-prefix bypass"
+                ),
+            }
+        if ctx.cwe == "CWE-918":
+            return {
+                "line": line,
+                "kind": "prefix-missing-separator",
+                "reason": (
+                    f"URL startswith check on '{var}' at line {line} lacks a trailing '/' "
+                    "after the host, allowing host-suffix bypass"
+                ),
+            }
+    if (
+        isinstance(inner, ast.Compare)
+        and len(inner.ops) == 1
+        and isinstance(inner.ops[0], (ast.In, ast.NotIn))
+        and _is_subject(inner.left, ctx.names)
+    ):
+        rejects_unknown = isinstance(inner.ops[0], ast.NotIn) != negated
+        if not rejects_unknown:
+            return {
+                "line": line,
+                "kind": "blocklist-membership",
+                "reason": (
+                    f"membership check on '{var}' at line {line} exits on a blocklist ('in') "
+                    "instead of enforcing an allowlist ('not in')"
+                ),
+            }
+        return {
+            "line": line,
+            "kind": "mutable-allowlist",
+            "reason": (
+                f"allowlist check on '{var}' at line {line} tests against a non-constant "
+                "or mutable collection"
+            ),
+        }
+    if (
+        negated
+        and isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr in ("match", "fullmatch", "search")
+        and any(
+            isinstance(n, ast.Name) and n.id in ctx.names for a in inner.args for n in ast.walk(a)
+        )
+    ):
+        return {
+            "line": line,
+            "kind": "unanchored-regex",
+            "reason": (
+                f"regex check ({inner.func.attr}) on '{var}' at line {line} is not anchored "
+                "to the full string (use re.fullmatch or \\A...\\Z without top-level alternation)"
+            ),
+        }
+    if ctx.cwe == "CWE-22":
+        seen: dict[str, set[str]] = {}
+        for fact, value in _facts(test, False):
+            if value:
+                continue
+            if (
+                isinstance(fact, ast.Compare)
+                and len(fact.ops) == 1
+                and isinstance(fact.ops[0], ast.In)
+                and isinstance(fact.comparators[0], ast.Name)
+                and fact.comparators[0].id in ctx.names
+                and isinstance(fact.left, ast.Constant)
+                and fact.left.value in ("/", "\\", "..")
+            ):
+                seen.setdefault(fact.comparators[0].id, set()).add(fact.left.value)
+            elif (
+                isinstance(fact, ast.Call)
+                and isinstance(fact.func, ast.Attribute)
+                and fact.func.attr == "startswith"
+                and isinstance(fact.func.value, ast.Name)
+                and fact.func.value.id in ctx.names
+                and len(fact.args) == 1
+                and isinstance(fact.args[0], ast.Constant)
+                and fact.args[0].value == "."
+            ):
+                seen.setdefault(fact.func.value.id, set()).add("..")
+        for blocked in seen.values():
+            if blocked and blocked < {"/", "\\", ".."}:
+                missing = sorted({"/", "\\", ".."} - blocked)
+                return {
+                    "line": line,
+                    "kind": "partial-separator-check",
+                    "reason": (
+                        f"separator check on '{var}' at line {line} only blocks "
+                        f"{sorted(blocked)}, leaving {missing} unblocked"
+                    ),
+                }
+    if _is_predicate(test, ctx.names):
+        return {
+            "line": line,
+            "kind": "unverified-predicate",
+            "reason": (
+                f"check on '{var}' at line {line} calls a predicate whose body is not "
+                "a proven closed-shape guard"
+            ),
+        }
+    return None
 
 
 def _parse(root: Path, rel: str) -> ast.Module | None:
@@ -849,7 +1126,7 @@ def _guard(
     candidate = None
     local = frozenset() if repo is None else _local_bindings(func)
 
-    def ctx_before(line: int) -> _Ctx:
+    def ctx_before(line: int) -> "_Ctx":
         before = [s for s in dominating if s.end_lineno < line]
         names = {var} | _aliases(func, before, var, sink_line)
         # Inside a helper (repo None) a name assigned from realpath(var) and the like
