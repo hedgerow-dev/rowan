@@ -58,6 +58,13 @@ ROLES = {
         "registers",  # methods registering a tool function on a server receiver
         "calls",  # client methods dispatching a tool call by name and arguments
     },
+    "cache": {
+        "stores",  # regexes: a qualified call or type building a cache receiver
+        "imports",  # regexes: a qualified imported object that is a cache receiver
+        "writes",  # methods writing (key, value): set, setnx, put, add, setdefault, hset
+        "timed_writes",  # methods writing (key, ttl, value): setex, psetex
+        "reads",  # methods reading (key): get, getdel, getex, pop, hget
+    },
 }
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "stores.yaml"
@@ -68,7 +75,7 @@ class Store(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
-    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool"]
+    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache"]
     reason: Annotated[str, Field(min_length=1)]
     shapes: dict[str, list[str]]
 
@@ -78,7 +85,9 @@ class Store(BaseModel):
             raise ValueError(
                 f"store {self.id}: {self.kind} shapes must be {sorted(ROLES[self.kind])}"
             )
-        for role in ("fields", "stores", "tasks", "servers"):
+        for role in ("fields", "stores", "tasks", "servers", "imports"):
+            if self.kind == "graph_state" and role == "imports":
+                continue
             for regex in self.shapes.get(role, []):
                 re.compile(regex)
         return self
@@ -839,6 +848,161 @@ class _Indexer:
                             self.write(mod, v, Key("mcp_tool", name, None), store, shape, site)
                 else:
                     self.write(mod, args_node, Key("mcp_tool", name, None), store, shape, site)
+
+    # -- cache ----------------------------------------------------------------
+
+    def _cache(self, store: Store) -> None:
+        build_res = [re.compile(r) for r in store.shapes["stores"]]
+        import_res = [re.compile(r) for r in store.shapes["imports"]]
+        s = {role: set(names) for role, names in store.shapes.items()}
+        local: dict[str, dict[str, str | None]] = {m.name: {} for m in self.repo.mods.values()}
+        shared: dict[str, str | None] = {}
+
+        def matches_build(mod: _Module, expr: ast.AST | None) -> bool:
+            qual = self.repo.qualify(mod, expr)
+            if qual and any(r.match(qual) for r in build_res):
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr == "from_url":
+                base_qual = self.repo.qualify(mod, expr.value)
+                return bool(base_qual) and any(r.match(base_qual) for r in build_res)
+            return False
+
+        def is_build(mod: _Module, expr: ast.AST | None) -> bool:
+            return isinstance(expr, ast.Call) and matches_build(mod, expr.func)
+
+        def default_scope(mod: _Module, target: str) -> str:
+            return store.id if store.id == "redis-cache" else f"{mod.name}.{target}"
+
+        def receiver(
+            mod: _Module, expr: ast.AST | None, env: dict[str, str | None] | None = None
+        ) -> tuple[bool, str | None]:
+            text = _dotted(expr)
+            if env and text in env:
+                return True, env[text]
+            if text in local[mod.name]:
+                return True, local[mod.name][text]
+            qual = self.repo.canonical(self.repo.qualify(mod, expr))
+            if qual in shared:
+                return True, shared[qual]
+            if qual and any(r.match(qual) for r in import_res):
+                return True, qual
+            if is_build(mod, expr):
+                return True, store.id
+            return False, None
+
+        for _ in range(2):
+            for mod in self.repo.mods.values():
+                for node in ast.walk(mod.tree):
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                        target_node, value = node.targets[0], node.value
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        target_node, value = node.target, node.value
+                    else:
+                        continue
+                    target = _dotted(target_node)
+                    if target is None:
+                        continue
+                    if is_build(mod, value):
+                        found, scope = True, default_scope(mod, target)
+                    else:
+                        found, scope = receiver(mod, value)
+                    if not found:
+                        continue
+                    names = local[mod.name]
+                    names[target] = scope if names.get(target, scope) == scope else None
+                    if node in mod.tree.body and "." not in target:
+                        shared[f"{mod.name}.{target}"] = names[target]
+
+        for mod in self.repo.mods.values():
+            for func, _ in _functions(mod.tree):
+                env: dict[str, str | None] = {}
+                for p in [*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs]:
+                    if p.annotation and matches_build(mod, p.annotation):
+                        env[p.arg] = store.id if store.id == "redis-cache" else None
+                for node in _body_nodes(func):
+                    if (
+                        isinstance(node, ast.Assign)
+                        and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Subscript)
+                    ):
+                        sub = node.targets[0]
+                        known, scope = receiver(mod, sub.value, env)
+                        if known:
+                            k = mod.string(sub.slice)
+                            key = Key("cache", scope, frozenset({k}) if k is not None else None)
+                            self.write(mod, node.value, key, store, "item")
+                    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                        known, scope = receiver(mod, node.value, env)
+                        if known:
+                            k = mod.string(node.slice)
+                            key = Key("cache", scope, frozenset({k}) if k is not None else None)
+                            self.read(mod, node, key, store, "item", _dotted(node.value) or "")
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                        method = node.func.attr
+                        known, scope = receiver(mod, node.func.value, env)
+                        if not known:
+                            continue
+                        kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                        if method in s["writes"]:
+                            if method == "hset":
+                                self._cache_hset(mod, node, kws, scope, store)
+                                continue
+                            k_expr = (
+                                kws.get("key")
+                                or kws.get("name")
+                                or (node.args[0] if node.args else None)
+                            )
+                            k = mod.string(k_expr)
+                            key = Key("cache", scope, frozenset({k}) if k is not None else None)
+                            if "value" in kws:
+                                self.write(mod, kws["value"], key, store, "kwarg", "value")
+                            elif "default" in kws:
+                                self.write(mod, kws["default"], key, store, "kwarg", "default")
+                            elif len(node.args) >= 2:
+                                self.write(mod, node.args[1], key, store, "arg", f"{method}#1")
+                        elif method in s["timed_writes"]:
+                            k_expr = kws.get("name") or (node.args[0] if node.args else None)
+                            k = mod.string(k_expr)
+                            key = Key("cache", scope, frozenset({k}) if k is not None else None)
+                            if "value" in kws:
+                                self.write(mod, kws["value"], key, store, "kwarg", "value")
+                            elif len(node.args) >= 3:
+                                self.write(mod, node.args[2], key, store, "arg", f"{method}#2")
+                        elif method in s["reads"]:
+                            if method == "hget":
+                                h = mod.string(node.args[0] if node.args else kws.get("name"))
+                                f = mod.string(
+                                    node.args[1] if len(node.args) >= 2 else kws.get("key")
+                                )
+                                names = (
+                                    frozenset({f"{h}:{f}"})
+                                    if (h is not None and f is not None)
+                                    else None
+                                )
+                                key = Key("cache", scope, names)
+                            else:
+                                k_expr = (
+                                    kws.get("key")
+                                    or kws.get("name")
+                                    or (node.args[0] if node.args else None)
+                                )
+                                k = mod.string(k_expr)
+                                key = Key("cache", scope, frozenset({k}) if k is not None else None)
+                            self.read(mod, node, key, store, "call", method)
+
+    def _cache_hset(self, mod: _Module, node: ast.Call, kws: dict, scope, store: Store) -> None:
+        h = mod.string(node.args[0] if node.args else kws.get("name"))
+        if len(node.args) >= 3:
+            f = mod.string(node.args[1])
+            names = frozenset({f"{h}:{f}"}) if (h is not None and f is not None) else None
+            self.write(mod, node.args[2], Key("cache", scope, names), store, "arg", "hset#2")
+        elif "mapping" in kws and isinstance(kws["mapping"], ast.Dict):
+            d = kws["mapping"]
+            for k, v in zip(d.keys, d.values, strict=True):
+                if k is not None:
+                    f = mod.string(k)
+                    names = frozenset({f"{h}:{f}"}) if (h is not None and f is not None) else None
+                    self.write(mod, v, Key("cache", scope, names), store, "dict")
 
 
 class _OrmFunction:

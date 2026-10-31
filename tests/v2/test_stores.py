@@ -56,7 +56,7 @@ def _expected(case: str) -> set[tuple[str, int, str]]:
 
 def test_every_store_kind_has_a_vulnerable_and_a_safe_case():
     kinds = {c.split("_")[0] for c in CASES}
-    assert kinds == {"orm", "vector", "graph", "queue", "mcp"}
+    assert kinds == {"orm", "vector", "graph", "queue", "mcp", "cache"}
     for case in CASES:
         assert _expected(case) or case.endswith("_safe"), case
 
@@ -306,3 +306,85 @@ def test_mcp_tool_decorator_and_dynamic_tool_name_stitching(tmp_path):
     assert [a.kind for a in f.assumptions] == ["store-key-match"]
     assert f.base_severity == Severity.critical
     assert f.severity == Severity.high
+
+
+def test_cache_indexes_typed_receivers_and_ignores_plain_dicts(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/state.py": (
+                "from cachetools import TTLCache\n\n"
+                "session_cache = TTLCache(maxsize=128, ttl=300)\n"
+                "plain_dict = {}\n"
+            ),
+            "app/writer.py": (
+                "from django.core.cache import cache\n"
+                "from app.state import plain_dict, session_cache\n\n"
+                "def save(raw):\n"
+                "    session_cache['blob'] = raw\n"
+                "    cache.set('token', raw)\n"
+                "    plain_dict['blob'] = raw\n"
+            ),
+            "app/reader.py": (
+                "from django.core.cache import cache\n"
+                "from app.state import plain_dict, session_cache\n\n"
+                "def load():\n"
+                "    return session_cache['blob'], cache.get('token'), plain_dict.get('blob')\n"
+            ),
+        },
+    )
+    assert [w.key for w in writes] == [
+        stores.Key("cache", "app.state.session_cache", frozenset({"blob"})),
+        stores.Key("cache", "django.core.cache.cache", frozenset({"token"})),
+    ]
+    assert [r.key for r in reads] == [
+        stores.Key("cache", "app.state.session_cache", frozenset({"blob"})),
+        stores.Key("cache", "django.core.cache.cache", frozenset({"token"})),
+    ]
+
+
+@needs_engines
+def test_cachetools_session_cache_pickle_read_is_store_taint(tmp_path):
+    for rel, text in {
+        "app/__init__.py": "",
+        "app/cache.py": (
+            "from cachetools import TTLCache\n\nsession_cache = TTLCache(maxsize=64, ttl=600)\n"
+        ),
+        "app/api.py": (
+            "from flask import Flask, request\n"
+            "from app.cache import session_cache\n\n"
+            "app = Flask(__name__)\n\n"
+            "@app.post('/session')\n"
+            "def save_session():\n"
+            "    session_cache['active'] = request.get_data()\n"
+            "    return {'saved': True}\n"
+        ),
+        "app/worker.py": (
+            "import pickle\n"
+            "from flask import Flask, request\n"
+            "from app.cache import session_cache\n\n"
+            "app = Flask(__name__)\n\n"
+            "def _load_from_cache(key: str):\n"
+            "    raw = session_cache.get(key)\n"
+            "    return pickle.loads(raw)\n\n"
+            "@app.get('/session')\n"
+            "def restore_session():\n"
+            "    return _load_from_cache(request.args['key'])\n"
+        ),
+    }.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    res = scan(tmp_path, load_rules())
+    assert len(res.findings) == 1
+    f = res.findings[0]
+    assert f.rule == "py-unsafe-deserialization.store"
+    assert f.source_kind == SourceKind.store
+    assert f.flow[0].file == "app/api.py"
+    assert f.flow[-1].file == "app/worker.py"
+    notes = [(s.file, s.note) for s in f.flow if s.note]
+    assert notes == [
+        ("app/api.py", "stored in app-cache app.cache.session_cache[active]"),
+        ("app/worker.py", "read back from app-cache app.cache.session_cache[?]"),
+    ]

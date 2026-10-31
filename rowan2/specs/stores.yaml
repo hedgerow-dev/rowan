@@ -133,3 +133,39 @@ stores:
       decorators: [tool]
       registers: [add_tool]
       calls: [call_tool]
+
+  - id: redis-cache
+    kind: cache
+    reason: >
+      A Redis client writes values under keys (set, setex, setnx, hset or
+      subscript assignment) that a later get, hget or subscript read in
+      another handler or worker reads back. Receivers must be constructed or
+      annotated from redis, aioredis or fakeredis, never matched by variable
+      name.
+    shapes:
+      stores:
+        - '^(f?a?k?e?redis(\.\w+)*|aioredis(\.\w+)*)\.(Strict)?(Fake)?Redis$'
+        - '^(f?a?k?e?redis(\.\w+)*|aioredis(\.\w+)*)\.from_url$'
+      imports: []
+      writes: [set, setnx, hset]
+      timed_writes: [setex, psetex]
+      reads: [get, getdel, getex, hget]
+
+  - id: app-cache
+    kind: cache
+    reason: >
+      In-process and application caches (cachetools TTLCache/LRUCache/Cache,
+      diskcache, Flask-Caching, Django's django.core.cache.cache) store values
+      by key via subscript assignment or .set()/.put() and return them on
+      subscript read or .get()/.pop(). Receivers must be constructed or
+      imported from a known cache module, never matched by variable name.
+    shapes:
+      stores:
+        - '^cachetools(\.\w+)*\.(TTL|LRU|LFU|FIFO|RR|TLRU)?Cache$'
+        - '^diskcache(\.\w+)*\.(Fanout)?Cache$'
+        - '^flask_caching(\.\w+)*\.Cache$'
+      imports:
+        - '^django\.core\.cache\.cache$'
+      writes: [set, add, put, setdefault]
+      timed_writes: []
+      reads: [get, pop]

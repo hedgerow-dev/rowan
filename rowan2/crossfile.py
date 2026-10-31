@@ -2511,7 +2511,7 @@ class _Walk:
                 sinks,
                 self.ruleset,
                 opaque - call_names if name == "calls" else opaque,
-                extra,
+                () if (name == "src" and getattr(self, "reads", None)) else extra,
                 opaque & call_names if name == "calls" else set(),
                 asked,
                 opaque & call_names & self.called_in_args(files),
