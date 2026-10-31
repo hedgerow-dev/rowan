@@ -100,6 +100,8 @@ DEFAULT_CWE = "CWE-1395"
 _CWE = re.compile(r"^CWE-[0-9]+$")
 _MAX_SNIPPET = 200
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+# A Go symbol: the package's import path, then a function or Type.Method.
+_GO_SYMBOL = re.compile(r"^[\w.~-]+(/[\w.~-]+)*\.[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$")
 
 # CWE-829: Inclusion of Functionality from Untrusted Control Sphere, the CWE used for
 # third-party code that is not pinned (a CI action by tag, say): what gets installed is
@@ -171,13 +173,18 @@ def discover(target: Path) -> tuple[Path, list[str]]:
 
 
 def scan_deps(
-    target: Path, resolver: Resolver | None, network: bool, flows: Flows | None = None
+    target: Path,
+    resolver: Resolver | None,
+    network: bool,
+    flows: Flows | None = None,
+    go_edges: list[CallEdge] | None = None,
 ) -> tuple[list[Finding], LanguageCoverage | None]:
     """Findings and the `dependencies` coverage entry (None when there are no
     manifests). `network=False` reads nothing: every manifest is listed as not
-    analyzed. `resolver` answers the reachability questions; None means no call is
-    resolved. `flows` answers the exploitability question; None means it is not
-    asked."""
+    analyzed. `resolver` answers the reachability questions for Python packages, and
+    `go_edges` (rowan2.resolve_go) for Go modules; None means no call is resolved.
+    `flows` answers the exploitability question, for Python only; None means it is
+    not asked."""
     root, files = discover(target)
     if not files:
         return [], None
@@ -213,6 +220,8 @@ def scan_deps(
     for (_, f), syms in zip(
         raw, [a + b for a, b in zip(symbols, package, strict=True)], strict=True
     ):
+        if _is_go(f):
+            continue  # its calls are resolve_go's, already resolved
         for sym in syms:
             name, roots = _called_as(sym.qualname), _roots(sym.qualname, str(f.metadata["package"]))
             wanted.setdefault(name, set()).update(roots)
@@ -222,13 +231,15 @@ def scan_deps(
     edges = _reaching_edges(resolver, wanted, classes)
 
     hits = [
-        _hits(edges, syms, str(f.metadata["package"]))
+        _hits(go_edges if _is_go(f) else edges, syms, str(f.metadata["package"]))
         for (_, f), syms in zip(raw, symbols, strict=True)
     ]
     taint, stats = None, Stats()
     if flows is not None and edges is not None:
         targets: dict[str, set[CallEdge]] = {}
-        for found in hits:
+        for (_, f), found in zip(raw, hits, strict=True):
+            if _is_go(f):
+                continue  # the dep-taint walk is Python's
             for e in found:
                 targets.setdefault(str(e.callee), set()).add(e)
         taint = {}
@@ -238,7 +249,9 @@ def scan_deps(
             )
     partial = bool(stats.calls_unresolved or stats.bounds_hit)
     findings = [
-        _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
+        _finding(root, rel, f, sca, go_edges, syms, pkg, found, None)
+        if _is_go(f)
+        else _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
         for (rel, f), syms, pkg, found in zip(raw, symbols, package, hits, strict=True)
     ]
     findings += _lock_drift(sca, root, files)
@@ -473,6 +486,10 @@ def _affected(v1, record) -> bool:
     return bool(overlap) or (overlap is None and not listed)
 
 
+def _is_go(v1) -> bool:
+    return str(v1.metadata.get("ecosystem", "")).lower() == "go"
+
+
 def _pypi(v1, functions) -> list[str]:
     """functions(package name) for a Python package, else nothing: the resolver is
     Python's."""
@@ -483,24 +500,28 @@ def _pypi(v1, functions) -> list[str]:
 
 
 def _symbols(meta: dict, record) -> list[VulnSymbol]:
-    """This advisory's own vulnerable functions, for a Python package, one per name:
+    """This advisory's own vulnerable functions, for a Python or Go package, one per name:
     the symbols its OSV record lists for the package (affected[].ecosystem_specific or
     database_specific, as `symbols` or `imports: [{path, symbols}]`) with confidence
     high, the qualified names in its text (v1's advisory_functions) with confidence
     low, and rowan2.vulndata's offline pack, which knows only the advisories it was
     built from. Where two name one function, high confidence wins."""
-    if str(meta.get("ecosystem", "")).lower() != "pypi":
+    ecosystem = str(meta.get("ecosystem", ""))
+    if ecosystem.lower() not in ("pypi", "go"):
         return []
+    go = ecosystem.lower() == "go"
+    valid = _GO_SYMBOL if go else _SYMBOL
     name = str(meta.get("package", ""))
     advisory = str(meta.get("cve_id", ""))
+    # The advisory text's names are Python's dotted ones (v1's advisory_functions).
     found = {
         q: VulnSymbol(advisory, q, "osv", "low")
-        for q in extract_vulnerable_symbols(str(meta.get("details", "")), name)
+        for q in ([] if go else extract_vulnerable_symbols(str(meta.get("details", "")), name))
         if _SYMBOL.match(q)
     }
     affected = record.get("affected") if isinstance(record, dict) else None
     entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
-    pkg = {"name": name, "ecosystem": "PyPI"}
+    pkg = {"name": name, "ecosystem": "Go" if go else "PyPI"}
     for entry in affected_for(pkg, entries) if entries else []:
         for key in ("ecosystem_specific", "database_specific"):
             spec = entry.get(key)
@@ -519,9 +540,9 @@ def _symbols(meta: dict, record) -> list[VulnSymbol]:
             for path, symbols in groups:
                 for symbol in symbols if isinstance(symbols, list) else []:
                     full = f"{path}.{symbol}" if path else str(symbol)
-                    if _SYMBOL.match(full):
+                    if valid.match(full):
                         found[full] = VulnSymbol(advisory, full, "osv", "high")
-    for sym in _packed(name, sorted({advisory, *_aliases(meta)} - {""})):
+    for sym in [] if go else _packed(name, sorted({advisory, *_aliases(meta)} - {""})):
         if _SYMBOL.match(sym.qualname) and (
             sym.qualname not in found or found[sym.qualname].confidence != "high"
         ):
@@ -833,7 +854,7 @@ def _finding(
     else:
         package_hits = _hits(edges, package_symbols, name)
         cve_functions = [s.qualname for s in symbols]
-        if ecosystem.lower() != "pypi":
+        if ecosystem.lower() not in ("pypi", "go"):
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
             why = "calls were not resolved, so reachability was not checked"

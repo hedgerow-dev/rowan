@@ -12,7 +12,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from rowan2 import deps, opengrep
+from rowan2 import deps, opengrep, resolve_go
 from rowan2 import sca as v1_sca
 from rowan2.cli import main
 from rowan2.resolve_py import LangserverError, Resolver, find_langserver
@@ -922,3 +922,74 @@ def test_unmodelled_packages_scan_root_that_is_a_package(tmp_path):
     (tmp_path / "main.py").write_text("import helper\nimport sanic\n")
     files = ["__init__.py", "helper.py", "main.py"]
     assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 1}
+
+
+# A made-up Go advisory: OSV's Go records name the vulnerable functions per package.
+GO_ADVISORY = {
+    "id": "GO-2099-0001",
+    "summary": "html.Parse loops on crafted input",
+    "aliases": ["CVE-2099-0002"],
+    "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}],
+    "affected": [
+        {
+            "package": {"name": "golang.org/x/net", "ecosystem": "Go"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.23.0"}]}],
+            "ecosystem_specific": {
+                "imports": [{"path": "golang.org/x/net/html", "symbols": ["Parse"]}]
+            },
+        }
+    ],
+}
+GO_MOD = "module example.com/app\n\ngo 1.22\n\nrequire golang.org/x/net v0.20.0\n"
+GO_PARSES = (
+    'package main\n\nimport (\n\t"net/http"\n\n\t"golang.org/x/net/html"\n)\n\n'
+    "func handle(w http.ResponseWriter, r *http.Request) {\n\thtml.Parse(r.Body)\n}\n"
+)
+
+
+def _go_repo(tmp_path, code: str):
+    (tmp_path / "go.mod").write_text(GO_MOD)
+    (tmp_path / "main.go").write_text(code)
+    return tmp_path
+
+
+def _scan_go(repo):
+    edges, _ = resolve_go.resolve_calls(repo, cache=False)
+    return deps.scan_deps(repo, None, network=True, go_edges=edges)
+
+
+def test_called_vulnerable_go_function_is_artifact_verified(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    (f,) = _scan_go(_go_repo(tmp_path, GO_PARSES))[0]
+    assert f.rule == "dep-go-vulnerable.CVE-2099-0002"
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line, f.sink.snippet) == ("main.go", 10, "html.Parse(r.Body)")
+    assert "calls golang.org/x/net/html.Parse" in f.sink.note
+    # The taint walk is Python's: for Go, input was not looked for, not found absent.
+    assert "untrusted input not checked" in f.sink.note
+    assert [a.kind for a in f.assumptions] == ["untrusted-input-not-shown"]
+
+
+def test_uncalled_vulnerable_go_function_is_pattern_only(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    code = GO_PARSES.replace("html.Parse(r.Body)", "html.NewTokenizer(r.Body)")
+    (f,) = _scan_go(_go_repo(tmp_path, code))[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.sink.file == "go.mod"
+    assert "no resolved call reaches golang.org/x/net/html.Parse" in f.sink.note
+
+
+def test_without_go_edges_a_go_finding_says_calls_were_not_resolved(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    (f,) = deps.scan_deps(_go_repo(tmp_path, GO_PARSES), None, network=True)[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert "calls were not resolved" in f.sink.note
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_with_sca_checks_go_reachability(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    result = scan(_go_repo(tmp_path, GO_PARSES), load_rules(), sca=True, cache=False)
+    (f,) = [f for f in result.findings if f.rule.startswith("dep-go-")]
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("main.go", 10)
