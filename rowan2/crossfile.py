@@ -2509,7 +2509,7 @@ class _Walk:
                 sinks,
                 self.ruleset,
                 opaque - call_names if name == "calls" else opaque,
-                () if (name == "src" and getattr(self, "reads", None)) else extra,
+                self.extra_sources(name, extra),
                 opaque & call_names if name == "calls" else set(),
                 asked,
                 opaque & call_names & self.called_in_args(files),
@@ -2551,6 +2551,10 @@ class _Walk:
         """The source patterns of a class's rules."""
         return _real_sources(self.ruleset, cls)
 
+    def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
+        """The extra sources (DB reads and the like) the rule of one group gets."""
+        return extra
+
     def sinks(self, cls: BugClass) -> list[dict]:
         return [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)]
 
@@ -2582,7 +2586,7 @@ class _Walk:
             self.bounded.add(("source search",))
             return []
         if self.language == "python":
-            extra_kinds, extra_calls = _cross_module_sources(self.root, files)
+            extra_kinds, extra_calls = _cross_module_sources(self.root, files, self.ruleset)
             for at, ks in extra_kinds.items():
                 matched = ks & kinds
                 if matched:
@@ -2948,6 +2952,10 @@ class _StoreWalk(_Walk):
 
     def src(self, cls: BugClass) -> list[dict]:
         return stores.source_patterns(self.reads) if self.reads else super().src(cls)
+
+    def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
+        # The store reads are this walk's real sources: nothing else starts a chain.
+        return () if group == "src" and self.reads else extra
 
     def sinks(self, cls: BugClass) -> list[dict]:
         return stores.sink_patterns(self.writes[cls.id]) if self.writes else super().sinks(cls)
@@ -3352,23 +3360,18 @@ def dep_flows(
 # ---------------------------------------------------------------------------
 
 
-_MCP_CTORS = frozenset(
-    {
-        "fastmcp.FastMCP",
-        "mcp.server.FastMCP",
-        "mcp.server.fastmcp.FastMCP",
-        "mcp.server.Server",
-        "mcp.server.lowlevel.Server",
-    }
-)
 _PYDANTIC_AI_CTORS = frozenset({"pydantic_ai.Agent", "pydantic_ai.agent.Agent"})
 
 
 def _cross_module_sources(
-    root: Path, files: list[str]
+    root: Path, files: list[str], ruleset: RuleSet
 ) -> tuple[dict[tuple[str, int, int], set[SourceKind]], set[str]]:
     """Tool parameters and agent run calls whose MCP server or Pydantic AI agent
-    was constructed in another repo module and imported here (issue #44)."""
+    was constructed in another repo module and imported here (issue #44). MCP
+    servers are what the mcp_tool store specs build."""
+    servers = [
+        re.compile(r) for s in ruleset.stores if s.kind == "mcp_tool" for r in s.shapes["servers"]
+    ]
     repo = stores._Repo(root, files)
     objs: dict[str, str] = {}
     multi: set[str] = set()
@@ -3386,7 +3389,7 @@ def _cross_module_sources(
             kind = None
             if isinstance(value, ast.Call):
                 ctor = repo.qualify(mod, value.func)
-                if ctor in _MCP_CTORS:
+                if ctor and any(r.match(ctor) for r in servers):
                     kind = "mcp"
                 elif ctor in _PYDANTIC_AI_CTORS:
                     kind = "pydantic_ai"

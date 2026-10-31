@@ -681,3 +681,15 @@ def test_explain_near_misses_diagnoses_failed_guards(tmp_path):
         assert misses[0]["line"] == expected_line
         assert misses[0]["kind"] == expected_kind
         assert expected_kind.split("-")[0] in misses[0]["reason"] or "'" in misses[0]["reason"]
+
+
+def test_guard_only_line_map_moves_continuation_lines_too():
+    from rowan2.guards import guard_only_line_map
+
+    old = "import os\n\ndef run(host):\n    os.system(\n        host\n    )\n"
+    new = old.replace("def run(host):\n", "def run(host):\n    if not host:\n        return\n")
+    line_map = guard_only_line_map(old, new)
+    assert line_map is not None
+    assert line_map[4] == 6  # the call
+    assert line_map[5] == 7  # its argument, on a continuation line
+    assert line_map[6] == 8  # the closing parenthesis starts no node

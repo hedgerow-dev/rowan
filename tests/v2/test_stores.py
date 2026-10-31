@@ -343,6 +343,26 @@ def test_cache_indexes_typed_receivers_and_ignores_plain_dicts(tmp_path):
     ]
 
 
+def test_cache_receiver_bound_in_one_function_is_not_one_in_another(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/jobs.py": (
+                "import redis\n"
+                "import requests\n\n"
+                "def save(raw):\n"
+                "    r = redis.Redis()\n"
+                "    r.set('job', raw)\n\n"
+                "def fetch(url):\n"
+                "    r = requests\n"
+                "    return r.get(url)\n"
+            ),
+        },
+    )
+    assert [w.key for w in writes] == [stores.Key("cache", "redis-cache", frozenset({"job"}))]
+    assert reads == []
+
+
 @needs_engines
 def test_cachetools_session_cache_pickle_read_is_store_taint(tmp_path):
     for rel, text in {

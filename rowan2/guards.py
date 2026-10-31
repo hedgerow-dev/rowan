@@ -44,6 +44,7 @@ form of each function (see the section at the end of this file).
 
 import ast
 import contextlib
+import functools
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -143,8 +144,16 @@ def guard_only_line_map(old_source: str, new_source: str) -> dict[int, int] | No
     for old_node, new_node in zip(ast.walk(old_tree), ast.walk(new_tree), strict=True):
         old_line = getattr(old_node, "lineno", None)
         new_line = getattr(new_node, "lineno", None)
-        if old_line is not None and new_line is not None:
-            line_map[old_line] = new_line
+        if old_line is None or new_line is None:
+            continue
+        line_map[old_line] = new_line
+        # A node that kept its height moves as a block, so its continuation lines
+        # (a closing parenthesis starts no node) move with it.
+        old_end = getattr(old_node, "end_lineno", None) or old_line
+        new_end = getattr(new_node, "end_lineno", None) or new_line
+        if old_end - old_line == new_end - new_line:
+            for k in range(1, old_end - old_line + 1):
+                line_map.setdefault(old_line + k, new_line + k)
     return line_map
 
 
@@ -213,30 +222,22 @@ def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
         s.snippet for s in finding.flow if s.file == file and s.snippet.isidentifier()
     )
 
-    def ctx_before(line: int) -> "_Ctx":
-        before = [s for s in dominating if s.end_lineno < line]
-        names = {var} | _aliases(func, before, var, sink_line)
-        derived = _derived(func, before, names, sink_line, joins, joins_only=True)
-        names |= derived
-        jnames = frozenset(derived)
-        collapsed, bases = None, frozenset()
-        if finding.cwe == "CWE-22":
-            collapsed = _collapsed(func, before, names, sink_line)
-            bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
-        return _Ctx(
-            names,
-            collapsed,
-            finding.cwe,
-            consts,
-            repo,
-            file,
-            colls,
-            local,
-            joins,
-            direct,
-            jnames,
-            bases,
-        )
+    ctx_before = functools.partial(
+        _ctx_before,
+        repo,
+        func,
+        dominating,
+        var,
+        sink_line,
+        finding.cwe,
+        consts,
+        colls,
+        file,
+        local,
+        joins,
+        direct,
+        tainted,
+    )
 
     out: list[dict] = []
     seen_lines: set[int] = set()
@@ -1156,6 +1157,40 @@ def _origins(func: ast.AST, var: str, sink_line: int, depth: int = 0) -> set[str
     return set()
 
 
+def _ctx_before(
+    repo: "Repo | None",
+    func: ast.AST,
+    dominating: list,
+    var: str,
+    sink_line: int,
+    cwe: str,
+    consts: dict[str, str],
+    colls: frozenset[str],
+    file: str,
+    local: frozenset[str],
+    joins: frozenset[str],
+    direct: bool,
+    tainted: frozenset[str],
+    line: int,
+) -> "_Ctx":
+    """What a check at `line` of `func`, before the sink at `sink_line`, is judged
+    against: the names standing for `var` there, and the facts known about them."""
+    before = [s for s in dominating if s.end_lineno < line]
+    names = {var} | _aliases(func, before, var, sink_line)
+    # Inside a helper (repo None) a name assigned from realpath(var) and the like
+    # stands for var; at a sink only one assigned from the join the sink reads.
+    derived = _derived(func, before, names, sink_line, joins, joins_only=repo is not None)
+    names |= derived
+    jnames = frozenset(derived) if repo is not None else frozenset()
+    collapsed, bases = None, frozenset()
+    if cwe == "CWE-22":
+        collapsed = _collapsed(func, before, names, sink_line)
+        bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
+    return _Ctx(
+        names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames, bases
+    )
+
+
 def _guard(
     repo: Repo | None,
     func: ast.AST,
@@ -1184,21 +1219,22 @@ def _guard(
     candidate = None
     local = frozenset() if repo is None else _local_bindings(func)
 
-    def ctx_before(line: int) -> "_Ctx":
-        before = [s for s in dominating if s.end_lineno < line]
-        names = {var} | _aliases(func, before, var, sink_line)
-        # Inside a helper (repo None) a name assigned from realpath(var) and the like
-        # stands for var; at a sink only one assigned from the join the sink reads.
-        derived = _derived(func, before, names, sink_line, joins, joins_only=repo is not None)
-        names |= derived
-        jnames = frozenset(derived) if repo is not None else frozenset()
-        collapsed, bases = None, frozenset()
-        if cwe == "CWE-22":
-            collapsed = _collapsed(func, before, names, sink_line)
-            bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
-        return _Ctx(
-            names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames, bases
-        )
+    ctx_before = functools.partial(
+        _ctx_before,
+        repo,
+        func,
+        dominating,
+        var,
+        sink_line,
+        cwe,
+        consts,
+        colls,
+        file,
+        local,
+        joins,
+        direct,
+        tainted,
+    )
 
     if value is not None:
         kind = _classify(ast.UnaryOp(op=ast.Not(), operand=value), ctx_before(sink_line))

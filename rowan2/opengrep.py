@@ -753,25 +753,22 @@ def scan(
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
         for batch in _batches(misses):
-            key = runs.key(binary, run_yaml, batch) if runs else None
-            parsed = runs.get(key, rules) if runs and key else None
-            if parsed is None:
-                left = deadline - time.monotonic()
-                try:
-                    out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
-                except subprocess.TimeoutExpired:
-                    out = None
-                if out is None:
-                    timed_out.update(batch)
-                    continue
-                part = _reduce(out)
-                parsed = _parse(part, rules)
-                if runs and key:
-                    runs.put(key, part)
-                    for rel in batch:
-                        fkey = runs.key(binary, run_yaml, [rel])
-                        if fkey:
-                            runs.put(fkey, _slice_part(part, rel))
+            left = deadline - time.monotonic()
+            try:
+                out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
+            except subprocess.TimeoutExpired:
+                out = None
+            if out is None:
+                timed_out.update(batch)
+                continue
+            part = _reduce(out)
+            parsed = _parse(part, rules)
+            # Saved per file, as looked up above, so one edited file reruns alone.
+            if runs:
+                for rel in batch:
+                    fkey = runs.key(binary, run_yaml, [rel])
+                    if fkey:
+                        runs.put(fkey, _slice_part(part, rel))
             findings += parsed[0]
             untraced += parsed[1]
             errors += parsed[2]

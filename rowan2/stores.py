@@ -874,11 +874,16 @@ class _Indexer:
             return store.id if store.id == "redis-cache" else f"{mod.name}.{target}"
 
         def receiver(
-            mod: _Module, expr: ast.AST | None, env: dict[str, str | None] | None = None
+            mod: _Module,
+            expr: ast.AST | None,
+            env: dict[str, str | None] | None = None,
+            shadow: frozenset[str] = frozenset(),
         ) -> tuple[bool, str | None]:
             text = _dotted(expr)
             if env and text in env:
                 return True, env[text]
+            if text in shadow:
+                return False, None
             if text in local[mod.name]:
                 return True, local[mod.name][text]
             qual = self.repo.canonical(self.repo.qualify(mod, expr))
@@ -900,7 +905,9 @@ class _Indexer:
                     else:
                         continue
                     target = _dotted(target_node)
-                    if target is None:
+                    # A bare name bound inside a function is that function's own
+                    # (the env below), not every same-named variable in the module.
+                    if target is None or ("." not in target and node not in mod.tree.body):
                         continue
                     if is_build(mod, value):
                         found, scope = True, default_scope(mod, target)
@@ -919,6 +926,26 @@ class _Indexer:
                 for p in [*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs]:
                     if p.annotation and matches_build(mod, p.annotation):
                         env[p.arg] = store.id if store.id == "redis-cache" else None
+                others: set[str] = set()  # local names bound to something else
+                for node in _body_nodes(func):
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                        target_node, value = node.targets[0], node.value
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        target_node, value = node.target, node.value
+                    else:
+                        continue
+                    if not isinstance(target_node, ast.Name):
+                        continue
+                    name = target_node.id
+                    if is_build(mod, value):
+                        found, scope = True, default_scope(mod, name)
+                    else:
+                        found, scope = receiver(mod, value, env)
+                    if found:
+                        env[name] = scope if env.get(name, scope) == scope else None
+                    else:
+                        others.add(name)
+                shadow = frozenset(others - env.keys())
                 for node in _body_nodes(func):
                     if (
                         isinstance(node, ast.Assign)
@@ -926,20 +953,20 @@ class _Indexer:
                         and isinstance(node.targets[0], ast.Subscript)
                     ):
                         sub = node.targets[0]
-                        known, scope = receiver(mod, sub.value, env)
+                        known, scope = receiver(mod, sub.value, env, shadow)
                         if known:
                             k = mod.string(sub.slice)
                             key = Key("cache", scope, frozenset({k}) if k is not None else None)
                             self.write(mod, node.value, key, store, "item")
                     elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-                        known, scope = receiver(mod, node.value, env)
+                        known, scope = receiver(mod, node.value, env, shadow)
                         if known:
                             k = mod.string(node.slice)
                             key = Key("cache", scope, frozenset({k}) if k is not None else None)
                             self.read(mod, node, key, store, "item", _dotted(node.value) or "")
                     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                         method = node.func.attr
-                        known, scope = receiver(mod, node.func.value, env)
+                        known, scope = receiver(mod, node.func.value, env, shadow)
                         if not known:
                             continue
                         kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
