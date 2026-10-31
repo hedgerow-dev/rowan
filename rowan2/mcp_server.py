@@ -330,7 +330,9 @@ def check_flow(file: str, line: int) -> str:
     """Does untrusted input reach a sink at this line, or in the same statement?
 
     `file` is an absolute path or a path relative to the scanned repo. Answers from
-    the cached scan; call scan first. A "yes" is always a computed taint flow, with
+    the cached scan; call scan first. When `file` changed since, the scan is refreshed
+    first, as recheck does, and `rechecked` lists what changed. A "yes" is always a
+    computed taint flow, with
     its full flow, evidence tier, assumptions and severity. Pattern-only matches are
     listed separately as unproven. `file_fully_analyzed` false means "no flow found"
     is not evidence of safety for this file.
@@ -341,8 +343,13 @@ def check_flow(file: str, line: int) -> str:
     if isinstance(located, str):
         return _error(located)
     root, cached, rel = located
+    rechecked = None
     if rel in cached.file_hashes and resolve_ts.path_state(root / rel) != cached.file_hashes[rel]:
-        return _error(f"{rel} changed since the scan; call scan again")
+        try:
+            rechecked = _refresh(root, cached, rel)
+        except (opengrep.OpengrepError, ValueError, OSError) as exc:
+            return _error(f"recheck failed: {type(exc).__name__}: {exc}")
+        cached = _CACHE[root]
     lo, hi = line, line
     if rel.endswith(".py"):
         source = (root / rel).read_bytes().decode("utf-8", errors="replace")
@@ -382,6 +389,7 @@ def check_flow(file: str, line: int) -> str:
             "file_fully_analyzed": full,
             "repo_calls_unresolved": unresolved,
             "answer": answer,
+            **({} if rechecked is None else {"rechecked": rechecked}),
         }
     )
 
@@ -399,7 +407,8 @@ def _fast_guard_recheck(
     if not cached.raw_hashes or deps != cached.deps or set(states) != set(cached.raw_hashes):
         return None
     changed_from_raw = [k for k in states if states[k] != cached.raw_hashes[k]]
-    if changed_from_raw != [rel] or rel not in cached.py_sources:
+    # None changed: `rel` is back to its base text, which the fast path rebuilds too.
+    if changed_from_raw not in ([], [rel]) or rel not in cached.py_sources:
         return None
     new_bytes = opengrep.read_source(root / rel, root)
     if new_bytes is None:
@@ -456,6 +465,34 @@ def _fast_guard_recheck(
     )
 
 
+def _refresh(root: Path, cached: _Cached, rel: str) -> list[str]:
+    """Bring the cached scan of `root` up to date after an edit to `rel`, and return the
+    repo-relative paths that changed. The guard fast path when only early-exit guards
+    in `rel` changed, else a full scan (which reuses the per-file caches)."""
+    states, languages = _inputs(root)
+    deps = resolve_ts.dependencies(root)
+    changed = sorted(
+        (set(states) ^ set(cached.file_hashes))
+        | {k for k in states if k in cached.file_hashes and states[k] != cached.file_hashes[k]}
+    )
+    if not changed and deps == cached.deps:
+        _remember(root, cached)
+        return changed
+    fast = _fast_guard_recheck(root, cached, rel, states, languages, deps)
+    if fast is not None:
+        _remember(root, fast)
+        return changed
+    ruleset = load_rules()
+    interpreter = Path(cached.python) if cached.python else None
+    suppressed: list[Finding] = []
+    result = run_scan(root, ruleset, interpreter, suppressed=suppressed)
+    deps = resolve_ts.dependencies(root)
+    _remember(
+        root, _snapshot_cached(root, result, states, cached.python, languages, deps, suppressed)
+    )
+    return changed
+
+
 def recheck(file: str, line: int | None = None) -> str:
     """Re-verify an edited file (and optionally a sink line in it) in a scanned repo.
 
@@ -472,28 +509,7 @@ def recheck(file: str, line: int | None = None) -> str:
         return _error(located)
     root, cached, rel = located
     try:
-        states, languages = _inputs(root)
-        deps = resolve_ts.dependencies(root)
-        changed = sorted(
-            (set(states) ^ set(cached.file_hashes))
-            | {k for k in states if k in cached.file_hashes and states[k] != cached.file_hashes[k]}
-        )
-        if changed or deps != cached.deps:
-            fast = _fast_guard_recheck(root, cached, rel, states, languages, deps)
-            if fast is not None:
-                _remember(root, fast)
-            else:
-                ruleset = load_rules()
-                interpreter = Path(cached.python) if cached.python else None
-                suppressed: list[Finding] = []
-                result = run_scan(root, ruleset, interpreter, suppressed=suppressed)
-                deps = resolve_ts.dependencies(root)
-                snapshot = _snapshot_cached(
-                    root, result, states, cached.python, languages, deps, suppressed
-                )
-                _remember(root, snapshot)
-        else:
-            _remember(root, cached)
+        changed = _refresh(root, cached, rel)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
         return _error(f"recheck failed: {type(exc).__name__}: {exc}")
     if line is None:

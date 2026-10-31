@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -182,16 +183,18 @@ def test_check_flow_refuses_paths_outside_the_root(scanned):
 
 
 @needs_opengrep
-def test_check_flow_refuses_a_file_changed_since_the_scan(scanned):
+def test_check_flow_rechecks_a_file_changed_since_the_scan(scanned):
     repo, _, _ = scanned
     path = repo / "safe_list_form.py"
     original = path.read_text(encoding="utf-8")
     path.write_text(original + "\n# edited\n", encoding="utf-8")
     try:
         answer = _call(mcp_server.check_flow, "safe_list_form.py", 1)
+        assert "error" not in answer, answer
+        assert answer["rechecked"] == ["safe_list_form.py"]
     finally:
         path.write_text(original, encoding="utf-8")
-    assert "call scan again" in answer["error"]
+        _call(mcp_server.scan, str(repo))  # leave the shared scan as it was
 
 
 @needs_opengrep
@@ -438,7 +441,8 @@ def test_check_flow_reads_the_file_s_own_language_coverage(tmp_path, monkeypatch
         "app.go": False,
     }
     (tmp_path / "app.js").write_text("exec(y);\n")
-    assert "changed since the scan" in _call(mcp_server.check_flow, "app.js", 1)["error"]
+    answer = _call(mcp_server.check_flow, "app.js", 1)
+    assert answer["rechecked"] == ["app.js"]
 
 
 def test_check_flow_survives_a_file_nested_past_the_parser_s_limits(tmp_path, monkeypatch):
@@ -529,9 +533,9 @@ def test_a_changed_javascript_file_is_never_served_from_the_old_scan(tmp_path, m
     answer = _call(mcp_server.check_flow, str(app), 5)
     assert (answer["flow_found"], answer["file_fully_analyzed"]) == (True, True)
     app.write_text(app.read_text().replace("exec(req.query.cmd);", "exec('ls');"))
-    assert "changed since the scan" in _call(mcp_server.check_flow, str(app), 5)["error"]
+    answer = _call(mcp_server.check_flow, str(app), 5)
+    assert (answer["rechecked"], answer["flow_found"]) == (["app.js"], False)
     assert _call(mcp_server.scan, str(tmp_path))["input_hash"] != first["input_hash"]
-    assert _call(mcp_server.check_flow, str(app), 5)["flow_found"] is False
 
 
 @needs_opengrep
@@ -655,10 +659,6 @@ def test_recheck_verifies_edited_file_and_reports_rechecked_paths(tmp_path, monk
     vuln.write_text(guarded_text, encoding="utf-8")
     new_sink_line = _line_of(vuln, "os.system")
 
-    # check_flow alone refuses the stale file, while recheck refreshes and answers in one step
-    assert (
-        "changed since the scan" in _call(mcp_server.check_flow, str(vuln), new_sink_line)["error"]
-    )
     rechecked = _call(mcp_server.recheck, str(vuln), new_sink_line)
     assert "error" not in rechecked, rechecked
     assert rechecked["rechecked"] == ["http_flask_os_system.py"]
@@ -700,3 +700,55 @@ def test_recheck_brings_back_a_finding_when_its_guard_is_removed(tmp_path, monke
     rechecked = _call(mcp_server.recheck, str(vuln), _line_of(vuln, "os.system"))
     assert "error" not in rechecked, rechecked
     assert rechecked["flow_found"] is True
+
+
+def _guarded_repo(tmp_path, monkeypatch, guard: str) -> Path:
+    """A scanned repo whose one handler then gains `guard` above its os.system call."""
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    vuln = repo / "http_flask_os_system.py"
+    shutil.copy(COMMAND_DIR / "http_flask_os_system.py", vuln)
+    _call(mcp_server.scan, str(repo))
+    sink = '    os.system("ping -c 1 " + host)'
+    vuln.write_text(vuln.read_text(encoding="utf-8").replace(sink, guard + sink), encoding="utf-8")
+    return vuln
+
+
+ALLOWLIST = '    if host not in ("127.0.0.1", "localhost"):\n        return "denied"\n'
+
+
+@needs_opengrep
+def test_check_flow_after_a_guard_edit_answers_from_the_fast_path(tmp_path, monkeypatch):
+    vuln = _guarded_repo(tmp_path, monkeypatch, ALLOWLIST)
+    monkeypatch.setattr(mcp_server, "run_scan", lambda *a, **k: pytest.fail("full rescan"))
+    started = time.perf_counter()
+    answer = _call(mcp_server.check_flow, str(vuln), _line_of(vuln, "os.system"))
+    elapsed = time.perf_counter() - started
+    assert (answer["rechecked"], answer["flow_found"]) == (["http_flask_os_system.py"], False)
+    assert elapsed < 0.2, elapsed  # #66's target for a re-check without a rescan
+
+
+@needs_opengrep
+def test_check_flow_after_an_ineffective_guard_keeps_the_flow_at_its_new_line(
+    tmp_path, monkeypatch
+):
+    blocklist = '    if host == "evil.example":\n        return "denied"\n'
+    vuln = _guarded_repo(tmp_path, monkeypatch, blocklist)
+    monkeypatch.setattr(mcp_server, "run_scan", lambda *a, **k: pytest.fail("full rescan"))
+    line = _line_of(vuln, "os.system")
+    answer = _call(mcp_server.check_flow, str(vuln), line)
+    assert answer["flow_found"] is True
+    assert answer["flows"][0]["flow"][-1]["line"] == line
+
+
+@needs_opengrep
+def test_check_flow_after_a_config_edit_rescans_in_full(tmp_path, monkeypatch):
+    vuln = _guarded_repo(tmp_path, monkeypatch, ALLOWLIST)
+    (vuln.parent / "pyproject.toml").write_text("[tool.x]\n", encoding="utf-8")
+    rescans = []
+    real = mcp_server.run_scan
+    monkeypatch.setattr(mcp_server, "run_scan", lambda *a, **k: rescans.append(1) or real(*a, **k))
+    answer = _call(mcp_server.check_flow, str(vuln), _line_of(vuln, "os.system"))
+    assert rescans == [1]
+    assert answer["flow_found"] is False
