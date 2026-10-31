@@ -13,7 +13,7 @@ from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
-from rowan2.schema import LanguageCoverage, ScanResult
+from rowan2.schema import Finding, LanguageCoverage, ScanResult
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
 
@@ -27,19 +27,24 @@ def scan(
     sca: bool = False,
     authz: bool = False,
     jobs: int | None = None,
+    suppressed: list[Finding] | None = None,
 ) -> ScanResult:
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
     into, so it gets the in-file scan only. `sca` checks dependencies against osv.dev
     (rowan2.deps); without it nothing goes over the network. `authz` adds the Go gin and
     Python FastAPI and Flask route check (rowan2.authz), on directories only, since it
-    needs the route table. `jobs` sets the parallel Opengrep runs when given."""
+    needs the route table. `jobs` sets the parallel Opengrep runs when given. A
+    `suppressed` list gets the findings the guard check dropped (rowan2.mcp_server
+    re-checks them when only a guard changed)."""
     if jobs is not None:
         crossfile.set_parallel_runs(jobs)
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
-        kept = filter_guarded(target.parent, result.findings, scanned=[target.name])[0]
+        kept, dropped = filter_guarded(target.parent, result.findings, scanned=[target.name])
+        if suppressed is not None:
+            suppressed += dropped
         kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
         coverage = _with_bounds(dict(result.coverage), bounds)
@@ -60,7 +65,7 @@ def scan(
     # The cross-file layer's Opengrep runs reuse an earlier scan's answers when nothing
     # they depend on changed (crossfile.Answers).
     with crossfile.saved_answers(target, cache):
-        return _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz)
+        return _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz, suppressed)
 
 
 def _scan_dir(
@@ -72,6 +77,7 @@ def _scan_dir(
     cache: bool,
     sca: bool,
     authz: bool,
+    suppressed: list[Finding] | None,
 ) -> ScanResult:
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
@@ -186,7 +192,9 @@ def _scan_dir(
         coverage["models"] = model_coverage
     # A check made by a TypeScript, JavaScript or Go helper is found through the edges.
     helper_edges = [*(ts_edges or []), *go_edges]
-    findings = filter_guarded(target, [*result.findings, *new], edges=helper_edges)[0]
+    findings, dropped = filter_guarded(target, [*result.findings, *new], edges=helper_edges)
+    if suppressed is not None:
+        suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.
     try:
         findings, bounds = agents.link(

@@ -90,7 +90,6 @@ _READ_CALLS = frozenset(
 )
 _READ_METHODS = frozenset({"get", "keys", "values", "items", "copy", "index", "count"})
 _DJANGO_URL_CHECKS = frozenset({"url_has_allowed_host_and_scheme", "is_safe_url"})
-_LAST_SUPPRESSED: list[Finding] = []
 
 
 def filter_guarded(
@@ -123,7 +122,6 @@ def filter_guarded(
         if kind == "candidate" and candidates is not None:
             candidates.append((finding, line))
         (suppressed if kind and kind != "candidate" else kept).append(finding)
-    _LAST_SUPPRESSED[:] = suppressed
     return kept, suppressed
 
 

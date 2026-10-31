@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import mcp_server, opengrep, resolve_ts
+from rowan2 import deps, guards, mcp_server, opengrep, resolve_ts
 from rowan2.schema import (
     EvidenceTier,
     Finding,
@@ -242,7 +242,7 @@ class _FakeScan:
         self.resolve = resolve
         monkeypatch.setattr(mcp_server, "run_scan", self)
 
-    def __call__(self, root, ruleset, python=None):
+    def __call__(self, root, ruleset, python=None, suppressed=None):
         self.runs += 1
         if self.resolve:
             resolve_ts.resolve_calls(root)
@@ -667,3 +667,36 @@ def test_recheck_verifies_edited_file_and_reports_rechecked_paths(tmp_path, monk
     # Calling recheck again with no further edits does not re-run the scan
     noop = _call(mcp_server.recheck, str(vuln))
     assert noop["rechecked"] == []
+
+
+@needs_opengrep
+def test_recheck_brings_back_a_finding_when_its_guard_is_removed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    vuln = repo / "http_flask_os_system.py"
+    text = (COMMAND_DIR / "http_flask_os_system.py").read_text(encoding="utf-8")
+    sink = '    os.system("ping -c 1 " + host)'
+    guard = '    if host not in ("127.0.0.1", "localhost"):\n        return "denied"\n'
+    vuln.write_text(text.replace(sink, guard + sink), encoding="utf-8")
+
+    # The dependency scan's own guard check runs after the scan's main one (SCA
+    # dep-taint flows); what it suppresses must not replace what the scan suppressed.
+    scan_deps = deps.scan_deps
+
+    def later_guard_check(target, *args, **kwargs):
+        guards.filter_guarded(target, [])
+        return scan_deps(target, *args, **kwargs)
+
+    monkeypatch.setattr(deps, "scan_deps", later_guard_check)
+    _call(mcp_server.scan, str(repo))
+    assert (
+        _call(mcp_server.check_flow, str(vuln), _line_of(vuln, "os.system"))["flow_found"] is False
+    )
+
+    # Removing the guard is a guard-only edit, so the answer comes from the fast path.
+    monkeypatch.setattr(mcp_server, "run_scan", lambda *a, **k: pytest.fail("full rescan"))
+    vuln.write_text(text, encoding="utf-8")
+    rechecked = _call(mcp_server.recheck, str(vuln), _line_of(vuln, "os.system"))
+    assert "error" not in rechecked, rechecked
+    assert rechecked["flow_found"] is True

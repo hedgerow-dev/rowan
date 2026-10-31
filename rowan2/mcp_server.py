@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rowan2 import guards, models, opengrep, resolve_go, resolve_py, resolve_ts
+from rowan2 import agents, models, opengrep, resolve_go, resolve_py, resolve_ts
 from rowan2.guards import explain_near_misses, filter_guarded, guard_only_line_map
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
@@ -47,8 +47,12 @@ def _snapshot_cached(
     key: str | None,
     languages: dict[str, str],
     deps: dict[str, str],
+    suppressed: list[Finding],
 ) -> _Cached:
-    raw = tuple([*result.findings, *guards._LAST_SUPPRESSED])
+    # A suppressed prompt flow never went through agents.link, so it cannot come back
+    # as it is.
+    dropped = [f for f in suppressed if not f.rule.startswith(agents.PREFIX)]
+    raw = tuple([*result.findings, *dropped])
     py_sources = {}
     for rel, lang in languages.items():
         if lang == "python":
@@ -237,10 +241,13 @@ def scan(path: str, python: str | None = None) -> str:
             or cached.deps != resolve_ts.dependencies(root)
             or cached.python != key
         ):
-            result = run_scan(root, ruleset, interpreter)
+            suppressed: list[Finding] = []
+            result = run_scan(root, ruleset, interpreter, suppressed=suppressed)
             # Taken after the scan: only then does the resolver know what it read.
             deps = resolve_ts.dependencies(root)
-            _remember(root, _snapshot_cached(root, result, states, key, languages, deps))
+            _remember(
+                root, _snapshot_cached(root, result, states, key, languages, deps, suppressed)
+            )
         else:
             _remember(root, cached)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
@@ -405,8 +412,14 @@ def _fast_guard_recheck(
     line_map = guard_only_line_map(old_src, new_src)
     if line_map is None:
         return None
+    # Only Python sinks are re-checked: a TypeScript or Go guard check needs the call
+    # edges of a full scan, and an edit to a Python file changes neither.
+    py_scanned = [p for p, lang in languages.items() if lang == "python"]
+    others = [f for f in cached.result.findings if languages.get(f.sink.file) != "python"]
     remapped: list[Finding] = []
     for f in cached.raw_findings:
+        if languages.get(f.sink.file) != "python":
+            continue
         if any(s.file == rel for s in f.flow):
             flow = [
                 FlowStep(**{**s.model_dump(), "line": line_map.get(s.line, s.line)})
@@ -421,7 +434,6 @@ def _fast_guard_recheck(
             remapped.append(Finding(**data))
         else:
             remapped.append(f)
-    py_scanned = [p for p, lang in languages.items() if lang == "python"]
     kept, _ = filter_guarded(root, remapped, scanned=py_scanned)
     source_files = [p for p, lang in sorted(languages.items()) if lang != "models"]
     new_hash = opengrep.hash_inputs((p, root / p) for p in source_files)
@@ -430,7 +442,7 @@ def _fast_guard_recheck(
         rules_version=cached.result.rules_version,
         input_hash=new_hash,
         coverage=cached.result.coverage,
-        findings=kept,
+        findings=[*others, *kept],
     )
     return _Cached(
         result,
@@ -473,11 +485,13 @@ def recheck(file: str, line: int | None = None) -> str:
             else:
                 ruleset = load_rules()
                 interpreter = Path(cached.python) if cached.python else None
-                result = run_scan(root, ruleset, interpreter)
+                suppressed: list[Finding] = []
+                result = run_scan(root, ruleset, interpreter, suppressed=suppressed)
                 deps = resolve_ts.dependencies(root)
-                _remember(
-                    root, _snapshot_cached(root, result, states, cached.python, languages, deps)
+                snapshot = _snapshot_cached(
+                    root, result, states, cached.python, languages, deps, suppressed
                 )
+                _remember(root, snapshot)
         else:
             _remember(root, cached)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
