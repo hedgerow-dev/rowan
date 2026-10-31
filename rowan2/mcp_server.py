@@ -16,14 +16,14 @@ Run with: rowan-mcp
 import ast
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from rowan2 import models, opengrep, resolve_go, resolve_py, resolve_ts
-from rowan2.guards import explain_near_misses
+from rowan2 import guards, models, opengrep, resolve_go, resolve_py, resolve_ts
+from rowan2.guards import explain_near_misses, filter_guarded, guard_only_line_map
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
-from rowan2.schema import EvidenceTier, Finding, ScanResult, Severity
+from rowan2.schema import EvidenceTier, Finding, FlowStep, ScanResult, Severity
 
 UNPROVEN_NOTE = "Pattern match only: no flow from untrusted input was computed. Not a proven bug."
 
@@ -35,6 +35,27 @@ class _Cached:
     python: str | None
     languages: dict[str, str]  # each analyzed file -> its coverage key
     deps: dict[str, str]  # what the TypeScript resolver read outside the repo's sources
+    raw_findings: tuple[Finding, ...] = ()
+    raw_hashes: dict[str, str] = field(default_factory=dict)
+    py_sources: dict[str, bytes] = field(default_factory=dict)
+
+
+def _snapshot_cached(
+    root: Path,
+    result: ScanResult,
+    states: dict[str, str],
+    key: str | None,
+    languages: dict[str, str],
+    deps: dict[str, str],
+) -> _Cached:
+    raw = tuple([*result.findings, *guards._LAST_SUPPRESSED])
+    py_sources = {}
+    for rel, lang in languages.items():
+        if lang == "python":
+            data = opengrep.read_source(root / rel, root)
+            if data is not None:
+                py_sources[rel] = data
+    return _Cached(result, states, key, languages, deps, raw, dict(states), py_sources)
 
 
 # Resolved repo root -> its latest scan. A rescan replaces the entry when anything the
@@ -219,7 +240,7 @@ def scan(path: str, python: str | None = None) -> str:
             result = run_scan(root, ruleset, interpreter)
             # Taken after the scan: only then does the resolver know what it read.
             deps = resolve_ts.dependencies(root)
-            _remember(root, _Cached(result, states, key, languages, deps))
+            _remember(root, _snapshot_cached(root, result, states, key, languages, deps))
         else:
             _remember(root, cached)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:
@@ -358,22 +379,87 @@ def check_flow(file: str, line: int) -> str:
     )
 
 
+def _fast_guard_recheck(
+    root: Path,
+    cached: _Cached,
+    rel: str,
+    states: dict[str, str],
+    languages: dict[str, str],
+    deps: dict[str, str],
+) -> _Cached | None:
+    """When only `rel` changed since the base scan and its AST differs only by
+    early-exit `if` guards, remap line numbers and re-run `filter_guarded` in memory."""
+    if not cached.raw_hashes or deps != cached.deps or set(states) != set(cached.raw_hashes):
+        return None
+    changed_from_raw = [k for k in states if states[k] != cached.raw_hashes[k]]
+    if changed_from_raw != [rel] or rel not in cached.py_sources:
+        return None
+    new_bytes = opengrep.read_source(root / rel, root)
+    if new_bytes is None:
+        return None
+    try:
+        old_src = cached.py_sources[rel].decode("utf-8")
+        new_src = new_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    line_map = guard_only_line_map(old_src, new_src)
+    if line_map is None:
+        return None
+    remapped: list[Finding] = []
+    for f in cached.raw_findings:
+        if any(s.file == rel for s in f.flow):
+            flow = [
+                FlowStep(**{**s.model_dump(), "line": line_map.get(s.line, s.line)})
+                if s.file == rel
+                else s
+                for s in f.flow
+            ]
+            data = f.model_dump()
+            data.pop("id", None)
+            data.pop("severity", None)
+            data["flow"] = flow
+            remapped.append(Finding(**data))
+        else:
+            remapped.append(f)
+    py_scanned = [p for p, lang in languages.items() if lang == "python"]
+    kept, _ = filter_guarded(root, remapped, scanned=py_scanned)
+    source_files = [p for p, lang in sorted(languages.items()) if lang != "models"]
+    new_hash = opengrep.hash_inputs((p, root / p) for p in source_files)
+    result = ScanResult(
+        engine_version=cached.result.engine_version,
+        rules_version=cached.result.rules_version,
+        input_hash=new_hash,
+        coverage=cached.result.coverage,
+        findings=kept,
+    )
+    return _Cached(
+        result,
+        states,
+        cached.python,
+        languages,
+        deps,
+        cached.raw_findings,
+        cached.raw_hashes,
+        cached.py_sources,
+    )
+
+
 def recheck(file: str, line: int | None = None) -> str:
     """Re-verify an edited file (and optionally a sink line in it) in a scanned repo.
 
     Refreshes the cached scan incrementally for the repository containing `file`,
-    leveraging per-file engine and resolver caches for unchanged files. When `line`
-    is given, immediately returns the `check_flow(file, line)` answer (plus
-    `rechecked` and `input_hash`); otherwise returns the updated scan summary.
+    using an in-memory AST guard fast path when only early-exit guards changed and
+    per-file engine/resolver caches otherwise. When `line` is given, immediately
+    returns the `check_flow(file, line)` answer (plus `rechecked` and `input_hash`);
+    otherwise returns the updated scan summary.
     """
     if line is not None and line < 1:
         return _error("line must be 1 or more")
     located = _locate(file)
     if isinstance(located, str):
         return _error(located)
-    root, cached, _ = located
+    root, cached, rel = located
     try:
-        ruleset = load_rules()
         states, languages = _inputs(root)
         deps = resolve_ts.dependencies(root)
         changed = sorted(
@@ -381,10 +467,17 @@ def recheck(file: str, line: int | None = None) -> str:
             | {k for k in states if k in cached.file_hashes and states[k] != cached.file_hashes[k]}
         )
         if changed or deps != cached.deps:
-            interpreter = Path(cached.python) if cached.python else None
-            result = run_scan(root, ruleset, interpreter)
-            deps = resolve_ts.dependencies(root)
-            _remember(root, _Cached(result, states, cached.python, languages, deps))
+            fast = _fast_guard_recheck(root, cached, rel, states, languages, deps)
+            if fast is not None:
+                _remember(root, fast)
+            else:
+                ruleset = load_rules()
+                interpreter = Path(cached.python) if cached.python else None
+                result = run_scan(root, ruleset, interpreter)
+                deps = resolve_ts.dependencies(root)
+                _remember(
+                    root, _snapshot_cached(root, result, states, cached.python, languages, deps)
+                )
         else:
             _remember(root, cached)
     except (opengrep.OpengrepError, ValueError, OSError) as exc:

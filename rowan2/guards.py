@@ -90,6 +90,7 @@ _READ_CALLS = frozenset(
 )
 _READ_METHODS = frozenset({"get", "keys", "values", "items", "copy", "index", "count"})
 _DJANGO_URL_CHECKS = frozenset({"url_has_allowed_host_and_scheme", "is_safe_url"})
+_LAST_SUPPRESSED: list[Finding] = []
 
 
 def filter_guarded(
@@ -122,7 +123,66 @@ def filter_guarded(
         if kind == "candidate" and candidates is not None:
             candidates.append((finding, line))
         (suppressed if kind and kind != "candidate" else kept).append(finding)
+    _LAST_SUPPRESSED[:] = suppressed
     return kept, suppressed
+
+
+def guard_only_line_map(old_source: str, new_source: str) -> dict[int, int] | None:
+    """If `new_source` differs from `old_source` only by early-exit `if` guards,
+    return `{old_lineno: new_lineno}` for every statement/expression; else None."""
+    try:
+        old_tree = opengrep.parse_python(old_source)
+        new_tree = opengrep.parse_python(new_source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    if old_tree is None or new_tree is None:
+        return None
+    _strip_guard_ifs(old_tree)
+    _strip_guard_ifs(new_tree)
+    if ast.dump(old_tree) != ast.dump(new_tree):
+        return None
+    line_map: dict[int, int] = {}
+    for old_node, new_node in zip(ast.walk(old_tree), ast.walk(new_tree), strict=True):
+        old_line = getattr(old_node, "lineno", None)
+        new_line = getattr(new_node, "lineno", None)
+        if old_line is not None and new_line is not None:
+            line_map[old_line] = new_line
+    return line_map
+
+
+def _strip_guard_ifs(node: ast.AST) -> None:
+    for field_name in ("body", "orelse", "finalbody"):
+        stmts = getattr(node, field_name, None)
+        if isinstance(stmts, list):
+            kept = [s for s in stmts if not _is_pure_guard_if(s)]
+            # Keep at least Pass so an emptied block stays valid AST structure
+            setattr(
+                node,
+                field_name,
+                kept or [ast.Pass(lineno=getattr(node, "lineno", 1), col_offset=0)],
+            )
+            for s in kept:
+                _strip_guard_ifs(s)
+    for handler in getattr(node, "handlers", []):
+        _strip_guard_ifs(handler)
+    for case in getattr(node, "cases", []):
+        _strip_guard_ifs(case)
+
+
+def _is_pure_guard_if(stmt: ast.AST) -> bool:
+    if not (
+        isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1 and _exits(stmt.body)
+    ):
+        return False
+    if any(
+        isinstance(n, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) for n in ast.walk(stmt)
+    ):
+        return False
+    last = stmt.body[0]
+    if isinstance(last, ast.Return) and last.value is not None:
+        if any(isinstance(n, ast.Call) for n in ast.walk(last.value)):
+            return False
+    return True
 
 
 def explain_near_misses(root: Path, finding: Finding) -> list[dict]:
