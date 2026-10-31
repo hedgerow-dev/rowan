@@ -28,6 +28,7 @@ def scan(
     authz: bool = False,
     jobs: int | None = None,
     suppressed: list[Finding] | None = None,
+    exclude: tuple[str, ...] = (),
 ) -> ScanResult:
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
@@ -36,7 +37,13 @@ def scan(
     Python FastAPI and Flask route check (rowan2.authz), on directories only, since it
     needs the route table. `jobs` sets the parallel Opengrep runs when given. A
     `suppressed` list gets the findings the guard check dropped (rowan2.mcp_server
-    re-checks them when only a guard changed)."""
+    re-checks them when only a guard changed). `exclude` globs leave paths out of the
+    scan (opengrep.is_excluded), as if they were not there."""
+    with opengrep.excluding(exclude):
+        return _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed)
+
+
+def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -> ScanResult:
     if jobs is not None:
         crossfile.set_parallel_runs(jobs)
     target = Path(path).resolve()

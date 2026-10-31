@@ -41,12 +41,13 @@ The scan reads your files. It does not run your project's code, unless you pass 
 |---|---|
 | `-f text` | Readable summary (the default). |
 | `-f json` | Full findings with flow steps. Schema: [`docs/schema/v2-finding.schema.json`](../schema/v2-finding.schema.json). |
-| `-f sarif` | SARIF 2.1.0 for code scanning tools. Flows become code flows. |
+| `-f sarif` | SARIF 2.1.0 for code scanning tools. Flows become code flows; any other finding's evidence (such as why a dependency is or is not reachable) is in its message. |
 | `-o FILE` | Write the report to a file. |
 | `--fail-on high` | Exit 1 if any finding is this severe or worse (`low`, `medium`, `high`, `critical`). For CI. |
 | `--python FILE` | Your project's interpreter, so calls into its installed packages resolve. |
 | `--no-cache` | Resolve every call again and ignore the cache. |
 | `--sca` | Check dependency manifests and lockfiles for known CVEs on osv.dev. Off by default. |
+| `--exclude GLOB` | Leave out paths matching GLOB: the repo-relative path or a directory on it (`tests`, `*_pb2.py`, `src/gen/*`). Repeatable. Excluded files are not scanned and not counted. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, or the engine failed).
 

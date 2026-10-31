@@ -139,6 +139,16 @@ def main():
         "any logged-in user can call (CWE-862). Pattern-only, so medium at most."
     ),
 )
+@click.option(
+    "--exclude",
+    "exclude",
+    multiple=True,
+    metavar="GLOB",
+    help=(
+        "Leave out paths matching GLOB (repeatable): the repo-relative path or a "
+        "directory on it, so `tests`, `*_pb2.py` or `src/gen/*`."
+    ),
+)
 def scan(
     path: Path,
     fmt: str,
@@ -150,6 +160,7 @@ def scan(
     base: str | None,
     sca: bool,
     authz: bool,
+    exclude: tuple[str, ...],
 ):
     """Scan PATH (a file or directory)."""
     crossfile.set_parallel_runs(jobs)
@@ -160,11 +171,21 @@ def scan(
         except diff.DiffError as exc:
             _fail(str(exc))
     try:
-        result = run_scan(path, load_rules(), python, cache=not no_cache, sca=sca, authz=authz)
+        result = run_scan(
+            path,
+            load_rules(),
+            python,
+            cache=not no_cache,
+            sca=sca,
+            authz=authz,
+            exclude=exclude,
+        )
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
 
     notes = []
+    if exclude:
+        notes.append(f"Excluded by --exclude: {', '.join(exclude)}")
     if not sca and "dependencies" in result.coverage:
         notes.append("dependencies not checked for known CVEs; --sca checks them on osv.dev")
     if changes is not None:

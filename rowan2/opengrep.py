@@ -26,6 +26,7 @@ opengrep_adapter.py) and re-checked against Opengrep 1.31:
 
 import ast
 import contextlib
+import fnmatch
 import functools
 import hashlib
 import json
@@ -108,12 +109,39 @@ def find_opengrep() -> str | None:
     return shutil.which("opengrep")
 
 
+_EXCLUDE: tuple[str, ...] = ()  # the --exclude globs of the scan running
+
+
+@contextlib.contextmanager
+def excluding(patterns):
+    """Within this, discover() and the manifest and model walks (rowan2.deps,
+    rowan2.models) leave out every path an exclude glob matches (is_excluded)."""
+    global _EXCLUDE
+    old, _EXCLUDE = _EXCLUDE, tuple(patterns)
+    try:
+        yield
+    finally:
+        _EXCLUDE = old
+
+
+def is_excluded(rel: str) -> bool:
+    """Whether an exclude glob matches the repo-relative path or a directory on it, so
+    `tests` leaves out tests/a.py, `*_pb2.py` any generated file and `src/gen/*` one
+    tree. fnmatch's * also matches /, so `*/tests` is a tests directory at any depth."""
+    if not _EXCLUDE:
+        return False
+    parts = rel.split("/")
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    return any(fnmatch.fnmatchcase(p, glob.rstrip("/")) for p in prefixes for glob in _EXCLUDE)
+
+
 def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     """Return the scan root and the sorted repo-relative POSIX paths to scan.
 
     Symlinks, dot-directories (.git, .venv), virtualenvs under any name (a directory
-    holding pyvenv.cfg), top-level build output and vendored trees are skipped. A Go
-    vendor/ directory is skipped only beside a go.mod, which is what makes it one.
+    holding pyvenv.cfg), top-level build output, vendored trees and excluded paths
+    (is_excluded) are skipped. A Go vendor/ directory is skipped only beside a go.mod,
+    which is what makes it one.
     """
     exts = tuple(ext for lang in sorted(languages) for ext in EXTENSIONS[lang])
     if target.is_file():
@@ -130,11 +158,14 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
                 or d in skip
                 or os.path.exists(here / d / "pyvenv.cfg")  # Path.exists can raise
                 or (d == "vendor" and (here / "go.mod").is_file())
+                or is_excluded((here / d).relative_to(target).as_posix())
             )
         ]
         for name in filenames:
             path = here / name
             if name.startswith(".") or not name.endswith(exts):
+                continue
+            if is_excluded(path.relative_to(target).as_posix()):
                 continue
             if path.is_file() and not path.is_symlink():
                 files.append(path.relative_to(target).as_posix())

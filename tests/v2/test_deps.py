@@ -993,3 +993,11 @@ def test_scan_with_sca_checks_go_reachability(tmp_path, osv):
     (f,) = [f for f in result.findings if f.rule.startswith("dep-go-")]
     assert f.evidence_tier == EvidenceTier.artifact_verified
     assert (f.sink.file, f.sink.line) == ("main.go", 10)
+
+
+def test_discovery_leaves_out_excluded_manifests(tmp_path):
+    (tmp_path / "requirements.txt").write_text("flask==3.0.0\n")
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples" / "requirements.txt").write_text("pyyaml==5.3.1\n")
+    with opengrep.excluding(["examples"]):
+        assert deps.discover(tmp_path)[1] == ["requirements.txt"]

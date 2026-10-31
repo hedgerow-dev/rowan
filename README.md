@@ -57,6 +57,7 @@ rowan scan PATH -f json -o report.json   # save a report (also: sarif)
 rowan scan PATH --fail-on high           # CI: exit 1 on a high or critical finding
 rowan scan PATH --diff origin/main       # only findings touching changed lines
 rowan scan PATH --sca                    # also check dependencies for known CVEs
+rowan scan PATH --exclude tests          # leave paths out (repeatable glob)
 rowan scan PATH --python .venv/bin/python  # resolve calls into installed packages
 rowan check-model model.pt               # one model file, without loading it
 ```

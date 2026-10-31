@@ -196,3 +196,17 @@ def test_unmodelled_packages_in_text_and_sarif(tmp_path):
     sarif = _run("scan", str(tmp_path), "-f", "sarif")
     coverage = json.loads(sarif.stdout)["runs"][0]["properties"]["coverage"]
     assert coverage["python"]["unmodelled_packages"] == {"sanic": 2}
+
+
+@needs_opengrep
+def test_exclude_leaves_paths_out_of_the_scan(tmp_path):
+    (tmp_path / "tests").mkdir()
+    for rel in ("app.py", "tests/app.py"):
+        (tmp_path / rel).write_text(VULNERABLE.read_text(encoding="utf-8"), encoding="utf-8")
+    result = _run("scan", str(tmp_path), "-f", "json", "--exclude", "tests")
+    assert result.exit_code == 0, result.stderr
+    doc = json.loads(result.stdout)
+    assert {f["flow"][-1]["file"] for f in doc["findings"]} == {"app.py"}
+    assert doc["coverage"]["python"]["files_parsed"] == 1
+    text = _run("scan", str(tmp_path), "--exclude", "tests")
+    assert "Excluded by --exclude: tests" in text.stdout

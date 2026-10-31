@@ -780,3 +780,19 @@ def test_deeply_nested_file_is_a_bound_not_a_crash(monkeypatch, tmp_path):
     monkeypatch.setattr(opengrep, "_run", lambda *args: out)
     cov = opengrep.scan(tmp_path, load_rules()).coverage["python"]
     assert (cov.files_parsed, cov.failed_files, cov.bounds_hit) == (1, ["deep.py", "nested.py"], 2)
+
+
+def test_discovery_leaves_out_excluded_paths(tmp_path):
+    for rel in ["app.py", "tests/test_app.py", "pkg/tests/t.py", "api/x_pb2.py", "src/gen/g.py"]:
+        _write(tmp_path, rel, "x = 1\n")
+    # A pattern matches the repo-relative path or any directory on it.
+    with opengrep.excluding(["tests", "*_pb2.py", "src/gen/*"]):
+        assert opengrep.discover(tmp_path, {"python"})[1] == ["app.py", "pkg/tests/t.py"]
+        with opengrep.excluding(["*/tests"]):  # nested: the inner patterns only
+            assert opengrep.discover(tmp_path, {"python"})[1] == [
+                "api/x_pb2.py",
+                "app.py",
+                "src/gen/g.py",
+                "tests/test_app.py",
+            ]
+    assert len(opengrep.discover(tmp_path, {"python"})[1]) == 5  # and none after

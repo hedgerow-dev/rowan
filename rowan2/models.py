@@ -198,10 +198,17 @@ def discover_models(target: Path) -> list[str]:
             d
             for d in dirnames
             # os.path.exists: Path.exists raises on a directory it may not search
-            if not (d.startswith(".") or d in skip or os.path.exists(here / d / "pyvenv.cfg"))
+            if not (
+                d.startswith(".")
+                or d in skip
+                or os.path.exists(here / d / "pyvenv.cfg")
+                or opengrep.is_excluded((here / d).relative_to(target).as_posix())
+            )
         ]
         for name in filenames:
             path = here / name
+            if opengrep.is_excluded(path.relative_to(target).as_posix()):
+                continue
             if name.startswith(".") or not is_model_artifact(path):
                 continue
             if path.is_file() and not path.is_symlink():
