@@ -293,8 +293,11 @@ def to_sarif(result: ScanResult) -> dict:
 
     The fingerprint goes in partialFingerprints["rowan/v2"]; evidence tier,
     assumptions and the severity derivation go in result properties. Taint-flow
-    findings carry their flow as a codeFlow. Output order follows the
-    ScanResult's canonical order, so it is deterministic too.
+    findings carry their flow as a codeFlow. Any other finding's evidence is its
+    sink's note (a dependency's "calls X, a vulnerable function" or "no resolved
+    call reaches X"), so it goes in the message, on the location and in
+    properties.reason, where a viewer without codeFlows still shows it. Output
+    order follows the ScanResult's canonical order, so it is deterministic too.
     """
     rule_ids = sorted({f.rule for f in result.findings})
     cwe_by_rule = {f.rule: f.cwe for f in result.findings}
@@ -317,6 +320,11 @@ def to_sarif(result: ScanResult) -> dict:
                 "sanitizers_seen": f.sanitizers_seen,
             },
         }
+        reason = f.sink.note
+        if f.evidence_tier != EvidenceTier.taint_flow and reason:
+            res["message"]["text"] = f"{f.message}\n{reason}"
+            res["locations"][0]["message"] = {"text": reason}
+            res["properties"]["reason"] = reason
         if f.evidence_tier == EvidenceTier.taint_flow:
             steps = []
             for step in f.flow:

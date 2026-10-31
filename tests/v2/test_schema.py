@@ -380,3 +380,29 @@ def test_hash_inputs_reads_a_path_in_chunks_to_the_same_hash(tmp_path):
     data = bytes(range(256)) * 9000  # over one chunk
     (tmp_path / "a.py").write_bytes(data)
     assert hash_inputs([("a.py", tmp_path / "a.py")]) == hash_inputs([("a.py", data)])
+
+
+def test_sarif_keeps_the_reason_of_a_finding_without_a_code_flow():
+    # A dependency finding's evidence (why it is or is not reachable) is its sink's note.
+    reason = "GHSA-x (CVE-2099-1); no resolved call reaches yaml.load"
+    dep = Finding(
+        rule="dep-pypi-vulnerable.CVE-2099-1",
+        cwe="CWE-502",
+        base_severity=Severity.high,
+        evidence_tier=PATTERN,
+        source_kind=None,
+        flow=[
+            FlowStep(
+                file="requirements.txt",
+                line=2,
+                snippet="pyyaml==5.3.1",
+                kind=StepKind.sink,
+                note=reason,
+            )
+        ],
+        message="CVE in pyyaml",
+    )
+    (res,) = to_sarif(make_result([dep]))["runs"][0]["results"]
+    assert res["message"]["text"] == f"CVE in pyyaml\n{reason}"
+    assert res["locations"][0]["message"]["text"] == reason
+    assert res["properties"]["reason"] == reason
