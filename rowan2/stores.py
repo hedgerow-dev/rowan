@@ -192,7 +192,7 @@ def _parse(root: Path, rel: str) -> _Module | None:
     # ast ends a line at \r\n, \r or \n, as crossfile's line tables do
     starts = [0] + [m.end() for m in re.finditer(rb"\r\n|\r|\n", data)]
     parts = list(Path(rel).with_suffix("").parts)  # as rowan2.resolve_py names modules
-    name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+    name = ".".join(parts[:-1] if parts and parts[-1] == "__init__" else parts)
     mod = _Module(rel, name, tree, starts)
     package = mod.name if rel.endswith("__init__.py") else mod.name.rpartition(".")[0]
     for node in ast.walk(tree):
@@ -207,7 +207,7 @@ def _parse(root: Path, rel: str) -> _Module | None:
             base = node.module or ""
             if node.level:
                 parts = package.split(".") if package else []
-                parts = parts[: len(parts) - (node.level - 1)] if node.level > 1 else parts
+                parts = parts[: max(0, len(parts) - (node.level - 1))] if node.level > 1 else parts
                 base = ".".join([*parts, *([base] if base else [])])
             for a in node.names:
                 if a.name != "*":

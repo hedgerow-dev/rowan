@@ -382,7 +382,12 @@ _SYNTAX = {
             ]
         },
         defs=("function $H(...) { ... }",),
-        args=("$N(..., $A, ...)", "$O.$N(..., $A, ...)", "new $N(..., $A, ...)"),
+        args=(
+            "$N(..., $A, ...)",
+            "$O.$N(..., $A, ...)",
+            "new $N(..., $A, ...)",
+            "new $O.$N(..., $A, ...)",
+        ),
         calls=("$N(...)", "$O.$N(...)"),
         ident=re.compile(r"#?[A-Za-z_$][A-Za-z0-9_$]*"),
         words=(re.compile(rb"[A-Za-z0-9_$]+"), re.compile(rb"#[A-Za-z0-9_$]+")),
@@ -669,17 +674,18 @@ def _index(root: Path, rel: str) -> _File:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             q = ".".join([module, *(n for n, _ in stack), node.name]).lstrip(".")
             a = node.args
-            static = any(
-                isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list
-            )
+            decs = {d.id for d in node.decorator_list if isinstance(d, ast.Name)}
             cls = stack[-1][0] if stack and not stack[-1][1] else None
+            is_classmethod = cls is not None and "classmethod" in decs
+            static = "staticmethod" in decs or is_classmethod
+            pos = (a.posonlyargs + a.args)[1 if is_classmethod else 0 :]
             fn = _Func(
                 q,
                 node.name,
                 node.lineno,
                 cls,
                 static,
-                [p.arg for p in a.posonlyargs + a.args],
+                [p.arg for p in pos],
                 [p.arg for p in a.kwonlyargs],
             )
             out.funcs[q] = out.by_line[node.lineno] = fn
@@ -1386,7 +1392,7 @@ class _PyTree:
         parts = self.module.split(".") if self.module else []
         if not self.is_package:
             parts = parts[:-1]
-        parts = parts[: len(parts) - (node.level - 1)]
+        parts = parts[: max(0, len(parts) - (node.level - 1))]
         return ".".join([*parts, *([node.module] if node.module else [])])
 
     def span(self, node: ast.AST) -> Span:
@@ -1693,7 +1699,17 @@ class _PyFields:
                 if isinstance(t.parent.get(node), ast.AugAssign):
                     return None  # += changes a list or dict in place
                 continue  # a new value for the name, not a change to the object
-            if skip and t.inside(node, skip):
+            if skip and (
+                t.span(node) == skip
+                or (
+                    t.inside(node, skip)
+                    and not (
+                        isinstance(up := t.parent.get(node), ast.Call)
+                        and _is_arg(up, node)
+                        and t.span(up) != skip
+                    )
+                )
+            ):
                 continue
             got = self._use(t, fn, node, skip, depth, raw)
             if got is None:
@@ -2287,10 +2303,10 @@ class _Walk:
         f = self.file(path)
         if start in f.params:
             qualname, name = f.params[start]
-            fn = f.funcs.get(qualname)
+            defs = [fn for fn in f.by_line.values() if fn.qualname == qualname]
             if self.language != "python":
                 field_name = self.read_field(path, qualname, name, hit.sink)
-            elif fn is None or not (ctx or self.callers.get((path, fn.line))):
+            elif not defs or not (ctx or any(self.callers.get((path, fn.line)) for fn in defs)):
                 field_name = ""  # the walk goes no further, so the field is not needed
             else:
                 allowed = self.allowed(hit.sink)
@@ -2333,35 +2349,34 @@ class _Walk:
         elif node[1] == "param" and node not in self.seen:
             self.seen.add(node)
             cls, _, path, qualname, name, ctx, field_name = node
-            fn = self.file(path).funcs.get(qualname)
-            if fn is None:
-                return
-            if ctx:  # entered from a call through its return: back out to that call only
-                cfile, start, end = ctx[-1]
-                key = self.file(cfile).calls[(start, end)].key
-                edges = [
-                    e
-                    for e in self.by_site.get((cfile, *key), [])
-                    if (e.callee_file, e.callee_line) == (path, fn.line)
-                ]
-            else:
-                edges = [
-                    e
-                    for e in self.callers.get((path, fn.line), [])
-                    if (e.file, e.caller) in self.near
-                ]
-            for e in edges:
-                call = self.file(e.file).by_key.get((e.line, e.col))
-                if call is None:
-                    continue
-                spans = _binds(fn, call, name)
-                if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
-                    self.unresolved.add((e.file, e.line, e.col))
-                for span in spans:
-                    arg = self.bound(cls, e, span, ctx[:-1], field_name)
-                    if arg is not None:
-                        self.link(arg, node, (), e)
-                        self.reach(arg)
+            defs = [fn for fn in self.file(path).by_line.values() if fn.qualname == qualname]
+            for fn in defs:
+                if ctx:  # entered from a call through its return: back out to that call only
+                    cfile, start, end = ctx[-1]
+                    key = self.file(cfile).calls[(start, end)].key
+                    edges = [
+                        e
+                        for e in self.by_site.get((cfile, *key), [])
+                        if (e.callee_file, e.callee_line) == (path, fn.line)
+                    ]
+                else:
+                    edges = [
+                        e
+                        for e in self.callers.get((path, fn.line), [])
+                        if (e.file, e.caller) in self.near
+                    ]
+                for e in edges:
+                    call = self.file(e.file).by_key.get((e.line, e.col))
+                    if call is None:
+                        continue
+                    spans = _binds(fn, call, name)
+                    if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
+                        self.unresolved.add((e.file, e.line, e.col))
+                    for span in spans:
+                        arg = self.bound(cls, e, span, ctx[:-1], field_name)
+                        if arg is not None:
+                            self.link(arg, node, (), e)
+                            self.reach(arg)
 
     def bound(self, cls: str, e: CallEdge, span: Span, ctx: tuple, field_name: str):
         """The node for the argument at span when it binds a parameter that leads to a
@@ -2955,7 +2970,10 @@ class _StoreWalk(_Walk):
         if not self.kinds:
             return
         self.prune()
-        self.walk(sorted({path for path, _ in self.near}), real=True)
+        self.walk(
+            sorted({path for path, _ in self.near} | {path for path, _, _ in self.kinds}),
+            real=True,
+        )
 
 
 def _accesses(root: Path, ruleset: RuleSet) -> tuple[list[stores.Access], list[stores.Access]]:
@@ -3315,7 +3333,8 @@ def dep_flows(
         flow = (SourceKind.store, list(f.flow), list(f.assumptions))
         out.setdefault(callee_of[f.rule.split(".")[0]], []).append(flow)
     unresolved |= walk.unresolved | unread
-    stats = Stats(len(unresolved), len(walk.gaps()) + bounded, frozenset(unresolved))
+    bfiles = tuple(node[2] if len(node) > 2 else "" for node in sorted(walk.gaps(), key=str))
+    stats = Stats(len(unresolved), len(bfiles) + bounded, frozenset(unresolved), bfiles)
     return out, stats
 
 

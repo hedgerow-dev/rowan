@@ -993,7 +993,8 @@ def _words(root: Path, path: Path) -> dict[str, tuple[int, str]]:
 
 def _declared_at(root: Path, path: Path, name: str) -> tuple[int, str]:
     """The first line naming the package, and its text; (1, "") when none does."""
-    pattern = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
+    body = re.sub(r"[-_.]+", r"[-_.]", re.escape(name))
+    pattern = re.compile(rf"(?<![\w.-]){body}(?![\w-])", re.IGNORECASE)
     for i, text in enumerate(_lines(root, path), 1):
         if pattern.search(text):
             return i, text.strip()[:_MAX_SNIPPET]

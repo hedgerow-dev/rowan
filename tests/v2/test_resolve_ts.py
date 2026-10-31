@@ -347,3 +347,13 @@ def test_special_config_files_are_never_read(tmp_path):
         worker.join(60)
         assert done, f"resolve_calls did not return for {repo.parent.name}"
         assert any(e.callee == "b.f" for e in done[0][0])
+
+
+@needs_node
+def test_variadic_rest_parameters_are_recorded_in_table(tmp_path):
+    (tmp_path / "a.ts").write_text(
+        "export function run(head: string, ...rest: string[]) {\n  return rest;\n}\n",
+        encoding="utf-8",
+    )
+    _, tables = resolve_calls(tmp_path, cache=False)
+    assert tables["a.ts"]["variadic"] == [["a.run", "rest"]]

@@ -296,15 +296,19 @@ class _Index:
                 )
         return sorted(set(out), key=lambda r: (r.file, r.line, r.column, r.tool_qualname))
 
-    def _value(self, mod: _Module, dotted: str, scope: str | None) -> ast.expr | None:
+    def _values(self, mod: _Module, dotted: str, scope: str | None) -> list[ast.expr]:
         """What a name was assigned: in this scope, else at module level. An attribute
         of self is set in one method and used in another, so any scope counts for it."""
         options = self.tables(mod).assigns.get(dotted, [])
         for want in (scope, None):
-            for s, value in options:
-                if s == want:
-                    return value
-        return options[0][1] if options and dotted.startswith("self.") else None
+            found = [value for s, value in options if s == want]
+            if found:
+                return found
+        return [options[0][1]] if options and dotted.startswith("self.") else []
+
+    def _value(self, mod: _Module, dotted: str, scope: str | None) -> ast.expr | None:
+        values = self._values(mod, dotted, scope)
+        return values[0] if values else None
 
     def _agent_tools(self, mod, expr, scope, depth, seen) -> list[tuple]:
         """(module, registration node, tool node, agent name, guardrails) for the tools
@@ -314,14 +318,15 @@ class _Index:
         out: list[tuple] = []
         if isinstance(expr, (ast.Name, ast.Attribute)):
             dotted = _dotted(expr)
-            if dotted is None or (mod.rel, dotted) in seen:
+            if dotted is None or (mod.rel, scope, dotted) in seen:
                 return []
-            seen.add((mod.rel, dotted))
+            seen.add((mod.rel, scope, dotted))
             for fn, dec in self.tables(mod).decorated.get(dotted, []):
                 out.append((mod, dec, fn, dotted, ""))
-            value = self._value(mod, dotted, scope)
-            if value is not None:
-                out += self._agent_tools(mod, value, scope, depth + 1, seen)
+            values = self._values(mod, dotted, scope)
+            if values:
+                for value in values:
+                    out += self._agent_tools(mod, value, scope, depth + 1, seen)
             else:  # an agent imported from another repo module
                 qualified = self.repo.qualify(mod, expr) or ""
                 modname, _, name = qualified.rpartition(".")

@@ -725,3 +725,40 @@ def test_py_api_route_methods_not_literal(tmp_path):
     )
     [f] = authz.scan_py(root)
     assert f.message.startswith("ANY /admin/x")
+
+
+def test_engine_helper_called_from_main_with_login_only_is_reported(tmp_path):
+    extra = """package app
+
+import "github.com/gin-gonic/gin"
+
+func RegisterAdminEngine(e *gin.Engine, h *Handler) {
+    e.POST("/admin/runtime/:tenant_id", h.SetRuntime) // expect
+}
+
+func Main(r *Router) {
+    e := gin.New()
+    e.Use(r.auth.AuthMiddleware())
+    RegisterAdminEngine(e, r.h)
+}
+"""
+    root = _app(tmp_path, "", extra=extra)
+    assert _found(root) == _expected(root) == {("extra.go", 6)}
+
+
+def test_py_denying_superusers_or_empty_roles_is_not_a_gate(tmp_path):
+    routes = """@router.post("/users/{user_id}/role")  # expect
+def deny_super(user_id: str, user: User = Depends(get_current_user)):
+    if user.is_superuser:
+        raise PermissionError()
+    return user_id
+
+
+@router.post("/users/{user_id}/other")  # expect
+def empty_roles(user_id: str, user: User = Depends(get_current_user)):
+    if len(user.role) == 0:
+        raise PermissionError()
+    return user_id
+"""
+    root = _py_app(tmp_path, routes)
+    assert _py_found(root) == _py_expected(root)

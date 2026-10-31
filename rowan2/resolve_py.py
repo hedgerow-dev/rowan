@@ -25,11 +25,13 @@ asks for, up to SITE_LIMIT of them (see Resolution on demand).
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -105,14 +107,14 @@ def _lines(text: str) -> list[str]:
 
 def _cols(lines: list[str], line: int, col_bytes: int) -> tuple[int, int]:
     """ast's UTF-8 byte column -> (character column, LSP UTF-16 column)."""
-    text = lines[line - 1] if line - 1 < len(lines) else ""
+    text = lines[line - 1] if 0 < line <= len(lines) else ""
     prefix = text.encode("utf-8")[:col_bytes].decode("utf-8", errors="replace")
     return len(prefix), len(prefix.encode("utf-16-le")) // 2
 
 
 def _module_name(rel: Path) -> str:
     parts = list(rel.with_suffix("").parts)
-    if parts[-1] == "__init__":
+    if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
 
@@ -239,7 +241,7 @@ class _Source:
         parts = self.module.split(".") if self.module else []
         if not self.is_package:
             parts = parts[:-1]
-        parts = parts[: len(parts) - (node.level - 1)]
+        parts = parts[: max(0, len(parts) - (node.level - 1))]
         if node.module:
             parts.append(node.module)
         return ".".join(parts)
@@ -400,8 +402,8 @@ class _Repo:
             return self.files[path], True
         if path not in self.external:
             module = _external_module(path)
-            ok = module is not None and opengrep.regular_file(path)
-            self.external[path] = _Source(path, module, False, path.read_bytes()) if ok else None
+            data = opengrep.read_source(path) if module is not None else None
+            self.external[path] = _Source(path, module, False, data) if data is not None else None
         return self.external[path], False
 
     def name_match(
@@ -484,6 +486,7 @@ class _Lsp:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
         )
         self.next_id = 0
         self.replies: dict[int, dict] = {}
@@ -561,8 +564,15 @@ class _Lsp:
                     result.append({})
         self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
 
+    def _kill(self) -> None:
+        if os.name == "nt":
+            self.proc.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+
     def _stuck(self) -> LangserverError:
-        self.proc.kill()
+        self._kill()
         return LangserverError(f"basedpyright-langserver gave no answer for {STALL_SECONDS}s")
 
     def request(self, method: str, params: dict | None) -> int:
@@ -621,8 +631,8 @@ class _Lsp:
         still_open: list[tuple[Path, list[int]]] = []
         for path, indexes in by_file.items():
             if path not in self.open:
-                ok = opengrep.regular_file(path)
-                text = path.read_text(encoding="utf-8", errors="replace") if ok else ""
+                data = opengrep.read_source(path)
+                text = "" if data is None else data.decode("utf-8", errors="replace")
                 doc = {"uri": path.as_uri(), "languageId": "python", "version": 1, "text": text}
                 self.notify("textDocument/didOpen", {"textDocument": doc})
                 self.open.add(path)
@@ -661,7 +671,7 @@ class _Lsp:
                 self.notify("exit", None)
             self.proc.wait(timeout=10)
         except (LangserverError, OSError, subprocess.TimeoutExpired):
-            self.proc.kill()
+            self._kill()
             self.proc.wait()
         self.outbox.put(None)
 
@@ -1008,7 +1018,13 @@ def _named(repo: _Repo, locs: list[dict], names: set[str]) -> list[dict]:
     for loc in locs:
         src, _ = repo.source_at(_path(loc))
         start, end = loc["range"]["start"], loc["range"]["end"]
-        if src is None or start["line"] != end["line"] or start["line"] >= len(src.lines):
+        if (
+            src is None
+            or start["line"] != end["line"]
+            or not (0 <= start["line"] < len(src.lines))
+            or start["character"] < 0
+            or end["character"] < start["character"]
+        ):
             continue
         text = src.lines[start["line"]].encode("utf-16-le")
         name = text[2 * start["character"] : 2 * end["character"]].decode("utf-16-le", "replace")
@@ -1018,7 +1034,8 @@ def _named(repo: _Repo, locs: list[dict], names: set[str]) -> list[dict]:
 
 
 def _path(loc: dict) -> Path:
-    return Path(unquote(urlparse(loc["uri"]).path)).resolve()
+    raw = Path(unquote(urlparse(loc["uri"]).path))
+    return raw if raw.is_symlink() else raw.resolve()
 
 
 def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[list[tuple]]:
@@ -1209,7 +1226,8 @@ def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
         by_site.setdefault((e.file, e.line, e.col), []).append(e)
     out = list(edges)
     for at, found in by_site.items():
-        out += classes.overrides(sites[at], found)
+        if at in sites:
+            out += classes.overrides(sites[at], found)
     return sorted(out, key=_order)
 
 
@@ -1246,14 +1264,7 @@ PROBE = (
 )
 
 
-def _cache_dir() -> Path:
-    env = os.environ.get("ROWAN2_CACHE_DIR")
-    if env:
-        return Path(env).expanduser()
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches" / "rowan2"
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    return (Path(xdg) if xdg else Path.home() / ".cache") / "rowan2"
+_cache_dir = opengrep._cache_dir
 
 
 def _cached(root: Path, python: Path | None, repo: _Repo) -> list[CallEdge]:

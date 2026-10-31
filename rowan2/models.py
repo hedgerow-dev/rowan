@@ -211,8 +211,11 @@ def discover_models(target: Path) -> list[str]:
 
 def _root_and_files(path: Path) -> tuple[Path, list[str]]:
     # A file named directly is scanned whatever its extension; Hayward decides
-    # by content, as it does for any path it is handed.
-    target = Path(path).resolve()
+    # by content, as it does for any path it is handed. A symlink is not followed.
+    raw = Path(path)
+    if raw.is_symlink():
+        return raw.parent.resolve(), []
+    target = raw.resolve()
     if target.is_file():
         return target.parent, [target.name]
     return target, discover_models(target)
@@ -282,7 +285,8 @@ def _finding(raw: hayward.Finding, rel: str) -> Finding:
         # A rule newer than this table: reported, never with more than pattern evidence.
         rule = "model-" + v1.lower().removeprefix("mfv-")
         tier, keys = PATTERN, ()
-        cwe = f"CWE-{raw.cwe_ids[0]}" if raw.cwe_ids else "CWE-20"
+        cwe_id = str(raw.cwe_ids[0]).removeprefix("CWE-") if raw.cwe_ids else "20"
+        cwe = f"CWE-{cwe_id}"
     if v1 == "MFV-PICKLE-008":
         tier = _nested_tier(raw)
     note = f"hayward {v1}"

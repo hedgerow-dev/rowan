@@ -345,3 +345,42 @@ def test_index_counts_lines_the_way_python_does(tmp_path):
     assert index.funcs["cr.f"].line == 5
     ((start, end, _),) = index.spans
     assert source[start:end].startswith(b"def f(x):")
+
+
+def test_classmethod_binding_and_go_pointer_field_mutation(tmp_path):
+    from rowan2 import resolve_go
+
+    (tmp_path / "cls.py").write_text(
+        "class Runner:\n"
+        "    @classmethod\n"
+        "    def run(cls, cmd, flag):\n"
+        "        return cmd\n\n"
+        "def caller(x, y):\n"
+        "    Runner.run(x, y)\n",
+        encoding="utf-8",
+    )
+    f = crossfile._index(tmp_path, "cls.py")
+    fn = f.funcs["cls.Runner.run"]
+    call = next(iter(f.calls.values()))
+    assert fn.static is True
+    assert fn.positional == ["cmd", "flag"]
+    assert crossfile._bind(fn, call, "cmd") == call.args[0]
+    assert crossfile._bind(fn, call, "flag") == call.args[1]
+
+    (tmp_path / "go.mod").write_text("module example.com/m\n\ngo 1.22\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(
+        "package m\n\n"
+        "type Box struct{ Safe *int }\n\n"
+        "func target(x int) int { return x }\n\n"
+        "func mutate(b *Box) int {\n"
+        "\t*b.Safe = 1\n"
+        "\treturn (target)(*b.Safe)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    edges, _ = resolve_go.resolve_calls(tmp_path, cache=False)
+    assert any(e.callee == "example.com/m.target" for e in edges)
+    fields = resolve_go.Fields(tmp_path, "main.go")
+    func = fields.tree().named_children[3]
+    uses = fields.uses(func, "b")
+    assert "Safe" in uses.writes

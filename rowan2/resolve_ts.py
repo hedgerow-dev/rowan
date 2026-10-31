@@ -21,10 +21,12 @@ the compiler read or probed: a rescan of an unchanged repo starts no Node.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -138,21 +140,29 @@ def _run(request: dict) -> bytes:
     """The extractor's output for one request."""
     node, typescript = find_node(), find_typescript()
     data = json.dumps({**request, "typescript": str(typescript)})
+    # The bundled runtime and Rowan's own extractor, list-form argv, no shell.
+    proc = subprocess.Popen(  # noqa: S603
+        [str(node), str(EXTRACTOR)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=TS_DIR,
+        start_new_session=os.name != "nt",
+    )
     try:
-        # The bundled runtime and Rowan's own extractor, list-form argv, no shell.
-        proc = subprocess.run(  # noqa: S603
-            [str(node), str(EXTRACTOR)],
-            input=data.encode("utf-8"),
-            capture_output=True,
-            timeout=TIMEOUT,
-            cwd=TS_DIR,
-        )
+        stdout, stderr = proc.communicate(input=data.encode("utf-8"), timeout=TIMEOUT)
     except subprocess.TimeoutExpired as exc:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
         raise ResolverError(f"the TypeScript extractor gave no answer in {TIMEOUT}s") from exc
     if proc.returncode:
-        tail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:]
+        tail = stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:]
         raise ResolverError(f"the TypeScript extractor exited {proc.returncode}: {' '.join(tail)}")
-    return proc.stdout
+    return stdout
 
 
 def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, dict], dict]:
@@ -190,6 +200,7 @@ def _edges(rows: list, files: set[str]) -> list[CallEdge]:
 _SHAPES = {  # table -> the type of each field in one row
     "funcs": (str, str, int, (str, type(None)), list),
     "params": (int, str, str),
+    "variadic": (str, str),
     "calls": (int, int, int, int, (str, type(None)), (str, type(None)), list, bool),
     "returns": (int, int, str),
     "spans": (int, int, str),

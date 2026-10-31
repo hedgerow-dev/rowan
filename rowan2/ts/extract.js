@@ -764,7 +764,7 @@ for (const rel of input.files) {
   if (sf === undefined) continue;
   const off = new Offsets(sf);
   const module = moduleName(rel);
-  const table = { file: rel, funcs: [], params: [], calls: [], returns: [], spans: [] };
+  const table = { file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [] };
   const used = new Set(); // qualnames in this file
   files.push(table);
   tableOf.set(rel, table);
@@ -787,6 +787,7 @@ for (const rel of input.files) {
       if (ts.isIdentifier(p.name) && p.name.text === "this") continue;
       const pname = ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf);
       params.push(pname);
+      if (p.dotDotDotToken) table.variadic.push([qualname, pname]);
       const start = p.dotDotDotToken ? p.dotDotDotToken.getStart(sf) : p.name.getStart(sf);
       table.params.push([off.byte(start), qualname, pname]);
     }

@@ -113,6 +113,31 @@ def test_bind_tools_and_compiled_graph_tool_node(tmp_path):
     assert _tools(index, "app.py", 20) == {("graph", "app.py", "app.fetch")}
 
 
+def test_reassigned_bind_tools_and_helper_with_same_agent_var_name(tmp_path):
+    index = _write(
+        tmp_path,
+        {
+            "app.py": (
+                "from agents import Agent, Runner\n\n"
+                "def run_cmd(cmd: str):\n"
+                "    return cmd\n\n"
+                "def make_agent():\n"
+                "    agent = Agent(name='ops', tools=[run_cmd])\n"
+                "    return agent\n\n"
+                "def ask_reassigned(q):\n"
+                "    llm = ChatOpenAI()\n"
+                "    llm = llm.bind_tools([run_cmd])\n"
+                "    return llm.invoke(q)\n\n"
+                "def ask_helper(q):\n"
+                "    agent = make_agent()\n"
+                "    return Runner.run_sync(agent, q)\n"
+            )
+        },
+    )
+    assert _tools(index, "app.py", 13) == {("llm", "app.py", "app.run_cmd")}
+    assert _tools(index, "app.py", 17) == {("agent", "app.py", "app.run_cmd")}
+
+
 def test_decorated_tool_of_an_agent_imported_from_another_module(tmp_path):
     index = _write(
         tmp_path,

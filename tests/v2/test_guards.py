@@ -569,3 +569,43 @@ def test_go_allowlist_written_in_another_package_file(tmp_path):
     assert filter_guarded(tmp_path, [finding]) == ([finding], [])
     (tmp_path / "init.go").write_text("package hosts\n\nfunc init() {\n", encoding="utf-8")
     assert filter_guarded(tmp_path, [finding]) == ([finding], [])
+
+
+def test_separator_guard_copied_or_decoded_through_origins(tmp_path):
+    """A separator-checked variable copied into another variable (`y = x`) or built
+    into a filename (`f"{x}.txt"`) must not suppress when decoded at the sink, nor
+    count as guarded() on a return when only copied."""
+    (tmp_path / "app.py").write_text(
+        "from urllib.parse import unquote\n\n"
+        "def read_decoded(raw):\n"
+        '    if "/" in raw or ".." in raw:\n'
+        "        raise ValueError(raw)\n"
+        '    name = f"{raw}.txt"\n'
+        "    return open(unquote(name))\n\n"
+        "def helper(raw):\n"
+        '    if "/" in raw or ".." in raw:\n'
+        "        raise ValueError(raw)\n"
+        "    out = raw\n"
+        "    return out\n",
+        encoding="utf-8",
+    )
+    f_decoded = _finding("app.py", 3, "raw", 7, "open(unquote(name))", cwe="CWE-22")
+    assert filter_guarded(tmp_path, [f_decoded]) == ([f_decoded], [])
+    f_return = _finding("app.py", 9, "raw", 13, "out", cwe="CWE-22")
+    assert not guarded(Repo(tmp_path), f_return.flow, "CWE-22")
+
+
+def test_walrus_in_guard_test_or_same_line_store_is_not_suppressed(tmp_path):
+    (tmp_path / "app.py").write_text(
+        'ALLOWED = ("https://ok.example/a",)\n\n'
+        "def f1(u, other):\n"
+        "    if (u := other) not in ALLOWED:\n"
+        "        return None\n"
+        "    return requests.get(u)\n\n"
+        "def f2(u, other):\n"
+        "    if u in ALLOWED: u = other; return requests.get(u)\n",
+        encoding="utf-8",
+    )
+    f1 = _finding("app.py", 3, "u", 6, "requests.get(u)")
+    f2 = _finding("app.py", 8, "u", 9, "requests.get(u)")
+    assert filter_guarded(tmp_path, [f1, f2]) == ([f1, f2], [])

@@ -144,7 +144,8 @@ def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
     """The rule's findings for the Go files under root, given rowan2.resolve_go's edges."""
     root = Path(root).resolve()
     repo = _Repo(root, edges)
-    routes: list[_Route] = []
+    by_origin: list[tuple[tuple[str, int], list[_Route]]] = []
+    called: set[tuple[str, int]] = set()
     for rel, tree in sorted(repo.trees.items()):
         # A test's router is not what is deployed.
         if rel.endswith("_test.go") or GIN not in "\n".join(repo.lines[rel]):
@@ -152,7 +153,10 @@ def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
         for node in _walk(tree.root_node):
             if node.type in ("function_declaration", "method_declaration"):
                 env = _engine_params(node)  # gin.New() and gin.Default() add to it
-                _walk_body(repo, rel, node.child_by_field_name("body"), env, routes, 0)
+                here: list[_Route] = []
+                _walk_body(repo, rel, node.child_by_field_name("body"), env, here, 0, called)
+                by_origin.append(((rel, node.start_point[0]), here))
+    routes = [r for origin, here in by_origin if origin not in called for r in here]
     # A route table reached several ways (walked on its own and from a main that
     # passes it the engine) is reported only if every way leaves the route unguarded.
     verdicts: dict[tuple[str, int], list[Finding | None]] = {}
@@ -256,7 +260,9 @@ def _engine_params(func) -> dict[str, _Group]:
     return env
 
 
-def _walk_body(repo: _Repo, rel: str, body, env: dict, routes: list, depth: int) -> None:
+def _walk_body(
+    repo: _Repo, rel: str, body, env: dict, routes: list, depth: int, called: set
+) -> None:
     """Follow gin's group, Use and route calls through one function body, in order."""
     if body is None:
         return
@@ -273,7 +279,7 @@ def _walk_body(repo: _Repo, rel: str, body, env: dict, routes: list, depth: int)
                         del env[_text(name)]  # reassigned to something not a group
             continue
         if node.type == "call_expression" and node.parent.type == "expression_statement":
-            _statement_call(repo, rel, node, env, routes, depth)
+            _statement_call(repo, rel, node, env, routes, depth, called)
 
 
 def _group_of(repo: _Repo, rel: str, value, env: dict) -> _Group | None:
@@ -297,7 +303,9 @@ def _group_of(repo: _Repo, rel: str, value, env: dict) -> _Group | None:
     return _Group(parent.prefix + _string(args[0]), parent.chain + _mws(repo, rel, args[1:]))
 
 
-def _statement_call(repo: _Repo, rel: str, call, env: dict, routes: list, depth: int) -> None:
+def _statement_call(
+    repo: _Repo, rel: str, call, env: dict, routes: list, depth: int, called: set
+) -> None:
     fn = call.child_by_field_name("function")
     args = call.child_by_field_name("arguments").named_children
     if fn.type == "selector_expression":
@@ -323,12 +331,13 @@ def _statement_call(repo: _Repo, rel: str, call, env: dict, routes: list, depth:
     if target is None:
         return
     t_rel, t_node = target
+    called.add((t_rel, t_node.start_point[0]))
     names = []
     params = t_node.child_by_field_name("parameters")
     for p in params.named_children if params is not None else []:
         names += [_text(n) for n in p.children_by_field_name("name")] or ["_"]
     inner = {names[i]: g for i, g in bound.items() if i < len(names)}
-    _walk_body(repo, t_rel, t_node.child_by_field_name("body"), inner, routes, depth + 1)
+    _walk_body(repo, t_rel, t_node.child_by_field_name("body"), inner, routes, depth + 1, called)
 
 
 def _add_route(repo, rel, call, group: _Group, method: str, args, routes: list) -> None:
@@ -895,7 +904,7 @@ def _py_has_gate(repo: _PyRepo, rel: str, fn) -> bool:
             if not (package and not node.args and not node.keywords):
                 return True
         elif isinstance(node, ast.Assert) or (isinstance(node, ast.If) and _py_denies(node)):
-            if _py_privilege_test(node.test):
+            if _py_privilege_test(node.test, negated=isinstance(node, ast.If)):
                 return True
     return False
 
@@ -915,7 +924,7 @@ def _words(name: str) -> list[str]:
     return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
 
 
-def _py_privilege_test(test) -> bool:
+def _py_privilege_test(test, negated: bool = False) -> bool:
     """A test on a privilege field. A comparison with None is a presence test, and one
     with a plain role (`role in {"user", "admin"}`) admits ordinary users."""
     compares = [n for n in ast.walk(test) if isinstance(n, ast.Compare)]
@@ -924,12 +933,25 @@ def _py_privilege_test(test) -> bool:
         if not any(_py_mentions(s) for s in sides):
             continue
         consts = [n.value for s in sides for n in ast.walk(s) if isinstance(n, ast.Constant)]
-        if None in consts:
+        non_bool = [c for c in consts if not isinstance(c, bool)]
+        if None in non_bool:
             continue
-        if all(PRIV_FIELD.search(c) for c in consts if isinstance(c, str)):
+        if not non_bool or (
+            any(isinstance(c, str) and PRIV_FIELD.search(c) for c in non_bool)
+            and all(PRIV_FIELD.search(c) for c in non_bool if isinstance(c, str))
+        ):
             return True
     # Outside a comparison, any privilege field tested (`not user.is_superuser`).
     inside = {id(n) for c in compares for n in ast.walk(c)}
+    if negated:
+        return any(
+            isinstance(n, ast.UnaryOp)
+            and isinstance(n.op, ast.Not)
+            and any(
+                id(c) not in inside and _py_mentions(c, deep=False) for c in ast.walk(n.operand)
+            )
+            for n in ast.walk(test)
+        )
     return any(id(n) not in inside and _py_mentions(n, deep=False) for n in ast.walk(test))
 
 

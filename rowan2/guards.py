@@ -97,6 +97,7 @@ def filter_guarded(
     findings: list[Finding],
     candidates: list[tuple[Finding, int]] | None = None,
     edges: list[CallEdge] | None = None,
+    scanned: list[str] | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """Split findings into (kept, suppressed), each in input order. A finding
     is suppressed when a closed-shape guard on its tainted variable dominates
@@ -104,7 +105,7 @@ def filter_guarded(
     predicate guard is appended to it with the guard's line. `edges` are the
     TypeScript, JavaScript and Go call edges (rowan2.resolve_ts, rowan2.resolve_go):
     a call in a check there is a helper guard only through one of them."""
-    repo = Repo(root)
+    repo = Repo(root, scanned)
     foreign = _Foreign(root, findings, edges or [])
     kept, suppressed = [], []
     for finding in findings:
@@ -136,7 +137,7 @@ class Repo:
     """Parsed files under a root, read once each, and the guard predicates
     they define."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, scanned: list[str] | None = None):
         self.root = Path(root)
         self.trees: dict[str, ast.Module | None] = {}
         self.predicates: dict[tuple, int | None] = {}
@@ -144,7 +145,7 @@ class Repo:
         self.colls: dict[str, frozenset[str]] = {}
         self.parents: dict[str, dict[int, ast.AST]] = {}
         self.texts: dict[str, str | None] = {}
-        self.scanned: list[str] | None = None
+        self.scanned: list[str] | None = scanned
 
     def tree(self, rel: str) -> ast.Module | None:
         """The parsed module, or None for a file that is not Python source."""
@@ -376,15 +377,11 @@ class Repo:
             stem = base.joinpath(*parts).as_posix()
             options = [f"{stem}.py", f"{stem}/__init__.py"]
             return next((o for o in options if (self.root / o).is_file()), None)
-        if self._files is None:
-            self._files = sorted(
-                p.relative_to(self.root).as_posix()
-                for p in self.root.rglob("*.py")
-                if not any(x.startswith(".") for x in p.relative_to(self.root).parts)
-            )
+        if self.scanned is None:
+            self.scanned = opengrep.discover(self.root, {"python"})[1]
         stem = "/".join(parts)
         for suffix in (f"{stem}.py", f"{stem}/__init__.py"):
-            hits = [f for f in self._files if f == suffix or f.endswith("/" + suffix)]
+            hits = [f for f in self.scanned if f == suffix or f.endswith("/" + suffix)]
             if len(hits) == 1:
                 return hits[0]
         return None
@@ -739,7 +736,13 @@ def _check(
         _guard(repo, func, name, sink_line, cwe, consts, colls, file, direct=False, tainted=tainted)
         for name in sorted(leaves)
     ]
-    return ("built", kinds[-1][1]) if all(k[0] not in (None, "candidate") for k in kinds) else found
+    if not all(k[0] not in (None, "candidate") for k in kinds):
+        return found
+    if any(k[0] == "separator" for k in kinds) and _decoded(flow[-1].snippet, var):
+        return None, 0
+    if len(kinds) == 1 and _is_copy(func, var, sink_line):
+        return kinds[0]
+    return "built", kinds[-1][1]
 
 
 def _decoded(snippet: str, var: str) -> bool:
@@ -756,6 +759,20 @@ def _decoded(snippet: str, var: str) -> bool:
         and any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(c))
         for c in ast.walk(expr)
     )
+
+
+def _is_copy(func: ast.AST, var: str, sink_line: int) -> bool:
+    """`var` is assigned once on the sink's path from another bare name (`y = x`),
+    not built from a larger expression."""
+    for stmt in _dominating(func.body, sink_line)[1]:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == var
+        ):
+            return isinstance(stmt.value, ast.Name)
+    return False
 
 
 def _origins(func: ast.AST, var: str, sink_line: int, depth: int = 0) -> set[str]:
@@ -869,7 +886,11 @@ def _guard(
         ctx = ctx_before(stmt.lineno)
         kind = _classify(stmt.test, ctx)
         # From the end of the exiting branch, so a store in the else branch counts.
-        if kind and not _reassigned(func, var, stmt.body[-1].end_lineno, sink_line):
+        if (
+            kind
+            and not _stores(stmt.test, var)
+            and not _reassigned(func, var, stmt.body[-1].end_lineno, sink_line)
+        ):
             return kind, stmt.lineno
         if kind is None and candidate is None and _is_predicate(stmt.test, ctx.names):
             candidate = stmt.lineno
@@ -882,7 +903,7 @@ def _guard(
         # The whole test first: a relative-path check needs both of its parts.
         for test in [stmt.test, *conjuncts] if len(conjuncts) > 1 else conjuncts:
             kind = _classify(ast.UnaryOp(op=ast.Not(), operand=test), ctx)
-            if kind and not _reassigned(func, var, stmt.test.end_lineno, sink_line):
+            if kind and not _reassigned(func, var, stmt.lineno - 1, sink_line):
                 return kind, stmt.lineno
     return ("candidate", candidate) if candidate else (None, 0)
 
@@ -1220,7 +1241,7 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
                 isinstance(equal, ast.Compare)
                 and len(equal.ops) == 1
                 and isinstance(equal.ops[0], ast.NotEq)
-                and _is_subject(equal.left, names)
+                and _same_value(equal.left, ctx)
                 and isinstance(equal.comparators[0], ast.Name)
                 and equal.comparators[0].id in ctx.bases
                 and any(

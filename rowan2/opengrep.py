@@ -35,6 +35,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -516,6 +517,16 @@ def _source_hash(*paths: Path) -> str:
 _CODE = _source_hash(Path(__file__), Path(__file__).parent / "rules.py")
 
 
+def _cache_dir() -> Path:
+    env = os.environ.get("ROWAN2_CACHE_DIR")
+    if env:
+        return Path(env).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "rowan2"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".cache") / "rowan2"
+
+
 def _write_cache(store: Path, text: str) -> None:
     """Write `text` to `store` atomically, or skip the write.
 
@@ -571,8 +582,6 @@ class _Runs:
     def open(cls, root: Path) -> "_Runs | None":
         """The saved runs for a scan of root, or None when the cache directory would
         be inside root or cannot be found."""
-        from rowan2.resolve_py import _cache_dir  # here: resolve_py imports this module
-
         try:
             cache = _cache_dir().resolve()
         except (OSError, RuntimeError):  # RuntimeError: no home directory

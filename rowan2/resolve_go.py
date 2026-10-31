@@ -1094,7 +1094,7 @@ def _assigns(table: dict, node) -> None:
 
 
 def _call(table, edges, node, frames, scope, off: _Offsets, rel: str) -> None:
-    f = node.child_by_field_name("function")
+    f = _strip(node.child_by_field_name("function"))
     args_node = node.child_by_field_name("arguments")
     token = receiver = None
     at = f
@@ -1275,6 +1275,10 @@ class Fields:
         while top.parent is not None and (
             top.parent.type == "parenthesized_expression"
             or (top.parent.type in _PATH_STEPS and top.parent.child_by_field_name("operand") == top)
+            or (
+                top.parent.type == "unary_expression"
+                and _text(top.parent.child_by_field_name("operator")) == "*"
+            )
         ):
             top = top.parent
         up = top.parent
@@ -1352,7 +1356,10 @@ class Fields:
         if not names or _text(names[0]) == "_":
             return True
         uses = self.uses(func, _text(names[0]))
-        if decl.child_by_field_name("type").type == "pointer_type":
+        t_node = decl.child_by_field_name("type")
+        while t_node is not None and t_node.type == "parenthesized_type" and t_node.named_children:
+            t_node = t_node.named_children[0]
+        if t_node is not None and t_node.type == "pointer_type":
             written = bool(uses.writes)
         else:
             written = bool(uses.writes & {"", field_name})
