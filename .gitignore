@@ -88,4 +88,6 @@ benchmark/ground_truth/clean_models/cache/
 benchmark/ground_truth/cve_cases/cache/
 safety_results.json
 benchmark/ground_truth/mcp_cve_cases/cache/
+benchmark/results/
+spikes/
 !tests/**/lib/

@@ -14,17 +14,17 @@ If you'd like to encrypt your report, ask for a key in your first email.
 
 In scope:
 
-- Vulnerabilities in Rowan itself: the scanner, its pipeline passes, the MCP server, and the
-  supporting scripts (`rowan/`, `scripts/`). Examples: unsafe deserialization of a scan target's
-  own files, command injection via a crafted repository, path traversal in report output, or a way
-  for a scanned codebase to execute code during a scan.
+- Vulnerabilities in Rowan itself: the scanner, its resolvers, the cross-file analysis engine, the
+  MCP server, and the supporting scripts (`rowan2/`, `scripts/`). Examples: unsafe deserialization
+  of a scan target's files, command injection via a crafted repository, path traversal in report or
+  snippet reading, or a way for a scanned codebase to execute code during a scan.
 - Vulnerabilities in how Rowan installs or verifies its Opengrep dependency
-  (`rowan/install_opengrep.py`).
+  (`rowan2/install_opengrep.py`).
 
 Out of scope:
 
-- False negatives or false positives in the rule corpus (`rules/`). These are quality issues, not
-  security vulnerabilities. Please open a normal GitHub issue instead.
+- False negatives or false positives in the rule specs (`rowan2/specs/`). These are quality issues,
+  not security vulnerabilities. Please open a normal GitHub issue instead.
 - Vulnerabilities in Opengrep itself: report those upstream at
   [opengrep/opengrep](https://github.com/opengrep/opengrep).
 - Vulnerabilities in a project that Rowan's own rules or benchmarks reference. Report those to
@@ -32,38 +32,29 @@ Out of scope:
 
 ## Threat model
 
-Rowan reads untrusted source code. It never executes the scanned project, but it does parse it,
-pass it to Opengrep, and optionally send snippets to an LLM. Know where the limits are.
+Rowan reads untrusted source code. It never executes the scanned project's code and never sends
+source code to an LLM.
 
 What Rowan does:
 
-- Runs Opengrep as an argument list (no shell) with per-batch timeouts and a per-file size cap.
-- Passes Opengrep only an allowlisted environment, so API keys in your shell are not inherited.
-- Skips symlinks during discovery and escapes user-derived text in HTML reports.
-- Restricts the MCP server to allowed root directories and disables project config there.
-- Asks for consent before sending source to a cloud LLM, and redacts likely secrets (known
-  credential formats, URL passwords, high-entropy literals in secret-named variables) from every
-  prompt sent to a non-loopback endpoint.
-- Requires `--exploit` plus an explicit `--base-url` for live probes, and refuses a target outside
-  loopback and private networks unless you pass `--allow-remote-target`. Link-local addresses,
-  including the cloud metadata service, are not treated as local.
-- With `--audit-log PATH`, appends one line per LLM call and probe: endpoint, sizes, hashes and
-  outcome, never the content.
+- Runs Opengrep, `basedpyright-langserver`, and the bundled TypeScript extractor with list-form
+  arguments (`shell=False`), sanitized environments, and timeouts.
+- Skips symlinks during source, model, and manifest discovery, and verifies that snippet reads stay
+  inside the target directory.
+- Restricts the MCP server (`rowan-mcp`) to operator-configured allowed root directories and only
+  permits `python` interpreters explicitly listed by the operator.
+- Makes no network calls during `rowan scan` unless `--sca` is passed, which sends only package
+  names and versions to `api.osv.dev`.
 
 What Rowan does not do:
 
-- It is not a sandbox. Limits are coarse: files over 2 MB are skipped, Opengrep is capped at
-  4 GiB per rule per file (a file that hits the cap is reported as an incomplete scan), and each
-  Opengrep batch has a timeout. There is no OS-level CPU or process isolation, so a crafted file
-  can still make a parser slow.
-- Secret redaction is pattern-based: a secret in an unusual format can still reach a cloud model.
-  `--yes` skips the consent prompt.
-- It cannot know whether you are authorised to test a target. `--allow-remote-target` is your
-  confirmation, not a check.
-- Prompt-injection defence for LLM stages is prompt wording, not isolation.
+- It is not a sandbox. While file sizes, recursion depths, and subprocess timeouts are bounded,
+  there is no OS-level CPU or container isolation around the parsers.
+- Passing `--python /path/to/interpreter` runs that interpreter (`--version` and via
+  `basedpyright-langserver`) to inspect installed packages: only pass an interpreter you trust.
 
-If you scan code you do not trust, run Rowan in a container or VM with no network and no secrets
-in its environment. Only use `--exploit` against systems you are authorised to test.
+If you scan code you do not trust on a shared host, run Rowan inside a container or VM with no
+network and no secrets in its environment.
 
 ## Disclosure
 

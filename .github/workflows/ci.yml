@@ -1,86 +1,46 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Supersede in-flight runs for the same ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: lint + test (py${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    timeout-minutes: 60
+    name: lint + test
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-        # Test files are split round-robin across shards (see the Test step).
-        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install (with dev + js-crossfile extras)
-        run: pip install -e ".[dev,js-crossfile]"
-      - name: Install cosign
-        uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
+          python-version: "3.12"
+      - name: Install Rowan with dev and mcp extras
+        run: pip install -e ".[dev,mcp]"
       - name: Install Opengrep
         env:
-          # Authenticated release lookups avoid the shared 60/hour API limit.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           rowan install-engine --prefix "$HOME/.local"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Lint
-        run: ruff check .
-      - name: Doc counts
-        if: matrix.python-version == '3.12' && matrix.shard == 0
-        run: python scripts/check_doc_counts.py
-      # Full suite on 3.12. The other versions skip the benchmark gates,
-      # which test rule and engine output rather than Python-version behaviour.
-      - name: Test
-        env:
-          SHARD: ${{ matrix.shard }}
-          SKIP_BENCHMARKS: ${{ matrix.python-version != '3.12' }}
+      - name: Lint and format check
         run: |
-          files=$(python - <<'PY'
-          import glob, os
-          files = sorted(glob.glob("tests/test_*.py"))
-          if os.environ["SKIP_BENCHMARKS"] == "true":
-              files = [f for f in files if not os.path.basename(f).startswith("test_benchmark")]
-          print(" ".join(files[int(os.environ["SHARD"])::3]))
-          PY
-          )
-          test -n "$files"  # an empty list would make pytest run every test
-          pytest -q -n auto $files
-      - name: JS BOLA benchmark corpus
-        if: matrix.python-version == '3.12' && matrix.shard == 0
-        run: python scripts/benchmark.py --corpus js_authz
-      - name: Wheel ships its rules (packaging smoke test)
-        if: matrix.python-version == '3.12' && matrix.shard == 0
+          ruff check .
+          ruff format --check .
+      - name: Self-test
+        run: rowan self-test
+      - name: Test suite
+        run: pytest
+      - name: Wheel packaging smoke test
         run: |
           set -euo pipefail
           python -m venv /tmp/rowan-wheel-venv
           python -m pip wheel --no-deps -w /tmp/rowan-wheel .
-          python scripts/check_distribution.py /tmp/rowan-wheel/*.whl
           /tmp/rowan-wheel-venv/bin/pip install --quiet /tmp/rowan-wheel/*.whl
-          mkdir -p /tmp/rowan-smoke
-          printf 'import os\ndef f(p):\n    os.system("cat " + p)\n' > /tmp/rowan-smoke/bad.py
-          /tmp/rowan-wheel-venv/bin/rowan scan /tmp/rowan-smoke \
-            --format json --output /tmp/rowan-smoke/out.json
-          python -c "
-          import json, sys
-          d = json.load(open('/tmp/rowan-smoke/out.json'))
-          n = len(d.get('findings', d if isinstance(d, list) else []))
-          print(f'{n} finding(s) from the installed wheel')
-          sys.exit(0 if n > 0 else 1)
-          "
+          /tmp/rowan-wheel-venv/bin/rowan self-test

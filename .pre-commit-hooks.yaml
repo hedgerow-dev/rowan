@@ -1,7 +1,7 @@
 - id: rowan
   name: Rowan SAST scan
   description: Scan the repository for vulnerabilities with Rowan
-  entry: rowan scan . --ci
+  entry: rowan scan --fail-on high .
   language: python
   pass_filenames: false
   always_run: true

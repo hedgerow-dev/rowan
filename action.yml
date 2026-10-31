@@ -1,5 +1,5 @@
 name: "Rowan SAST"
-description: "Cross-file taint SAST with AI/ML rules: injection, SSRF, unsafe model files and vulnerable deps, in GitHub code scanning"
+description: "Cross-file taint SAST for AI and agent code: injection, SSRF, unsafe model files and vulnerable deps, in GitHub code scanning"
 branding:
   icon: "shield"
   color: "green"
@@ -13,36 +13,23 @@ inputs:
     description: "SARIF output file path"
     required: false
     default: "rowan.sarif"
-  baseline:
-    description: "Optional baseline file; when set, report only findings absent from it"
-    required: false
-    default: ""
   ref:
     description: "Rowan git ref to install (branch, tag, or SHA). Empty installs the Action's own checked-out version."
     required: false
     default: ""
   args:
-    description: "Extra arguments appended to `rowan scan`"
+    description: "Extra arguments appended to `rowan scan` (e.g. `--sca --fail-on high`)"
     required: false
     default: ""
   opengrep-version:
-    description: "Opengrep release tag to install. Pinned so a red build is attributable to the scanned change, not an engine update."
+    description: "Opengrep release tag to install. Empty installs the default version verified against Rowan's built-in SHA-256."
     required: false
-    default: "v1.31.0"
-
-# Taint analysis requires Opengrep. The steps below install Cosign and a
-# signature-verified Opengrep binary before scanning.
+    default: ""
 
 runs:
   using: "composite"
   steps:
-    # All inputs are attacker-controllable in a consumer's workflow (a PR
-    # title, branch name, or label wired into `args` or `ref`). Every input is
-    # passed through `env:` and referenced as a shell variable below rather
-    # than interpolated with `${{ }}` inside `run:`, so its content is always
-    # treated as data by bash, never re-parsed as shell syntax (the standard
-    # GitHub Actions script-injection mitigation; see issue #225).
-    - name: Validate ref
+    - name: Validate inputs
       shell: bash
       env:
         REF: ${{ inputs.ref }}
@@ -52,7 +39,7 @@ runs:
           echo "::error::ref must match ^[A-Za-z0-9._/-]+\$, got: $REF"
           exit 1
         fi
-        if [[ ! "$OPENGREP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        if [[ -n "$OPENGREP_VERSION" && ! "$OPENGREP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
           echo "::error::opengrep-version must look like v1.2.3, got: $OPENGREP_VERSION"
           exit 1
         fi
@@ -61,42 +48,37 @@ runs:
       env:
         REF: ${{ inputs.ref }}
       run: |
-        # Default to the Action's own checkout, so pinning the Action to a tag
-        # or SHA also pins the scanner it installs.
         if [ -n "$REF" ]; then
-          pip install "rowan-sast @ git+https://github.com/hedgerow-dev/rowan@${REF}"
+          pip install "rowan-sast @ git+https://github.com/hedgerow-dev/rowan-v2@${REF}"
         else
           pip install "$GITHUB_ACTION_PATH"
         fi
-    - name: Install cosign
+    - name: Install cosign (for non-default Opengrep versions)
+      if: inputs.opengrep-version != ''
       uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
     - name: Install Opengrep
       shell: bash
       env:
         OPENGREP_VERSION: ${{ inputs.opengrep-version }}
-        # Authenticated release lookups avoid the shared 60/hour API limit.
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        rowan install-engine --prefix "$HOME/.local" --version "$OPENGREP_VERSION"
+        if [ -n "$OPENGREP_VERSION" ]; then
+          rowan install-engine --prefix "$HOME/.local" --version "$OPENGREP_VERSION"
+        else
+          rowan install-engine --prefix "$HOME/.local"
+        fi
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     - name: Scan
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
         OUTPUT: ${{ inputs.output }}
-        BASELINE: ${{ inputs.baseline }}
         ARGS: ${{ inputs.args }}
       run: |
-        cmd=(rowan scan "$TARGET" --ci)
-        if [ -n "$BASELINE" ]; then
-          cmd+=(--baseline "$BASELINE")
-        fi
+        cmd=(rowan scan "$TARGET")
         if [ -n "$ARGS" ]; then
           read -ra extra_args <<< "$ARGS"
           cmd+=("${extra_args[@]}")
         fi
-        # Keep the Action's trust and output contract after caller-supplied
-        # args, so a duplicate option in ARGS cannot re-enable project config
-        # or replace the SARIF output path/format.
-        cmd+=(--no-project-config -f sarif -o "$OUTPUT")
+        cmd+=(-f sarif -o "$OUTPUT")
         "${cmd[@]}"
