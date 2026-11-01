@@ -764,7 +764,9 @@ for (const rel of input.files) {
   if (sf === undefined) continue;
   const off = new Offsets(sf);
   const module = moduleName(rel);
-  const table = { file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [] };
+  const table = {
+    file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [], stores: [],
+  };
   const used = new Set(); // qualnames in this file
   files.push(table);
   tableOf.set(rel, table);
@@ -814,8 +816,78 @@ for (const rel of input.files) {
     table.returns.push([off.byte(expr.getStart(sf)), off.byte(expr.getEnd()), caller]);
   }
 
+  // Store writes that rowan2.stores pairs with Python reads: [start, end, line, kind,
+  // scope, names, shape, name], as rowan2.stores.Access has them. Each object literal
+  // field is a write of its own ("prop", by field name); a value that is no literal is
+  // one write whose names are not known ("prop" or "arg", as it is passed).
+  function addWrite(value, kind, scope, names, shape, name) {
+    const start = value.getStart(sf);
+    const [line] = off.lineCol(start);
+    table.stores.push([off.byte(start), off.byte(value.getEnd()), line, kind, scope, names, shape, name]);
+  }
+
+  function addFields(value, kind, scope, shape, name) {
+    const obj = unwrap(value);
+    if (!ts.isObjectLiteralExpression(obj)) return addWrite(value, kind, scope, null, shape, name);
+    for (const p of obj.properties) {
+      if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) continue;
+      const key = propertyName(p.name);
+      const v = ts.isPropertyAssignment(p) ? p.initializer : p.name;
+      if (key !== null) addWrite(v, kind, scope, [key], "prop", key);
+    }
+  }
+
+  // The value of an object literal's `name: value` field, or undefined.
+  function fieldValue(obj, name) {
+    obj = obj === undefined ? undefined : unwrap(obj);
+    if (obj === undefined || !ts.isObjectLiteralExpression(obj)) return undefined;
+    const p = obj.properties.find((p) => ts.isPropertyAssignment(p) && propertyName(p.name) === name);
+    return p?.initializer;
+  }
+
+  // A string literal's value; a template's with `{}` for each substitution.
+  function stringOf(e) {
+    if (e === undefined) return null;
+    e = unwrap(e);
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+    if (ts.isTemplateExpression(e)) return e.head.text + e.templateSpans.map((s) => `{}${s.literal.text}`).join("");
+    return null;
+  }
+
+  // client.callTool({ name, arguments }) of @modelcontextprotocol/sdk, and fetch(url,
+  // { method, body }) or axios.<method>(url, data) to a route of the repo's own.
+  function addStoreWrites(node, callee) {
+    const args = node.arguments ?? [];
+    const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : null;
+    if (method === "callTool" && args.length) {
+      const toolArgs = fieldValue(args[0], "arguments");
+      const name = fieldValue(args[0], "name");
+      // a template names no one tool: dynamic, as a variable is
+      const tool = name !== undefined && ts.isTemplateExpression(unwrap(name)) ? null : stringOf(name);
+      if (toolArgs !== undefined) addFields(toolArgs, "mcp_tool", tool, "prop", "arguments");
+      return;
+    }
+    const url = stringOf(args[0]);
+    if (url === null || !url.includes("/")) return; // no path to name a route by
+    if (ts.isIdentifier(callee) && callee.text === "fetch") {
+      const verb = (stringOf(fieldValue(args[1], "method")) ?? "GET").toUpperCase();
+      const body = fieldValue(args[1], "body");
+      if (body === undefined) return;
+      const inner = unwrap(body);
+      if (ts.isCallExpression(inner) && inner.expression.getText(sf) === "JSON.stringify" && inner.arguments.length) {
+        addFields(inner.arguments[0], "http_route", `${verb} ${url}`, "arg", "stringify#0");
+      } else addWrite(body, "http_route", `${verb} ${url}`, null, "prop", "body");
+    } else if (
+      ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "axios" && ["post", "put", "patch"].includes(method) && args.length >= 2
+    ) {
+      addFields(args[1], "http_route", `${method.toUpperCase()} ${url}`, "arg", `${method}#1`);
+    }
+  }
+
   function addCall(node, stack) {
     const callee = unwrap(node.expression);
+    addStoreWrites(node, callee);
     let token = null;
     let receiver = null;
     if (ts.isIdentifier(callee)) token = callee;

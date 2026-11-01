@@ -384,3 +384,33 @@ def test_a_repo_overload_signature_still_resolves_to_nothing(tmp_path):
     )
     edges, _ = resolve_calls(tmp_path, cache=False)
     assert [(e.callee, e.how) for e in edges if e.line == 3] == [(None, "unresolved")]
+
+
+@needs_node
+def test_store_writes_are_each_field_of_a_call_tool_or_request_body(tmp_path):
+    (tmp_path / "a.ts").write_text(
+        "export async function f(client, x, tool, data) {\n"
+        '  await client.callTool({ name: "exec_cmd", arguments: { cmd: x } });\n'
+        "  await client.callTool({ name: tool, arguments: data });\n"
+        '  await fetch(`/api/items/${x}`, { method: "put", body: JSON.stringify({ x }) });\n'
+        '  await fetch("/api/raw", { method: "POST", body: data });\n'
+        '  await axios.post("/api/run", data);\n'
+        '  await fetch("/api/ping");\n'
+        "  await client.callTool({ name: `t_${x}`, arguments: { cmd: x } });\n"
+        '  await fetch(`${x}`, { method: "POST", body: data });\n'
+        "}\n"
+    )
+    _, tables = resolve_calls(tmp_path, cache=False)
+    text = (tmp_path / "a.ts").read_bytes()
+    rows = [
+        (line, kind, scope, names, shape, name, text[start:end].decode())
+        for start, end, line, kind, scope, names, shape, name in tables["a.ts"]["stores"]
+    ]
+    assert rows == [
+        (2, "mcp_tool", "exec_cmd", ["cmd"], "prop", "cmd", "x"),
+        (3, "mcp_tool", None, None, "prop", "arguments", "data"),
+        (4, "http_route", "PUT /api/items/{}", ["x"], "prop", "x", "x"),
+        (5, "http_route", "POST /api/raw", None, "prop", "body", "data"),
+        (6, "http_route", "POST /api/run", None, "arg", "post#1", "data"),
+        (8, "mcp_tool", None, ["cmd"], "prop", "cmd", "x"),
+    ]

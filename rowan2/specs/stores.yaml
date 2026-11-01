@@ -169,3 +169,15 @@ stores:
       writes: [set, add, put, setdefault]
       timed_writes: []
       reads: [get, pop]
+
+  - id: http-route
+    kind: http_route
+    reason: >
+      A TypeScript or JavaScript client in the repo sends a request (fetch or
+      axios) to a route the repo's own FastAPI or Flask app serves, so the body
+      fields it sends are the handler's parameters (FastAPI) or its
+      request.json, form or args items (Flask), with no call edge between
+      them. The key is the method and the path, router prefixes included and
+      each path parameter as {*}, and the field name.
+    shapes:
+      requests: [json, get_json, form, values, args]

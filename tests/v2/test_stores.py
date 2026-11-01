@@ -16,9 +16,10 @@ from pydantic import ValidationError
 
 from rowan2 import opengrep, stores
 from rowan2.resolve_py import LangserverError, find_langserver
+from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
-from rowan2.schema import ScanResult, Severity, SourceKind, StepKind
+from rowan2.schema import EvidenceTier, ScanResult, Severity, SourceKind, StepKind
 
 FIXTURES = Path(__file__).parent / "fixtures" / "stores"
 EXPECT = re.compile(r"#\s*expect:\s*(\w+)")
@@ -408,3 +409,175 @@ def test_cachetools_session_cache_pickle_read_is_store_taint(tmp_path):
         ("app/api.py", "stored in app-cache app.cache.session_cache[active]"),
         ("app/worker.py", "read back from app-cache app.cache.session_cache[?]"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "scope"),
+    [
+        ("post", "/api/run", "POST /api/run"),
+        ("GET", "http://localhost:8000/api/items/?q=1", "GET /api/items"),
+        ("PUT", "{}/api/items/{}", "PUT /api/items/{*}"),  # a TypeScript template
+        ("PUT", "/api/items/{item_id}", "PUT /api/items/{*}"),  # FastAPI
+        ("PUT", "/api/items/<int:item_id>", "PUT /api/items/{*}"),  # Flask
+        ("PUT", "/api/items/:id", "PUT /api/items/{*}"),  # Express style
+        ("GET", "/", "GET /"),
+    ],
+)
+def test_route_scope_normalizes_origin_query_and_path_parameters(method, path, scope):
+    assert stores.route_scope(method, path) == scope
+
+
+def test_http_route_reads_handler_fields_under_router_prefix(tmp_path):
+    specs = [s for s in stores.load_stores() if s.kind == "http_route"]
+    for rel, text in {
+        "app/main.py": (
+            "from fastapi import FastAPI\nfrom app.routes import router\n\n"
+            "app = FastAPI()\napp.include_router(router, prefix='/api')\n"
+        ),
+        "app/routes.py": (
+            "from fastapi import APIRouter, Depends, Request\nfrom pydantic import BaseModel\n\n"
+            "router = APIRouter(prefix='/items')\n\n"
+            "class Body(BaseModel):\n    cmd: str\n\n"
+            "@router.post('/{item_id}')\n"
+            "def run(item_id: int, body: Body, request: Request, db=Depends(object)):\n"
+            "    return body\n"
+        ),
+        "app/legacy.py": (
+            "from flask import Flask, request\n\napp = Flask(__name__)\n\n"
+            "@app.route('/run', methods=['POST'])\n"
+            "def run():\n"
+            "    return request.json['cmd'] + request.form.get('arg') + request.get_json()['x']\n"
+        ),
+    }.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    files = ["app/legacy.py", "app/main.py", "app/routes.py"]
+    _, reads = stores.index(tmp_path, files, specs)
+    flask, fastapi = "POST /run", "POST /api/items/{*}"
+    assert [(r.file, r.key.scope, r.key.names, r.shape, r.name) for r in reads] == [
+        ("app/legacy.py", flask, frozenset({"cmd"}), "item", "request.json"),
+        ("app/legacy.py", flask, frozenset({"arg"}), "call", "get"),
+        ("app/legacy.py", flask, frozenset({"x"}), "item", "request.get_json()"),
+        ("app/routes.py", fastapi, frozenset({"item_id"}), "param", "item_id"),
+        ("app/routes.py", fastapi, frozenset({"body", "cmd"}), "param", "body"),
+    ]
+
+
+def _have_node() -> bool:
+    try:
+        find_node()
+    except ResolverError:
+        return False
+    return True
+
+
+needs_node = pytest.mark.skipif(not _have_node(), reason="no Node runtime (set ROWAN2_NODE)")
+
+CROSS_SERVER = (
+    "import os\n"
+    "from fastapi import FastAPI\n"
+    "from mcp.server.fastmcp import FastMCP\n"
+    "from pydantic import BaseModel\n\n"
+    "mcp = FastMCP('demo')\n"
+    "app = FastAPI()\n\n"
+    "class RunReq(BaseModel):\n"
+    "    cmd: str\n\n"
+    "@mcp.tool()\n"
+    "def exec_cmd(cmd: str) -> str:\n"
+    "    os.system(cmd)\n"
+    "    return 'ok'\n\n"
+    "@app.post('/api/run')\n"
+    "def run(req: RunReq):\n"
+    "    os.system(req.cmd)\n"
+    "    return {'ok': True}\n"
+)
+
+
+def _cross_language(tmp_path: Path, call: str) -> list:
+    """The store findings of a repo whose Express client makes `call` with an untrusted
+    `cmd` against CROSS_SERVER's MCP tool and FastAPI route."""
+    client = (
+        'import express from "express";\n\nconst app = express();\n\n'
+        'app.post("/go", async (req, res) => {\n'
+        "  const cmd = req.body.cmd;\n"
+        f"  {call}\n"
+        '  res.send("ok");\n'
+        "});\n"
+    )
+    files = {"app/__init__.py": "", "app/server.py": CROSS_SERVER, "web/client.ts": client}
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    res = scan(tmp_path, load_rules())
+    return [f for f in res.findings if f.source_kind == SourceKind.store]
+
+
+@needs_engines
+@needs_node
+def test_ts_call_tool_stitches_into_a_python_mcp_tool(tmp_path):
+    found = _cross_language(
+        tmp_path, 'await client.callTool({ name: "exec_cmd", arguments: { cmd } });'
+    )
+    assert len(found) == 1
+    f = found[0]
+    assert f.rule == "py-command-injection.store"
+    assert f.evidence_tier == EvidenceTier.taint_flow
+    assert (f.flow[0].file, f.flow[0].kind) == ("web/client.ts", StepKind.source)
+    assert (f.flow[-1].file, f.flow[-1].line) == ("app/server.py", 14)
+    assert [s.note for s in f.flow if s.note] == [
+        "stored in mcp-tool exec_cmd[cmd]",
+        "read back from mcp-tool exec_cmd[#0|cmd]",
+    ]
+    assert f.assumptions == []
+    assert f.severity == Severity.critical
+
+
+@needs_engines
+@needs_node
+def test_ts_call_tool_with_a_dynamic_name_stitches_as_a_guess(tmp_path):
+    found = _cross_language(
+        tmp_path, "await client.callTool({ name: req.body.tool, arguments: { cmd } });"
+    )
+    assert len(found) == 1
+    f = found[0]
+    assert next(s.note for s in f.flow if s.note) == "stored in mcp-tool ?[cmd]"
+    assert [a.kind for a in f.assumptions] == ["store-key-match"]
+    assert f.base_severity == Severity.critical
+    assert f.severity == Severity.high
+
+
+@needs_engines
+@needs_node
+def test_ts_fetch_post_stitches_into_a_fastapi_handler(tmp_path):
+    found = _cross_language(
+        tmp_path, 'await fetch("/api/run", { method: "POST", body: JSON.stringify({ cmd }) });'
+    )
+    assert len(found) == 1
+    f = found[0]
+    assert f.evidence_tier == EvidenceTier.taint_flow
+    assert (f.flow[0].file, f.flow[-1].file, f.flow[-1].line) == (
+        "web/client.ts",
+        "app/server.py",
+        19,
+    )
+    assert [s.note for s in f.flow if s.note] == [
+        "stored in http-route POST /api/run[cmd]",
+        "read back from http-route POST /api/run[cmd|req]",
+    ]
+    assert f.assumptions == []
+
+
+@needs_engines
+@needs_node
+@pytest.mark.parametrize(
+    "call",
+    [
+        'await fetch("/api/run", { method: "PUT", body: JSON.stringify({ cmd }) });',
+        'await fetch("/api/other", { method: "POST", body: JSON.stringify({ cmd }) });',
+        'await axios.post("/api/run/x", { cmd });',
+    ],
+)
+def test_ts_request_to_another_method_or_path_does_not_stitch(tmp_path, call):
+    assert _cross_language(tmp_path, call) == []

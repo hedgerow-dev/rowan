@@ -97,20 +97,6 @@ def _scan_dir(
         lang: [f for f in files if f.endswith(opengrep.EXTENSIONS[lang])]
         for lang in ("python", *TS_LANGUAGES)
     }
-    # Only the calls the walks can follow are resolved (crossfile.demand).
-    resolver = search = None
-    try:
-        resolver = Resolver(target, python, cache)
-        try:
-            py_edges, search = crossfile.demand(target, ruleset, resolver, timeout)
-        finally:
-            resolver.close()  # its server is not needed while Opengrep runs
-    except LangserverError:
-        py_edges = None
-        gaps["python"] = crossfile.count_calls(target, by_lang["python"])
-    else:
-        if by_lang["python"]:
-            versions.append(_resolver_version(python))
     ts_tables: dict[str, dict] = {}
     ts_edges = None
     if any(by_lang[lang] for lang in TS_LANGUAGES):
@@ -119,8 +105,23 @@ def _scan_dir(
         except resolve_ts.ResolverError:
             for lang in TS_LANGUAGES:
                 gaps[lang] = crossfile.count_calls(target, by_lang[lang])
-        else:
-            versions.append(f"typescript {resolve_ts.version()}")
+    # Only the calls the walks can follow are resolved (crossfile.demand). TypeScript
+    # goes first: Python reads back what its clients send (crossfile._second_order).
+    resolver = search = None
+    try:
+        resolver = Resolver(target, python, cache)
+        try:
+            py_edges, search = crossfile.demand(target, ruleset, resolver, timeout, ts_tables)
+        finally:
+            resolver.close()  # its server is not needed while Opengrep runs
+    except LangserverError:
+        py_edges = None
+        gaps["python"] = crossfile.count_calls(target, by_lang["python"])
+    else:
+        if by_lang["python"]:
+            versions.append(_resolver_version(python))
+    if ts_edges is not None:
+        versions.append(f"typescript {resolve_ts.version()}")
     go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
     if go_edges:
         versions.append(f"tree-sitter-go {resolve_go.version()}")
@@ -148,8 +149,9 @@ def _scan_dir(
     new = []
     stats: dict[str, crossfile.Stats] = {}
     if py_edges is not None:
+        ts = (ts_edges, ts_opaque, ts_tables) if ts_edges is not None else None
         found, stats["python"] = crossfile.analyze(
-            target, ruleset, py_edges, result.findings, py_opaque, timeout, search=search
+            target, ruleset, py_edges, result.findings, py_opaque, timeout, search=search, ts=ts
         )
         new += found
     if ts_edges is not None:

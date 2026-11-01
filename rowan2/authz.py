@@ -575,6 +575,49 @@ class _PyRepo:
 
 def scan_py(root: Path) -> list[Finding]:
     """The rule's findings for the FastAPI and Flask apps under root."""
+    repo = _py_repo(root)
+    findings = []
+    for rel, tree in sorted(repo.trees.items()):
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for deco in fn.decorator_list:
+                route = _py_route(repo, rel, deco)
+                if route is None:
+                    continue
+                key, method, path = route
+                # Reported only if every place the router is mounted leaves it unguarded.
+                found = [
+                    _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key])
+                    for prefix, deps in _py_contexts(repo, key, 0)
+                ]
+                if found and all(found):
+                    findings.append(found[0])
+    return findings
+
+
+def py_routes(root: Path) -> list[tuple[str, int, str, str, str]]:
+    """(file, def line, "fastapi" or "flask", method, full path) for each route handler
+    under root, once for each place its router is mounted. The method is as _py_route
+    gives it: "GET/POST" for more than one, "ANY" when not known (rowan2.stores)."""
+    repo = _py_repo(root)
+    out = []
+    for rel, tree in sorted(repo.trees.items()):
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for deco in fn.decorator_list:
+                route = _py_route(repo, rel, deco)
+                if route is None:
+                    continue
+                key, method, path = route
+                for prefix, _ in _py_contexts(repo, key, 0):
+                    out.append((rel, fn.lineno, repo.routers[key].kind, method, prefix + path))
+    return out
+
+
+def _py_repo(root: Path) -> _PyRepo:
+    """The FastAPI and Flask apps under root: their routers and where each is mounted."""
     root = Path(root).resolve()
     repo = _PyRepo()
     for rel in opengrep.sources(root, {"python"}):
@@ -609,25 +652,7 @@ def scan_py(root: Path) -> list[Finding]:
         deps = [(rel, d) for d in _py_dep_list(call)]
         for child in _py_router_keys(repo, rel, call.args[0]):
             repo.mounts.setdefault(child, []).append((parent, prefix, deps))
-
-    findings = []
-    for rel, tree in sorted(repo.trees.items()):
-        for fn in ast.walk(tree):
-            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            for deco in fn.decorator_list:
-                route = _py_route(repo, rel, deco)
-                if route is None:
-                    continue
-                key, method, path = route
-                # Reported only if every place the router is mounted leaves it unguarded.
-                found = [
-                    _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key])
-                    for prefix, deps in _py_contexts(repo, key, 0)
-                ]
-                if found and all(found):
-                    findings.append(found[0])
-    return findings
+    return repo
 
 
 def _py_index(repo: _PyRepo, rel: str, tree) -> None:

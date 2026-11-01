@@ -7,9 +7,10 @@ specs/stores.yaml. Opengrep then decides what is tainted: the write sites become
 sinks and the read sites sources, matched back here by byte offset.
 
 A key is (kind, scope, names). The scope is the model class, the vector collection,
-the graph's state class or the task name; the names are the field, the state key or
-the task parameter. None means the code does not say (a dynamic key, an unresolved
-class), and pairing it with anything of the same kind is a guess (`match`).
+the graph's state class, the task or tool name or the route ("POST /api/run"); the
+names are the field, the state key, the parameter or the request field. None means
+the code does not say (a dynamic key, an unresolved class), and pairing it with
+anything of the same kind is a guess (`match`).
 """
 
 from __future__ import annotations
@@ -65,6 +66,9 @@ ROLES = {
         "timed_writes",  # methods writing (key, ttl, value): setex, psetex
         "reads",  # methods reading (key): get, getdel, getex, pop, hget
     },
+    "http_route": {
+        "requests",  # flask.request attributes (and methods) holding the body or query
+    },
 }
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "stores.yaml"
@@ -75,7 +79,7 @@ class Store(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
-    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache"]
+    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache", "http_route"]
     reason: Annotated[str, Field(min_length=1)]
     shapes: dict[str, list[str]]
 
@@ -269,6 +273,7 @@ def _positional(func: ast.AST, skip_self: bool) -> list[ast.arg]:
 
 class _Repo:
     def __init__(self, root: Path, files: list[str]):
+        self.root = root
         self.mods: dict[str, _Module] = {}
         for rel in files:
             mod = _parse(root, rel)
@@ -1031,6 +1036,104 @@ class _Indexer:
                     names = frozenset({f"{h}:{f}"}) if (h is not None and f is not None) else None
                     self.write(mod, v, Key("cache", scope, names), store, "dict")
 
+    # -- http_route -----------------------------------------------------------
+
+    def _http_route(self, store: Store) -> None:
+        """The request fields a FastAPI or Flask route handler reads. The writes are a
+        TypeScript or JavaScript client's (ts_writes): no Python code calls its own
+        routes over HTTP here."""
+        from rowan2 import authz  # here: authz imports rowan2.opengrep, which imports this
+
+        inputs = set(store.shapes["requests"])
+        funcs = {}
+        for mod in self.repo.mods.values():
+            for func, cls in _functions(mod.tree):
+                funcs[(mod.rel, func.lineno)] = (mod, func, cls)
+
+        def request_input(mod: _Module, expr: ast.AST) -> str | None:
+            """The text of `request.json` or `request.get_json()`, flask's request."""
+            call = isinstance(expr, ast.Call) and not expr.args and not expr.keywords
+            attr = expr.func if call else expr
+            if not (isinstance(attr, ast.Attribute) and attr.attr in inputs):
+                return None
+            if self.repo.qualify(mod, attr.value) != "flask.request":
+                return None
+            return f"{_dotted(attr)}()" if call else _dotted(attr)
+
+        for rel, line, kind, methods, path in authz.py_routes(self.repo.root):
+            if (rel, line) not in funcs:
+                continue
+            mod, func, cls = funcs[(rel, line)]
+            scopes = [route_scope(m, path) for m in methods.split("/") if m != "ANY"]
+            for scope in scopes:
+                if kind == "fastapi":
+                    for p, default in authz._py_params(func):
+                        head = (_dotted(p.annotation) or "").rsplit(".", 1)[-1]
+                        depends = isinstance(default, ast.Call) and authz._py_name(
+                            default.func
+                        ) in ("Depends", "Security")
+                        if (cls and p.arg in ("self", "cls")) or head in authz.NOT_INPUT or depends:
+                            continue
+                        names = frozenset({p.arg, *self._model_fields(mod, p.annotation)})
+                        self.read(mod, p, Key("http_route", scope, names), store, "param", p.arg)
+                    continue
+                for node in _body_nodes(func):
+                    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                        target, field_expr, shape = node.value, node.slice, "item"
+                    elif (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "get"
+                        and node.args
+                    ):
+                        target, field_expr, shape = node.func.value, node.args[0], "call"
+                    else:
+                        continue
+                    text, name = request_input(mod, target), mod.string(field_expr)
+                    if text and name:
+                        key = Key("http_route", scope, frozenset({name}))
+                        self.read(mod, node, key, store, shape, text if shape == "item" else "get")
+
+    def _model_fields(self, mod: _Module, ann: ast.AST | None) -> set[str]:
+        """The annotated fields of the repo class a parameter is annotated with: a
+        FastAPI body model's fields are the JSON body's."""
+        found = self.repo.definition(self.repo.qualify(mod, ann))
+        if not (found and isinstance(found[1], ast.ClassDef)):
+            return set()
+        return {
+            s.target.id
+            for s in found[1].body
+            if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)
+        }
+
+
+def route_scope(method: str, path: str) -> str:
+    """An http_route key's scope, "POST /api/run": the path without a URL's origin (or a
+    template's leading base URL), its query or a trailing slash, and each path parameter
+    ({id}, :id, <int:id>, a template's substitution) as {*}."""
+    path = re.sub(r"^([a-z][a-z0-9+.-]*://[^/]*|\{\})", "", path).split("?")[0].split("#")[0]
+    parts = ["{*}" if re.fullmatch(r"\{.*\}|:\w+|<[^>]*>", p) else p for p in path.split("/") if p]
+    return f"{method.upper()} /{'/'.join(parts)}"
+
+
+def ts_writes(tables: dict[str, dict], specs: list[Store]) -> list[Access]:
+    """The store writes rowan2/ts/extract.js found in TypeScript and JavaScript files,
+    each under the first store spec of its kind; a kind with no spec is left out."""
+    by_kind = {}
+    for s in specs:
+        by_kind.setdefault(s.kind, s.id)
+    out = []
+    for rel, table in tables.items():
+        for start, end, line, kind, scope, names, shape, name in table.get("stores", []):
+            if kind not in by_kind:
+                continue
+            if kind == "http_route":
+                method, _, path = scope.partition(" ")
+                scope = route_scope(method, path)
+            key = Key(kind, scope, None if names is None else frozenset(names))
+            out.append(Access(rel, start, end, line, key, by_kind[kind], shape, name))
+    return sorted(out)
+
 
 class _OrmFunction:
     """Model instances, field reads and field writes inside one function."""
@@ -1218,6 +1321,8 @@ def sink_patterns(writes: list[Access]) -> list[dict]:
         add(["$R[$K] = $V"])
     if "dict" in by_shape:
         add(["{..., $K: $V, ...}"])
+    if "prop" in by_shape:  # a TypeScript object literal's field, `{ cmd }` included
+        add(["{..., $K: $V, ...}"], "$K", by_shape["prop"])
     if "list" in by_shape:
         add(["[..., $V, ...]", "(..., $V, ...)"])
     return out

@@ -204,6 +204,7 @@ _SHAPES = {  # table -> the type of each field in one row
     "calls": (int, int, int, int, (str, type(None)), (str, type(None)), list, bool),
     "returns": (int, int, str),
     "spans": (int, int, str),
+    "stores": (int, int, int, str, (str, type(None)), (list, type(None)), str, str),
 }
 
 
@@ -231,6 +232,8 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
                 ):
                     return False
                 if name == "funcs" and not all(isinstance(x, str) for x in row[4]):
+                    return False
+                if name == "stores" and not all(isinstance(x, str) for x in row[5] or []):
                     return False
     return True
 

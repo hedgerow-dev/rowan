@@ -103,7 +103,7 @@ def test_resolving_on_demand_finds_the_same_flows(case, monkeypatch):
     """A scan resolves only the calls the walks follow; the flows found and the calls
     counted unresolved are those of a scan with every call resolved."""
     got = _scan(case)
-    monkeypatch.setattr(crossfile, "demand", lambda _r, _s, resolver, _t: (resolver.all(), None))
+    monkeypatch.setattr(crossfile, "demand", lambda _r, _s, resolver, *_: (resolver.all(), None))
     whole = scan(FIXTURES / case, load_rules())
     assert got.findings == whole.findings
     assert got.coverage["python"] == whole.coverage["python"]

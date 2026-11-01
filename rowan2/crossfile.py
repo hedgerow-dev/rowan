@@ -3026,10 +3026,21 @@ class _StoreWalk(_Walk):
         )
 
 
-def _accesses(root: Path, ruleset: RuleSet) -> tuple[list[stores.Access], list[stores.Access]]:
-    """The store writes, and the reads some write could have filled."""
+def _accesses(
+    root: Path, ruleset: RuleSet, ts_tables: dict[str, dict] | None = None
+) -> tuple[list[stores.Access], list[stores.Access]]:
+    """The store writes, Python's and those in the TypeScript resolver's tables, and the
+    Python reads some write could have filled. Only a TypeScript client writes to an
+    http_route, so without one the routes are not looked for."""
+    foreign = stores.ts_writes(ts_tables or {}, ruleset.stores)
+    specs = [
+        s
+        for s in ruleset.stores
+        if s.kind != "http_route" or any(w.key.kind == "http_route" for w in foreign)
+    ]
     files = opengrep.sources(root, {"python"})
-    writes, reads = stores.index(root, files, ruleset.stores) if files else ([], [])
+    writes, reads = stores.index(root, files, specs) if files else ([], [])
+    writes = sorted({*writes, *foreign})
     return writes, [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
 
 
@@ -3043,6 +3054,7 @@ def _second_order(
     accesses: tuple[list[stores.Access], list[stores.Access]] | None = None,
     classes: list[BugClass] | None = None,
     sites: dict[str, dict[str, list[tuple[int, int]]]] | None = None,
+    ts: tuple[list[CallEdge], set[str], dict[str, dict]] | None = None,
 ) -> tuple[list[Finding], set, int]:
     """Findings through stores, and the walks' unresolved calls and bounds hit.
 
@@ -3050,14 +3062,17 @@ def _second_order(
     filled reach a sink of each class, then, for those reads only, whether a real
     source reaches a write of the same key under that class's sanitizers. A store
     with no tainted write is no source, so most store reads never count. `classes`
-    and `sites` replace the ruleset's classes and their sinks (dep_flows)."""
-    writes, reads = accesses or _accesses(root, ruleset)
+    and `sites` replace the ruleset's classes and their sinks (dep_flows). `ts` is the
+    TypeScript resolver's (edges, opaque calls, tables): the writes in those files are
+    walked in TypeScript, from its own real sources, with its own sanitizers."""
+    ts_tables = ts[2] if ts else {}
+    writes, reads = accesses or _accesses(root, ruleset, ts_tables)
     classes = [
         c
         for c in (ruleset.classes if classes is None else classes)
         if c.language == "python" and SourceKind.store in c.source_kinds
     ]
-    if not reads or not classes or not kinds:
+    if not reads or not classes or not (kinds or ts_tables):
         return [], set(), 0
     rwalk = _StoreWalk(root, ruleset, edges, opaque, timeout, classes, reads=reads)
     rwalk.sites = sites
@@ -3072,30 +3087,47 @@ def _second_order(
     if not wanted:
         return [], unresolved, bounded
     by_id = {c.id: c for c in classes}
-    pseudo = [
-        by_id[cid.removesuffix("--store")].model_copy(update={"id": cid}) for cid in sorted(wanted)
-    ]
-    wwalk = _StoreWalk(
-        root,
-        ruleset,
-        edges,
-        opaque,
-        timeout,
-        pseudo,
-        writes={cid: sorted(w) for cid, w in wanted.items()},
-        kinds=kinds,
-    )
-    wwalk.run()
-    unresolved |= wwalk.unresolved
-    bounded += len(wwalk.gaps())
     tainted: dict[tuple[str, stores.Access], tuple] = {}  # (class, write) -> first chain
-    for src, sink, steps, a in wwalk.chains():
-        cls = by_id[src[0].removesuffix("--store")]
-        # A write behind a check that rejects bad values stores only checked ones.
-        if guarded(wwalk.guard_repo, steps, cls.cwe):
+    for lang in ("python", "typescript"):
+        part = {
+            cid: sorted(w for w in ws if (w.file in ts_tables) == (lang == "typescript"))
+            for cid, ws in wanted.items()
+        }
+        part = {cid: ws for cid, ws in part.items() if ws}
+        if not part:
             continue
-        for w in wwalk.wrote(src[0], sink[2:5]):
-            tainted.setdefault((cls.id, w), (steps, a))
+        pseudo = [
+            by_id[cid.removesuffix("--store")].model_copy(update={"id": cid, "language": lang})
+            for cid in sorted(part)
+        ]
+        if lang == "python":
+            wwalk = _StoreWalk(
+                root, ruleset, edges, opaque, timeout, pseudo, writes=part, kinds=kinds
+            )
+        else:
+            ts_edges, ts_opaque, _ = ts
+            wwalk = _StoreWalk(
+                root,
+                ruleset,
+                ts_edges,
+                ts_opaque,
+                timeout,
+                pseudo,
+                writes=part,
+                language="typescript",
+                tables=ts_tables,
+            )
+            wwalk.search()  # its real sources: `kinds` are Python's
+        wwalk.run()
+        unresolved |= wwalk.unresolved
+        bounded += len(wwalk.gaps())
+        for src, sink, steps, a in wwalk.chains():
+            cls = by_id[src[0].removesuffix("--store")]
+            # A write behind a check that rejects bad values stores only checked ones.
+            if guarded(wwalk.guard_repo, steps, cls.cwe):
+                continue
+            for w in wwalk.wrote(src[0], sink[2:5]):
+                tainted.setdefault((cls.id, w), (steps, a))
 
     out = []
     for read, src, _, steps, assumptions in found:
@@ -3245,12 +3277,15 @@ def analyze(
     language: str = "python",
     tables: dict[str, dict] | None = None,
     search: Search | None = None,
+    ts: tuple[list[CallEdge], set[str], dict[str, dict]] | None = None,
 ) -> tuple[list[Finding], Stats]:
     """Findings through calls for the repo at root, leaving out any chain an in-file
     finding already reports (same rule, source and sink). `opaque` is opaque_calls()
     for these edges, and the in-file scan must have run with opaque_sanitizers(opaque).
     `tables` are the resolver's offset tables, for a language other than Python.
-    `search` is demand()'s, when the edges came from it."""
+    `search` is demand()'s, when the edges came from it. `ts`, for Python: the
+    TypeScript resolver's (edges, opaque calls, tables), whose store writes Python
+    reads back (_second_order)."""
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, edges, opaque, timeout, language=language, tables=tables)
     accesses = None
@@ -3267,7 +3302,7 @@ def analyze(
         kinds = {at: set(k) for at, k in walk.kinds.items()}
         with ThreadPoolExecutor(max_workers=1) as pool:
             second = pool.submit(
-                _second_order, root, ruleset, edges, opaque, timeout, kinds, accesses
+                _second_order, root, ruleset, edges, opaque, timeout, kinds, accesses, ts=ts
             )
             walk.follow(files)
             stored, unresolved, bounded = second.result()
@@ -3537,7 +3572,11 @@ class Demand(list):
 
 
 def demand(
-    root: Path, ruleset: RuleSet, resolver: Resolver, timeout: int = 600
+    root: Path,
+    ruleset: RuleSet,
+    resolver: Resolver,
+    timeout: int = 600,
+    ts_tables: dict[str, dict] | None = None,
 ) -> tuple[Demand, Search]:
     """Find the real sources and the store reads first, then resolve only the calls the
     walks follow from them (Demand.reach). Pass the Search to analyze(). Every call the
@@ -3548,7 +3587,7 @@ def demand(
     root = Path(root).resolve()
     walk = _Walk(root, ruleset, [], set(), timeout)
     files = walk.search()
-    writes, reads = _accesses(root, ruleset)
+    writes, reads = _accesses(root, ruleset, ts_tables)
     starts = set()
     for path, start, _ in [*sorted(walk.kinds), *((r.file, r.start, r.end) for r in reads)]:
         qualname = walk.file(path).enclosing(start)
