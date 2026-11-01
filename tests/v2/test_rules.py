@@ -796,3 +796,5 @@ def test_discovery_leaves_out_excluded_paths(tmp_path):
                 "tests/test_app.py",
             ]
     assert len(opengrep.discover(tmp_path, {"python"})[1]) == 5  # and none after
+    with opengrep.excluding(["./tests/"]):  # spelled as a shell path
+        assert "tests/test_app.py" not in opengrep.discover(tmp_path, {"python"})[1]

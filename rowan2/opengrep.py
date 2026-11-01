@@ -115,9 +115,10 @@ _EXCLUDE: tuple[str, ...] = ()  # the --exclude globs of the scan running
 @contextlib.contextmanager
 def excluding(patterns):
     """Within this, discover() and the manifest and model walks (rowan2.deps,
-    rowan2.models) leave out every path an exclude glob matches (is_excluded)."""
+    rowan2.models) leave out every path an exclude glob matches (is_excluded). A
+    leading ./ or trailing / is dropped, so ./tests/ means tests."""
     global _EXCLUDE
-    old, _EXCLUDE = _EXCLUDE, tuple(patterns)
+    old, _EXCLUDE = _EXCLUDE, tuple(p.removeprefix("./").rstrip("/") for p in patterns)
     try:
         yield
     finally:
@@ -132,7 +133,7 @@ def is_excluded(rel: str) -> bool:
         return False
     parts = rel.split("/")
     prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-    return any(fnmatch.fnmatchcase(p, glob.rstrip("/")) for p in prefixes for glob in _EXCLUDE)
+    return any(fnmatch.fnmatchcase(p, glob) for p in prefixes for glob in _EXCLUDE)
 
 
 def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
