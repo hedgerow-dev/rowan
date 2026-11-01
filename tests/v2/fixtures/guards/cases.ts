@@ -520,3 +520,23 @@ function guarded_path_regex_join_sink(p: string) {
   if (!/^[a-z]{1,20}$/.test(p)) throw new Error("bad name");
   return fs.readFileSync(path.join(BASE_DIR, p)); // sink: path.join(BASE_DIR, p)
 }
+
+// Near misses with no kept_* case above (test_foreign_near_miss): kept.
+
+function kept_url_scheme_only(url: string) {
+  // "https://169.254.169.254/" passes.
+  if (new URL(url).protocol !== "https:") return null;
+  return fetch(url); // sink: url
+}
+
+function kept_url_scheme_only_parsed(url: string) {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  return fetch(url); // sink: url
+}
+
+function kept_path_prefix_decoded_sink(p: string) {
+  // "/srv/data/%2e%2e/%2e%2e/etc/passwd" passes, and the sink decodes the "..".
+  if (!path.resolve(p).startsWith(BASE_DIR + "/")) throw new Error("outside");
+  return fs.readFileSync(decodeURIComponent(p)); // sink: decodeURIComponent(p)
+}

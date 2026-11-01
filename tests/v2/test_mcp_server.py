@@ -638,6 +638,35 @@ def test_check_flow_and_explain_report_near_miss_guards(tmp_path, monkeypatch):
 
 
 @needs_opengrep
+@needs_node
+def test_check_flow_and_explain_show_a_typescript_near_miss_on_the_flow(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    app = repo / "app.ts"
+    app.write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        'app.get("/proxy", async (req, res) => {\n'
+        "  const url = String(req.query.url);\n"
+        '  if (new URL(url).protocol !== "https:") return res.sendStatus(400);\n'
+        "  const upstream = await fetch(url);\n"
+        "  res.send(await upstream.text());\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    _call(mcp_server.scan, str(repo))
+    answer = _call(mcp_server.check_flow, str(app), 6)
+    assert answer["flow_found"] is True
+    (flow,) = answer["flows"]
+    notes = [s["note"] for s in flow["flow"] if (s["note"] or "").startswith("near-miss guard")]
+    assert len(notes) == 1 and notes[0].startswith("near-miss guard (url-scheme-only): ")
+    assert [m["kind"] for m in answer["near_miss_guards"]] == ["url-scheme-only"]
+    explained = _call(mcp_server.explain, flow["id"])
+    assert explained["finding"]["flow"] == flow["flow"]
+
+
+@needs_opengrep
 def test_recheck_verifies_edited_file_and_reports_rechecked_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
     repo = tmp_path / "repo"

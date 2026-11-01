@@ -316,6 +316,16 @@ function guardFile(sf) {
           const leaf = { type: true, s: { name: inner.text } };
           return equal ? leaf : { not: leaf };
         }
+        // u.protocol or new URL(x).protocol: only named as a near miss, never a guard.
+        if (ts.isPropertyAccessExpression(of) && of.name.text === "protocol") {
+          const url = unwrap(of.expression);
+          let s = null;
+          if (ts.isIdentifier(url)) s = { name: url.text, host: "prop" };
+          else if (urlOf(url)) s = { name: urlOf(url), host: "direct" };
+          if (s === null) return null;
+          const leaf = { scheme: s };
+          return equal ? leaf : { not: leaf };
+        }
       }
       return null;
     }

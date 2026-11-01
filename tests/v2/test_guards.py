@@ -779,3 +779,53 @@ def test_a_finding_carries_its_near_miss_guard_as_a_flow_step(tmp_path):
     )
     (removed,) = with_near_misses(tmp_path, [kept])
     assert [s.line for s in removed.flow] == [3, 6]
+
+
+# The same near misses for TypeScript and Go, on the kept_* cases of cases.ts and cases.go.
+FOREIGN_NEAR_MISSES = {
+    "cases.ts:kept_path_prefix_without_separator": "prefix-missing-separator",
+    "cases.ts:kept_url_prefix_without_slash": "prefix-missing-separator",
+    "cases.ts:kept_path_prefix_decoded_sink": "decoded-at-sink",
+    "cases.ts:kept_cmd_regex_unanchored": "unanchored-regex",
+    "cases.ts:kept_cmd_regex_end_only": "unanchored-regex",
+    "cases.ts:kept_url_scheme_only": "url-scheme-only",
+    "cases.ts:kept_url_scheme_only_parsed": "url-scheme-only",
+    "cases.ts:kept_reassigned_after_guard": "reassigned-after-guard",
+    "cases.ts:kept_reassigned_in_closure": "reassigned-after-guard",
+    "cases.ts:kept_branch_only_logs": "non-exiting-branch",
+    "cases.go:kept_path_prefix_without_separator": "prefix-missing-separator",
+    "cases.go:kept_url_prefix_without_slash": "prefix-missing-separator",
+    "cases.go:kept_cmd_regex_unanchored": "unanchored-regex",
+    "cases.go:kept_cmd_regex_multiline": "unanchored-regex",
+    "cases.go:kept_url_scheme_only": "url-scheme-only",
+    "cases.go:kept_else_reassigns": "reassigned-after-guard",
+    "cases.go:kept_reassigned_in_closure": "reassigned-after-guard",
+    "cases.go:kept_branch_only_logs": "non-exiting-branch",
+    "cases.go:kept_http_error_without_return": "non-exiting-branch",
+}
+
+
+@pytest.mark.parametrize("name", sorted(FOREIGN_NEAR_MISSES))
+def test_foreign_near_miss(name):
+    from rowan2.guards import explain_near_misses
+
+    misses = explain_near_misses(FIXTURES, FOREIGN_FINDINGS[name])
+    assert [m["kind"] for m in misses] == [FOREIGN_NEAR_MISSES[name]]
+
+
+def test_foreign_guards_that_hold_are_no_near_misses():
+    from rowan2.guards import explain_near_misses
+
+    for name, finding in FOREIGN_FINDINGS.items():
+        if ":guarded_" in name:
+            assert explain_near_misses(FIXTURES, finding) == [], name
+
+
+def test_a_typescript_finding_carries_its_near_miss_guard_as_a_flow_step():
+    from rowan2.guards import with_near_misses
+
+    finding = FOREIGN_FINDINGS["cases.ts:kept_url_scheme_only"]
+    (kept,) = with_near_misses(FIXTURES, [finding])
+    assert len(kept.flow) == 3
+    assert kept.flow[1].snippet == 'if (new URL(url).protocol !== "https:") return null;'
+    assert kept.flow[1].note.startswith("near-miss guard (url-scheme-only): ")

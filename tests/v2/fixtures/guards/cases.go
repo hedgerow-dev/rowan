@@ -519,3 +519,14 @@ func guarded_path_regex_join_sink(p string) {
 	}
 	os.ReadFile(filepath.Join(baseDir, p)) // sink: filepath.Join(baseDir, p)
 }
+
+// Near misses with no kept_* case above (test_foreign_near_miss): kept.
+
+func kept_url_scheme_only(raw string) {
+	// "https://169.254.169.254/" passes.
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return
+	}
+	http.Get(raw) // sink: raw
+}

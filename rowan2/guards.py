@@ -130,21 +130,23 @@ _NEAR_MISS = "near-miss guard"
 
 
 def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
-    """The findings, each Python one with a step before its sink for every check in its
+    """The findings, each with a step before its sink for every check in its
     function that did not guard it (explain_near_misses), so every output shows why.
     A finding given again gets its steps worked out again, so an edited or removed
     guard does not keep the note it had."""
     repo = Repo(Path(root))
-    return [_with_near_misses(root, repo, f) for f in findings]
+    flows = [f for f in findings if f.evidence_tier == EvidenceTier.taint_flow]
+    foreign = _Foreign(Path(root), flows, [])
+    return [_with_near_misses(root, repo, foreign, f) for f in findings]
 
 
-def _with_near_misses(root: Path, repo: "Repo", finding: Finding) -> Finding:
+def _with_near_misses(root: Path, repo: "Repo", foreign: "_Foreign", finding: Finding) -> Finding:
     if finding.evidence_tier != EvidenceTier.taint_flow:
         return finding  # a pattern match has no flow for a guard to miss
     flow = [s for s in finding.flow if not (s.note or "").startswith(_NEAR_MISS)]
     if len(flow) != len(finding.flow):
         finding = finding.model_copy(update={"flow": flow})
-    misses = explain_near_misses(root, finding, repo)
+    misses = explain_near_misses(root, finding, repo, foreign)
     if not misses:
         return finding
     data = opengrep.read_source(Path(root) / finding.sink.file, Path(root)) or b""
@@ -228,11 +230,22 @@ def _is_pure_guard_if(stmt: ast.AST) -> bool:
     return True
 
 
-def explain_near_misses(root: Path, finding: Finding, repo: "Repo | None" = None) -> list[dict]:
+def explain_near_misses(
+    root: Path, finding: Finding, repo: "Repo | None" = None, foreign: "_Foreign | None" = None
+) -> list[dict]:
     """Why dominating or enclosing checks in the sink's function did not guard
     `finding`. Each entry is {"line": int, "kind": str, "reason": str}, ordered
-    by line."""
-    if not finding.flow or not finding.sink.file.endswith(".py"):
+    by line. A TypeScript, JavaScript or Go sink is read through `foreign`."""
+    if not finding.flow:
+        return []
+    if finding.sink.file.endswith(_FOREIGN_EXTS):
+        foreign = foreign or _Foreign(Path(root), [finding], [])
+        facts = foreign.facts(finding.sink.file)
+        try:
+            return _ir_near_misses(facts, finding) if facts else []
+        except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+            return []  # a malformed or too deeply nested form explains nothing
+    if not finding.sink.file.endswith(".py"):
         return []
     repo = repo or Repo(Path(root))
     file = finding.sink.file
@@ -2393,6 +2406,8 @@ def _call_name(call: ast.Call) -> str | None:
 #   {"regex": pattern, "flags"}  matches a literal or constant pattern,
 #   {"type": true}    is a number (Number.isInteger, typeof "number", a Go
 #                     strconv.Atoi that returned no error).
+# {"scheme": s} compares only the scheme of a URL (u.protocol, Go's u.Scheme). It
+# is never a guard, and is only named as a near miss (_ir_near_misses).
 # Any other call is {"call": {"line", "col", "args"}, "nil"?}: its callee's name
 # token, where a call edge starts, and each argument's subject or None. It holds
 # when the call returns true (nil when "nil"), and proves a check only when the
@@ -2581,19 +2596,9 @@ def _ir_guard(
     found, dominating = _ir_dominating(func["body"], sink_line)
     if not found:
         return None
-
-    def ctx_at(stmt: dict) -> _IrCtx:
-        before = [s for s in dominating if s["end"] < stmt["line"]]
-        init = stmt.get("init", [])
-        assigns = [a for s in before for a in s.get("assigns", ())] + init
-        ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, lang, assigns, helper)
-        ctx.direct = direct
-        # Go's `if x := other; ...` tests a new x, not the one the sink reads.
-        shadowed = {t for a in init for t in a["targets"]}
-        ctx.names -= shadowed
-        ctx.collapsed -= shadowed
-        return ctx
-
+    ctx_at = functools.partial(
+        _ir_ctx, func, dominating, var, sink_line, cwe, lang, helper, direct=direct
+    )
     if ret is not None:
         kind = _passes(ret.get("test"), ctx_at(ret))
         if kind:
@@ -2612,6 +2617,212 @@ def _ir_guard(
         kind = _passes(stmt["test"], ctx_at(stmt))
         if kind and not _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
             return kind
+    return None
+
+
+def _ir_ctx(
+    func: dict,
+    dominating: list[dict],
+    var: str,
+    sink_line: int,
+    cwe: str,
+    lang: str,
+    helper,
+    stmt: dict,
+    direct: bool = True,
+) -> "_IrCtx":
+    """What the test of `stmt`, one of `dominating` or around the sink, may assume."""
+    before = [s for s in dominating if s["end"] < stmt["line"]]
+    init = stmt.get("init", [])
+    assigns = [a for s in before for a in s.get("assigns", ())] + init
+    ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, lang, assigns, helper)
+    ctx.direct = direct
+    # Go's `if x := other; ...` tests a new x, not the one the sink reads.
+    shadowed = {t for a in init for t in a["targets"]}
+    ctx.names -= shadowed
+    ctx.collapsed -= shadowed
+    return ctx
+
+
+# Calls at a TypeScript or JavaScript sink that decode their one argument. Go's URL
+# decoders return an error too, so they never sit inside a sink expression.
+_IR_DECODERS = re.compile(r"\b(?:decodeURIComponent|decodeURI|unescape)\(\s*([\w$]+)\s*\)")
+
+
+def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
+    """explain_near_misses on the language-neutral form. Calls to repo functions
+    are not followed, so a helper check is never named."""
+    flow = finding.flow
+    sink_line = flow[-1].line
+    funcs = [f for f in facts["funcs"] if f["start"] <= sink_line <= f["end"]]
+    if not funcs:
+        return []
+    func = max(funcs, key=lambda f: (f["start"], -f["end"]))
+    var = _ir_sink_var(func, flow)
+    if var is None:
+        return []
+    found, dominating = _ir_dominating(func["body"], sink_line)
+    if not found:
+        return []
+    snippet = flow[-1].snippet
+    ctx_at = functools.partial(
+        _ir_ctx,
+        func,
+        dominating,
+        var,
+        sink_line,
+        finding.cwe,
+        facts["lang"],
+        lambda call, i, nil, direct: None,
+        direct=_ir_sink_direct(snippet, var),
+    )
+    decoded = any(m.group(1) == var for m in _IR_DECODERS.finditer(snippet))
+
+    def reassigned(line: int, kind: str) -> dict:
+        return {
+            "line": line,
+            "kind": "reassigned-after-guard",
+            "reason": (
+                f"{kind} guard on '{var}' at line {line} does not hold "
+                f"because '{var}' is reassigned before line {sink_line}"
+            ),
+        }
+
+    out: list[dict] = []
+    seen_lines: set[int] = set()
+    for stmt in dominating:
+        if stmt.get("kind") != "if":
+            continue
+        line = stmt["line"]
+        test = {"not": stmt["test"]}
+        kind = _passes(test, ctx_at(stmt))
+        if not stmt["exits"]:
+            # A check that would hold, but whose branch goes on to the sink. Not one
+            # whose branch replaces the value (a fallback) or may leave on a nested path.
+            if (
+                kind
+                and len(stmt["blocks"]) == 1
+                and not any(n == var and line <= at <= stmt["end"] for n, at, _ in func["stores"])
+                and not _ir_may_leave(stmt["blocks"][0])
+            ):
+                out.append(
+                    {
+                        "line": line,
+                        "kind": "non-exiting-branch",
+                        "reason": (
+                            f"check on '{var}' at line {line} does not return, throw "
+                            f"or exit when it fails, so '{var}' still reaches line {sink_line}"
+                        ),
+                    }
+                )
+                seen_lines.add(line)
+            continue
+        if kind and _ir_reassigned(func, var, stmt["blocks"][0][-1]["end"] - 1, sink_line):
+            out.append(reassigned(line, kind))
+            seen_lines.add(line)
+        elif kind is None:
+            miss = _ir_diagnose(test, line, var, sink_line, ctx_at(stmt))
+            if miss is None and decoded and _passes(test, ctx_at(stmt, direct=True)):
+                miss = {
+                    "line": line,
+                    "kind": "decoded-at-sink",
+                    "reason": (
+                        f"containment guard on '{var}' at line {line} is bypassed "
+                        f"because the sink decodes '{var}' at line {sink_line}"
+                    ),
+                }
+            if miss is not None:
+                out.append(miss)
+                seen_lines.add(line)
+    for stmt in _ir_enclosing_ifs(func["body"], sink_line):
+        if stmt["line"] in seen_lines:
+            continue
+        kind = _passes(stmt["test"], ctx_at(stmt))
+        if kind and _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
+            out.append(reassigned(stmt["line"], kind))
+        elif kind is None:
+            miss = _ir_diagnose(stmt["test"], stmt["line"], var, sink_line, ctx_at(stmt))
+            if miss is not None:
+                out.append(miss)
+    return sorted(out, key=lambda d: d["line"])
+
+
+def _ir_may_leave(block: list[dict]) -> bool:
+    """Some statement in `block`, at any depth, returns or ends a branch that exits."""
+    stack = list(block)
+    while stack:
+        stmt = stack.pop()
+        if stmt.get("kind") == "return" or stmt.get("exits"):
+            return True
+        for sub in stmt.get("blocks", ()):
+            stack += sub
+    return False
+
+
+def _ir_leaves(test: dict | None):
+    """Every leaf of a test, under any not, and or or."""
+    stack = [test]
+    while stack:
+        node = stack.pop()
+        if not node:
+            continue
+        if "not" in node:
+            stack.append(node["not"])
+        elif "and" in node or "or" in node:
+            stack += node.get("and") or node.get("or") or []
+        else:
+            yield node
+
+
+def _ir_diagnose(test: dict, line: int, var: str, sink_line: int, ctx: "_IrCtx") -> dict | None:
+    """_diagnose_test on the neutral form: why `test`, which holds when the value
+    passed, failed _passes."""
+    leaf, negated = test, False
+    while leaf and "not" in leaf:
+        leaf, negated = leaf["not"], not negated
+    subject = (leaf or {}).get("s")
+    if not negated and _ir_tested(subject, ctx) and not subject.get("host"):
+        prefix = leaf.get("prefix")
+        if prefix is not None and ctx.cwe == "CWE-22" and not prefix["sep"]:
+            return {
+                "line": line,
+                "kind": "prefix-missing-separator",
+                "reason": (
+                    f"startsWith check on '{var}' at line {line} lacks a trailing path "
+                    "separator ('/' or path.sep) or constant base, allowing sibling-prefix bypass"
+                ),
+            }
+        if prefix is not None and ctx.cwe == "CWE-918":
+            return {
+                "line": line,
+                "kind": "prefix-missing-separator",
+                "reason": (
+                    f"URL prefix check on '{var}' at line {line} lacks a trailing '/' "
+                    "after the host, allowing host-suffix bypass"
+                ),
+            }
+        if "regex" in leaf:
+            return {
+                "line": line,
+                "kind": "unanchored-regex",
+                "reason": (
+                    f"regex check on '{var}' at line {line} is not anchored to the full "
+                    "string (^...$ without the m flag or top-level alternation, \\A...\\z in Go)"
+                ),
+            }
+    if ctx.cwe == "CWE-918":
+        leaves = list(_ir_leaves(test))
+        if any("scheme" in t and _ir_tested(t["scheme"], ctx) for t in leaves) and not any(
+            (t.get("s") or {}).get("host") for t in leaves
+        ):
+            return {
+                "line": line,
+                "kind": "url-scheme-only",
+                "reason": (
+                    f"URL check on '{var}' at line {line} restricts the scheme but not the "
+                    "host, so any host is still reachable"
+                ),
+            }
     return None
 
 
@@ -3362,6 +3573,15 @@ class _GoFile:
                 }
             if op in ("==", "!=") and right.type == "nil" and left.type == "identifier":
                 leaf = {"var": _gtext(left), "nil": True}
+                return leaf if op == "==" else {"not": leaf}
+            if (
+                op in ("==", "!=")
+                and left.type == "selector_expression"
+                and left.child_by_field_name("operand").type == "identifier"
+                and _gtext(left.child_by_field_name("field")) == "Scheme"
+            ):
+                operand = _gtext(left.child_by_field_name("operand"))
+                leaf = {"scheme": {"name": operand, "host": "prop"}}
                 return leaf if op == "==" else {"not": leaf}
             return None
         if kind == "index_expression":
