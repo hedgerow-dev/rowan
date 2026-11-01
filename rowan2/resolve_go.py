@@ -963,7 +963,16 @@ class _Offsets:
 
 def _file(repo: _Repo, rel: str) -> tuple[dict, list[CallEdge]]:
     data = opengrep.read_source(repo.root / rel, repo.root)
-    table = {"file": rel, "funcs": [], "params": [], "calls": [], "returns": [], "spans": []}
+    # "stores" stays empty: the shape resolve_ts._well_formed checks, but no Go store yet.
+    table = {
+        "file": rel,
+        "funcs": [],
+        "params": [],
+        "calls": [],
+        "returns": [],
+        "spans": [],
+        "stores": [],
+    }
     table["variadic"], table["results"], table["assigns"] = [], [], []
     table["structs"] = []
     if data is None or rel not in repo.ctx:
