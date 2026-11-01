@@ -1050,13 +1050,15 @@ def _scan_npm(repo):
 
 @needs_node
 def test_a_called_npm_package_says_its_api_is_in_use(tmp_path, osv):
-    osv[NPM_ADVISORY["id"]] = NPM_ADVISORY
+    # Published after the PyPI-only vulnerable-function data, which says nothing of npm.
+    osv[NPM_ADVISORY["id"]] = {**NPM_ADVISORY, "published": "2099-01-01T00:00:00Z"}
     (f,) = _scan_npm(_npm_repo(tmp_path, NPM_RENDERS))[0]
     assert f.rule == "dep-npm-vulnerable.CVE-2099-0003"
     assert f.evidence_tier == EvidenceTier.pattern_only
     assert f.sink.file == "package.json"
     assert "package API in use (vulnlib/index.render, app.ts:3)" in f.sink.note
     assert "CVE-specific function unknown" in f.sink.note
+    assert "newer than Rowan's vulnerable-function data" not in f.sink.note
 
 
 @needs_node

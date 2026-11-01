@@ -712,6 +712,15 @@ def test_explain_near_misses_scheme_only_url_checks_and_non_exiting_branches(tmp
         "def logs_only(u):\n"
         '    if u not in ("https://ok.example/a",):\n'
         '        log.warning("unexpected url")\n'
+        "    return requests.get(u)\n\n"
+        "def falls_back(u):\n"
+        '    if u not in ("https://ok.example/a",):\n'
+        '        u = "https://ok.example/a"\n'
+        "    return requests.get(u)\n\n"
+        "def leaves_nested(u, strict):\n"
+        '    if u not in ("https://ok.example/a",):\n'
+        "        if strict:\n"
+        "            raise ValueError(u)\n"
         "    return requests.get(u)\n",
         encoding="utf-8",
     )
@@ -723,6 +732,14 @@ def test_explain_near_misses_scheme_only_url_checks_and_non_exiting_branches(tmp
     for finding, expected_line, expected_kind in cases:
         misses = explain_near_misses(tmp_path, finding)
         assert [(m["line"], m["kind"]) for m in misses] == [(expected_line, expected_kind)]
+    # A fallback replaces the value, and a nested raise may leave: neither is explained.
+    for finding in (
+        _finding("app.py", 19, "u", 22, "requests.get(u)"),
+        _finding("app.py", 24, "u", 28, "requests.get(u)"),
+    ):
+        assert not [
+            m for m in explain_near_misses(tmp_path, finding) if m["kind"] == "non-exiting-branch"
+        ]
 
 
 def test_a_finding_carries_its_near_miss_guard_as_a_flow_step(tmp_path):
@@ -747,3 +764,18 @@ def test_a_finding_carries_its_near_miss_guard_as_a_flow_step(tmp_path):
     # Given again (the MCP fast path re-checks kept findings), it gets no second one.
     (again,) = with_near_misses(tmp_path, [kept])
     assert again.flow == kept.flow
+    # The guard edited in place: its old note goes, the new reason replaces it.
+    src = (tmp_path / "app.py").read_text(encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        src.replace("if u in BLOCKED:", 'if urlparse(u).scheme != "https":'), encoding="utf-8"
+    )
+    (edited,) = with_near_misses(tmp_path, [kept])
+    assert [s.line for s in edited.flow] == [3, 4, 6]
+    assert edited.flow[1].note.startswith("near-miss guard (url-scheme-only): ")
+    # And removed: no step is left behind.
+    (tmp_path / "app.py").write_text(
+        src.replace("    if u in BLOCKED:\n        return None\n", "    pass\n    pass\n"),
+        encoding="utf-8",
+    )
+    (removed,) = with_near_misses(tmp_path, [kept])
+    assert [s.line for s in removed.flow] == [3, 6]

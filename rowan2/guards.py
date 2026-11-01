@@ -132,7 +132,8 @@ _NEAR_MISS = "near-miss guard"
 def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
     """The findings, each Python one with a step before its sink for every check in its
     function that did not guard it (explain_near_misses), so every output shows why.
-    A finding given again keeps the steps it has: one per guard line."""
+    A finding given again gets its steps worked out again, so an edited or removed
+    guard does not keep the note it had."""
     repo = Repo(Path(root))
     return [_with_near_misses(root, repo, f) for f in findings]
 
@@ -140,9 +141,10 @@ def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
 def _with_near_misses(root: Path, repo: "Repo", finding: Finding) -> Finding:
     if finding.evidence_tier != EvidenceTier.taint_flow:
         return finding  # a pattern match has no flow for a guard to miss
+    flow = [s for s in finding.flow if not (s.note or "").startswith(_NEAR_MISS)]
+    if len(flow) != len(finding.flow):
+        finding = finding.model_copy(update={"flow": flow})
     misses = explain_near_misses(root, finding, repo)
-    have = {s.line for s in finding.flow if (s.note or "").startswith(_NEAR_MISS)}
-    misses = [m for m in misses if m["line"] not in have]
     if not misses:
         return finding
     data = opengrep.read_source(Path(root) / finding.sink.file, Path(root)) or b""
@@ -301,8 +303,14 @@ def explain_near_misses(root: Path, finding: Finding, repo: "Repo | None" = None
         if not isinstance(stmt, ast.If):
             continue
         if not _exits(stmt.body):
-            # A check that would hold, but whose branch goes on to the sink.
-            if not stmt.orelse and _classify(stmt.test, ctx):
+            # A check that would hold, but whose branch goes on to the sink. Not one
+            # whose branch replaces the value (a fallback) or may leave on a nested path.
+            if (
+                not stmt.orelse
+                and not _stores(stmt, var)
+                and not any(isinstance(n, ast.stmt) and _exits([n]) for n in ast.walk(stmt))
+                and _classify(stmt.test, ctx)
+            ):
                 out.append(
                     {
                         "line": stmt.lineno,

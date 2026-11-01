@@ -887,7 +887,9 @@ def _finding(
         npm = ecosystem.lower() == "npm"
         package_hits = _npm_hits(edges, name) if npm else _hits(edges, package_symbols, name)
         cve_functions = [s.qualname for s in symbols]
-        if ecosystem.lower() not in ("pypi", "go") and not (npm and edges is not None):
+        # npm is checked only for calls into the package, so without them it is not.
+        checked = ecosystem.lower() in ("pypi", "go") or (npm and edges is not None)
+        if not checked:
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
             why = "calls were not resolved, so reachability was not checked"
@@ -901,7 +903,8 @@ def _finding(
             )
         else:
             why = "CVE-specific function unknown"
-        if why.endswith("CVE-specific function unknown"):
+        # The pack holds PyPI functions only, so it explains no other ecosystem's gap.
+        if ecosystem.lower() == "pypi" and why.endswith("CVE-specific function unknown"):
             why += _newer_than_pack(sca.advisory(str(meta.get("cve_id", ""))))
         flow = [declared.model_copy(update={"note": f"{advisory}; {why}"})]
 
