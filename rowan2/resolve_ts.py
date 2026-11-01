@@ -205,7 +205,9 @@ _SHAPES = {  # table -> the type of each field in one row
     "returns": (int, int, str),
     "spans": (int, int, str),
     "stores": (int, int, int, str, (str, type(None)), (list, type(None)), str, str),
+    "tools": (int, int, int, int, list),
 }
+_TOOL = (str, int, int, str, str, str, str)  # one tool of a "tools" row
 
 
 def _well_formed(tables: dict, files: set[str]) -> bool:
@@ -234,6 +236,13 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
                 if name == "funcs" and not all(isinstance(x, str) for x in row[4]):
                     return False
                 if name == "stores" and not all(isinstance(x, str) for x in row[5] or []):
+                    return False
+                if name == "tools" and not all(
+                    isinstance(t, list)
+                    and len(t) == len(_TOOL)
+                    and all(type(v) is k for v, k in zip(t, _TOOL, strict=True))
+                    for t in row[4]
+                ):
                     return False
     return True
 

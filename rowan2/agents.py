@@ -20,6 +20,11 @@ action. There are two kinds of second half:
   That covers raw SDK tool-calling loops, where the dispatch from the model's
   tool_calls to a function is ordinary dataflow.
 
+The ts-agent-trust-boundary class is joined the same way, from what the TypeScript
+resolver records: the tools table of rowan2/ts/extract.js names, for each model call,
+the repo functions its agent registers as tools, and the cross-file layer walks them
+on the TypeScript edges.
+
 Every finding carries the "model-follows-injection" assumption, because whether
 the model obeys the injected text is the one hop static analysis cannot prove, and
 its base severity is that of the privileged action when that is lower.
@@ -40,6 +45,8 @@ from rowan2.stores import _FUNCS, _dotted, _Module, _Repo
 
 CLASS_ID = "py-agent-trust-boundary"
 PREFIX = CLASS_ID + "."
+TS_CLASS_ID = "ts-agent-trust-boundary"
+TS_PREFIX = TS_CLASS_ID + "."
 
 # Builders that take an agent's tools: callee name -> (keyword, positional index).
 _BUILDERS = {
@@ -480,6 +487,14 @@ def _join(prompt: list[FlowStep], rest: list[FlowStep]) -> list[FlowStep]:
     return steps
 
 
+def _ts_entry(tables: dict[str, dict], step: FlowStep) -> list | None:
+    """The tools row of the innermost model or agent call around a TypeScript prompt
+    sink. Its columns are 0-based, Opengrep's 1-based."""
+    rows = tables.get(step.file, {}).get("tools", [])
+    around = [r for r in rows if (r[0], r[1] + 1) <= (step.line, step.column) < (r[2], r[3] + 1)]
+    return max(around, key=lambda r: (r[0], r[1])) if around else None
+
+
 _PROMPT_NOTE = "into the prompt of a model call; the model may follow injected instructions"
 
 
@@ -491,45 +506,78 @@ def link(
     edges: list[CallEdge],
     opaque: set[str],
     timeout: int,
+    ts: tuple[list[CallEdge], set[str], dict[str, dict]] | None = None,
 ) -> tuple[list[Finding], int]:
     """The findings with the raw prompt flows replaced by the trust-boundary findings
     they are the first half of, and the resource bounds the tools' privilege walk hit.
     `files` are the Python files scanned; `edges`, `opaque` and `timeout` go to the
-    cross-file layer for that walk."""
-    raw = [f for f in findings if f.rule.startswith(PREFIX)]
-    kept = [f for f in findings if not f.rule.startswith(PREFIX)]
+    cross-file layer for that walk. `ts` is the TypeScript resolver's (edges, opaque
+    calls, tables); without it the TypeScript prompt flows are dropped."""
+    raw = [f for f in findings if f.rule.startswith((PREFIX, TS_PREFIX))]
+    kept = [f for f in findings if not f.rule.startswith((PREFIX, TS_PREFIX))]
     if not raw:
         return kept, 0
-    cls = next(c for c in ruleset.classes if c.id == CLASS_ID)
-    others = [c for c in ruleset.classes if c.language == cls.language and c.id != CLASS_ID]
-    index = _Index(Path(root), files)
+    by_id = {c.id: c for c in ruleset.classes}
+
+    def others(cls_id: str) -> list:
+        lang = by_id[cls_id].language
+        return [c for c in ruleset.classes if c.language == lang and c.id != cls_id]
+
     replies: dict[tuple[str, int, int | None], list[Finding]] = {}
     for g in kept:
         if g.rule.endswith(".llm_output"):
             first = g.flow[0]
             replies.setdefault((first.file, first.line, first.column), []).append(g)
 
-    halves = []  # (prompt finding, module, model call, registrations)
+    halves = []  # (prompt finding, (file, line, column) of the model call, registrations)
+    py = [f for f in raw if f.rule.startswith(PREFIX)]
+    if py:
+        index = _Index(Path(root), files)
+        for f in py:
+            mod = index.module(f.sink.file)
+            call = index.entry_call(mod, f.sink) if mod else None
+            if call is not None:
+                at = (mod.rel, call.lineno, index.column(mod, call))
+                halves.append((f, at, index.registrations(mod, call)))
+    ts_edges, ts_opaque, tables = ts or ([], set(), {})
     for f in raw:
-        mod = index.module(f.sink.file)
-        call = index.entry_call(mod, f.sink) if mod else None
-        if call is not None:
-            halves.append((f, mod, call, index.registrations(mod, call)))
-    funcs = {(r.tool_file, r.tool_qualname) for _, _, _, regs in halves for r in regs}
+        row = _ts_entry(tables, f.sink) if f.rule.startswith(TS_PREFIX) else None
+        if row is not None:
+            regs = {_Registration(t[0], t[1], t[2] + 1, *t[3:], "") for t in row[4]}
+            regs = sorted(regs, key=lambda r: (r.file, r.line, r.column, r.tool_qualname))
+            halves.append((f, (f.sink.file, row[0], row[1] + 1), regs))
+
+    py_funcs, ts_funcs = set(), set()
+    for f, _, regs in halves:
+        funcs = ts_funcs if f.rule.startswith(TS_PREFIX) else py_funcs
+        funcs.update((r.tool_file, r.tool_qualname) for r in regs)
     privileged, bounds = {}, 0
-    if funcs:
+    if py_funcs:
         privileged, bounds = crossfile.privileged(
-            root, ruleset, edges, opaque, timeout, funcs, others
+            root, ruleset, edges, opaque, timeout, py_funcs, others(CLASS_ID)
         )
+    if ts_funcs:
+        found, n = crossfile.privileged(
+            root,
+            ruleset,
+            ts_edges,
+            ts_opaque,
+            timeout,
+            ts_funcs,
+            others(TS_CLASS_ID),
+            "typescript",
+            tables,
+        )
+        privileged, bounds = {**privileged, **found}, bounds + n
 
     out: dict[str, Finding] = {}
-    for f, mod, call, regs in halves:
-        key = (mod.rel, call.lineno, index.column(mod, call))
+    for f, key, regs in halves:
+        cls = by_id[TS_CLASS_ID if f.rule.startswith(TS_PREFIX) else CLASS_ID]
         prompt = [*f.flow[:-1], f.sink.model_copy(update={"note": _PROMPT_NOTE})]
         assumption = Assumption(
             kind="model-follows-injection",
-            file=mod.rel,
-            line=call.lineno,
+            file=key[0],
+            line=key[1],
             detail="the model is assumed to follow instructions injected into its prompt",
         )
         joined = []

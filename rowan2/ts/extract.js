@@ -768,6 +768,12 @@ const classes = new Map(); // class node -> {file, qualname, line} of its implic
 const byName = new Map(); // name -> [declared entries], for the name-match fallback
 const kinds = new Set(); // repo class and interface declarations, for subclass overrides
 const tableOf = new Map(); // repo-relative file -> its table
+// Callees that may be a model or agent call, as rowan2.agents._ENTRY lists Python's.
+const MODEL_CALLS = new Set([
+  "generateText", "streamText", "generate", "stream", "invoke", "streamEvents", "run", "create",
+  "toolRunner",
+]);
+const modelCalls = []; // {table, node, off}: the calls the tools table describes (Agent tools)
 
 for (const rel of input.files) {
   const sf = program.getSourceFile(path.join(root, rel));
@@ -775,7 +781,7 @@ for (const rel of input.files) {
   const off = new Offsets(sf);
   const module = moduleName(rel);
   const table = {
-    file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [], stores: [],
+    file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [], stores: [], tools: [],
   };
   const used = new Set(); // qualnames in this file
   files.push(table);
@@ -918,6 +924,7 @@ for (const rel of input.files) {
     if (token !== null) key = off.lineCol(token.getStart(sf));
     else key = off.lineCol(callee.getStart(sf));
     const tokenText = token === null ? null : token.text;
+    if (MODEL_CALLS.has(tokenText)) modelCalls.push({ table, node, off });
     table.calls.push([
       off.byte(node.getStart(sf)), off.byte(node.getEnd()), key[0], key[1], tokenText, receiver, args, star,
     ]);
@@ -956,6 +963,165 @@ for (const rel of input.files) {
   }
 
   sf.forEachChild((c) => visit(c, []));
+}
+
+// ---------------------------------------------------------------------------
+// Agent tools
+//
+// For rowan2.agents, each call named in MODEL_CALLS with the repo functions its agent
+// can run as tools: [line, col, end line, end col, tools], each tool [file, line, col,
+// snippet, agent, tool file, tool qualname], the first four where it was registered.
+// An agent's tools are the elements of a `tools` field of an object the call, or the
+// call that built the agent, takes (the AI SDK's generateText and agent classes,
+// LangGraph.js createReactAgent, the OpenAI Agents SDK's Agent, Anthropic's
+// toolRunner), and of bindTools' argument. A tool runs the function in its execute,
+// func or run field, or LangChain's tool(fn, options) runs fn. A library tool has no
+// function in the repo, so it is no row.
+// ---------------------------------------------------------------------------
+
+const TOOL_WRAPPERS = new Set(["tool", "betaZodTool", "betaTool", "DynamicStructuredTool", "DynamicTool"]);
+const TOOL_FIELDS = ["execute", "func", "run"];
+const SAME_AGENT = new Set(["withConfig", "withRetry", "withFallbacks"]); // the same agent's tools
+const TOOL_DEPTH = 4;
+
+function strip(e) {
+  e = unwrap(e);
+  while (ts.isAwaitExpression(e)) e = unwrap(e.expression);
+  return e;
+}
+
+// The declarations of a name; for `{ x }` shorthand, those of the variable x.
+function valueDeclarations(id) {
+  const p = id.parent;
+  if (!ts.isShorthandPropertyAssignment(p) || p.name !== id) return declarations(id);
+  let sym = checker.getShorthandAssignmentValueSymbol(p);
+  if (sym !== undefined && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  return sym?.declarations ?? [];
+}
+
+// What a name was initialized to, or null.
+function initializer(id) {
+  for (const d of valueDeclarations(id)) {
+    if (ts.isVariableDeclaration(d) && d.initializer !== undefined) return d.initializer;
+  }
+  return null;
+}
+
+// The value of an object literal's `name` field (a method is its own value), or undefined.
+function objectField(obj, name) {
+  obj = obj === undefined ? undefined : strip(obj);
+  if (obj === undefined || !ts.isObjectLiteralExpression(obj)) return undefined;
+  for (const p of obj.properties) {
+    if (propertyName(p.name) !== name) continue;
+    if (ts.isPropertyAssignment(p)) return p.initializer;
+    if (ts.isShorthandPropertyAssignment(p)) return p.name;
+    if (ts.isMethodDeclaration(p)) return p;
+  }
+  return undefined;
+}
+
+// [registration, tool] pairs of a tools value: an array's elements, an object's values.
+function toolList(expr, depth) {
+  expr = strip(expr);
+  if (depth > TOOL_DEPTH) return [];
+  if (ts.isIdentifier(expr)) {
+    const init = initializer(expr);
+    return init === null ? [] : toolList(init, depth + 1);
+  }
+  const out = [];
+  if (ts.isArrayLiteralExpression(expr)) {
+    for (const e of expr.elements) {
+      if (ts.isSpreadElement(e)) out.push(...toolList(e.expression, depth + 1));
+      else out.push([e, e]);
+    }
+  } else if (ts.isObjectLiteralExpression(expr)) {
+    for (const p of expr.properties) {
+      if (ts.isPropertyAssignment(p)) out.push([p, p.initializer]);
+      else if (ts.isShorthandPropertyAssignment(p)) out.push([p, p.name]);
+      else if (ts.isSpreadAssignment(p)) out.push(...toolList(p.expression, depth + 1));
+    }
+  }
+  return out;
+}
+
+// [registration, tool, agent name] for the tools of an agent expression.
+function agentTools(expr, depth) {
+  expr = strip(expr);
+  if (depth > TOOL_DEPTH) return [];
+  if (ts.isIdentifier(expr)) {
+    const init = initializer(expr);
+    return init === null ? [] : agentTools(init, depth + 1).map(([r, t]) => [r, t, expr.text]);
+  }
+  if (!ts.isCallExpression(expr) && !ts.isNewExpression(expr)) return [];
+  const callee = strip(expr.expression);
+  const agent = callee.getText().replace(/\s+/g, "");
+  const args = expr.arguments ?? [];
+  const out = [];
+  for (const a of args) {
+    const tools = objectField(a, "tools");
+    if (tools !== undefined) out.push(...toolList(tools, 0).map(([r, t]) => [r, t, agent]));
+  }
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    if (method === "bindTools" && args.length) out.push(...toolList(args[0], 0).map(([r, t]) => [r, t, agent]));
+    if (method === "bindTools" || SAME_AGENT.has(method)) out.push(...agentTools(callee.expression, depth + 1));
+  }
+  return out;
+}
+
+// The repo functions ({file, qualname}) a tool expression runs.
+function toolFunctions(expr, depth) {
+  expr = strip(expr);
+  if (depth > TOOL_DEPTH) return [];
+  if (isFunctionLike(expr)) return declared.has(expr) ? [declared.get(expr)] : [];
+  if (ts.isIdentifier(expr)) {
+    const out = [];
+    for (const d of valueDeclarations(expr)) {
+      const fn = functionTarget(d);
+      if (fn !== null && declared.has(fn)) out.push(declared.get(fn));
+      else if (ts.isVariableDeclaration(d) && d.initializer !== undefined) {
+        out.push(...toolFunctions(d.initializer, depth + 1));
+      }
+    }
+    return out;
+  }
+  if (!ts.isCallExpression(expr) && !ts.isNewExpression(expr)) return [];
+  const callee = strip(expr.expression);
+  const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : null;
+  if (!TOOL_WRAPPERS.has(name)) return [];
+  const args = expr.arguments ?? [];
+  for (const key of TOOL_FIELDS) {
+    const fn = objectField(args[0], key);
+    if (fn !== undefined) return toolFunctions(fn, depth + 1);
+  }
+  return name === "tool" && args.length >= 2 ? toolFunctions(args[0], depth + 1) : [];
+}
+
+const offsetsOf = new Map(); // source file -> {rel, off}, or null outside the repo's files
+for (const call of modelCalls) {
+  const callee = unwrap(call.node.expression);
+  const found = agentTools(call.node, 0);
+  if (ts.isPropertyAccessExpression(callee)) found.push(...agentTools(callee.expression, 1));
+  else if (ts.isIdentifier(callee) && callee.text === "run" && call.node.arguments.length) {
+    found.push(...agentTools(call.node.arguments[0], 1)); // the OpenAI Agents SDK's run(agent, input)
+  }
+  const tools = [];
+  for (const [reg, tool, agent] of found) {
+    const sf = reg.getSourceFile();
+    if (!offsetsOf.has(sf)) {
+      const rel = path.relative(root, sf.fileName).split(path.sep).join("/");
+      offsetsOf.set(sf, tableOf.has(rel) ? { rel, off: new Offsets(sf) } : null);
+    }
+    const at = offsetsOf.get(sf);
+    if (at === null) continue;
+    const [line, col] = at.off.lineCol(reg.getStart(sf));
+    const snippet = reg.getText(sf).replace(/\s+/g, " ");
+    for (const fn of toolFunctions(tool, 0)) tools.push([at.rel, line, col, snippet, agent, fn.file, fn.qualname]);
+  }
+  const sf = call.node.getSourceFile();
+  call.table.tools.push([
+    ...call.off.lineCol(call.node.getStart(sf)), ...call.off.lineCol(call.node.getEnd()), tools,
+  ]);
 }
 
 // ---------------------------------------------------------------------------

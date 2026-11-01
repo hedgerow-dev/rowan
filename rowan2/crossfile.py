@@ -3220,11 +3220,14 @@ def privileged(
     timeout: int,
     funcs: set[tuple[str, str]],
     classes: list[BugClass],
+    language: str = "python",
+    tables: dict[str, dict] | None = None,
 ) -> tuple[dict[tuple[str, str], tuple[BugClass, list[FlowStep], list]], int]:
     """For each (file, qualname) in `funcs` whose parameter reaches a sink of one of
     `classes`: that class, the flow steps from the parameter to the sink, and the
     assumptions made. One chain per function: the most severe class, then the
-    first chain found. With it, the resource bounds the walk hit (for coverage)."""
+    first chain found. With it, the resource bounds the walk hit (for coverage).
+    `tables` are the resolver's offset tables, for a language other than Python."""
     if not funcs:
         return {}, 0
     root = Path(root).resolve()
@@ -3233,7 +3236,9 @@ def privileged(
             edges.down(funcs)
         except LangserverError:  # what was resolved is kept; the rest counts as unresolved
             edges[:] = edges.resolver.edges()
-    walk = _PrivilegeWalk(root, ruleset, edges, opaque, timeout, classes, funcs=funcs)
+    walk = _PrivilegeWalk(
+        root, ruleset, edges, opaque, timeout, classes, language, tables, funcs=funcs
+    )
     walk.run()
     out: dict[tuple[str, str], tuple[BugClass, list[FlowStep], list]] = {}
     chains = sorted(

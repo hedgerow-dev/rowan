@@ -1,0 +1,126 @@
+# The agent trust boundary in TypeScript and JavaScript, as py-agent-trust-boundary
+# is in Python: the taint rules generated from this spec find a flow from an
+# untrusted source into the prompt or messages of a model call, and rowan2.agents
+# keeps it only when the model call's agent registers a tool whose parameter
+# reaches a sink of another class (the tools table of rowan2/ts/extract.js, then
+# the cross-file layer's parameter-to-sink chains), or the same call's reply flows
+# to such a sink. Rowan reports nothing from these sinks on their own.
+#
+# Opengrep resolves `import { generateText } from "ai"` to the module name, so
+# `ai.generateText` matches it. A scoped package name such as @openai/agents
+# cannot be written that way, so its import is matched instead.
+
+id: ts-agent-trust-boundary
+language: typescript
+cwe: CWE-1427
+base_severity: critical
+sink_class: prompt
+# The Python class's file and store kinds have no TypeScript source yet.
+source_kinds: [http_input, tool_param]
+message: >
+  Content an attacker can control reaches the prompt of a model that can run
+  a privileged tool, so injected instructions can make the model run it. Keep
+  untrusted content out of the instructions, give this agent a less
+  privileged tool, or require approval before the tool runs.
+
+sinks:
+  - id: ai-sdk-prompt
+    reason: >
+      The Vercel AI SDK's generateText and streamText take the prompt as
+      prompt: or the conversation as messages:, and run the tools: given in
+      the same call. Import-qualified, as the ts-ai-sdk-generate-text source
+      is.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: 'ai.generateText({..., prompt: $IN, ...})'
+            - pattern: 'ai.generateText({..., messages: $IN, ...})'
+            - pattern: 'ai.streamText({..., prompt: $IN, ...})'
+            - pattern: 'ai.streamText({..., messages: $IN, ...})'
+        - focus-metavariable: $IN
+
+  - id: ai-sdk-agent
+    reason: >
+      The Vercel AI SDK's agent class (Experimental_Agent in v5, ToolLoopAgent
+      in v6) takes its tools when built and the prompt or messages on generate
+      and stream. The agent must be built from one of those classes, because
+      generate and stream are common method names.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            $AGENT = new $CTOR(...)
+            ...
+        - metavariable-pattern:
+            metavariable: $CTOR
+            pattern-either:
+              - pattern: ai.Experimental_Agent
+              - pattern: ai.ToolLoopAgent
+        - pattern-either:
+            - pattern: '$AGENT.generate({..., prompt: $IN, ...})'
+            - pattern: '$AGENT.generate({..., messages: $IN, ...})'
+            - pattern: '$AGENT.stream({..., prompt: $IN, ...})'
+            - pattern: '$AGENT.stream({..., messages: $IN, ...})'
+        - focus-metavariable: $IN
+
+  - id: langchain-invoke
+    reason: >
+      LangChain.js runnables, agents and compiled LangGraph.js graphs take the
+      prompt (a string, a messages list or an input object) as the first
+      argument of invoke, stream and streamEvents. The receiver must look like
+      a model, chain, agent or graph, as py-agent-trust-boundary's
+      langchain-invoke sink requires, because an AWS Lambda client has an
+      invoke too.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $LLM.invoke($IN, ...)
+            - pattern: $LLM.stream($IN, ...)
+            - pattern: $LLM.streamEvents($IN, ...)
+        - metavariable-regex:
+            metavariable: $LLM
+            regex: (?i)(llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude)
+        - focus-metavariable: $IN
+
+  - id: openai-agents-run
+    reason: >
+      The OpenAI Agents SDK for JavaScript runs an agent with run(agent,
+      input), the input being the task text or the conversation. The run
+      function must be imported from @openai/agents.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            import { ..., run, ... } from "@openai/agents";
+            ...
+        - pattern: run($AGENT, $IN, ...)
+        - focus-metavariable: $IN
+
+  - id: anthropic-messages
+    reason: >
+      The Anthropic TypeScript SDK's messages.create takes the conversation as
+      messages:. `max_tokens` is required by that API and separates it from
+      Twilio's client.messages.create, as the ts-anthropic-messages source
+      does. The beta toolRunner takes the same request and runs the tools in
+      it, and its name is specific enough on its own.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: '$CLIENT.messages.create({..., messages: $IN, ...})'
+            - pattern: '$CLIENT.messages.create({..., max_tokens: $MAX, ...})'
+            - focus-metavariable: $IN
+        - patterns:
+            - pattern: '$CLIENT.beta.messages.toolRunner({..., messages: $IN, ...})'
+            - focus-metavariable: $IN
+
+# Paths are relative to tests/v2/fixtures/rules. As for py-agent-trust-boundary,
+# the sink marked `// expect:` is the privileged tool's own sink (or the sink the
+# reply reaches), and every vulnerable case is a directory under cross_file/,
+# because the tool's privilege is established through the call resolver's edges.
+fixtures:
+  vulnerable:
+    - agent/cross_file/ts_ai_sdk_shell_tool
+    - agent/cross_file/ts_langgraph_react_agent
+    - agent/cross_file/ts_openai_agents_run
+    - agent/cross_file/ts_anthropic_reply_exec
+  safe:
+    - agent/cross_file/ts_safe_read_only_tool
+    - agent/cross_file/ts_safe_prompt_without_tools

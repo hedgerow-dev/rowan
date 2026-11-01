@@ -9,6 +9,7 @@ import pytest
 
 from rowan2 import agents, crossfile, opengrep
 from rowan2.resolve_py import LangserverError, find_langserver
+from rowan2.resolve_ts import ResolverError, find_node
 from rowan2.rules import load_rules
 from rowan2.scan import scan
 from rowan2.schema import Finding, FlowStep, Severity, SourceKind, StepKind
@@ -453,3 +454,93 @@ def test_poisoned_vector_store_reaches_a_code_tool_through_the_prompt():
     assert f.flow[0].kind == StepKind.source
     assert f.flow[-1].kind == StepKind.sink
     assert all(s.kind == StepKind.propagate for s in f.flow[1:-1])
+
+
+# ── TypeScript and JavaScript, end to end ───────────────────────────────
+
+
+def _have_node() -> bool:
+    try:
+        find_node()
+    except ResolverError:
+        return False
+    return True
+
+
+needs_ts_engines = pytest.mark.skipif(
+    opengrep.find_opengrep() is None or not _have_node(),
+    reason="needs Opengrep and a Node runtime (set ROWAN2_NODE)",
+)
+
+TS_TOOL = (
+    'import { tool } from "ai";\n'
+    'import { exec } from "child_process";\n'
+    'import { z } from "zod";\n\n'
+    "export const bash = tool({\n"
+    '  description: "Run a shell command",\n'
+    "  inputSchema: z.object({ cmd: z.string() }),\n"
+    "  execute: async ({ cmd }) => {\n"
+    "    exec(cmd);\n"
+    '    return "ok";\n'
+    "  },\n"
+    "});\n\n"
+    "export const shout = tool({\n"
+    '  description: "Upper-case some text",\n'
+    "  inputSchema: z.object({ text: z.string() }),\n"
+    "  execute: async ({ text }) => text.toUpperCase(),\n"
+    "});\n"
+)
+TS_APP = (
+    'import express from "express";\n'
+    'import { generateText } from "ai";\n'
+    'import { openai } from "@ai-sdk/openai";\n'
+    'import { bash, shout } from "./tools";\n\n'
+    "const app = express();\n"
+    'app.get("/ask", async (req, res) => {\n'
+    "  const { text } = await generateText({\n"
+    '    model: openai("gpt-4o"),\n'
+    "    prompt: String(req.query.q),\n"
+    "    tools: { TOOLS },\n"
+    "  });\n"
+    "  res.send(text);\n"
+    "});\n"
+)
+
+
+def _ts_scan(tmp_path: Path, tools: str, app: str = TS_APP) -> list[Finding]:
+    (tmp_path / "tools.ts").write_text(TS_TOOL, encoding="utf-8")
+    (tmp_path / "app.ts").write_text(app.replace("TOOLS", tools), encoding="utf-8")
+    result = scan(tmp_path, load_rules())
+    return [f for f in result.findings if f.rule.startswith(agents.TS_PREFIX)]
+
+
+@needs_ts_engines
+def test_ts_prompt_reaches_a_shell_tool_of_generate_text(tmp_path):
+    (f,) = _ts_scan(tmp_path, "bash, shout")
+    assert f.rule == "ts-agent-trust-boundary.http_input"
+    assert f.cwe == "CWE-1427"
+    assert [(s.file, s.note) for s in f.flow if s.note] == [
+        ("app.ts", agents._PROMPT_NOTE),
+        ("app.ts", "registered as a tool of generateText"),
+        ("tools.ts", "tool argument chosen by the model"),
+    ]
+    assert (f.sink.file, f.sink.line) == ("tools.ts", 9)
+    assert [a.kind for a in f.assumptions] == ["model-follows-injection"]
+
+
+@needs_ts_engines
+def test_ts_prompt_flow_with_only_a_read_only_tool_is_dropped(tmp_path):
+    assert _ts_scan(tmp_path, "shout") == []
+
+
+@needs_ts_engines
+def test_ts_model_reply_to_exec_joins_the_prompt_flow(tmp_path):
+    app = 'import { execSync } from "child_process";\n' + TS_APP.replace(
+        "res.send(text)", "execSync(text)"
+    )
+    (f,) = _ts_scan(tmp_path, "shout", app)
+    assert [(s.file, s.note) for s in f.flow if s.note] == [
+        ("app.ts", agents._PROMPT_NOTE),
+        ("app.ts", "the model's reply"),
+    ]
+    assert (f.sink.file, f.sink.line) == ("app.ts", 14)

@@ -209,8 +209,9 @@ def _scan_dir(
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.
     try:
+        ts = (ts_edges, ts_opaque, ts_tables) if ts_edges is not None else None
         findings, bounds = agents.link(
-            target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout
+            target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout, ts
         )
         # Dependency CVEs, reachable through the same resolver and exploitable through
         # the same walks (rowan2.deps).
