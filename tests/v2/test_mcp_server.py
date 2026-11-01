@@ -752,3 +752,36 @@ def test_check_flow_after_a_config_edit_rescans_in_full(tmp_path, monkeypatch):
     answer = _call(mcp_server.check_flow, str(vuln), _line_of(vuln, "os.system"))
     assert rescans == [1]
     assert answer["flow_found"] is False
+
+
+@needs_opengrep
+@needs_node
+def test_recheck_of_a_guard_on_a_typescript_clients_python_tool(tmp_path, monkeypatch):
+    # The store finding's write is in TypeScript; a guard-only edit to the Python tool
+    # still comes from the fast path, both ways.
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    server = (
+        "import os\nfrom mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n\n"
+        "@mcp.tool()\ndef exec_cmd(cmd: str) -> str:\n    os.system(cmd)\n    return 'ok'\n"
+    )
+    client = (
+        'import express from "express";\n\nconst app = express();\n\n'
+        'app.post("/go", async (req, res) => {\n  const cmd = req.body.cmd;\n'
+        '  await client.callTool({ name: "exec_cmd", arguments: { cmd } });\n'
+        '  res.send("ok");\n});\n'
+    )
+    repo = tmp_path / "repo"
+    for rel, text in {"app/__init__.py": "", "app/server.py": server, "web/c.ts": client}.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    tool = repo / "app/server.py"
+    _call(mcp_server.scan, str(repo))
+    assert _call(mcp_server.check_flow, str(tool), _line_of(tool, "os.system"))["flow_found"]
+
+    monkeypatch.setattr(mcp_server, "run_scan", lambda *a, **k: pytest.fail("full rescan"))
+    guard = "    if cmd not in ('ls', 'pwd'):\n        return 'no'\n"
+    tool.write_text(server.replace("    os.system", guard + "    os.system"), encoding="utf-8")
+    answer = _call(mcp_server.recheck, str(tool), _line_of(tool, "os.system"))
+    assert answer["flow_found"] is False
+    tool.write_text(server, encoding="utf-8")
+    assert _call(mcp_server.recheck, str(tool), _line_of(tool, "os.system"))["flow_found"]
