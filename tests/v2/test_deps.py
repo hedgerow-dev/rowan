@@ -959,6 +959,9 @@ def _scan_go(repo):
     return deps.scan_deps(repo, None, network=True, go_edges=edges)
 
 
+needs_go_engine = pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+
+
 def test_called_vulnerable_go_function_is_artifact_verified(tmp_path, osv):
     osv[GO_ADVISORY["id"]] = GO_ADVISORY
     (f,) = _scan_go(_go_repo(tmp_path, GO_PARSES))[0]
@@ -991,9 +994,58 @@ def test_without_go_edges_a_go_finding_says_calls_were_not_resolved(tmp_path, os
 def test_scan_with_sca_checks_go_reachability(tmp_path, osv):
     osv[GO_ADVISORY["id"]] = GO_ADVISORY
     result = scan(_go_repo(tmp_path, GO_PARSES), load_rules(), sca=True, cache=False)
-    (f,) = [f for f in result.findings if f.rule.startswith("dep-go-")]
-    assert f.evidence_tier == EvidenceTier.artifact_verified
+    (f,) = [f for f in result.findings if f.rule.startswith("dep-")]
+    # r.Body is request input: the call is reached, and so is its argument.
+    assert f.rule == "dep-taint.CVE-2099-0002.http_input"
     assert (f.sink.file, f.sink.line) == ("main.go", 10)
+
+
+GO_HANDLER = (
+    'package main\n\nimport (\n\t"net/http"\n\t"regexp"\n\t"strings"\n\n'
+    '\t"golang.org/x/net/html"\n)\n\nvar nameRE = regexp.MustCompile(`^[a-z]+$`)\n\n'
+    "func handle(w http.ResponseWriter, r *http.Request) {\n"
+    '\tq := r.URL.Query().Get("q")\n'
+    "\t// guard\n"
+    "\thtml.Parse(strings.NewReader(%s))\n"
+    "}\n"
+)
+GO_GUARD = "if !nameRE.MatchString(q) {\n\t\treturn\n\t}"
+
+
+def _dep_findings(repo):
+    result = scan(repo, load_rules(), sca=True, cache=False)
+    return [f for f in result.findings if f.rule.startswith("dep-")]
+
+
+@needs_go_engine
+def test_a_go_call_given_a_constant_is_artifact_verified_and_checked(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    (f,) = _dep_findings(_go_repo(tmp_path, GO_HANDLER % '"<p>"'))
+    assert f.rule == "dep-go-vulnerable.CVE-2099-0002"
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("main.go", 16)
+    assert "called, no untrusted input found" in f.sink.note
+
+
+@needs_go_engine
+def test_request_input_reaching_a_vulnerable_go_function_is_taint_flow(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    (f,) = _dep_findings(_go_repo(tmp_path, GO_HANDLER % "q"))
+    assert f.rule == "dep-taint.CVE-2099-0002.http_input"
+    assert f.evidence_tier == EvidenceTier.taint_flow
+    assert (f.flow[0].file, f.flow[0].line, f.flow[0].kind) == ("main.go", 14, StepKind.source)
+    assert (f.sink.file, f.sink.line) == ("main.go", 16)
+    assert "untrusted input reaches golang.org/x/net/html.Parse" in f.sink.note
+
+
+@needs_go_engine
+def test_a_guarded_go_flow_is_not_taint_flow(tmp_path, osv):
+    osv[GO_ADVISORY["id"]] = GO_ADVISORY
+    code = (GO_HANDLER % "q").replace("// guard", GO_GUARD)
+    (f,) = _dep_findings(_go_repo(tmp_path, code))
+    assert f.rule == "dep-go-vulnerable.CVE-2099-0002"
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert "called, no untrusted input found" in f.sink.note
 
 
 def test_discovery_leaves_out_excluded_manifests(tmp_path):
@@ -1038,7 +1090,10 @@ def _npm_repo(tmp_path, code: str, name: str = "vulnlib", types: str = "vulnlib"
     pkg = tmp_path / "node_modules" / types
     pkg.mkdir(parents=True)
     (pkg / "package.json").write_text(json.dumps({"name": types, "version": "1.1.0"}))
-    (pkg / "index.d.ts").write_text("export declare function render(s: string): string;\n")
+    (pkg / "index.d.ts").write_text(
+        "export declare function render(s: string): string;\n"
+        "export declare function escape(s: string): string;\n"
+    )
     (tmp_path / "app.ts").write_text(code)
     return tmp_path
 
@@ -1098,3 +1153,95 @@ def test_scan_with_sca_checks_npm_package_reachability(tmp_path, osv):
     result = scan(_npm_repo(tmp_path, NPM_RENDERS), load_rules(), sca=True, cache=False)
     (f,) = [f for f in result.findings if f.rule.startswith("dep-npm-vulnerable")]
     assert "package API in use (vulnlib/index.render, app.ts:3)" in f.sink.note
+
+
+# The same advisory with the vulnerable function in its structured data, as Go's
+# records have it (OSV's npm records do not, today).
+NPM_SYMBOLS = {
+    **NPM_ADVISORY,
+    "affected": [
+        {
+            **NPM_ADVISORY["affected"][0],
+            "ecosystem_specific": {"imports": [{"path": "vulnlib", "symbols": ["render"]}]},
+        }
+    ],
+}
+NPM_HANDLER = (
+    'import express from "express";\nimport { escape, render } from "vulnlib";\n\n'
+    "const app = express();\nconst NAME_RE = /^[a-z]+$/;\n\n"
+    'app.get("/r", (req, res) => {\n'
+    "  const q = String(req.query.q);\n"
+    "  // guard\n"
+    "  res.end(%s);\n"
+    "});\n"
+)
+NPM_GUARD = "if (!NAME_RE.test(q)) return res.status(400).end();"
+
+
+def _npm_locked_repo(tmp_path, code: str):
+    repo = _npm_repo(tmp_path, code)
+    lock = {
+        "name": "app",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"dependencies": {"vulnlib": "1.1.0"}},
+            "node_modules/vulnlib": {"version": "1.1.0"},
+        },
+    }
+    (repo / "package-lock.json").write_text(json.dumps(lock, indent=2))
+    return repo
+
+
+needs_ts_engine = pytest.mark.skipif(
+    not _have_node() or opengrep.find_opengrep() is None, reason="needs Node and Opengrep"
+)
+
+
+@needs_node
+def test_an_npm_call_to_another_function_is_pattern_only(tmp_path, osv):
+    osv[NPM_SYMBOLS["id"]] = NPM_SYMBOLS
+    (f,) = _scan_npm(_npm_locked_repo(tmp_path, NPM_HANDLER % "escape(q)"))[0]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.sink.file == "package-lock.json"
+    assert "no resolved call reaches vulnlib.render" in f.sink.note
+
+
+@needs_node
+def test_a_called_vulnerable_npm_function_is_artifact_verified(tmp_path, osv):
+    osv[NPM_SYMBOLS["id"]] = NPM_SYMBOLS
+    (f,) = _scan_npm(_npm_locked_repo(tmp_path, NPM_HANDLER % "render(q)"))[0]
+    assert f.rule == "dep-npm-vulnerable.CVE-2099-0003"
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("app.ts", 10)
+    assert "calls vulnlib/index.render, a vulnerable function of vulnlib" in f.sink.note
+    assert "untrusted input not checked" in f.sink.note
+    assert [a.kind for a in f.assumptions] == ["untrusted-input-not-shown"]
+
+
+@needs_ts_engine
+def test_an_npm_call_given_a_constant_is_artifact_verified_and_checked(tmp_path, osv):
+    osv[NPM_SYMBOLS["id"]] = NPM_SYMBOLS
+    (f,) = _dep_findings(_npm_locked_repo(tmp_path, NPM_HANDLER % 'render("<p>")'))
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert (f.sink.file, f.sink.line) == ("app.ts", 10)
+    assert "called, no untrusted input found" in f.sink.note
+
+
+@needs_ts_engine
+def test_request_input_reaching_a_vulnerable_npm_function_is_taint_flow(tmp_path, osv):
+    osv[NPM_SYMBOLS["id"]] = NPM_SYMBOLS
+    (f,) = _dep_findings(_npm_locked_repo(tmp_path, NPM_HANDLER % "render(q)"))
+    assert f.rule == "dep-taint.CVE-2099-0003.http_input"
+    assert f.evidence_tier == EvidenceTier.taint_flow
+    assert (f.flow[0].file, f.flow[0].kind) == ("app.ts", StepKind.source)
+    assert (f.sink.file, f.sink.line) == ("app.ts", 10)
+    assert "untrusted input reaches vulnlib/index.render" in f.sink.note
+
+
+@needs_ts_engine
+def test_a_guarded_npm_flow_is_not_taint_flow(tmp_path, osv):
+    osv[NPM_SYMBOLS["id"]] = NPM_SYMBOLS
+    code = (NPM_HANDLER % "render(q)").replace("// guard", NPM_GUARD)
+    (f,) = _dep_findings(_npm_locked_repo(tmp_path, code))
+    assert f.evidence_tier == EvidenceTier.artifact_verified
+    assert "called, no untrusted input found" in f.sink.note

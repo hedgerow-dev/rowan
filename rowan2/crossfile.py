@@ -3368,9 +3368,11 @@ def dep_flows(
     root: Path,
     ruleset: RuleSet,
     timeout: int,
-    search: Search,
+    search: Search | None,
     edges: list[CallEdge],
     targets: dict[str, list[CallEdge]],
+    language: str = "python",
+    tables: dict[str, dict] | None = None,
 ) -> tuple[dict[str, list[DepFlow]], Stats]:
     """For each library function in `targets` (its qualified name -> the resolved calls
     to it), the chains from a real source, in the same file or across files, or from a
@@ -3379,11 +3381,13 @@ def dep_flows(
     arguments of its calls: a parameter that reaches one asks what its callers pass,
     and so on (rowan2.deps). `search` is demand()'s; `edges` every edge resolved since,
     so the opaque calls are worked out again for them. A call whose name cannot be read
-    at its site counts in calls_unresolved."""
+    at its site counts in calls_unresolved. For TypeScript or Go, `search` is None and
+    the source search runs here, `tables` are the resolver's, and stores are not
+    followed (the store walks are Python's)."""
     root = Path(root).resolve()
-    if not targets or not search.kinds:
+    if not targets or (search is not None and not search.kinds):
         return {}, Stats()
-    syntax, lines = _SYNTAX["python"], _Lines(root)
+    syntax, lines = _SYNTAX[language], _Lines(root)
     classes, sites, callee_of = [], {}, {}
     unread = set()
     for i, callee in enumerate(sorted(targets)):
@@ -3404,7 +3408,7 @@ def dep_flows(
         classes.append(
             BugClass.model_construct(
                 id=cid,
-                language="python",
+                language=language,
                 cwe="CWE-1395",
                 base_severity=Severity.medium,
                 sink_class=cid,
@@ -3415,30 +3419,37 @@ def dep_flows(
         )
     if not classes:
         return {}, Stats(len(unread), 0, frozenset(unread))
-    opaque = opaque_calls(root, edges, ruleset)
-    kinds = {at: set(k) for at, k in search.kinds.items()}
-    walk = _Walk(root, ruleset, edges, opaque, timeout, classes)
+    opaque = opaque_calls(root, edges, ruleset, language)
+    walk = _Walk(root, ruleset, edges, opaque, timeout, classes, language, tables)
     walk.sites = sites
-    walk.kinds = {at: set(k) for at, k in kinds.items()}
+    if search is None:
+        walk.search()
+    else:
+        walk.kinds = {at: set(k) for at, k in search.kinds.items()}
+    kinds = {at: set(k) for at, k in walk.kinds.items()}
+    stored, unresolved, bounded = [], set(), 0
     # The store walks need only the source search, so they run beside the call walk.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        second = pool.submit(
-            _second_order,
-            root,
-            ruleset,
-            edges,
-            opaque,
-            timeout,
-            kinds,
-            (search.writes, search.reads),
-            classes,
-            sites,
-        )
+        second = None
+        if search is not None:
+            second = pool.submit(
+                _second_order,
+                root,
+                ruleset,
+                edges,
+                opaque,
+                timeout,
+                kinds,
+                (search.writes, search.reads),
+                classes,
+                sites,
+            )
         walk.prune()
         # A source's functions, and the calls' own files for one at module level.
         files = {path for path, _ in walk.near} | {f for s in sites.values() for f in s}
         walk.walk(sorted(files), real=True)
-        stored, unresolved, bounded = second.result()
+        if second is not None:
+            stored, unresolved, bounded = second.result()
     out: dict[str, list[DepFlow]] = {}
     for src, _, steps, assumptions in walk.chains():
         out.setdefault(callee_of[src[0]], []).append((SourceKind(src[5]), steps, assumptions))

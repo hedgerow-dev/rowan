@@ -218,7 +218,22 @@ def _scan_dir(
         flows = None
         if reach is not None and search is not None:
             flows = functools.partial(crossfile.dep_flows, target, ruleset, timeout, search)
-        dep_findings, dep_coverage = deps.scan_deps(target, reach, sca, flows, go_edges, ts_edges)
+        # TypeScript's and Go's walks run their own source search.
+        go_flows = functools.partial(
+            crossfile.dep_flows, target, ruleset, timeout, None, language="go", tables=go_tables
+        )
+        ts_flows = functools.partial(
+            crossfile.dep_flows,
+            target,
+            ruleset,
+            timeout,
+            None,
+            language="typescript",
+            tables=ts_tables,
+        )
+        dep_findings, dep_coverage = deps.scan_deps(
+            target, reach, sca, flows, go_edges, ts_edges, go_flows, ts_flows
+        )
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
     finally:

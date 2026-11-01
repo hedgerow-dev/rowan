@@ -23,9 +23,10 @@ it): a call to one counts the same way, and the finding's note gives that path.
 
 Evidence tier, per advisory, best first:
 
-* taint-flow: a real source (http_input, tool_param, llm_output, file, or a store
-  some tainted write fills) reaches an argument of such a call, in the file or across
-  files (rowan2.crossfile.dep_flows, the walks the class rules use). Rule
+* taint-flow: a real source (http_input, tool_param, llm_output, file, or, for
+  Python, a store some tainted write fills) reaches an argument of such a call, in
+  the file or across files (rowan2.crossfile.dep_flows, the walks the class rules
+  use, in the call's own language), and no guard on the value stops it. Rule
   `dep-taint.<advisory>.<source kind>`, the advisory's CWE and severity. Which
   argument is the dangerous one is not known (assumption vulnerable-argument-unknown),
   and a function named only by the advisory's text is vulnerable-function-inferred.
@@ -37,7 +38,7 @@ Evidence tier, per advisory, best first:
 * pattern-only, which the schema caps at medium: no resolved call reaches the
   function, only v1's per-package map of risky APIs matched (the package is in use,
   but that says nothing about this CVE), no function is known, the package is not
-  Python, or the version is not pinned (version-unpinned: the installed version may
+  PyPI, Go or npm, or the version is not pinned (version-unpinned: the installed version may
   not be affected, so a call to the function is no proof). A taint flow into the
   function keeps its tier with an unpinned version, since the flow is computed, but
   version-unpinned costs it a level: medium at most.
@@ -102,6 +103,8 @@ _MAX_SNIPPET = 200
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 # A Go symbol: the package's import path, then a function or Type.Method.
 _GO_SYMBOL = re.compile(r"^[\w.~-]+(/[\w.~-]+)*\.[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$")
+# What an npm symbol names after its package: a function or Class.method.
+_NPM_SYMBOL = re.compile(r"^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)?$")
 
 # CWE-829: Inclusion of Functionality from Untrusted Control Sphere, the CWE used for
 # third-party code that is not pinned (a CI action by tag, say): what gets installed is
@@ -186,13 +189,15 @@ def scan_deps(
     flows: Flows | None = None,
     go_edges: list[CallEdge] | None = None,
     ts_edges: list[CallEdge] | None = None,
+    go_flows: Flows | None = None,
+    ts_flows: Flows | None = None,
 ) -> tuple[list[Finding], LanguageCoverage | None]:
     """Findings and the `dependencies` coverage entry (None when there are no
     manifests). `network=False` reads nothing: every manifest is listed as not
     analyzed. `resolver` answers the reachability questions for Python packages, and
     `go_edges` (rowan2.resolve_go) for Go modules, and `ts_edges` (rowan2.resolve_ts)
-    for npm packages, which show only that the package is called; None means no call
-    is resolved. `flows` answers the exploitability question, for Python only; None
+    for npm packages; None means no call is resolved. `flows` answers the
+    exploitability question for Python, `go_flows` for Go and `ts_flows` for npm; None
     means it is not asked."""
     root, files = discover(target)
     if not files:
@@ -229,8 +234,8 @@ def scan_deps(
     for (_, f), syms in zip(
         raw, [a + b for a, b in zip(symbols, package, strict=True)], strict=True
     ):
-        if _is_go(f):
-            continue  # its calls are resolve_go's, already resolved
+        if _is_go(f) or _is_npm(f):
+            continue  # its calls are resolve_go's or resolve_ts's, already resolved
         for sym in syms:
             name, roots = _called_as(sym.qualname), _roots(sym.qualname, str(f.metadata["package"]))
             wanted.setdefault(name, set()).update(roots)
@@ -239,31 +244,36 @@ def scan_deps(
                 classes.add(sym.qualname)
     edges = _reaching_edges(resolver, wanted, classes)
 
+    # Each package's calls are its own language's, and so are the walks to them.
+    langs = ["go" if _is_go(f) else "npm" if _is_npm(f) else "" for _, f in raw]
+    by_lang = {"": (edges, flows), "go": (go_edges, go_flows), "npm": (ts_edges, ts_flows)}
     hits = [
-        _hits(go_edges if _is_go(f) else edges, syms, str(f.metadata["package"]))
-        for (_, f), syms in zip(raw, symbols, strict=True)
+        _hits(by_lang[lang][0], syms, str(f.metadata["package"]), lang == "npm")
+        for (_, f), syms, lang in zip(raw, symbols, langs, strict=True)
     ]
-    taint, stats = None, Stats()
-    if flows is not None and edges is not None:
+    taint: dict[str, dict[str, list[DepFlow]] | None] = {}
+    partial: dict[str, bool] = {}
+    stats = Stats()
+    for lang, (lang_edges, walk) in by_lang.items():
+        taint[lang], partial[lang] = None, False
+        if walk is None or lang_edges is None:
+            continue
         targets: dict[str, set[CallEdge]] = {}
-        for (_, f), found in zip(raw, hits, strict=True):
-            if _is_go(f):
-                continue  # the dep-taint walk is Python's
+        for found in (h for h, other in zip(hits, langs, strict=True) if other == lang):
             for e in found:
                 targets.setdefault(str(e.callee), set()).add(e)
-        taint = {}
+        taint[lang], got = {}, Stats()
         if targets:
-            taint, stats = flows(
-                edges, {c: sorted(es, key=_at) for c, es in sorted(targets.items())}
+            taint[lang], got = walk(
+                lang_edges, {c: sorted(es, key=_at) for c, es in sorted(targets.items())}
             )
-    partial = bool(stats.calls_unresolved or stats.bounds_hit)
+        partial[lang] = bool(got.calls_unresolved or got.bounds_hit)
+        stats = Stats(
+            stats.calls_unresolved + got.calls_unresolved, stats.bounds_hit + got.bounds_hit
+        )
     findings = [
-        _finding(root, rel, f, sca, go_edges, syms, pkg, found, None)
-        if _is_go(f)
-        else _finding(root, rel, f, sca, ts_edges, syms, pkg, found, None)
-        if _is_npm(f)
-        else _finding(root, rel, f, sca, edges, syms, pkg, found, taint, partial)
-        for (rel, f), syms, pkg, found in zip(raw, symbols, package, hits, strict=True)
+        _finding(root, rel, f, sca, by_lang[lang][0], syms, pkg, found, taint[lang], partial[lang])
+        for (rel, f), syms, pkg, found, lang in zip(raw, symbols, package, hits, langs, strict=True)
     ]
     findings += _lock_drift(sca, root, files)
     return findings, _coverage(kept, failed, stats)
@@ -532,28 +542,32 @@ def _pypi(v1, functions) -> list[str]:
 
 
 def _symbols(meta: dict, record) -> list[VulnSymbol]:
-    """This advisory's own vulnerable functions, for a Python or Go package, one per name:
-    the symbols its OSV record lists for the package (affected[].ecosystem_specific or
-    database_specific, as `symbols` or `imports: [{path, symbols}]`) with confidence
+    """This advisory's own vulnerable functions, for a Python, Go or npm package, one per
+    name: the symbols its OSV record lists for the package (affected[].ecosystem_specific
+    or database_specific, as `symbols` or `imports: [{path, symbols}]`) with confidence
     high, the qualified names in its text (v1's advisory_functions) with confidence
     low, and rowan2.vulndata's offline pack, which knows only the advisories it was
-    built from. Where two name one function, high confidence wins."""
+    built from. Where two name one function, high confidence wins. Go and npm take
+    the structured data only. An npm symbol is the package's name, a dot and what it
+    names (`vulnlib.render`, `@scope/pkg.Parser.parse`), whatever subpath it was listed
+    under: a call is matched by its package and its trailing names (_matching)."""
     ecosystem = str(meta.get("ecosystem", ""))
-    if ecosystem.lower() not in ("pypi", "go"):
+    if ecosystem.lower() not in ("pypi", "go", "npm"):
         return []
-    go = ecosystem.lower() == "go"
-    valid = _GO_SYMBOL if go else _SYMBOL
+    go, npm = ecosystem.lower() == "go", ecosystem.lower() == "npm"
     name = str(meta.get("package", ""))
     advisory = str(meta.get("cve_id", ""))
     # The advisory text's names are Python's dotted ones (v1's advisory_functions).
     found = {
         q: VulnSymbol(advisory, q, "osv", "low")
-        for q in ([] if go else extract_vulnerable_symbols(str(meta.get("details", "")), name))
+        for q in (
+            [] if go or npm else extract_vulnerable_symbols(str(meta.get("details", "")), name)
+        )
         if _SYMBOL.match(q)
     }
     affected = record.get("affected") if isinstance(record, dict) else None
     entries = [a for a in affected if isinstance(a, dict)] if isinstance(affected, list) else []
-    pkg = {"name": name, "ecosystem": "Go" if go else "PyPI"}
+    pkg = {"name": name, "ecosystem": "Go" if go else "npm" if npm else "PyPI"}
     for entry in affected_for(pkg, entries) if entries else []:
         for key in ("ecosystem_specific", "database_specific"):
             spec = entry.get(key)
@@ -571,10 +585,16 @@ def _symbols(meta: dict, record) -> list[VulnSymbol]:
                     groups.append((str(module), [imp.get("attribute")]))
             for path, symbols in groups:
                 for symbol in symbols if isinstance(symbols, list) else []:
-                    full = f"{path}.{symbol}" if path else str(symbol)
-                    if valid.match(full):
+                    if npm:
+                        own = path in ("", name) or path.startswith(f"{name}/")
+                        ok = own and bool(_NPM_SYMBOL.match(str(symbol)))
+                        full = f"{name}.{symbol}"
+                    else:
+                        full = f"{path}.{symbol}" if path else str(symbol)
+                        ok = bool((_GO_SYMBOL if go else _SYMBOL).match(full))
+                    if ok:
                         found[full] = VulnSymbol(advisory, full, "osv", "high")
-    for sym in [] if go else _packed(name, sorted({advisory, *_aliases(meta)} - {""})):
+    for sym in [] if go or npm else _packed(name, sorted({advisory, *_aliases(meta)} - {""})):
         if _SYMBOL.match(sym.qualname) and (
             sym.qualname not in found or found[sym.qualname].confidence != "high"
         ):
@@ -773,14 +793,28 @@ def _qualified(parts: list[str], want: list[str]) -> bool:
     return parts[tail:] == want[1:] and all(m[:1].islower() or m[:1] == "_" for m in middle)
 
 
-def _matching(callee: str, symbols: list[VulnSymbol], package: str) -> list[VulnSymbol]:
-    """The symbols a resolved callee is. Only structured data may name a class."""
+def _matching(
+    callee: str, symbols: list[VulnSymbol], package: str, npm: bool = False
+) -> list[VulnSymbol]:
+    """The symbols a resolved callee is. Only structured data may name a class. For
+    npm, a callee in the package (_npm_hits) is the symbol whose names follow its
+    declaration file's (`vulnlib/index.render` is `vulnlib.render`); a file named
+    with a dot (`index.esm`) matches nothing."""
+    if npm:
+        names = callee.rsplit("/", 1)[-1].partition(".")[2]
+        return [s for s in symbols if s.qualname == f"{package}.{names}"]
     return [s for s in symbols if _matches(callee, s.qualname, package, s.confidence == "high")]
 
 
-def _hits(edges: list[CallEdge] | None, symbols: list[VulnSymbol], package: str) -> list[CallEdge]:
+def _hits(
+    edges: list[CallEdge] | None, symbols: list[VulnSymbol], package: str, npm: bool = False
+) -> list[CallEdge]:
     """The calls that land on one of these functions of the package, in order. Library
     targets only: a repo module that shadows the package's name is not it."""
+    if npm:
+        return [
+            e for e in _npm_hits(edges, package) if _matching(str(e.callee), symbols, package, True)
+        ]
     return sorted(
         (
             e
@@ -806,6 +840,7 @@ def _finding(
     meta = v1.metadata
     name, version = str(meta["package"]), str(meta.get("version", "*"))
     ecosystem = str(meta.get("ecosystem", ""))
+    npm = ecosystem.lower() == "npm"
     canonical = _canonical(meta)
     advisory = str(meta.get("cve_id", "")) or "unknown advisory"
     cves = sorted(a for a in _aliases(meta) if a.startswith("CVE-"))
@@ -843,7 +878,7 @@ def _finding(
         flow = [declared.model_copy(update={"note": f"{advisory}: known malicious package"})]
     elif hits:
         call = hits[0]
-        matched = _matching(str(call.callee), symbols, name)
+        matched = _matching(str(call.callee), symbols, name, npm)
         note = f"{advisory}: calls {call.callee}, {_described(matched)} of {name}"
         if pinned:
             # Called is not exploitable: at most medium (module docstring).
@@ -884,7 +919,6 @@ def _finding(
             sink,
         ]
     else:
-        npm = ecosystem.lower() == "npm"
         package_hits = _npm_hits(edges, name) if npm else _hits(edges, package_symbols, name)
         cve_functions = [s.qualname for s in symbols]
         # npm is checked only for calls into the package, so without them it is not.
@@ -960,9 +994,10 @@ def _taint_finding(
     `assumptions` are the advisory's own (an unpinned version)."""
     meta = v1.metadata
     name = str(meta["package"])
+    npm = str(meta.get("ecosystem", "")).lower() == "npm"
     candidates = []
     for callee in sorted({str(e.callee) for e in hits}):
-        matched = _matching(callee, symbols, name)
+        matched = _matching(callee, symbols, name, npm)
         inferred = all(s.confidence != "high" for s in matched)
         for kind, steps, chain_assumptions in taint.get(callee, []):
             sink = steps[-1]
