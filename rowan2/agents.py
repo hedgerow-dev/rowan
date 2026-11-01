@@ -491,6 +491,8 @@ def _ts_entry(tables: dict[str, dict], step: FlowStep) -> list | None:
     """The tools row of the innermost model or agent call around a TypeScript prompt
     sink. Its columns are 0-based, Opengrep's 1-based."""
     rows = tables.get(step.file, {}).get("tools", [])
+    if step.column is None:
+        return None
     around = [r for r in rows if (r[0], r[1] + 1) <= (step.line, step.column) < (r[2], r[3] + 1)]
     return max(around, key=lambda r: (r[0], r[1])) if around else None
 

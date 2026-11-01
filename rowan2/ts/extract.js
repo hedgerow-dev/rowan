@@ -1102,7 +1102,7 @@ for (const call of modelCalls) {
   const callee = unwrap(call.node.expression);
   const found = agentTools(call.node, 0);
   if (ts.isPropertyAccessExpression(callee)) found.push(...agentTools(callee.expression, 1));
-  else if (ts.isIdentifier(callee) && callee.text === "run" && call.node.arguments.length) {
+  else if (ts.isIdentifier(callee) && callee.text === "run" && call.node.arguments?.length) {
     found.push(...agentTools(call.node.arguments[0], 1)); // the OpenAI Agents SDK's run(agent, input)
   }
   const tools = [];

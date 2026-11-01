@@ -180,6 +180,14 @@ def test_non_ascii_positions_are_bytes_and_code_points(tmp_path):
     assert text[call[0] : call[1]] == b"f(s)"
 
 
+@needs_node
+def test_a_new_expression_without_arguments_named_like_a_model_call(tmp_path):
+    # `new run;` has no argument list; the model-call scan must not stop the extractor.
+    (tmp_path / "a.ts").write_text("class run {}\nexport const r = new run;\n", encoding="utf-8")
+    _, tables = resolve_calls(tmp_path, cache=False)
+    assert [row[4] for row in tables["a.ts"]["tools"]] == [[]]
+
+
 def test_missing_node_is_a_clear_error(monkeypatch, tmp_path):
     (tmp_path / "a.ts").write_text("export function f() {}\n")
     monkeypatch.setenv("ROWAN2_NODE", str(tmp_path / "nope"))
