@@ -3030,16 +3030,10 @@ def _accesses(
     root: Path, ruleset: RuleSet, ts_tables: dict[str, dict] | None = None
 ) -> tuple[list[stores.Access], list[stores.Access]]:
     """The store writes, Python's and those in the TypeScript resolver's tables, and the
-    Python reads some write could have filled. Only a TypeScript client writes to an
-    http_route, so without one the routes are not looked for."""
+    Python reads some write could have filled."""
     foreign = stores.ts_writes(ts_tables or {}, ruleset.stores)
-    specs = [
-        s
-        for s in ruleset.stores
-        if s.kind != "http_route" or any(w.key.kind == "http_route" for w in foreign)
-    ]
     files = opengrep.sources(root, {"python"})
-    writes, reads = stores.index(root, files, specs) if files else ([], [])
+    writes, reads = stores.index(root, files, ruleset.stores, foreign) if files else ([], [])
     writes = sorted({*writes, *foreign})
     return writes, [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
 

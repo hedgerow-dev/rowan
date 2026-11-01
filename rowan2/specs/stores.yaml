@@ -173,11 +173,16 @@ stores:
   - id: http-route
     kind: http_route
     reason: >
-      A TypeScript or JavaScript client in the repo sends a request (fetch or
-      axios) to a route the repo's own FastAPI or Flask app serves, so the body
+      A client in the repo (TypeScript or JavaScript fetch or axios, Python
+      requests or httpx) sends a request to a route the repo's own FastAPI or
+      Flask app serves, so the body
       fields it sends are the handler's parameters (FastAPI) or its
       request.json, form or args items (Flask), with no call edge between
       them. The key is the method and the path, router prefixes included and
       each path parameter as {*}, and the field name.
     shapes:
       requests: [json, get_json, form, values, args]
+      modules: [requests, httpx]
+      clients: [requests.Session, requests.session, httpx.Client, httpx.AsyncClient]
+      methods: [get, post, put, patch, delete]
+      bodies: [json, data]

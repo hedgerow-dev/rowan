@@ -464,6 +464,56 @@ def test_http_route_reads_handler_fields_under_router_prefix(tmp_path):
     ]
 
 
+def test_http_route_writes_python_requests_and_httpx_bodies(tmp_path):
+    specs = [s for s in stores.load_stores() if s.kind == "http_route"]
+    p = tmp_path / "client.py"
+    p.write_text(
+        "import httpx\nimport requests\nfrom requests import Session\n\n"
+        "BASE = 'http://svc:8000'\n\n"
+        "def go(cmd, item_id, body):\n"
+        "    requests.post(BASE + '/api/run', json={'cmd': cmd})\n"
+        "    httpx.put(f'{BASE}/api/items/{item_id}', data=body)\n"
+        "    s = Session()\n"
+        "    s.patch('/api/x', json={'arg': cmd})\n"
+        "    with httpx.Client() as c:\n"
+        "        c.post('/api/y', json={'z': cmd})\n"
+        "    requests.get('/api/q', params={'q': cmd})\n"
+        "    print.post('/api/no', json={'n': cmd})\n\n"
+        "def other(c, cmd):\n"
+        "    c.post('/api/mock', json={'m': cmd})\n\n"
+        "class Api:\n"
+        "    def __init__(self):\n"
+        "        self.session: Session = Session()\n\n"
+        "    def run(self, cmd):\n"
+        "        self.session.delete('/api/s', json={'s': cmd})\n",
+        encoding="utf-8",
+    )
+    writes, _ = stores.index(tmp_path, ["client.py"], specs)
+    assert [(w.line, w.key.scope, w.key.names, w.shape, w.name) for w in writes] == [
+        (8, "POST /api/run", frozenset({"cmd"}), "dict", ""),
+        (9, "PUT /api/items/{*}", None, "kwarg", "data"),
+        (11, "PATCH /api/x", frozenset({"arg"}), "dict", ""),
+        (13, "POST /api/y", frozenset({"z"}), "dict", ""),
+        (25, "DELETE /api/s", frozenset({"s"}), "dict", ""),
+    ]
+
+
+def test_http_route_reads_only_when_some_client_sends_a_request(tmp_path):
+    specs = [s for s in stores.load_stores() if s.kind == "http_route"]
+    p = tmp_path / "server.py"
+    p.write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n\n"
+        "@app.post('/api/run')\ndef run(cmd: str):\n    return cmd\n",
+        encoding="utf-8",
+    )
+    ts = stores.Access(
+        "web/c.ts", 0, 1, 1, stores.Key("http_route", "POST /api/run", None), "x", "prop"
+    )
+    assert stores.index(tmp_path, ["server.py"], specs, foreign=[]) == ([], [])
+    _, reads = stores.index(tmp_path, ["server.py"], specs, foreign=[ts])
+    assert [r.key.scope for r in reads] == ["POST /api/run"]
+
+
 def _have_node() -> bool:
     try:
         find_node()
@@ -571,6 +621,31 @@ def test_ts_fetch_post_stitches_into_a_fastapi_handler(tmp_path):
         "read back from http-route POST /api/run[cmd|req]",
     ]
     assert f.assumptions == []
+
+
+@needs_engines
+def test_python_requests_post_stitches_into_a_fastapi_handler(tmp_path):
+    client = (
+        "import requests\nfrom flask import Flask, request\n\n"
+        "BASE = 'http://svc:8000'\napp = Flask(__name__)\n\n"
+        "@app.route('/go')\n"
+        "def go():\n"
+        "    cmd = request.args['cmd']\n"
+        "    requests.post(BASE + '/api/run', json={'cmd': cmd})\n"
+    )
+    files = {"app/__init__.py": "", "app/server.py": CROSS_SERVER, "app/client.py": client}
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    found = scan(tmp_path, load_rules()).findings
+    (f,) = [f for f in found if f.sink.line == 19]
+    assert f.rule == "py-command-injection.http_input"
+    assert (f.flow[0].file, f.flow[-1].file) == ("app/client.py", "app/server.py")
+    assert [s.note for s in f.flow if s.note] == [
+        "stored in http-route POST /api/run[cmd]",
+        "read back from http-route POST /api/run[cmd|req]",
+    ]
 
 
 @needs_engines

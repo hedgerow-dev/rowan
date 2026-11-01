@@ -68,6 +68,10 @@ ROLES = {
     },
     "http_route": {
         "requests",  # flask.request attributes (and methods) holding the body or query
+        "modules",  # HTTP client modules whose functions send a request: requests.post
+        "clients",  # qualified calls building a client object: httpx.Client
+        "methods",  # client functions and methods named for the HTTP method they send
+        "bodies",  # keyword arguments holding the request body: json, data
     },
 }
 
@@ -333,11 +337,12 @@ class _Repo:
 
 
 class _Indexer:
-    def __init__(self, repo: _Repo, stores: list[Store]):
+    def __init__(self, repo: _Repo, stores: list[Store], foreign: list[Access] | None = None):
         self.repo = repo
         self.writes: list[Access] = []
         self.reads: list[Access] = []
         self.stores = stores
+        self.foreign = foreign
 
     def add(
         self, out: list, mod: _Module, node: ast.AST, key: Key, store: Store, shape: str, name: str
@@ -1039,11 +1044,15 @@ class _Indexer:
     # -- http_route -----------------------------------------------------------
 
     def _http_route(self, store: Store) -> None:
-        """The request fields a FastAPI or Flask route handler reads. The writes are a
-        TypeScript or JavaScript client's (ts_writes): no Python code calls its own
-        routes over HTTP here."""
+        """The body fields a Python requests or httpx call sends, and the request fields
+        a FastAPI or Flask route handler reads. A TypeScript or JavaScript client's
+        writes come from its tables (ts_writes)."""
         from rowan2 import authz  # here: authz imports rowan2.opengrep, which imports this
 
+        self._http_writes(store)
+        sent = any(w.key.kind == "http_route" for w in [*self.writes, *(self.foreign or [])])
+        if self.foreign is not None and not sent:
+            return  # no client sends a request: the route table parses every file
         inputs = set(store.shapes["requests"])
         funcs = {}
         for mod in self.repo.mods.values():
@@ -1094,6 +1103,70 @@ class _Indexer:
                         key = Key("http_route", scope, frozenset({name}))
                         self.read(mod, node, key, store, shape, text if shape == "item" else "get")
 
+    def _http_writes(self, store: Store) -> None:
+        modules, clients = set(store.shapes["modules"]), set(store.shapes["clients"])
+        methods, bodies = set(store.shapes["methods"]), store.shapes["bodies"]
+
+        def bound(mod: _Module, nodes: list[ast.AST]) -> set[str]:
+            """The names and attributes these nodes bind to a client: `s = Session()`,
+            `self.client: httpx.Client = httpx.Client()`, `with httpx.Client() as c`."""
+            out = set()
+            for node in nodes:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target, value = node.targets[0], node.value
+                elif isinstance(node, ast.AnnAssign):
+                    target, value = node.target, node.value
+                elif isinstance(node, ast.withitem):
+                    target, value = node.optional_vars, node.context_expr
+                else:
+                    continue
+                name = _dotted(target)
+                if name and isinstance(value, ast.Call):
+                    if self.repo.qualify(mod, value.func) in clients:
+                        out.add(name)
+            return out
+
+        for mod in self.repo.mods.values():
+            # A bare name is bound in its own function; a module global or an attribute
+            # (`self.session`) is seen from every function in the module.
+            scopes = [mod.tree, *(func for func, _ in _functions(mod.tree))]
+            nodes = {id(scope): list(_body_nodes(scope)) for scope in scopes}
+            local = {id(scope): bound(mod, nodes[id(scope)]) for scope in scopes}
+            shared = local[id(mod.tree)] | {
+                n for names in local.values() for n in names if "." in n
+            }
+            for scope in scopes:
+                clients_here = shared | local[id(scope)]
+                for node in nodes[id(scope)]:
+                    if not (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in methods
+                        and node.args
+                    ):
+                        continue
+                    recv = node.func.value
+                    if not (
+                        self.repo.qualify(mod, recv) in modules or _dotted(recv) in clients_here
+                    ):
+                        continue
+                    path = _url(mod, node.args[0])
+                    if path is None:
+                        continue
+                    scope_key = route_scope(node.func.attr, path)
+                    kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                    for arg in bodies:
+                        body = kws.get(arg)
+                        if isinstance(body, ast.Dict):
+                            for k, v in zip(body.keys, body.values, strict=True):
+                                name = mod.string(k) if k is not None else None
+                                if name:  # a ** spread or computed key is left out
+                                    key = Key("http_route", scope_key, frozenset({name}))
+                                    self.write(mod, v, key, store, "dict")
+                        elif body is not None:
+                            key = Key("http_route", scope_key, None)
+                            self.write(mod, body, key, store, "kwarg", arg)
+
     def _model_fields(self, mod: _Module, ann: ast.AST | None) -> set[str]:
         """The annotated fields of the repo class a parameter is annotated with: a
         FastAPI body model's fields are the JSON body's."""
@@ -1105,6 +1178,22 @@ class _Indexer:
             for s in found[1].body
             if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)
         }
+
+
+def _url(mod: _Module, node: ast.AST) -> str | None:
+    """A request URL's text, a part not known here as {} (route_scope drops a leading
+    one as the base URL), or None when no part of it is known."""
+    if isinstance(node, ast.JoinedStr):
+        parts = [
+            v.value if isinstance(v, ast.Constant) else mod.string(v.value) or "{}"
+            for v in node.values
+        ]
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        parts = [_url(mod, node.left) or "{}", _url(mod, node.right) or "{}"]
+    else:
+        return mod.string(node)
+    text = "".join(parts)
+    return text if text.replace("{}", "") else None
 
 
 def route_scope(method: str, path: str) -> str:
@@ -1274,9 +1363,13 @@ class _OrmFunction:
         return Key("orm", model, frozenset({name}))
 
 
-def index(root: Path, files: list[str], stores: list[Store]) -> tuple[list[Access], list[Access]]:
-    """(writes, reads) of every store in these files, each sorted."""
-    ix = _Indexer(_Repo(Path(root), files), stores)
+def index(
+    root: Path, files: list[str], stores: list[Store], foreign: list[Access] | None = None
+) -> tuple[list[Access], list[Access]]:
+    """(writes, reads) of every store in these files, each sorted. Given `foreign`, the
+    writes found in other languages' files, a route's reads are looked for only when
+    some write sends a request."""
+    ix = _Indexer(_Repo(Path(root), files), stores, foreign)
     ix.run()
     return sorted(set(ix.writes)), sorted(set(ix.reads))
 
