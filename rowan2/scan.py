@@ -202,7 +202,9 @@ def _scan_dir(
         coverage["models"] = model_coverage
     # A check made by a TypeScript, JavaScript or Go helper is found through the edges.
     helper_edges = [*(ts_edges or []), *go_edges]
-    findings, dropped = filter_guarded(target, [*result.findings, *new], edges=helper_edges)
+    # A TypeScript client's call to a route shows as the route's own finding.
+    findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
+    findings, dropped = filter_guarded(target, findings, edges=helper_edges)
     if suppressed is not None:
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.

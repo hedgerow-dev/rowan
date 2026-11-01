@@ -3262,6 +3262,39 @@ def _closure(start: set, graph: dict) -> set:
     return out
 
 
+def fold_routes(ruleset: RuleSet, findings: list[Finding]) -> list[Finding]:
+    """The findings with each one read back from an http_route store folded into the
+    http_input finding of the same class at its sink, when there is one: a handler's
+    parameter is already a source, so the client in this repo is no second finding.
+    That one keeps its fingerprint, with or without the client, and takes the flow
+    from the client when the store finding makes no assumption of its own."""
+    routes = tuple(f"read back from {s.id} " for s in ruleset.stores if s.kind == "http_route")
+
+    def at(f: Finding) -> tuple:
+        return f.rule.rsplit(".", 1)[0], f.sink.file, f.sink.line
+
+    routed = [
+        f
+        for f in findings
+        if f.source_kind == SourceKind.store
+        and any((s.note or "").startswith(routes) for s in f.flow)
+    ]
+    inputs = {at(f) for f in findings if f.source_kind == SourceKind.http_input}
+    folded = {id(f) for f in routed if at(f) in inputs}
+    flows = {}
+    for f in routed:
+        if not f.assumptions:
+            flows.setdefault(at(f), f.flow)
+    out = []
+    for f in findings:
+        if id(f) in folded:
+            continue
+        if f.source_kind == SourceKind.http_input and at(f) in flows:
+            f = f.model_copy(update={"flow": flows.pop(at(f))})
+        out.append(f)
+    return out
+
+
 def _ends(f: Finding) -> tuple:
     a, b = f.flow[0], f.flow[-1]
     return f.rule, a.file, a.line, a.column, b.file, b.line, b.column

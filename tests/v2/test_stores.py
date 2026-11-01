@@ -494,9 +494,9 @@ CROSS_SERVER = (
 )
 
 
-def _cross_language(tmp_path: Path, call: str) -> list:
-    """The store findings of a repo whose Express client makes `call` with an untrusted
-    `cmd` against CROSS_SERVER's MCP tool and FastAPI route."""
+def _cross_language(tmp_path: Path, call: str, kind: SourceKind | None = SourceKind.store) -> list:
+    """The findings (of source `kind`, None for all) of a repo whose Express client makes
+    `call` with an untrusted `cmd` against CROSS_SERVER's MCP tool and FastAPI route."""
     client = (
         'import express from "express";\n\nconst app = express();\n\n'
         'app.post("/go", async (req, res) => {\n'
@@ -511,7 +511,7 @@ def _cross_language(tmp_path: Path, call: str) -> list:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
     res = scan(tmp_path, load_rules())
-    return [f for f in res.findings if f.source_kind == SourceKind.store]
+    return [f for f in res.findings if kind is None or f.source_kind == kind]
 
 
 @needs_engines
@@ -552,10 +552,14 @@ def test_ts_call_tool_with_a_dynamic_name_stitches_as_a_guess(tmp_path):
 @needs_node
 def test_ts_fetch_post_stitches_into_a_fastapi_handler(tmp_path):
     found = _cross_language(
-        tmp_path, 'await fetch("/api/run", { method: "POST", body: JSON.stringify({ cmd }) });'
+        tmp_path,
+        'await fetch("/api/run", { method: "POST", body: JSON.stringify({ cmd }) });',
+        kind=None,
     )
-    assert len(found) == 1
-    f = found[0]
+    # The handler's parameter is already an http_input source: one finding, the one
+    # whose fingerprint holds with or without the client, showing the client's flow.
+    (f,) = [f for f in found if f.sink.line == 19]
+    assert f.rule == "py-command-injection.http_input"
     assert f.evidence_tier == EvidenceTier.taint_flow
     assert (f.flow[0].file, f.flow[-1].file, f.flow[-1].line) == (
         "web/client.ts",
