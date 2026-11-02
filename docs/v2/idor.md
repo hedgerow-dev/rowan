@@ -18,7 +18,11 @@ ownership-looking text in the function. That is cheap but noisy, so v2 uses data
 All of these hold:
 
 1. **It is a route** of a FastAPI or Flask app (the same route discovery as the admin
-   check, `py_routes`).
+   check, `py_routes`): a route decorator on a router made in the file or imported
+   from another module, or an HTTP-method method of a Flask-RESTful or RESTX resource
+   registered with `@ns.route(path)` or `add_resource(Cls, path)` (or a wrapper named
+   `add_..._resource`), whose `decorators` and `method_decorators` lists (its bases'
+   included) count as its decorators.
 2. **It knows the caller.** Its dependency chain holds a login dependency (the admin
    check's chain and LOGIN names: `Depends(get_current_user)`, an `Annotated` alias such
    as `CurrentUser`, `@login_required`), and the parameter or name that dependency gives
@@ -32,9 +36,10 @@ All of these hold:
    id)`, `Model.query.get(id)`, `Model.objects.get(pk=id)`, `select(Model).where(...)`,
    `.filter(...)`, `.filter_by(...)`) whose chain names an **owned** repo model: a
    class declaring Column, mapped_column, Mapped or Django model fields, one of them
-   named for an owner (owner, user, account, author, created_by, tenant, org,
-   workspace, team, member), or with a foreign key to an owned model (a task of a
-   project). A model class passed to a generic helper (`_by_id(Note, note_id)`) counts
+   named as a reference to an owner (owner, user_id, account_id, author, created_by,
+   tenant_id, org_id, workspace_id, team_id, member_id; not `username`), or with a
+   foreign key to an owned model (a task of a project). A relationship() to child
+   rows does not make a model owned, so the users table itself is not. A model class passed to a generic helper (`_by_id(Note, note_id)`) counts
    inside it, and the lookup is reported at that call.
 4. **The principal never scopes it.** No principal-derived value (the principal itself
    or one of its attributes such as `user.id`, `user.org_id`) reaches:
@@ -46,8 +51,12 @@ All of these hold:
      check call given both (`ensure_owner(note, user)`: a name with check, ensure,
      verify, require, can or a privilege word).
 
-   Flask's caller is `current_user`, `request.user`, or an attribute of `flask.g`
-   named for a user (`g.user`, `g.user_id`), behind any login decorator.
+   A check of the request id itself against the caller that ends the request
+   (`if current_user().id != id: abort(403)`) scopes every lookup keyed by it.
+
+   Flask's caller is `current_user` (also called, as Flask-HTTPAuth's
+   `auth.current_user()`), `request.user`, or an attribute of `flask.g` named for a
+   user (`g.user`, `g.user_id`), behind any login decorator.
 
    A role gate as defined for the admin check (`is_admin`, `has_permission(...)`) on the
    path also suppresses the route: an admin-only route may read anything.

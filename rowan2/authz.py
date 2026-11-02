@@ -548,7 +548,19 @@ def _import_names(root) -> set[str]:
 PY_RULE = "py-privileged-route-login-only"
 # Not "session": in FastAPI `Depends(get_session)` is the database.
 PY_LOGIN = re.compile(r"(?i)auth|jwt|token|login|current_?(active_?)?user|verified_?user")
-ROUTERS = {"FastAPI": "fastapi", "APIRouter": "fastapi", "Flask": "flask", "Blueprint": "flask"}
+METHODS_PY = frozenset(["get", "post", "put", "patch", "delete", "head", "options"])
+ROUTERS = {
+    "FastAPI": "fastapi",
+    "APIRouter": "fastapi",
+    "Flask": "flask",
+    "Blueprint": "flask",
+    "Namespace": "flask",  # Flask-RESTX
+    "Api": "flask",  # Flask-RESTful, Flask-RESTX
+}
+# A Flask-RESTful or RESTX resource: a class of these (or of a subclass) whose methods
+# named for HTTP methods handle the route it is added at.
+RESOURCE_BASES = frozenset(["Resource", "MethodView"])
+RESOURCE_ADD = re.compile(r"^add_\w*resource$")
 PY_METHODS = frozenset(["get", "post", "put", "patch", "delete", "api_route", "route"])
 FLASK_INPUT = frozenset(["args", "form", "json", "get_json", "files", "values", "data", "get_data"])
 REQUEST_INPUT = frozenset(["json", "form", "body", "query_params", "path_params", "stream"])
@@ -587,28 +599,21 @@ def scan_py(root: Path) -> list[Finding]:
     repo = _py_repo(root)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
-    for rel, tree in sorted(repo.trees.items()):
-        for fn in ast.walk(tree):
-            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            for deco in fn.decorator_list:
-                route = _py_route(repo, rel, deco)
-                if route is None:
-                    continue
-                key, method, path = route
-                # Reported only if every place the router is mounted leaves it unguarded.
-                found = [
-                    _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key])
-                    for prefix, deps in _py_contexts(repo, key, 0)
-                ]
-                if found and all(found):
-                    findings.append(found[0])
-                # IDOR: one finding per lookup, whichever route reaches it first.
-                for prefix, deps in _py_contexts(repo, key, 0)[:1]:
-                    for f in _py_idor(repo, rel, fn, deco, method, prefix + path, deps):
-                        if (f.sink.file, f.sink.line) not in idor_seen:
-                            idor_seen.add((f.sink.file, f.sink.line))
-                            findings.append(f)
+    for rel, fn, d_rel, deco, key, method, path, extra in _py_handlers(repo):
+        contexts = [(prefix, deps + extra) for prefix, deps in _py_contexts(repo, key, 0)]
+        # Reported only if every place the router is mounted leaves it unguarded.
+        found = [
+            _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key], d_rel)
+            for prefix, deps in contexts
+        ]
+        if found and all(found):
+            findings.append(found[0])
+        # IDOR: one finding per lookup, whichever route reaches it first.
+        for prefix, deps in contexts[:1]:
+            for f in _py_idor(repo, rel, fn, deco, method, prefix + path, deps):
+                if (f.sink.file, f.sink.line) not in idor_seen:
+                    idor_seen.add((f.sink.file, f.sink.line))
+                    findings.append(f)
     return findings
 
 
@@ -618,17 +623,105 @@ def py_routes(root: Path) -> list[tuple[str, int, str, str, str]]:
     gives it: "GET/POST" for more than one, "ANY" when not known (rowan2.stores)."""
     repo = _py_repo(root)
     out = []
+    for rel, fn, _, _, key, method, path, _ in _py_handlers(repo):
+        for prefix, _ in _py_contexts(repo, key, 0):
+            out.append((rel, fn.lineno, repo.routers[key].kind, method, prefix + path))
+    return out
+
+
+def _py_handlers(repo: _PyRepo) -> list[tuple]:
+    """(file, handler, registration file, registration call, router key, method, path,
+    extra dependencies) for each route handler: a function under a route decorator, and
+    each HTTP-method method of a Flask-RESTful or RESTX resource, registered by a
+    `@ns.route(path)` class decorator or an `add_resource(Cls, path)` call (or a
+    wrapper named add_..._resource). A resource's extra dependencies are its
+    `decorators` and `method_decorators` lists, its bases' included."""
+    out = []
     for rel, tree in sorted(repo.trees.items()):
         for fn in ast.walk(tree):
             if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
             for deco in fn.decorator_list:
                 route = _py_route(repo, rel, deco)
-                if route is None:
-                    continue
-                key, method, path = route
-                for prefix, _ in _py_contexts(repo, key, 0):
-                    out.append((rel, fn.lineno, repo.routers[key].kind, method, prefix + path))
+                if route is not None:
+                    out.append((rel, fn, rel, deco, *route, []))
+    classes: dict[str, list] = {}
+    for rel, tree in repo.trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes.setdefault(node.name, []).append((rel, node))
+    resources = set(RESOURCE_BASES)
+    while True:
+        more = {
+            name
+            for name, found in classes.items()
+            if name not in resources
+            and any(_py_name(b) in resources for _, c in found for b in c.bases)
+        }
+        if not more:
+            break
+        resources |= more
+    registrations = []  # (file, call, receiver, class name, path)
+    for rel, tree in sorted(repo.trees.items()):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in resources:
+                for deco in node.decorator_list:
+                    if isinstance(deco, ast.Call) and _py_name(deco.func) == "route":
+                        if isinstance(deco.func, ast.Attribute) and deco.args:
+                            registrations.append(
+                                (rel, deco, deco.func.value, node.name, _py_str(deco.args[0]))
+                            )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and RESOURCE_ADD.match(node.func.attr)
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in resources
+            ):
+                for url in node.args[1:]:
+                    if _py_str(url):
+                        registrations.append(
+                            (rel, node, node.func.value, node.args[0].id, _py_str(url))
+                        )
+    for d_rel, call, receiver, name, path in registrations:
+        key = _py_resource_router(repo, d_rel, receiver)
+        for c_rel, cls in classes.get(name, []):
+            extra = [(c_rel, d) for d in _py_class_decorators(classes, cls, 0)]
+            for item in cls.body:
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    if item.name.lower() in METHODS_PY:
+                        out.append((c_rel, item, d_rel, call, key, item.name.upper(), path, extra))
+    return out
+
+
+def _py_resource_router(repo: _PyRepo, rel: str, receiver) -> tuple[str, str]:
+    """The router a resource is registered on: a Namespace or Api built in the file or
+    imported, else one standing for the receiver (a wrapper object), with no prefix."""
+    if isinstance(receiver, ast.Name) and (rel, receiver.id) in repo.routers:
+        return rel, receiver.id
+    keys = _py_router_keys(repo, rel, receiver)
+    if keys:
+        return keys[0]
+    key = (rel, f"<{_py_name(receiver) or 'resource'}>")
+    repo.routers.setdefault(key, _PyRouter("flask", "", []))
+    return key
+
+
+def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
+    """The view decorators a resource class lists, `decorators = [login_required]` and
+    `method_decorators = [...]`, with its bases' (by name, a few deep)."""
+    out = []
+    for item in cls.body:
+        if isinstance(item, ast.Assign) and len(item.targets) == 1:
+            target = item.targets[0]
+            if isinstance(target, ast.Name) and target.id in ("decorators", "method_decorators"):
+                if isinstance(item.value, ast.List | ast.Tuple):
+                    out += list(item.value.elts)
+    if depth < MAX_HELPER_DEPTH:
+        for base in cls.bases:
+            for _, parent in classes.get(_py_name(base), []):
+                out += _py_class_decorators(classes, parent, depth + 1)
     return out
 
 
@@ -700,7 +793,7 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
             ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
             if ctor in ROUTERS:
                 deps = [(rel, d) for d in _py_dep_list(value)]
-                prefix = _py_kwarg_str(value, "prefix", "url_prefix")
+                prefix = _py_kwarg_str(value, "prefix", "url_prefix", "path")
                 repo.routers[(rel, target.id)] = _PyRouter(ROUTERS[ctor], prefix, deps)
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
@@ -774,7 +867,11 @@ def _py_route(repo: _PyRepo, rel: str, deco):
         return None
     key = (rel, deco.func.value.id)
     if key not in repo.routers:
-        return None
+        # `from app.main import bp`: a router made in another module.
+        keys = _py_router_keys(repo, rel, deco.func.value)
+        if not keys:
+            return None
+        key = keys[0]
     path = deco.args[0] if deco.args else None
     path = _py_str(path) if path is not None else _py_kwarg_str(deco, "path", "rule")
     method = deco.func.attr.upper()
@@ -789,13 +886,17 @@ def _py_route(repo: _PyRepo, rel: str, deco):
     return key, method, path
 
 
-def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router) -> Finding | None:
+def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router, d_rel=None) -> Finding | None:
+    d_rel = d_rel or rel
     segments = [s.lstrip("_").lower() for s in path.split("/") if s and s[0] not in "{<"]
     marked = any(s.startswith(("admin", "internal")) for s in segments)
-    comments = [repo.lines[rel][n - 1].partition("#")[2] for n in (deco.lineno, fn.lineno)]
+    comments = [
+        repo.lines[d_rel][deco.lineno - 1].partition("#")[2],
+        repo.lines[rel][fn.lineno - 1].partition("#")[2],
+    ]
     if not marked and not any(MARK_COMMENT.search(c) for c in comments):
         return None
-    deps = ctx_deps + [(rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
+    deps = ctx_deps + [(d_rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
     # Flask's guards are decorators on the view: @login_required, @admin_required.
     deps += [
         (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
@@ -824,9 +925,9 @@ def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router) -> Finding | 
             note="handler reads request input and checks no role or permission",
         ),
         FlowStep(
-            file=rel,
+            file=d_rel,
             line=deco.lineno,
-            snippet=repo.lines[rel][deco.lineno - 1].strip(),
+            snippet=repo.lines[d_rel][deco.lineno - 1].strip(),
             kind=StepKind.sink,
             note=f"{method} {path} is marked admin or internal",
         ),
@@ -862,8 +963,10 @@ LOOKUPS = frozenset(
 FLASK_PRINCIPALS = frozenset(["current_user", "request.user", "g.*"])
 G_USER = re.compile(r"(?i)user|account|principal|identity|member")
 # A model field naming who a record belongs to: owner_id, user_id, created_by, author...
+# A reference, so `username` and `member_count` are not one.
 OWNER_FIELD = re.compile(
-    r"(?i)owner|user|account|author|creator|created_by|tenant|org|workspace|team|member"
+    r"(?i)^(\w+_)?(owner|user|account|author|creator|created_by|tenant|org|organization"
+    r"|workspace|team|member)(_id|_uuid|_pk)?$"
 )
 
 
@@ -972,6 +1075,12 @@ def _py_lookups(
                     principals.add(target.id)
                 elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
                     ids.add(target.id)
+    # A check of the id itself against the caller that ends the request scopes it
+    # (`if current_user().id != id: abort(403)` before the lookup).
+    for node in ast.walk(fn):
+        ends = isinstance(node, ast.If) and (_py_ends(node.body) or _py_ends(node.orelse))
+        if (ends or isinstance(node, ast.Assert)) and _uses(node.test, principals):
+            ids = {i for i in ids if not _uses(node.test, {i})}
     # The whole `db.query(M).filter_by(...).first()` chain is one lookup: its outer call.
     calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
     nested = {id(c) for p in calls for c in ast.walk(p) if c is not p and isinstance(c, ast.Call)}
@@ -1087,6 +1196,10 @@ def _uses(node, names: set) -> bool:
                 return True
             if n.value.id == "g" and "g.*" in names and G_USER.search(n.attr):
                 return True
+        # Flask-HTTPAuth's `auth.current_user()`, a login helper's `get_current_user()`
+        if isinstance(n, ast.Call) and "current_user" in names:
+            if _py_name(n.func) in ("current_user", "get_current_user"):
+                return True
     return False
 
 
@@ -1110,9 +1223,10 @@ def _py_model(cls: ast.ClassDef):
             field_ = name in ("Column", "mapped_column") or (
                 module == "models" and (name.endswith("Field") or name == "ForeignKey")
             )
-            # ForeignKey("projects.id"), models.ForeignKey(Project), relationship("Project")
+            # ForeignKey("projects.id"), models.ForeignKey(Project): this record points at
+            # its parent. A relationship() to children does not make it owned.
             for n in ast.walk(value):
-                if isinstance(n, ast.Call) and _py_name(n.func) in ("ForeignKey", "relationship"):
+                if isinstance(n, ast.Call) and _py_name(n.func) == "ForeignKey":
                     for a in n.args[:1]:
                         keys.add(_py_str(a).split(".")[0] if _py_str(a) else _py_name(a))
         if ann is not None:

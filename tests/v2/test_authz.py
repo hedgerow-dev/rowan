@@ -767,7 +767,7 @@ def empty_roles(user_id: str, user: User = Depends(get_current_user)):
 # IDOR (docs/v2/idor.md): a route with a login reads or changes a record by a request id
 # and never scopes the lookup by the caller. `# expect` marks the lookup reported.
 IDOR_MODELS = """from sqlalchemy import Column, Integer, String
-from sqlalchemy.orm import declarative_base
+from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
 
@@ -1117,3 +1117,120 @@ def test_idor_through_a_generic_get_by_id_helper(tmp_path):
         "    return repo.fetch_mine(db, note_id, user.id)\n"
     )
     assert _idor_found(root) == _py_expected(root) == {("app/repo.py", 9)}
+
+
+# Route discovery: a blueprint made in one module and used in another (microblog's
+# app/main), Flask-RESTX namespace resources (CTFd), and Flask-RESTful resources added
+# with add_resource or a wrapper of it, with a login in an inherited `decorators` list
+# (redash's BaseResource).
+def test_idor_blueprint_imported_from_another_module(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "main").mkdir()
+    (root / "app" / "main" / "__init__.py").write_text(
+        "from flask import Blueprint\n\nbp = Blueprint('main', __name__)\n"
+    )
+    (root / "app" / "main" / "routes.py").write_text(
+        "from flask_login import login_required\n\n"
+        "from app.main import bp\n"
+        "from app.models import Note\n\n\n"
+        "@bp.route('/notes/<int:note_id>')\n"
+        "@login_required\n"
+        "def show(note_id):\n"
+        "    return Note.query.get(note_id)  # expect\n"
+    )
+    assert _idor_found(root) == _py_expected(root) == {("app/main/routes.py", 10)}
+
+
+RESOURCES = """from flask_login import current_user, login_required
+from flask_restful import Api, Resource
+from flask_restx import Namespace
+
+from app.models import Note
+
+ns = Namespace("notes", path="/x")
+api = Api()
+
+
+class BaseResource(Resource):
+    decorators = [login_required]
+
+
+@ns.route("/<int:note_id>")
+class NoteX(Resource):
+    method_decorators = [login_required]
+
+    def get(self, note_id):
+        return Note.query.get(note_id)  # expect
+
+    def delete(self, note_id):
+        note = Note.query.get(note_id)
+        if note.owner_id != current_user.id:
+            return {}, 403
+        return note
+
+
+class NoteRest(BaseResource):
+    def get(self, note_id):
+        return Note.query.get(note_id)  # expect
+
+
+class PublicNote(Resource):
+    def get(self, note_id):
+        return Note.query.get(note_id)
+
+
+class Wrapper:
+    def add_org_resource(self, resource, *urls):
+        return api.add_resource(resource, *urls)
+
+
+org = Wrapper()
+api.add_resource(NoteRest, "/rest/<int:note_id>")
+org.add_org_resource(PublicNote, "/public/<int:note_id>")
+"""
+
+
+def test_idor_flask_restx_and_restful_resources(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "api.py").write_text(RESOURCES)
+    assert _idor_found(root) == _py_expected(root) == {("app/api.py", 20), ("app/api.py", 31)}
+
+
+def test_resource_routes_are_listed(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "api.py").write_text(RESOURCES)
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(root)}
+    assert {("GET", "/x/<int:note_id>"), ("DELETE", "/x/<int:note_id>")} <= got
+    assert {("GET", "/rest/<int:note_id>"), ("GET", "/public/<int:note_id>")} <= got
+
+
+def test_idor_users_table_and_id_checks_are_not_reported(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "models.py").write_text(
+        IDOR_MODELS + "\n\nclass Account(Base):\n"
+        "    __tablename__ = 'accounts'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    username = Column(String)\n"
+        "    notes = relationship('Note')\n"
+    )
+    (root / "app" / "views.py").write_text(
+        "from flask import Blueprint, abort\n"
+        "from flask_httpauth import HTTPTokenAuth\n\n"
+        "from app.models import Account, Note\n\n"
+        "bp = Blueprint('accounts', __name__)\n"
+        "token_auth = HTTPTokenAuth()\n\n\n"
+        "@bp.route('/accounts/<int:id>')\n"
+        "@token_auth.login_required\n"
+        "def profile(id):\n"
+        "    return Account.query.get(id)\n\n\n"
+        "@bp.route('/notes/<int:id>', methods=['PUT'])\n"
+        "@token_auth.login_required\n"
+        "def update(id):\n"
+        "    if token_auth.current_user().id != id:\n"
+        "        abort(403)\n"
+        "    return Note.query.filter_by(owner_id=id).all()\n"
+    )
+    assert _idor_found(root) == set()
