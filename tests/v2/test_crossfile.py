@@ -570,3 +570,37 @@ def test_template_safe_filter_makes_a_render_value_a_sink(tmp_path):
         ("py-xss.http_input", "views.py", 27),
         ("py-xss.http_input", "api.py", 9),
     }
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_model_tool_call_through_a_dispatch_table_reaches_the_tool(tmp_path):
+    (tmp_path / "tools.py").write_text(
+        "import os\n\n"
+        "def calc(expr):\n"
+        "    return str(eval(expr))\n\n"
+        "def shell(cmd):\n"
+        "    return os.popen(cmd).read()\n\n"
+        'TOOLS = {"calc": calc, "shell": shell}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agent.py").write_text(
+        "import json\n"
+        "from openai import OpenAI\n"
+        "from tools import TOOLS\n\n"
+        "client = OpenAI()\n\n"
+        "def loop(messages):\n"
+        '    resp = client.chat.completions.create(model="m", messages=messages)\n'
+        "    for call in resp.choices[0].message.tool_calls:\n"
+        "        fn = TOOLS.get(call.function.name)\n"
+        "        fn(**json.loads(call.function.arguments))\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {
+        (f.rule, f.sink.file, f.sink.line, tuple((a.kind, a.file, a.line) for a in f.assumptions))
+        for f in result.findings
+    }
+    assert found == {
+        ("py-code-execution.llm_output", "tools.py", 4, (("dispatch-call", "agent.py", 11),)),
+        ("py-command-injection.llm_output", "tools.py", 7, (("dispatch-call", "agent.py", 11),)),
+    }

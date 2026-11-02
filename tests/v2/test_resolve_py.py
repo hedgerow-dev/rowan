@@ -672,3 +672,43 @@ def test_an_unreadable_directory_does_not_stop_the_cache_tree(tmp_path):
         assert list(resolve_py._tree(tmp_path)) == ["a.py"]
     finally:
         locked.chmod(0o755)
+
+
+_TOOLS = (
+    "import os\n\n"
+    "def calc(expr):\n"
+    "    return str(eval(expr))\n\n"
+    "def shell(cmd):\n"
+    "    return os.popen(cmd).read()\n\n"
+    'TOOLS = {"calc": calc, "shell": shell}\n'
+    'LIMITS = {"calc": 3, "shell": 5}\n'
+)
+
+
+@needs_langserver
+def test_a_call_through_a_dispatch_table_reaches_every_function_in_it(tmp_path):
+    (tmp_path / "tools.py").write_text(_TOOLS, encoding="utf-8")
+    (tmp_path / "agent.py").write_text(
+        "import tools\n"
+        "from tools import LIMITS, TOOLS\n\n"
+        "def by_index(name, args):\n"
+        "    return TOOLS[name](**args)\n\n"
+        "def by_get(name, args):\n"
+        "    return TOOLS.get(name)(**args)\n\n"
+        "def by_local(name, args):\n"
+        "    fn = tools.TOOLS.get(name)\n"
+        "    return fn(**args)\n\n"
+        "def not_a_table(name):\n"
+        "    return LIMITS[name]()\n",
+        encoding="utf-8",
+    )
+    found = {
+        (e.file, e.line, e.callee, e.how)
+        for e in resolve_calls(tmp_path, cache=False)
+        if e.how == "dispatch"
+    }
+    assert found == {
+        (f, line, callee, "dispatch")
+        for f, line in (("agent.py", 5), ("agent.py", 8), ("agent.py", 12))
+        for callee in ("tools.calc", "tools.shell")
+    }

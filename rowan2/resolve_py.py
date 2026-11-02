@@ -15,6 +15,12 @@ A call that lands on a method of a repo class also gets an edge to each override
 in the repo's subclasses, how="override": the object may be one of them (see Subclass
 overrides).
 
+A call through a module-level dict of repo functions, `T[k](...)`, `T.get(k)(...)` or
+`fn = T.get(k); fn(...)`, gets an edge to each function in it, how="dispatch": the key
+picks one at run time. OpenAI's function-calling guide dispatches a model's tool calls
+this way (`available_functions[name](**args)`), and so do command and handler tables.
+At most MAX_TABLE entries are followed.
+
 Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
 starts no server, and after an edit only the files that could see the change are asked again.
 
@@ -67,7 +73,7 @@ class CallEdge:
     callee: str | None  # module.qualname; library targets keep their qualified name
     callee_file: str | None  # repo-relative POSIX path; None outside the repo
     callee_line: int | None
-    how: str  # "type-resolved" | "name-match" | "override" | "unresolved"
+    how: str  # "type-resolved" | "name-match" | "override" | "dispatch" | "unresolved"
 
 
 class LangserverError(RuntimeError):
@@ -162,6 +168,8 @@ class _Source:
         self.aliases: dict[str, set[str]] = {}  # `x = y` or `x = m.y`, in any scope: x -> {y}
         # class qualname -> (each base as a dotted name, own method name -> its line)
         self.classes: dict[str, tuple[list[list[str]], dict[str, int]]] = {}
+        # module-level `NAME = {"k": f, ...}` -> each value named by a name, dotted
+        self.tables: dict[str, list[list[str]]] = {}
         if self.tree is not None:
             self._walk(self.tree.body, "")
             for node in ast.walk(self.tree):
@@ -215,6 +223,16 @@ class _Source:
                 name = v.id if isinstance(v, ast.Name) else v.attr
                 self.tokens[self._token(t.lineno, t.col_offset)] = ("alias", *rhs, name)
                 self.aliases.setdefault(t.id, set()).add(name)
+            elif (
+                not prefix
+                and isinstance(node, (ast.Assign, ast.AnnAssign))
+                and isinstance(node.value, ast.Dict)
+            ):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                values = [_dotted(v) for v in node.value.values if v is not None]
+                named = [v for v in values if v]
+                if len(targets) == 1 and isinstance(targets[0], ast.Name) and named:
+                    self.tables[targets[0].id] = named
             elif isinstance(node, ast.ImportFrom):
                 base = self._import_base(node)
                 for a in node.names:
@@ -267,6 +285,32 @@ class _Site:
     token: str | None  # the callee name: `f` in f(), `run` in a.b.run(); None for x[0]()
     names: list[str] | None  # dotted callee for name matching: ["pkg", "impl", "run_it"]
     dispatch: bool  # a method call on an object (`x.m()`), not on super() and not `m()`
+    table: list[str] | None = None  # the dict called through: `T` in T[k](), T.get(k)()
+
+
+def _table_of(node: ast.expr) -> list[str] | None:
+    """`T` in `T[k]` or `T.get(k)`, dotted."""
+    if isinstance(node, ast.Subscript):
+        return _dotted(node.value)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        return _dotted(node.func.value) if node.func.attr == "get" else None
+    return None
+
+
+def _local_tables(body: list[ast.stmt]) -> dict[str, list[str]]:
+    """Names a function assigns from a dict lookup, `fn = T.get(k)`, outside nested defs."""
+    out: dict[str, list[str]] = {}
+    todo: list[ast.AST] = list(body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            t, table = node.targets[0], _table_of(node.value)
+            if isinstance(t, ast.Name) and table:
+                out[t.id] = table
+        todo.extend(ast.iter_child_nodes(node))
+    return out
 
 
 class _Sites(ast.NodeVisitor):
@@ -276,6 +320,7 @@ class _Sites(ast.NodeVisitor):
         self.src = src
         self.stack: list[tuple[str, bool]] = []  # (name, is_function)
         self.out: list[_Site] = []
+        self.locals: list[dict[str, list[str]]] = []  # each function's _local_tables
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # decorators, defaults and annotations run in the enclosing scope
@@ -294,8 +339,12 @@ class _Sites(ast.NodeVisitor):
 
     def _body(self, name: str, is_function: bool, body: list[ast.stmt]) -> None:
         self.stack.append((name, is_function))
+        if is_function:
+            self.locals.append(_local_tables(body))
         for s in body:
             self.visit(s)
+        if is_function:
+            self.locals.pop()
         self.stack.pop()
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -316,6 +365,10 @@ class _Sites(ast.NodeVisitor):
                 and f.value.func.id == "super"
             )
             site = _Site(caller, self.src, line, col, col16, token, _dotted(f), dispatch)
+            if isinstance(f, ast.Name):
+                site.table = self.locals[-1].get(f.id) if self.locals else None
+            else:
+                site.table = _table_of(f)
             self.out.append(site)
             target = run_target(node)
             if target is not None:  # the callable it calls, as if called right there
@@ -458,6 +511,30 @@ class _Repo:
             if len(found) == 1:
                 src = self.modules[found[0]]
         return src
+
+    def dispatch(self, src: _Source, table: list[str]) -> list[tuple[_Source, tuple]]:
+        """The repo functions in the module-level dict `table` names from src, as name
+        matching finds them: `T`, imported or the module's own, or `mod.T`."""
+        owner, name = None, table[-1]
+        if len(table) == 1 and name in src.tables:
+            owner = src
+        elif len(table) == 1:
+            for b in src.bindings.get(name, []):
+                if b[0] == "import":
+                    owner = self._module(b[1], True)
+        elif len(table) == 2:
+            for b in src.bindings.get(table[0], []):
+                if b[0] == "module":
+                    owner = self._module(b[1], True)
+                elif b[0] == "import":
+                    owner = self._module(f"{b[1]}.{b[2]}", True)
+        values = owner.tables.get(name, []) if owner is not None else []
+        out = []
+        for v in values[:MAX_TABLE]:
+            hit = self.name_match(owner, v)
+            if hit is not None and hit not in out:
+                out.append(hit)
+        return out
 
     def known_as(self, src: _Source, token: str, names: list[str] | None) -> set[str]:
         """Names a definition may carry when called as `token` from src: the token itself,
@@ -745,6 +822,11 @@ def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[Call
             hit = repo.name_match(site.src, site.names)
             if hit is not None:
                 found, how = [(hit[0], True, hit[1])], "name-match"
+        if not found and site.table:
+            found, how = (
+                [(s, True, entry) for s, entry in repo.dispatch(site.src, site.table)],
+                "dispatch",
+            )
         at = (site.caller, file, site.line, site.col)
         edges = []
         for src, in_repo, (_, qualname, line) in found:
@@ -770,6 +852,7 @@ def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[Call
 # ---------------------------------------------------------------------------
 
 SITE_LIMIT = 150_000  # langflow, the largest repo measured whole, has 133,000
+MAX_TABLE = 64  # dispatch-table entries followed from one call
 
 
 def _def_names(qualname: str) -> set[str]:
@@ -1254,7 +1337,7 @@ def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
 CACHE_FORMAT = 1
 CONFIG_FILES = ("pyproject.toml", "pyrightconfig.json")  # where basedpyright reads settings
 LIBRARY_FILES = (".py", ".pyi", ".pth", "py.typed")
-HOWS = ("type-resolved", "name-match", "unresolved")
+HOWS = ("type-resolved", "name-match", "dispatch", "unresolved")
 RESOLVER = opengrep._source_hash(Path(__file__))  # the code running now
 # Run in the project's interpreter, as basedpyright runs it, to learn its search paths.
 # The cwd entry goes before json is imported, so a json.py in the repo is never loaded.

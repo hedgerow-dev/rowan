@@ -609,6 +609,7 @@ class _Call:
     args: list[Span | None]  # positional arguments; None for *starred
     keywords: dict[str, Span]
     star: bool  # has *args or **kwargs, so binding may be unknowable
+    mapping: Span | None = None  # the first `**m`, which binds every parameter left
 
 
 @dataclass
@@ -738,10 +739,12 @@ def _index(root: Path, rel: str) -> _File:
             args = [None if isinstance(x, ast.Starred) else span(x) for x in positional]
             keywords = {k.arg: span(k.value) for k in node.keywords if k.arg}
             star = None in args or any(k.arg is None for k in node.keywords)
-            call = _Call(span(node), key, token, receiver, args, keywords, star)
+            # `**m` whole, stars included, as Opengrep's `$N(..., $A, ...)` reports it
+            mapping = next((span(k) for k in node.keywords if k.arg is None), None)
+            call = _Call(span(node), key, token, receiver, args, keywords, star, mapping)
             out.calls[call.span] = call
             out.by_key.setdefault(key, call)
-            for a in [*args, *keywords.values()]:
+            for a in [*args, *keywords.values(), mapping]:
                 if a is not None:
                     out.owners[a] = call
         walk(node, stack)
@@ -759,7 +762,7 @@ def _bind(fn: _Func, call: _Call, name: str) -> Span | None:
         i = positional.index(name)
         if i < len(call.args) and None not in call.args[: i + 1]:
             return call.args[i]
-    return call.keywords.get(name)
+    return call.keywords.get(name) or call.mapping
 
 
 def _binds(fn: _Func, call: _Call, name: str) -> list[Span]:
@@ -1956,7 +1959,7 @@ class _PyFields:
         ):
             return None
         if (
-            len({e.callee for e in edges if e.how in ("name-match", "override")})
+            len({e.callee for e in edges if e.how in ("name-match", "override", "dispatch")})
             > MAX_WRITE_TARGETS
         ):
             return None
@@ -2295,7 +2298,8 @@ class _Walk:
     def gaps(self) -> set[tuple]:
         """The bounds hit that are coverage gaps. A node cut off where every path from
         it to a sink crosses a subclass override edge (how="override", from
-        rowan2.resolve_py or rowan2.resolve_ts) is left out: those paths are tried on
+        rowan2.resolve_py or rowan2.resolve_ts) or a dispatch-table edge
+        (how="dispatch") is left out: those paths are tried on
         top of the ones the resolver's own answers give, and were never tried, or
         counted, without them.
         A path the walk follows without them is never cut short by them, since each
@@ -2309,7 +2313,9 @@ class _Walk:
         todo = list(direct)
         while todo:
             for origin, edge in into.get(todo.pop(), []):
-                if origin not in direct and (edge is None or edge.how != "override"):
+                if origin not in direct and (
+                    edge is None or edge.how not in ("override", "dispatch")
+                ):
                     direct.add(origin)
                     todo.append(origin)
         return {n for n in self.bounded if n in direct or n not in self.out}
@@ -2915,6 +2921,16 @@ class _Walk:
                             file=edge.file,
                             line=edge.line,
                             detail=f"call taken to run the subclass override {edge.callee}",
+                        )
+                    )
+                elif edge.how == "dispatch" and (edge.file, edge.line) not in seen:
+                    seen.add((edge.file, edge.line))
+                    assumptions.append(
+                        Assumption(
+                            kind="dispatch-call",
+                            file=edge.file,
+                            line=edge.line,
+                            detail=f"call through a function table taken to run {edge.callee}",
                         )
                     )
             for s in seg:
