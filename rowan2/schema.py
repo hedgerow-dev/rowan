@@ -288,6 +288,32 @@ def _sarif_location(step: FlowStep) -> dict:
     return {"physicalLocation": {"artifactLocation": {"uri": step.file}, "region": region}}
 
 
+def _reachability(f: Finding) -> str | None:
+    """A dependency CVE finding's reachability as one word, from its rule, tier and the
+    note rowan2.deps wrote (tests/v2/test_deps.py checks each against deps' own
+    notes): traced (untrusted input reaches the vulnerable function), called, malicious
+    (a known-malicious package), no_resolved_call (the vulnerable functions are known
+    and no call the resolver resolved reaches them; an unresolved call may),
+    function_unknown (no vulnerable function is known), or not_checked (calls were not
+    resolved, the ecosystem is not checked, or anything else). None for any other
+    finding."""
+    if f.rule.startswith("dep-taint."):
+        return "traced"
+    kind = f.rule.split(".", 1)[0]  # dep-<ecosystem>-vulnerable
+    if not (kind.startswith("dep-") and kind.endswith("-vulnerable")):
+        return None
+    note = f.sink.note or ""
+    if "known malicious package" in note:
+        return "malicious"
+    if ": calls " in note:
+        return "called"
+    if "; no resolved call reaches " in note:
+        return "no_resolved_call"
+    if "CVE-specific function unknown" in note:
+        return "function_unknown"
+    return "not_checked"
+
+
 def to_sarif(result: ScanResult) -> dict:
     """Return the scan as a SARIF 2.1.0 log.
 
@@ -296,8 +322,10 @@ def to_sarif(result: ScanResult) -> dict:
     findings carry their flow as a codeFlow. Any other finding's evidence is its
     sink's note (a dependency's "calls X, a vulnerable function" or "no resolved
     call reaches X"), so it goes in the message, on the location and in
-    properties.reason, where a viewer without codeFlows still shows it. Output
-    order follows the ScanResult's canonical order, so it is deterministic too.
+    properties.reason, where a viewer without codeFlows still shows it. A dependency
+    CVE finding also has properties.reachability (_reachability), the reason as a
+    word a program can read. Output order follows the ScanResult's canonical order,
+    so it is deterministic too.
     """
     rule_ids = sorted({f.rule for f in result.findings})
     cwe_by_rule = {f.rule: f.cwe for f in result.findings}
@@ -325,6 +353,9 @@ def to_sarif(result: ScanResult) -> dict:
             res["message"]["text"] = f"{f.message}\n{reason}"
             res["locations"][0]["message"] = {"text": reason}
             res["properties"]["reason"] = reason
+        reachability = _reachability(f)
+        if reachability:
+            res["properties"]["reachability"] = reachability
         if f.evidence_tier == EvidenceTier.taint_flow:
             steps = []
             for step in f.flow:

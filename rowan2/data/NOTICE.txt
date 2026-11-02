@@ -16,5 +16,8 @@ Licence text: https://creativecommons.org/licenses/by/4.0/legalcode
 Changes made: records were filtered to the packages listed in the header and reduced
 to identifiers. The function names were derived by Hedgerow from the public fix
 commits those records reference; they are not part of the advisory data.
+Entries with source "curated" (scripts/vuln_symbols_curated.json) take their
+identifiers from the GitHub Advisory Database record each links to, and their
+function names were read by Hedgerow from that advisory.
 Malicious-package (MAL-*) records from the OpenSSF Malicious Packages project are
 not used.

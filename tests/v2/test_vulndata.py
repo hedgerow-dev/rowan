@@ -168,6 +168,92 @@ def test_build_is_deterministic_and_grades_confidence():
     assert stats["coverage"]["advisories_with_symbols"] == 1
 
 
+def test_curated_entries_join_the_table_under_the_canonical_id():
+    records = _records()
+    table, aliases, _ = build.build(records, _Recorded())
+    curated = [
+        # OSV knows the advisory: a curated id lands on its canonical CVE, and a
+        # function mining found keeps its fix-commit entry.
+        {
+            "package": "PyYAML",
+            "ids": ["GHSA-aaaa-bbbb-cccc", "GHSA-zzzz-zzzz-zzzz"],
+            "symbols": ["yaml.constructor.load", "yaml.full_load"],
+            "source": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc",
+        },
+        # A package outside PACKAGES, with no OSV record: its lowest CVE is canonical.
+        {
+            "package": "other_pkg",
+            "ids": ["GHSA-yyyy-yyyy-yyyy", "CVE-2099-2"],
+            "symbols": ["other_pkg.api.Client"],
+            "source": "https://github.com/advisories/GHSA-yyyy-yyyy-yyyy",
+        },
+    ]
+    assert build.add_curated(table, aliases, records, curated) == {"advisories": 2, "symbols": 2}
+    assert table["pyyaml"]["CVE-2020-1747"][-2:] == [
+        {"qualname": "yaml.constructor.load", "source": "fix-commit", "confidence": "high"},
+        {"qualname": "yaml.full_load", "source": "curated", "confidence": "high"},
+    ]
+    assert table["other-pkg"] == {
+        "CVE-2099-2": [
+            {"qualname": "other_pkg.api.Client", "source": "curated", "confidence": "high"}
+        ]
+    }
+    assert aliases["GHSA-zzzz-zzzz-zzzz"] == "CVE-2020-1747"
+    assert aliases["GHSA-yyyy-yyyy-yyyy"] == "CVE-2099-2"
+
+
+def test_curated_entries_replace_low_guesses_and_earlier_runs():
+    table = {
+        "p": {
+            "CVE-1": [
+                {"qualname": "p.f", "source": "fix-commit", "confidence": "low"},
+                {"qualname": "p.g", "source": "fix-commit", "confidence": "low"},
+            ]
+        }
+    }
+    entry = {"package": "p", "ids": ["CVE-1"], "symbols": ["p.f", "p.h"], "source": "https://x"}
+    build.add_curated(table, {}, [], [entry])
+    assert [(e["qualname"], e["confidence"]) for e in table["p"]["CVE-1"]] == [
+        ("p.g", "low"),
+        ("p.f", "high"),
+        ("p.h", "high"),
+    ]
+    # p.h taken out of the curated file: a rerun on the pack drops it.
+    counts = build.add_curated(table, {}, [], [{**entry, "symbols": ["p.f"]}])
+    assert [e["qualname"] for e in table["p"]["CVE-1"]] == ["p.g", "p.f"]
+    assert counts == {"advisories": 1, "symbols": 1}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"symbols": ["os.system; x"]},
+        {"symbols": []},
+        {"ids": []},
+        {"source": "http://example.com"},
+        {"package": "../x"},
+    ],
+)
+def test_a_malformed_curated_entry_stops_the_build(bad):
+    entry = {"package": "p", "ids": ["CVE-1"], "symbols": ["p.f"], "source": "https://x", **bad}
+    with pytest.raises(SystemExit):
+        build.add_curated({}, {}, [], [entry])
+
+
+def test_shipped_pack_has_every_curated_entry():
+    """scripts/vuln_symbols_curated.json is in the shipped pack: every function under
+    every id of its advisory, at high confidence. Each entry cites its source."""
+    vulndata._load.cache_clear()
+    curated = json.loads(build.CURATED.read_text(encoding="utf-8"))
+    assert curated
+    for entry in curated:
+        assert entry["source"].startswith("https://github.com/advisories/GHSA-")
+        assert entry["basis"]
+        for advisory in entry["ids"]:
+            got = vulndata.symbols("PyPI", entry["package"], [advisory])
+            assert {s.qualname for s in got if s.confidence == "high"} >= set(entry["symbols"])
+
+
 def test_build_low_confidence_when_text_names_nothing():
     records = _records()
     records[0]["summary"] = "Arbitrary code execution"

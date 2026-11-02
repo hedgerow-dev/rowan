@@ -7,7 +7,11 @@ network, rowan2.vulndata reads the result offline.
 Inputs: OSV's bulk PyPI export, limited to PACKAGES below. For each advisory with a
 GitHub fix commit, the commit's .patch and the post-fix copy of each changed Python
 file are fetched (github.com and raw.githubusercontent.com, not the API), and the
-functions and methods whose body changed are the advisory's symbols. Deterministic:
+functions and methods whose body changed are the advisory's symbols. Then
+scripts/vuln_symbols_curated.json is added: functions an advisory names that mining
+cannot find (C code, no fix commit, a package outside PACKAGES), each entry with its
+source link, checked by hand against the package's code and Rowan's resolver, and with
+a control test in tests/v2/test_deps.py. Deterministic:
 no model decides anything, and every download is cached under .cache/vuln_symbols
 (gitignored), so a rerun with --offline gives the same bytes.
 
@@ -50,6 +54,7 @@ from rowan2.resolve_py import LangserverError, Resolver
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache" / "vuln_symbols"
 OUT = ROOT / "rowan2" / "data" / "vuln_symbols.json"
+CURATED = ROOT / "scripts" / "vuln_symbols_curated.json"
 OSV_ZIP_URL = "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip"
 SCRIPT_VERSION = "2"
 USER_AGENT = "rowan-vuln-symbols-builder/1 (+https://github.com/hedgerow-dev)"
@@ -117,8 +122,17 @@ ATTRIBUTION = (
     "export (https://osv.dev), which redistributes the advisory databases listed under "
     "'sources', each licensed CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/). "
     "Changes: records were filtered to the listed packages and reduced to identifiers; "
-    "function names were derived by Hedgerow from the public fix commits. "
+    "function names were derived by Hedgerow from the public fix commits. Entries with "
+    "source 'curated' take their identifiers from the GitHub Advisory Database record "
+    "they link to, and their function names were read by Hedgerow from that advisory. "
     "Malicious-package (MAL-*) records are not used."
+)
+
+CURATED_METHOD = (
+    "source curated: the functions an application calls that the advisory itself names, "
+    "read by hand from the GitHub advisory each entry of scripts/vuln_symbols_curated.json "
+    "links to, at the module that defines them, and only where Rowan's resolver resolves "
+    "a call to them; no callgraph entries"
 )
 
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -585,6 +599,54 @@ def build(records: list[dict], fetcher: Fetcher) -> tuple[dict, dict, dict]:
     return table, aliases, {"coverage": stats, "validation": report}
 
 
+def add_curated(table: dict, aliases: dict, records: list[dict], curated: list[dict]) -> dict:
+    """Add CURATED's entries (source "curated", confidence high) to the table and their
+    ids to the alias map; return how many advisories and functions the table has from
+    them. A function mining already found at high confidence keeps its entry. Entries an
+    earlier run added are replaced, so running it again on its own result changes
+    nothing."""
+    for entry in curated:
+        ids, symbols = entry.get("ids") or [], entry.get("symbols") or []
+        if not (
+            _NAME.match(str(entry.get("package", "")))
+            and ids
+            and all(_NAME.match(i) for i in ids)
+            and symbols
+            and all(_SYMBOL.match(q) for q in symbols)
+            and str(entry.get("source", "")).startswith("https://")
+        ):
+            sys.exit(f"{CURATED}: malformed entry {entry!r}")
+    # Curated ids join OSV's alias groups, so an advisory OSV knows keeps its canonical id.
+    canonical = alias_groups(
+        [*records, *({"id": e["ids"][0], "aliases": e["ids"][1:]} for e in curated)]
+    )
+    # Drop what an earlier run added, so an entry taken out of CURATED leaves the pack.
+    for dist, advisories in list(table.items()):
+        for vuln, listed in list(advisories.items()):
+            listed[:] = [e for e in listed if e["source"] != "curated"]
+            if not listed:
+                del advisories[vuln]
+        if not advisories:
+            del table[dist]
+    added = set()
+    for entry in curated:
+        vuln, dist = canonical[entry["ids"][0]], norm(entry["package"])
+        listed = table.setdefault(dist, {}).setdefault(vuln, [])
+        # A hand-checked function replaces a low-confidence guess at the same name.
+        listed[:] = [
+            e
+            for e in listed
+            if not (e["qualname"] in entry["symbols"] and e["confidence"] == "low")
+        ]
+        known = {e["qualname"] for e in listed}
+        for qualname in entry["symbols"]:
+            if qualname not in known:
+                listed.append({"qualname": qualname, "source": "curated", "confidence": "high"})
+        added |= {(dist, vuln, e["qualname"]) for e in listed if e["source"] == "curated"}
+        aliases.update({i: c for i, c in canonical.items() if c == vuln and i != vuln})
+    return {"advisories": len({k[:2] for k in added}), "symbols": len(added)}
+
+
 def _text_symbols(text: str, dist: str) -> list[str]:
     """Qualified names of `dist` written as code in the advisory text (v1's
     advisory_functions rule, with this script's import names)."""
@@ -978,9 +1040,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offline", action="store_true", help="use only cached downloads")
     parser.add_argument("--refresh-osv", action="store_true", help="download a new OSV export")
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument(
+        "--curated-only",
+        action="store_true",
+        help="add the curated entries to the pack at --out; mine nothing, keep the rest",
+    )
     args = parser.parse_args(argv)
+    if args.curated_only and args.refresh_osv:
+        parser.error("--curated-only keeps the pack's OSV export; it cannot refresh it")
 
     records, digest = load_osv(args.refresh_osv, args.offline)
+    curated = json.loads(CURATED.read_text(encoding="utf-8"))
+    if args.curated_only:
+        doc = json.loads(args.out.read_text(encoding="utf-8"))
+        doc["header"]["curated"] = add_curated(
+            doc["symbols"]["pypi"], doc["aliases"], records, curated
+        )
+        doc["header"].update(attribution=ATTRIBUTION, curated_method=CURATED_METHOD)
+        args.out.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(doc["header"]["curated"], sort_keys=True), file=sys.stderr)
+        return 0
     fetcher = Fetcher(args.offline)
     table, aliases, stats = build(records, fetcher)
     warnings.simplefilter("ignore", SyntaxWarning)  # old library code; not ours to report
@@ -990,6 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
         lambda dist, version: fetch_release(fetcher, dist, version),
         bare_python(),
     )
+    stats["curated"] = add_curated(table, aliases, records, curated)
     header = {
         "format": 2,
         "script_version": SCRIPT_VERSION,
@@ -1014,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
             "the path, ending at that symbol. Public: no leading underscore in the module "
             "path or the names (bar __init__), and in __all__ when the module sets one"
         ),
+        "curated_method": CURATED_METHOD,
         **stats,
     }
     doc = {"header": header, "aliases": aliases, "symbols": {"pypi": table}}

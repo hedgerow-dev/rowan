@@ -134,6 +134,7 @@
   "BIT-pillow-2026-40192": "CVE-2026-40192",
   "BIT-pillow-2026-42310": "CVE-2026-42310",
   "BIT-pillow-2026-42311": "CVE-2026-42311",
+  "BIT-pillow-2026-54058": "CVE-2026-54058",
   "BIT-pillow-2026-54059": "CVE-2026-54059",
   "BIT-pillow-2026-54060": "CVE-2026-54060",
   "BIT-pillow-2026-55379": "CVE-2026-55379",
@@ -141,6 +142,7 @@
   "BIT-pillow-2026-55798": "CVE-2026-55798",
   "BIT-pillow-2026-59197": "CVE-2026-59197",
   "BIT-pillow-2026-59198": "CVE-2026-59198",
+  "BIT-pillow-2026-59199": "CVE-2026-59199",
   "BIT-pillow-2026-59200": "CVE-2026-59200",
   "BIT-pillow-2026-59203": "CVE-2026-59203",
   "BIT-pillow-2026-59205": "CVE-2026-59205",
@@ -152,7 +154,9 @@
   "GHSA-239g-whfq-7xj9": "CVE-2026-87817",
   "GHSA-23w6-3w8w-8484": "CVE-2026-84310",
   "GHSA-24rc-8hj2-v98c": "CVE-2026-96638",
+  "GHSA-254f-3936-288h": "CVE-2026-112391",
   "GHSA-2655-q453-22f9": "CVE-2012-4520",
+  "GHSA-27h8-gf7j-v5hc": "CVE-2026-112392",
   "GHSA-27mf-ghqm-j3j8": "CVE-2024-52303",
   "GHSA-2823-qmq8-rwvj": "CVE-2026-105756",
   "GHSA-282v-666c-3fvg": "CVE-2023-2800",
@@ -182,6 +186,7 @@
   "GHSA-2vrm-gr82-f7m5": "CVE-2026-34514",
   "GHSA-2xpw-w6gg-jr37": "CVE-2025-66471",
   "GHSA-2xxc-73fv-36f7": "CVE-2023-39662",
+  "GHSA-332p-7hrc-92wf": "CVE-2026-112393",
   "GHSA-339r-cjv9-x78g": "CVE-2024-11958",
   "GHSA-33c7-2mpw-hg34": "CVE-2020-7694",
   "GHSA-33cg-gxv8-3p8g": "CVE-2026-55514",
@@ -210,6 +215,7 @@
   "GHSA-3qqg-pgqq-3695": "CVE-2023-34239",
   "GHSA-3rp5-jjmw-4wv2": "CVE-2026-69097",
   "GHSA-3v79-q7ph-j75h": "CVE-2024-27133",
+  "GHSA-3w57-8xmc-8v26": "CVE-2026-63349",
   "GHSA-3wq7-rqq7-wx6j": "CVE-2026-34517",
   "GHSA-3wvg-mj6g-m9cv": "CVE-2021-27922",
   "GHSA-3ww4-5jv9-j5gm": "CVE-2026-47155",
@@ -239,10 +245,12 @@
   "GHSA-4gv9-mp8m-592r": "CVE-2025-57760",
   "GHSA-4hhp-h66f-j5j7": "CVE-2026-73560",
   "GHSA-4hmc-cfm3-w43c": "CVE-2026-105699",
+  "GHSA-4j2p-28q2-5m79": "CVE-2026-69112",
   "GHSA-4qjh-9fv9-r85r": "CVE-2025-46570",
   "GHSA-4qq5-mxxx-m6gg": "CVE-2023-6014",
   "GHSA-4rj2-9gcx-5qhx": "CVE-2025-1474",
   "GHSA-4rqf-8pfm-p36r": "CVE-2024-8859",
+  "GHSA-4rr5-89j8-mwwm": "CVE-2026-112396",
   "GHSA-4rrr-2h4v-f3j9": "CVE-2026-1285",
   "GHSA-4vvm-4w3v-6mr8": "CVE-2023-36464",
   "GHSA-4w7r-h757-3r74": "CVE-2025-6921",
@@ -259,6 +267,7 @@
   "GHSA-568f-pv23-39p4": "CVE-2026-62385",
   "GHSA-57fc-8q82-gfp3": "CVE-2023-36188",
   "GHSA-57qw-cc2g-pv5p": "CVE-2014-3146",
+  "GHSA-58r4-6rv3-gfh8": "CVE-2026-112397",
   "GHSA-58v5-2m8f-94pr": "CVE-2026-105760",
   "GHSA-59cr-6r3x-644w": "CVE-2026-100689",
   "GHSA-59p9-h35m-wg4g": "CVE-2025-6638",
@@ -271,6 +280,7 @@
   "GHSA-5gm3-px64-rw72": "CVE-2019-19911",
   "GHSA-5h2q-4hrp-v9rr": "CVE-2012-3444",
   "GHSA-5h86-8mv2-jq9f": "CVE-2024-23334",
+  "GHSA-5h93-6whr-6q8j": "CVE-2026-116685",
   "GHSA-5hg3-6c2f-f3wr": "CVE-2018-14574",
   "GHSA-5hgc-2vfp-mqvc": "CVE-2024-45230",
   "GHSA-5hq9-5r78-2gjh": "CVE-2025-6211",
@@ -284,10 +294,12 @@
   "GHSA-5r3q-93q3-f978": "CVE-2023-6909",
   "GHSA-5wp5-5229-5g6q": "CVE-2026-12259",
   "GHSA-5wr8-gcqf-gqf3": "CVE-2026-111064",
+  "GHSA-5x8w-8jj5-q52h": "CVE-2026-112398",
   "GHSA-5x94-69rx-g8h2": "CVE-2026-54060",
   "GHSA-5xf7-4p34-54qr": "CVE-2026-59936",
   "GHSA-5xm2-6676-qcp9": "CVE-2026-112399",
   "GHSA-625g-gx8c-xcmg": "CVE-2014-0482",
+  "GHSA-62p4-gmf7-7g93": "CVE-2026-54058",
   "GHSA-63hf-3vf5-4wqf": "CVE-2026-34520",
   "GHSA-6426-9fv3-65x8": "CVE-2026-1312",
   "GHSA-6565-fg86-6jcx": "CVE-2015-2241",
@@ -318,6 +330,7 @@
   "GHSA-6qc9-v4r8-22xg": "CVE-2025-48942",
   "GHSA-6qm2-wpxq-7qh2": "CVE-2023-51449",
   "GHSA-6qv9-48xg-fc7f": "CVE-2025-65106",
+  "GHSA-6r8x-57c9-28j4": "CVE-2026-59199",
   "GHSA-6r97-cj55-9hrq": "CVE-2019-14234",
   "GHSA-6rvg-6v2m-4j46": "CVE-2024-12720",
   "GHSA-6v6g-j5fq-hpvw": "CVE-2024-4941",
@@ -351,6 +364,7 @@
   "GHSA-7h4p-rffg-7823": "CVE-2026-54235",
   "GHSA-7hp7-4p35-3cx2": "CVE-2026-48545",
   "GHSA-7mh2-4gg2-979f": "CVE-2026-113795",
+  "GHSA-7mwm-ghpf-9vrm": "CVE-2026-112402",
   "GHSA-7p48-42j8-8846": "CVE-2026-33682",
   "GHSA-7p94-766c-hgjp": "CVE-2025-14009",
   "GHSA-7q94-qpjr-xpgm": "CVE-2023-36189",
@@ -358,8 +372,11 @@
   "GHSA-7rp2-fm2h-wchj": "CVE-2019-12308",
   "GHSA-7wph-fc4w-wqp2": "CVE-2010-4535",
   "GHSA-7wx4-6vff-v64p": "CVE-2026-45804",
+  "GHSA-82r6-8w77-94w6": "CVE-2026-63374",
+  "GHSA-82w8-qh3p-5jfq": "CVE-2026-54283",
   "GHSA-83vg-56qc-22m7": "CVE-2026-114145",
   "GHSA-8495-4g3g-x7pr": "CVE-2024-52304",
+  "GHSA-84m7-p3x7-pcfv": "CVE-2026-59951",
   "GHSA-85xf-c7hm-whqw": "CVE-2026-105757",
   "GHSA-86qp-5c8j-p5mr": "CVE-2026-48710",
   "GHSA-8737-qx52-hjff": "CVE-2026-71486",
@@ -371,6 +388,7 @@
   "GHSA-8c5j-9r9f-c6w8": "CVE-2021-45116",
   "GHSA-8c7q-86fq-vvmh": "CVE-2026-2651",
   "GHSA-8cjm-8mp7-r2xf": "CVE-2026-8404",
+  "GHSA-8g5g-8vmr-9782": "CVE-2026-112403",
   "GHSA-8ghj-p4vj-mr35": "CVE-2023-44271",
   "GHSA-8h2j-cgx8-6xv7": "CVE-2021-32677",
   "GHSA-8j24-cjrq-gr2m": "CVE-2025-32873",
@@ -422,6 +440,7 @@
   "GHSA-9rwj-6rc7-p77c": "CVE-2025-67644",
   "GHSA-9v7f-9g4p-ffgj": "CVE-2026-102267",
   "GHSA-9v9v-9qvf-h2hj": "CVE-2026-96644",
+  "GHSA-9vhv-jxww-xfm5": "CVE-2026-112913",
   "GHSA-9wx4-h78v-vm56": "CVE-2024-35195",
   "GHSA-9x8q-7h8h-wcw9": "CVE-2026-54280",
   "GHSA-9xw5-w5jj-pvcg": "CVE-2026-111066",
@@ -429,10 +448,12 @@
   "GHSA-c427-h43c-vf67": "CVE-2026-34525",
   "GHSA-c65p-x677-fgj6": "CVE-2025-46722",
   "GHSA-c67j-w6g6-q2cm": "CVE-2025-68664",
+  "GHSA-c6hw-5grf-ff96": "CVE-2026-112404",
   "GHSA-cfmr-38g9-f2h7": "CVE-2014-3589",
   "GHSA-cg7w-rg45-pc59": "CVE-2026-48782",
   "GHSA-cgcg-p68q-3w7v": "CVE-2024-21513",
   "GHSA-cgf9-327m-v77c": "CVE-2026-113791",
+  "GHSA-cp9v-662q-vvx9": "CVE-2026-112405",
   "GHSA-cpwx-vrp4-4pq7": "CVE-2025-27516",
   "GHSA-cqm8-jxg6-fqfq": "CVE-2026-78684",
   "GHSA-crhf-3pfg-w68w": "CVE-2026-53877",
@@ -440,6 +461,7 @@
   "GHSA-cv22-g7mw-8v73": "CVE-2026-71514",
   "GHSA-cw6w-4rcx-xphc": "CVE-2014-1858",
   "GHSA-cw6x-m8jw-qmrh": "CVE-2026-81724",
+  "GHSA-cwqr-hh33-gh44": "CVE-2026-112915",
   "GHSA-cwvm-v4w8-q58c": "CVE-2023-41040",
   "GHSA-cxfr-5q3r-2rc2": "CVE-2023-6709",
   "GHSA-f2g6-542v-9j58": "CVE-2026-112406",
@@ -571,8 +593,10 @@
   "GHSA-j3j3-jrfh-cm2w": "CVE-2015-2316",
   "GHSA-j3wr-m6xh-64hg": "CVE-2024-12704",
   "GHSA-j46q-5pxx-8vmw": "CVE-2024-2928",
+  "GHSA-j5g9-f88f-gfj3": "CVE-2026-59939",
   "GHSA-j6f7-g425-4gmx": "CVE-2014-3598",
   "GHSA-j828-28rj-hfhp": "CVE-2025-71379",
+  "GHSA-j8f7-rjxc-mr56": "CVE-2026-112936",
   "GHSA-j8r2-6x86-q33q": "CVE-2023-32681",
   "GHSA-jfx9-29x2-rv3j": "CVE-2025-62708",
   "GHSA-jg22-mg44-37j8": "CVE-2026-34993",
@@ -618,6 +642,7 @@
   "GHSA-mxxr-jv3v-6pgc": "CVE-2025-62800",
   "GHSA-p3m8-78j2-g5p3": "CVE-2026-62388",
   "GHSA-p4g4-x82p-q773": "CVE-2026-102271",
+  "GHSA-p4gq-832x-fm9v": "CVE-2026-54293",
   "GHSA-p4jx-q62p-x5jr": "CVE-2024-4263",
   "GHSA-p4rw-rvv2-7xwr": "CVE-2026-79676",
   "GHSA-p4wg-p73j-c528": "CVE-2026-112895",
@@ -664,6 +689,7 @@
   "GHSA-q2xc-rrxj-58x9": "CVE-2026-107292",
   "GHSA-q34m-jh98-gwm2": "CVE-2024-49767",
   "GHSA-q3qx-c6g2-7pw2": "CVE-2023-49081",
+  "GHSA-q45j-58j2-45rg": "CVE-2026-112897",
   "GHSA-q4mp-jvh2-76fj": "CVE-2022-45199",
   "GHSA-q5hq-fp76-qmrc": "CVE-2021-28677",
   "GHSA-q5qw-4364-5hhm": "CVE-2015-5144",
@@ -689,6 +715,7 @@
   "GHSA-qv6h-rv94-w285": "CVE-2026-102993",
   "GHSA-qvrw-v9rv-5rjx": "CVE-2023-49082",
   "GHSA-qw25-v68c-qjf3": "CVE-2025-64458",
+  "GHSA-qx2g-xrx7-vfh8": "CVE-2026-72818",
   "GHSA-r23q-823p-vmf7": "CVE-2025-15379",
   "GHSA-r28v-mw67-m5p9": "CVE-2018-7536",
   "GHSA-r364-m2j9-mf4h": "CVE-2024-2206",
@@ -708,6 +735,7 @@
   "GHSA-rf4j-j272-fj86": "CVE-2018-6188",
   "GHSA-rf6x-r45m-xv3w": "CVE-2026-33053",
   "GHSA-rf74-v2fm-23pw": "CVE-2026-66393",
+  "GHSA-rfgq-q3w2-pmv2": "CVE-2026-112898",
   "GHSA-rfqq-wq6w-72jm": "CVE-2024-3848",
   "GHSA-rgp8-pm28-3759": "CVE-2024-3571",
   "GHSA-rh4j-5rhw-hr54": "CVE-2025-24357",
@@ -723,6 +751,7 @@
   "GHSA-rvq6-mrpv-m6rm": "CVE-2014-0472",
   "GHSA-rw75-m7gp-92m3": "CVE-2014-0483",
   "GHSA-rwj8-pgh3-r573": "CVE-2026-67322",
+  "GHSA-rwrf-2pqf-9j8j": "CVE-2026-116686",
   "GHSA-rwxx-mrjm-wc2m": "CVE-2026-55574",
   "GHSA-rxc4-3w6r-4v47": "CVE-2025-48956",
   "GHSA-rxff-vr5r-8cj5": "CVE-2024-42474",
@@ -735,6 +764,7 @@
   "GHSA-v492-6xx2-p57g": "CVE-2025-68492",
   "GHSA-v4hr-4jpx-56gc": "CVE-2022-35918",
   "GHSA-v4w5-p2hg-8fh6": "CVE-2016-9015",
+  "GHSA-v4x8-3wr5-3wq8": "CVE-2026-112940",
   "GHSA-v5gw-mw7f-84px": "CVE-2023-29159",
   "GHSA-v68g-wm8c-6x7j": "CVE-2023-7018",
   "GHSA-v6rh-hp5x-86rv": "CVE-2021-44420",
@@ -745,6 +775,7 @@
   "GHSA-v9pv-5gc8-w2m6": "CVE-2026-96639",
   "GHSA-vfq6-hq5r-27r6": "CVE-2019-19844",
   "GHSA-vhcx-3pq2-4fvc": "CVE-2025-15036",
+  "GHSA-vj7q-gjh5-988w": "CVE-2026-59950",
   "GHSA-vjjp-9r83-22rc": "CVE-2013-4315",
   "GHSA-vm8q-m57g-pff3": "CVE-2024-27351",
   "GHSA-vmxc-h2x2-jmf3": "CVE-2026-107289",
@@ -767,6 +798,7 @@
   "GHSA-w3fx-mc44-mf6j": "CVE-2026-45018",
   "GHSA-w3v8-gmh9-3wv7": "CVE-2026-80206",
   "GHSA-w42r-mrx7-c633": "CVE-2025-3225",
+  "GHSA-w4fh-qvv9-3v23": "CVE-2026-116684",
   "GHSA-w5xq-c4pf-ghq7": "CVE-2026-2734",
   "GHSA-w6j9-cwv2-h6wq": "CVE-2026-102274",
   "GHSA-w6q7-j642-7c25": "CVE-2025-48887",
@@ -778,6 +810,7 @@
   "GHSA-wgvp-vg3v-2xq3": "CVE-2026-27025",
   "GHSA-wh4h-v3f2-r2pp": "CVE-2019-6975",
   "GHSA-whj4-6x5x-4v2j": "CVE-2026-40192",
+  "GHSA-wj6h-64fc-37mp": "CVE-2024-23342",
   "GHSA-wjcc-cq79-p63f": "CVE-2023-46250",
   "GHSA-wjq3-7jxx-whj9": "CVE-2023-2780",
   "GHSA-wmvm-9vqv-5qpp": "CVE-2024-38459",
@@ -1100,6 +1133,7 @@
   "PYSEC-2026-1238": "CVE-2025-68492",
   "PYSEC-2026-1296": "CVE-2025-59682",
   "PYSEC-2026-1297": "CVE-2024-45231",
+  "PYSEC-2026-1325": "CVE-2024-23342",
   "PYSEC-2026-1364": "CVE-2025-62800",
   "PYSEC-2026-1377": "CVE-2025-47278",
   "PYSEC-2026-1407": "CVE-2024-34511",
@@ -1204,6 +1238,7 @@
   "PYSEC-2026-2044": "CVE-2026-21860",
   "PYSEC-2026-2045": "CVE-2024-49766",
   "PYSEC-2026-2046": "CVE-2025-66221",
+  "PYSEC-2026-2078": "CVE-2026-54293",
   "PYSEC-2026-2085": "CVE-2026-12252",
   "PYSEC-2026-2090": "CVE-2026-48588",
   "PYSEC-2026-2091": "CVE-2026-53877",
@@ -1267,6 +1302,7 @@
   "PYSEC-2026-2306": "CVE-2026-7141",
   "PYSEC-2026-2320": "CVE-2026-27199",
   "PYSEC-2026-2446": "CVE-2026-45804",
+  "PYSEC-2026-249": "CVE-2026-54283",
   "PYSEC-2026-2556": "CVE-2026-55443",
   "PYSEC-2026-2561": "CVE-2024-2965",
   "PYSEC-2026-2562": "CVE-2026-26013",
@@ -1305,10 +1341,14 @@
   "PYSEC-2026-3410": "CVE-2026-34753",
   "PYSEC-2026-3411": "CVE-2026-25960",
   "PYSEC-2026-3417": "CVE-2024-49767",
+  "PYSEC-2026-3444": "CVE-2026-59939",
   "PYSEC-2026-345": "CVE-2024-1728",
+  "PYSEC-2026-3451": "CVE-2026-59199",
   "PYSEC-2026-3452": "CVE-2026-59203",
   "PYSEC-2026-3453": "CVE-2026-59205",
   "PYSEC-2026-3454": "CVE-2026-59197",
+  "PYSEC-2026-3483": "CVE-2026-59950",
+  "PYSEC-2026-3493": "CVE-2026-54058",
   "PYSEC-2026-3494": "CVE-2026-59198",
   "PYSEC-2026-3495": "CVE-2026-59200",
   "PYSEC-2026-3542": "CVE-2026-54234",
@@ -1355,6 +1395,7 @@
   "PYSEC-2026-3789": "CVE-2026-62384",
   "PYSEC-2026-379": "CVE-2026-33017",
   "PYSEC-2026-3790": "CVE-2026-71514",
+  "PYSEC-2026-3804": "CVE-2026-69112",
   "PYSEC-2026-3811": "CVE-2026-45019",
   "PYSEC-2026-3812": "CVE-2026-45018",
   "PYSEC-2026-3836": "CVE-2026-67325",
@@ -1369,6 +1410,7 @@
   "PYSEC-2026-3867": "CVE-2026-71513",
   "PYSEC-2026-3868": "CVE-2026-78680",
   "PYSEC-2026-3869": "CVE-2026-12876",
+  "PYSEC-2026-3870": "CVE-2026-72818",
   "PYSEC-2026-3871": "CVE-2026-81723",
   "PYSEC-2026-3910": "CVE-2026-84310",
   "PYSEC-2026-3911": "CVE-2026-84311",
@@ -1399,6 +1441,8 @@
   "PYSEC-2026-3998": "CVE-2026-93840",
   "PYSEC-2026-40": "CVE-2026-44513",
   "PYSEC-2026-4003": "CVE-2026-78684",
+  "PYSEC-2026-4023": "CVE-2026-63349",
+  "PYSEC-2026-4025": "CVE-2026-63374",
   "PYSEC-2026-4028": "CVE-2026-56104",
   "PYSEC-2026-4035": "CVE-2026-15307",
   "PYSEC-2026-4140": "CVE-2026-101917",
@@ -1503,7 +1547,7 @@
   "X41-2026-002": "CVE-2026-48710"
  },
  "header": {
-  "attribution": "Advisory identifiers, aliases and fix-commit references come from the OSV.dev PyPI export (https://osv.dev), which redistributes the advisory databases listed under 'sources', each licensed CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/). Changes: records were filtered to the listed packages and reduced to identifiers; function names were derived by Hedgerow from the public fix commits. Malicious-package (MAL-*) records are not used.",
+  "attribution": "Advisory identifiers, aliases and fix-commit references come from the OSV.dev PyPI export (https://osv.dev), which redistributes the advisory databases listed under 'sources', each licensed CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/). Changes: records were filtered to the listed packages and reduced to identifiers; function names were derived by Hedgerow from the public fix commits. Entries with source 'curated' take their identifiers from the GitHub Advisory Database record they link to, and their function names were read by Hedgerow from that advisory. Malicious-package (MAL-*) records are not used.",
   "callgraph": {
    "advisories_analysed": 636,
    "advisories_symbols_absent": 63,
@@ -1535,6 +1579,11 @@
    "symbols_high": 289,
    "symbols_low": 3054
   },
+  "curated": {
+   "advisories": 33,
+   "symbols": 54
+  },
+  "curated_method": "source curated: the functions an application calls that the advisory itself names, read by hand from the GitHub advisory each entry of scripts/vuln_symbols_curated.json links to, at the module that defines them, and only where Rowan's resolver resolves a call to them; no callgraph entries",
   "format": 2,
   "osv_export": "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip",
   "osv_export_sha256": "ca01165c3b6d8740e49296d5d958007d7c5c2dddaa3b257d2d62fe2c67a6dcf7",
@@ -1630,6 +1679,20 @@
  },
  "symbols": {
   "pypi": {
+   "accelerate": {
+    "CVE-2026-69112": [
+     {
+      "confidence": "high",
+      "qualname": "accelerate.big_modeling.load_checkpoint_and_dispatch",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "accelerate.utils.modeling.load_checkpoint_in_model",
+      "source": "curated"
+     }
+    ]
+   },
    "aiohttp": {
     "CVE-2021-21330": [
      {
@@ -9587,6 +9650,32 @@
        "aiohttp.http_parser.HttpRequestParser.parse_message",
        "aiohttp.http_parser.HttpParser.parse_headers"
       ]
+     }
+    ]
+   },
+   "anyio": {
+    "CVE-2026-63349": [
+     {
+      "confidence": "high",
+      "qualname": "anyio._core._subprocesses.open_process",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "anyio._core._subprocesses.run_process",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-63374": [
+     {
+      "confidence": "high",
+      "qualname": "anyio._core._sockets.connect_tcp",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "anyio.streams.tls.TLSStream.wrap",
+      "source": "curated"
      }
     ]
    },
@@ -19535,6 +19624,20 @@
      }
     ]
    },
+   "ecdsa": {
+    "CVE-2024-23342": [
+     {
+      "confidence": "high",
+      "qualname": "ecdsa.ecdh.ECDH",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "ecdsa.keys.SigningKey",
+      "source": "curated"
+     }
+    ]
+   },
    "fastapi": {
     "CVE-2021-32677": [
      {
@@ -19632,6 +19735,56 @@
       "via": [
        "fastmcp.utilities.openapi.director.RequestDirector._build_url"
       ]
+     }
+    ]
+   },
+   "filelock": {
+    "CVE-2026-112913": [
+     {
+      "confidence": "high",
+      "qualname": "filelock._async_read_write.AsyncReadWriteLock",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "filelock._read_write.ReadWriteLock",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112915": [
+     {
+      "confidence": "high",
+      "qualname": "filelock._async_read_write.AsyncReadWriteLock",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "filelock._read_write.ReadWriteLock",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112936": [
+     {
+      "confidence": "high",
+      "qualname": "filelock._async_read_write.AsyncReadWriteLock",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "filelock._read_write.ReadWriteLock",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112940": [
+     {
+      "confidence": "high",
+      "qualname": "filelock._async_read_write.AsyncReadWriteLock",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "filelock._read_write.ReadWriteLock",
+      "source": "curated"
      }
     ]
    },
@@ -29401,6 +29554,15 @@
      }
     ]
    },
+   "httplib2": {
+    "CVE-2026-59939": [
+     {
+      "confidence": "high",
+      "qualname": "httplib2.Http.request",
+      "source": "curated"
+     }
+    ]
+   },
    "httpx": {
     "CVE-2021-41945": [
      {
@@ -37127,6 +37289,68 @@
       "confidence": "low",
       "qualname": "lxml.html.clean._is_javascript_scheme",
       "source": "fix-commit"
+     }
+    ]
+   },
+   "mcp": {
+    "CVE-2026-116684": [
+     {
+      "confidence": "high",
+      "qualname": "mcp.server.auth.settings.AuthSettings",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-116685": [
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.session_group.ClientSessionGroup",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.sse.sse_client",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.streamable_http.streamable_http_client",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.streamable_http.streamablehttp_client",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-116686": [
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.session.ClientSession.call_tool",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "mcp.client.session_group.ClientSessionGroup.call_tool",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-59950": [
+     {
+      "confidence": "high",
+      "qualname": "mcp.server.websocket.websocket_server",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-59951": [
+     {
+      "confidence": "high",
+      "qualname": "mcp.server.fastmcp.server.FastMCP",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "mcp.server.streamable_http_manager.StreamableHTTPSessionManager",
+      "source": "curated"
      }
     ]
    },
@@ -46341,6 +46565,13 @@
       ]
      }
     ],
+    "CVE-2026-54293": [
+     {
+      "confidence": "high",
+      "qualname": "nltk.data.load",
+      "source": "curated"
+     }
+    ],
     "CVE-2026-62383": [
      {
       "confidence": "low",
@@ -53238,6 +53469,18 @@
        "nltk.data.FileSystemPathPointer.open",
        "nltk.pathsec.open"
       ]
+     }
+    ],
+    "CVE-2026-72818": [
+     {
+      "confidence": "high",
+      "qualname": "nltk.tokenize.casual.TweetTokenizer.tokenize",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "nltk.tokenize.casual.casual_tokenize",
+      "source": "curated"
      }
     ],
     "CVE-2026-78680": [
@@ -62571,6 +62814,13 @@
        "nltk.pathsec.validate_path"
       ]
      }
+    ],
+    "GHSA-j456-xh4h-cpf2": [
+     {
+      "confidence": "high",
+      "qualname": "nltk.classify.weka.WekaClassifier",
+      "source": "curated"
+     }
     ]
    },
    "numpy": {
@@ -64283,6 +64533,42 @@
       ]
      }
     ],
+    "CVE-2026-112391": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.save",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112392": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.ImageFilter.MaxFilter",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.ImageFilter.MedianFilter",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.ImageFilter.MinFilter",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.ImageFilter.RankFilter",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112393": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.save",
+      "source": "curated"
+     }
+    ],
     "CVE-2026-112394": [
      {
       "confidence": "high",
@@ -64454,6 +64740,27 @@
       ]
      }
     ],
+    "CVE-2026-112396": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.save",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112397": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.ImageMorph.MorphOp.apply",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112398": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
+     }
+    ],
     "CVE-2026-112399": [
      {
       "confidence": "high",
@@ -64554,6 +64861,49 @@
       "via": [
        "PIL.GifImagePlugin._get_global_header"
       ]
+     }
+    ],
+    "CVE-2026-112402": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.transform",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112403": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.draft",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.thumbnail",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.JpegImagePlugin.JpegImageFile.draft",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112404": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112405": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.merge",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
      }
     ],
     "CVE-2026-112406": [
@@ -64742,6 +65092,20 @@
       "confidence": "low",
       "qualname": "PIL.TiffImagePlugin._validate_tags",
       "source": "fix-commit"
+     }
+    ],
+    "CVE-2026-112897": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
+     }
+    ],
+    "CVE-2026-112898": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.quantize",
+      "source": "curated"
      }
     ],
     "CVE-2026-112899": [
@@ -65594,6 +65958,13 @@
       ]
      }
     ],
+    "CVE-2026-54058": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
+     }
+    ],
     "CVE-2026-54059": [
      {
       "confidence": "low",
@@ -65783,6 +66154,18 @@
       "confidence": "low",
       "qualname": "PIL.TgaImagePlugin._save",
       "source": "fix-commit"
+     }
+    ],
+    "CVE-2026-59199": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.crop",
+      "source": "curated"
+     },
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.Image.paste",
+      "source": "curated"
      }
     ],
     "CVE-2026-59200": [
@@ -66343,6 +66726,13 @@
       "confidence": "low",
       "qualname": "PIL.JpegImagePlugin.JpegImageFile.load_read",
       "source": "fix-commit"
+     }
+    ],
+    "GHSA-78g4-xqwv-q3g8": [
+     {
+      "confidence": "high",
+      "qualname": "PIL.Image.open",
+      "source": "curated"
      }
     ],
     "OSV-2022-1074": [
@@ -70153,6 +70543,13 @@
       "confidence": "high",
       "qualname": "starlette.staticfiles.StaticFiles.lookup_path",
       "source": "fix-commit"
+     }
+    ],
+    "CVE-2026-54283": [
+     {
+      "confidence": "high",
+      "qualname": "starlette.requests.Request.form",
+      "source": "curated"
      }
     ]
    },

@@ -8,12 +8,13 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import httpx
 import pytest
 from click.testing import CliRunner
 
-from rowan2 import deps, opengrep, resolve_go, resolve_ts
+from rowan2 import deps, opengrep, resolve_go, resolve_ts, schema
 from rowan2 import sca as v1_sca
 from rowan2.cli import main
 from rowan2.resolve_py import LangserverError, Resolver, find_langserver
@@ -242,6 +243,34 @@ def test_known_malicious_package_is_artifact_verified_critical(tmp_path, osv):
     assert f.evidence_tier == EvidenceTier.artifact_verified
     assert f.severity == Severity.critical
     assert [(s.file, s.line, s.kind) for s in f.flow] == [("requirements.txt", 2, StepKind.sink)]
+
+
+@needs_langserver
+@pytest.mark.parametrize(
+    ("code", "details", "reachability"),
+    [
+        (CALLS_LOAD, ADVISORY["details"], "called"),
+        (SAFE_LOAD, ADVISORY["details"], "no_resolved_call"),
+        (CALLS_LOAD, "Unsafe loading runs code.", "function_unknown"),
+    ],
+)
+def test_sarif_reachability_is_the_reason_deps_gave(tmp_path, osv, code, details, reachability):
+    osv[ADVISORY["id"]] = {**ADVISORY, "details": details}
+    (f,) = _scan(_repo(tmp_path, code))[0]
+    assert schema._reachability(f) == reachability
+    result = ScanResult(engine_version="t", rules_version="t", input_hash="0" * 64, findings=[f])
+    (res,) = schema.to_sarif(result)["runs"][0]["results"]
+    assert res["properties"]["reachability"] == reachability
+
+
+def test_sarif_reachability_without_resolved_calls(tmp_path, osv):
+    """No resolver: not checked, whatever the data knows. A malicious pin says so."""
+    osv[MALWARE["id"]] = MALWARE
+    repo = _repo(tmp_path, CALLS_LOAD)
+    (repo / "requirements.txt").write_text("pyyaml==5.3.1\nevilpkg==1.0.0\n")
+    findings, _ = deps.scan_deps(repo, None, network=True)
+    got = {f.sink.note.split(":")[0].split(" ")[0]: schema._reachability(f) for f in findings}
+    assert got == {"GHSA-test-yaml-load": "not_checked", "MAL-2099-1": "malicious"}
 
 
 def test_input_hash_covers_the_manifests(tmp_path):
@@ -827,6 +856,7 @@ def test_request_input_reaching_a_vulnerable_function_is_taint_flow(fake_app, fa
     assert f.rule == "dep-taint.CVE-2099-1001.http_input"
     assert f.evidence_tier == EvidenceTier.taint_flow
     assert f.cwe == "CWE-94"
+    assert schema._reachability(f) == "traced"
     assert (f.flow[0].file, f.flow[0].kind) == ("views.py", StepKind.source)
     assert (f.sink.file, f.sink.line) == ("helpers.py", 5)
     assert "fakevuln.parse" in f.sink.note
@@ -1245,3 +1275,254 @@ def test_a_guarded_npm_flow_is_not_taint_flow(tmp_path, osv):
     (f,) = _dep_findings(_npm_locked_repo(tmp_path, code))
     assert f.evidence_tier == EvidenceTier.artifact_verified
     assert "called, no untrusted input found" in f.sink.note
+
+
+# Controls for scripts/vuln_symbols_curated.json, against the shipped pack. Each stub
+# defines a curated function in the module its real release does (anyio 4.14.0,
+# ecdsa 0.19.1, httplib2 0.31.0, mcp 1.29.0, filelock 4.2.0, Pillow 12.2.0,
+# nltk 3.9.2, starlette 1.3.0, accelerate 1.14.0) and exports it the same way.
+CURATED_STUBS = {
+    "anyio/__init__.py": (
+        "from ._core._sockets import connect_tcp as connect_tcp\n"
+        "from ._core._subprocesses import open_process as open_process\n"
+        "from ._core._subprocesses import run_process as run_process\n"
+    ),
+    "anyio/_core/__init__.py": "",
+    "anyio/_core/_sockets.py": "async def connect_tcp(host, port, tls=False): ...\n",
+    "anyio/_core/_subprocesses.py": (
+        "async def run_process(command): ...\nasync def open_process(command): ...\n"
+    ),
+    "anyio/streams/__init__.py": "",
+    "anyio/streams/tls.py": (
+        "class TLSStream:\n    @classmethod\n    async def wrap(cls, stream): ...\n"
+    ),
+    "ecdsa/__init__.py": "from .ecdh import ECDH\nfrom .keys import SigningKey\n",
+    "ecdsa/ecdh.py": "class ECDH:\n    def generate_sharedsecret_bytes(self): ...\n",
+    "ecdsa/keys.py": (
+        "class SigningKey:\n"
+        "    @classmethod\n"
+        "    def generate(cls) -> 'SigningKey': ...\n"
+        "    def sign_digest(self, digest): ...\n"
+    ),
+    "httplib2/__init__.py": "class Http:\n    def request(self, uri): ...\n",
+    "mcp/__init__.py": "",
+    "mcp/client/__init__.py": "",
+    "mcp/client/session.py": "class ClientSession:\n    async def call_tool(self, name): ...\n",
+    "mcp/client/session_group.py": (
+        "class ClientSessionGroup:\n    async def call_tool(self, name): ...\n"
+    ),
+    "mcp/client/sse.py": "def sse_client(url): ...\n",
+    "mcp/client/streamable_http.py": (
+        "def streamable_http_client(url): ...\ndef streamablehttp_client(url): ...\n"
+    ),
+    "mcp/server/__init__.py": "",
+    "mcp/server/websocket.py": "def websocket_server(scope, receive, send): ...\n",
+    "mcp/server/auth/__init__.py": "",
+    "mcp/server/auth/settings.py": "class AuthSettings:\n    def __init__(self, **kw): ...\n",
+    "mcp/server/fastmcp/__init__.py": "from .server import FastMCP\n",
+    "mcp/server/fastmcp/server.py": "class FastMCP:\n    def __init__(self, name): ...\n",
+    "mcp/server/streamable_http_manager.py": (
+        "class StreamableHTTPSessionManager:\n    def __init__(self, app): ...\n"
+    ),
+    "filelock/__init__.py": (
+        "from ._async_read_write import AsyncReadWriteLock\n"
+        "from ._read_write import ReadWriteLock\n"
+    ),
+    "filelock/_read_write.py": "class ReadWriteLock:\n    def __init__(self, path): ...\n",
+    "filelock/_async_read_write.py": (
+        "class AsyncReadWriteLock:\n    def __init__(self, path): ...\n"
+    ),
+    "PIL/__init__.py": "",
+    "PIL/Image.py": (
+        "class Image:\n"
+        "    def save(self, fp): ...\n"
+        "    def transform(self, size, method): ...\n"
+        "    def thumbnail(self, size): ...\n"
+        "    def draft(self, mode, size): ...\n"
+        "    def quantize(self, palette=None): ...\n"
+        "    def paste(self, im): ...\n"
+        "    def crop(self, box): ...\n"
+        "def open(fp) -> Image: ...\n"
+        "def merge(mode, bands) -> Image: ...\n"
+    ),
+    "PIL/ImageFilter.py": "".join(
+        f"class {name}:\n    def __init__(self, size=3): ...\n"
+        for name in ("MedianFilter", "MinFilter", "MaxFilter", "RankFilter")
+    ),
+    "PIL/ImageMorph.py": "class MorphOp:\n    def apply(self, image): ...\n",
+    "PIL/JpegImagePlugin.py": (
+        "from PIL import Image\n\n"
+        "class JpegImageFile(Image.Image):\n"
+        "    def __init__(self, fp): ...\n"
+        "    def draft(self, mode, size): ...\n"
+    ),
+    "nltk/__init__.py": "from . import data\n",
+    "nltk/data.py": "def load(resource_url): ...\n",
+    "nltk/tokenize/__init__.py": "from .casual import TweetTokenizer, casual_tokenize\n",
+    "nltk/tokenize/casual.py": (
+        "class TweetTokenizer:\n    def tokenize(self, text): ...\ndef casual_tokenize(text): ...\n"
+    ),
+    "nltk/classify/__init__.py": "",
+    "nltk/classify/weka.py": (
+        "class WekaClassifier:\n    @classmethod\n    def train(cls, model_filename, featuresets): ...\n"
+    ),
+    "starlette/__init__.py": "",
+    "starlette/requests.py": "class Request:\n    async def form(self): ...\n",
+    "accelerate/__init__.py": (
+        "from .big_modeling import load_checkpoint_and_dispatch\n"
+        "from .utils import load_checkpoint_in_model\n"
+    ),
+    "accelerate/big_modeling.py": "def load_checkpoint_and_dispatch(model, checkpoint): ...\n",
+    "accelerate/utils/__init__.py": "from .modeling import load_checkpoint_in_model\n",
+    "accelerate/utils/modeling.py": "def load_checkpoint_in_model(model, checkpoint): ...\n",
+}
+CURATED_REQUIREMENTS = (
+    "anyio==4.14.0\necdsa==0.19.1\nhttplib2==0.31.0\nmcp==1.29.0\nfilelock==4.2.0\n"
+    "pillow==12.2.0\nnltk==3.9.2\nstarlette==1.3.0\naccelerate==1.14.0\n"
+)
+CURATED_IMPORTS = """\
+import anyio
+from anyio.streams.tls import TLSStream
+from ecdsa import ECDH, SigningKey
+import httplib2
+from mcp.client.session import ClientSession
+from mcp.client.session_group import ClientSessionGroup
+from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client, streamablehttp_client
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.websocket import websocket_server
+from filelock import AsyncReadWriteLock, ReadWriteLock
+from PIL import Image, ImageFilter, ImageMorph
+from PIL.JpegImagePlugin import JpegImageFile
+import nltk
+from nltk.classify.weka import WekaClassifier
+from nltk.tokenize import TweetTokenizer, casual_tokenize
+from starlette.requests import Request
+from accelerate import load_checkpoint_and_dispatch, load_checkpoint_in_model
+"""
+# Positive control: calls every curated function, as an application would.
+CURATED_CALLS = """
+async def handle(path: str, request: Request, session: ClientSession, group: ClientSessionGroup):
+    await anyio.connect_tcp(path, 443, tls=True)
+    await TLSStream.wrap(None)
+    await anyio.run_process([path])
+    await anyio.open_process([path])
+    SigningKey.generate().sign_digest(b"")
+    ECDH().generate_sharedsecret_bytes()
+    httplib2.Http().request(path)
+    await session.call_tool(path)
+    await group.call_tool(path)
+    ClientSessionGroup()
+    sse_client(path)
+    streamable_http_client(path)
+    streamablehttp_client(path)
+    AuthSettings(issuer_url=path)
+    FastMCP(path)
+    StreamableHTTPSessionManager(None)
+    websocket_server(None, None, None)
+    ReadWriteLock(path)
+    AsyncReadWriteLock(path)
+    im = Image.open(path)
+    im.save(path)
+    ImageFilter.MedianFilter()
+    ImageFilter.MinFilter()
+    ImageFilter.MaxFilter()
+    ImageFilter.RankFilter()
+    ImageMorph.MorphOp().apply(im)
+    im.transform((1, 1), 0)
+    im.thumbnail((1, 1))
+    im.draft("RGB", (1, 1))
+    JpegImageFile(path).draft("RGB", (1, 1))
+    Image.merge("RGB", [im])
+    im.quantize(palette=im)
+    im.paste(im)
+    im.crop((0, 0, 1, 1))
+    nltk.data.load(path)
+    TweetTokenizer().tokenize(path)
+    casual_tokenize(path)
+    WekaClassifier.train(path, [])
+    await request.form()
+    load_checkpoint_and_dispatch(None, path)
+    load_checkpoint_in_model(None, path)
+"""
+# Negative control: every package installed and imported, nothing called.
+CURATED_UNCALLED = "\n\ndef handle(path):\n    return path\n"
+
+
+CURATED = Path(deps.__file__).parents[1] / "scripts" / "vuln_symbols_curated.json"
+
+
+def _curated() -> list[dict]:
+    return json.loads(CURATED.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def curated_env(tmp_path_factory):
+    """A venv with the stubs installed: the interpreter Rowan is given (--python)."""
+    env = tmp_path_factory.mktemp("curated") / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(env)], check=True)
+    (site,) = (env / "lib").glob("python*/site-packages")
+    for rel, code in CURATED_STUBS.items():
+        (site / rel).parent.mkdir(parents=True, exist_ok=True)
+        (site / rel).write_text(code)
+    return env / "bin" / "python"
+
+
+def _curated_osv(osv):
+    """osv.dev's records for the curated advisories: every version affected, and a text
+    that names no function, so the pack is the only source of one."""
+    osv.clear()
+    for entry in _curated():
+        osv[entry["ids"][-1]] = {
+            "id": entry["ids"][-1],
+            "summary": "vulnerable",
+            "details": "Unsafe handling.",
+            "aliases": entry["ids"][:-1],
+            "affected": [
+                {
+                    "package": {"name": entry["package"], "ecosystem": "PyPI"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}],
+                }
+            ],
+        }
+
+
+def _curated_scan(tmp_path, python, code):
+    (tmp_path / "requirements.txt").write_text(CURATED_REQUIREMENTS)
+    (tmp_path / "app.py").write_text(CURATED_IMPORTS + code)
+    resolver = Resolver(tmp_path, python, cache=False)
+    try:
+        findings, _ = deps.scan_deps(tmp_path, resolver, network=True)
+        return findings, resolver.edges()
+    finally:
+        resolver.close()
+
+
+@needs_langserver
+def test_curated_functions_called_are_artifact_verified(tmp_path, osv, curated_env):
+    _curated_osv(osv)
+    findings, edges = _curated_scan(tmp_path, curated_env, CURATED_CALLS)
+    callees = [e.callee for e in edges if e.callee and e.callee_file is None]
+    for entry in _curated():
+        # every curated function is what a call in the app resolves to
+        for symbol in entry["symbols"]:
+            assert any(deps._matches(c, symbol, entry["package"]) for c in callees), symbol
+    by_rule = {f.rule.split(".", 1)[1]: f for f in findings}
+    assert len(by_rule) == len(_curated())
+    for f in by_rule.values():
+        assert f.evidence_tier == EvidenceTier.artifact_verified, f.sink.note
+        assert ": calls " in f.sink.note
+        assert schema._reachability(f) == "called"
+
+
+@needs_langserver
+def test_curated_functions_never_called_are_pattern_only(tmp_path, osv, curated_env):
+    _curated_osv(osv)
+    findings, _ = _curated_scan(tmp_path, curated_env, CURATED_UNCALLED)
+    assert len(findings) == len(_curated())
+    for f in findings:
+        assert f.evidence_tier == EvidenceTier.pattern_only
+        assert "; no resolved call reaches " in f.sink.note
+        assert schema._reachability(f) == "no_resolved_call"

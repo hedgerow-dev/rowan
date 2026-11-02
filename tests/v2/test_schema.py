@@ -406,3 +406,21 @@ def test_sarif_keeps_the_reason_of_a_finding_without_a_code_flow():
     assert res["message"]["text"] == f"CVE in pyyaml\n{reason}"
     assert res["locations"][0]["message"]["text"] == reason
     assert res["properties"]["reason"] == reason
+    assert res["properties"]["reachability"] == "no_resolved_call"
+
+
+def test_sarif_reachability_is_only_for_dependency_cve_rules():
+    # A lock-drift finding for a package whose name holds "-vulnerable." is no CVE.
+    step = FlowStep(
+        file="pyproject.toml", line=3, snippet="my-vulnerable.pkg", kind=StepKind.sink, note="x"
+    )
+    drift = Finding(
+        rule="dep-pypi-unlocked.my-vulnerable.pkg",
+        cwe="CWE-1357",
+        base_severity=Severity.low,
+        evidence_tier=PATTERN,
+        flow=[step],
+        message="unlocked",
+    )
+    (res,) = to_sarif(make_result([drift]))["runs"][0]["results"]
+    assert "reachability" not in res["properties"]

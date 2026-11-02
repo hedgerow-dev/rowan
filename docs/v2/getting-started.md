@@ -41,7 +41,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 |---|---|
 | `-f text` | Readable summary (the default). |
 | `-f json` | Full findings with flow steps. Schema: [`docs/schema/v2-finding.schema.json`](../schema/v2-finding.schema.json). |
-| `-f sarif` | SARIF 2.1.0 for code scanning tools. Flows become code flows; any other finding's evidence (such as why a dependency is or is not reachable) is in its message. |
+| `-f sarif` | SARIF 2.1.0 for code scanning tools. Flows become code flows; any other finding's evidence (such as why a dependency is or is not reachable) is in its message. A dependency CVE's reachability is also in `properties.reachability` as one word: `traced`, `called`, `malicious`, `no_resolved_call`, `function_unknown` or `not_checked`. |
 | `-o FILE` | Write the report to a file. |
 | `--fail-on high` | Exit 1 if any finding is this severe or worse (`low`, `medium`, `high`, `critical`). For CI. |
 | `--python FILE` | Your project's interpreter, so calls into its installed packages resolve. |
