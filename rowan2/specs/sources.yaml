@@ -361,9 +361,10 @@ sources:
       for request bodies on clean code: langflow's
       `CurrentActiveUser = Annotated[User, Depends(...)]` aliases, `UUID`
       path parameters, Enum query parameters and mock.patch-decorated tests
-      (`patch` resolves like a PATCH route). The cost is recall: a model
-      imported from a schemas module, or one that subclasses another model,
-      is not a source until the resolver can tell the class. An argument
+      (`patch` resolves like a PATCH route). A model imported from a schemas
+      module, or one that subclasses another model, is not matched here; the
+      cross-file search finds it by following the import to the class
+      (crossfile._body_models). An argument
       whose default is Depends(...) or Security(...) is injected and left
       out. A field the model declares as int, float or bool is not a source
       either, because Pydantic has already rejected a body whose value is

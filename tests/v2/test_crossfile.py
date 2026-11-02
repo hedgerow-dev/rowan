@@ -451,3 +451,60 @@ def test_cross_module_mcp_and_pydantic_ai_sources(tmp_path):
     assert ("py-command-injection.llm_output", "tools.py", 18) in found
     # Context / RunContext parameters and unrelated @other.tool() decorators do not fire
     assert not any(line in (9, 14, 22) for _, _, line in found)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_fastapi_body_model_imported_from_another_module(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "schemas.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Recipe(BaseModel):\n"
+        "    name: str\n"
+        "    count: int = 0\n\n"
+        "class Child(Recipe):\n"
+        "    note: str\n\n"
+        "class Plain:\n"
+        "    name: str\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "api.py").write_text(
+        "from .schemas import Recipe as Shared\n", encoding="utf-8"
+    )
+    (tmp_path / "app" / "routes.py").write_text(
+        "import os\n"
+        "from fastapi import APIRouter, Depends\n"
+        "from .api import Shared\n"
+        "from .schemas import Child, Plain, Recipe\n\n"
+        "router = APIRouter()\n\n"
+        '@router.post("/a")\n'
+        "async def a(body: Recipe):\n"
+        "    os.system(body.name)\n\n"
+        '@router.post("/b")\n'
+        "def b(body: Child | None):\n"
+        "    os.system(body.note)\n\n"
+        '@router.post("/c")\n'
+        "def c(body: Recipe):\n"
+        "    os.system(str(body.count))\n\n"
+        '@router.post("/d")\n'
+        "def d(body: Plain):\n"
+        "    os.system(body.name)\n\n"
+        '@router.post("/e")\n'
+        "def e(body: Recipe = Depends(Recipe)):\n"
+        "    os.system(body.name)\n\n"
+        "def f(body: Recipe):\n"
+        "    os.system(body.name)\n\n"
+        '@router.post("/g")\n'
+        "def g(body: Shared):\n"
+        "    os.system(body.name)\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    # a, b (a subclass) and g (re-exported) only: not an int field, a plain class,
+    # an injected Depends argument or a function that is no route
+    assert found == {
+        ("py-command-injection.http_input", "app/routes.py", 10),
+        ("py-command-injection.http_input", "app/routes.py", 14),
+        ("py-command-injection.http_input", "app/routes.py", 33),
+    }

@@ -3475,6 +3475,139 @@ def dep_flows(
 _PYDANTIC_AI_CTORS = frozenset({"pydantic_ai.Agent", "pydantic_ai.agent.Agent"})
 
 
+_ROUTE_METHODS = frozenset(("get", "post", "put", "patch", "delete", "api_route"))
+_NUMERIC = frozenset(("int", "float", "bool"))
+_INJECTED = frozenset(("Depends", "Security"))
+
+
+def _body_models(repo: stores._Repo) -> dict[tuple[str, int, int], set[SourceKind]]:
+    """FastAPI route parameters typed with a Pydantic model the py-fastapi-body-model
+    source cannot see: one imported from another repo module, as a schemas module
+    holds them, or one that subclasses another repo model. A field the model (or a model
+    it extends) declares as int, float or bool is no source, since Pydantic has already
+    checked it, but the whole parameter is marked: a handler that uses a number field
+    and a string field of one body gets both as sources, where that rule has only the
+    string one."""
+    seen: dict[tuple[str, str], frozenset[str] | None] = {}
+
+    def find_class(
+        mod: stores._Module, expr: ast.AST
+    ) -> tuple[stores._Module, ast.ClassDef] | None:
+        for _ in range(4):  # through re-exports, as resolve_kind follows them
+            qual = repo.canonical(repo.qualify(mod, expr))
+            if not qual or "." not in qual:
+                return None
+            modname, _, name = qual.rpartition(".")
+            nxt = repo.module(modname)
+            if nxt is None:
+                return None
+            node = nxt.defs.get(name)
+            if isinstance(node, ast.ClassDef):
+                return nxt, node
+            if name not in nxt.imports:
+                return None
+            mod, expr = nxt, ast.Name(id=name)
+        return None
+
+    def numeric(mod: stores._Module, cls: ast.ClassDef) -> frozenset[str] | None:
+        """The model's int, float and bool fields, or None when it is no Pydantic model."""
+        key = (mod.name, cls.name)
+        if key in seen:
+            return seen[key]
+        seen[key] = None  # a class that reaches itself is no model
+        inherited: set[str] | None = None
+        for base in cls.bases:
+            if repo.qualify(mod, base) in _BASE_MODELS:
+                inherited = inherited or set()
+                continue
+            parent = find_class(mod, base)
+            got = numeric(*parent) if parent else None
+            if got is not None:
+                inherited = (inherited or set()) | got
+        if inherited is None:
+            return None
+        declared = {
+            s.target.id: isinstance(s.annotation, ast.Name) and s.annotation.id in _NUMERIC
+            for s in cls.body
+            if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)
+        }
+        out = frozenset(
+            {f for f in inherited if f not in declared} | {f for f, n in declared.items() if n}
+        )
+        seen[key] = out
+        return out
+
+    def model(mod: stores._Module, ann: ast.AST | None) -> frozenset[str] | None:
+        if isinstance(ann, ast.Subscript) and (_dotted(ann.value) or [""])[-1] == "Optional":
+            ann = ann.slice
+        elif isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+            sides = [
+                s
+                for s in (ann.left, ann.right)
+                if not (isinstance(s, ast.Constant) and s.value is None)
+            ]
+            ann = sides[0] if len(sides) == 1 else None
+        if not isinstance(ann, (ast.Name, ast.Attribute)):
+            return None
+        found = find_class(mod, ann)
+        if found is None:
+            return None
+        if found[0] is mod and any(repo.qualify(mod, b) in _BASE_MODELS for b in found[1].bases):
+            return None  # py-fastapi-body-model has it already
+        return numeric(*found)
+
+    kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
+    for mod in repo.mods.values():
+        for func, _ in stores._functions(mod.tree):
+            if not any(
+                isinstance(d, ast.Call)
+                and isinstance(d.func, ast.Attribute)
+                and d.func.attr in _ROUTE_METHODS
+                for d in func.decorator_list
+            ):
+                continue
+            args = func.args
+            positional = [*args.posonlyargs, *args.args]
+            defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+            params = {}
+            pairs = [
+                *zip(positional, defaults, strict=True),
+                *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+            ]
+            for p, default in pairs:
+                if (
+                    isinstance(default, ast.Call)
+                    and (_dotted(default.func) or [""])[-1] in _INJECTED
+                ):
+                    continue
+                fields = model(mod, p.annotation)
+                if fields is not None:
+                    params[p.arg] = (p, fields)
+            if not params:
+                continue
+            # A hit starts at the parameter, as with tool parameters above, so the whole
+            # parameter is the source, not each use. It is one only when some use is not
+            # a number field: the parameter itself, or a field of another type.
+            parent = {
+                c: n for stmt in func.body for n in ast.walk(stmt) for c in ast.iter_child_nodes(n)
+            }
+            used = set()
+            for stmt in func.body:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Name) and node.id in params:
+                        use = parent.get(node)
+                        field_read = isinstance(use, ast.Attribute) and use.value is node
+                        if not (field_read and use.attr in params[node.id][1]):
+                            used.add(node.id)
+            for name in used:
+                p = params[name][0]
+                start = mod.starts[p.lineno - 1] + p.col_offset
+                name_end = start + len(p.arg.encode("utf-8"))
+                kinds.setdefault((mod.rel, start, name_end), set()).add(SourceKind.http_input)
+                kinds.setdefault((mod.rel, *mod.span(p)), set()).add(SourceKind.http_input)
+    return kinds
+
+
 def _cross_module_sources(
     root: Path, files: list[str], ruleset: RuleSet
 ) -> tuple[dict[tuple[str, int, int], set[SourceKind]], set[str]]:
@@ -3485,6 +3618,7 @@ def _cross_module_sources(
         re.compile(r) for s in ruleset.stores if s.kind == "mcp_tool" for r in s.shapes["servers"]
     ]
     repo = stores._Repo(root, files)
+    kinds = _body_models(repo)
     objs: dict[str, str] = {}
     multi: set[str] = set()
     for mod in repo.mods.values():
@@ -3514,7 +3648,7 @@ def _cross_module_sources(
     for k in multi:
         objs.pop(k, None)
     if not objs:
-        return {}, set()
+        return kinds, set()
 
     def resolve_kind(mod: stores._Module, expr: ast.AST | None) -> str | None:
         cur_mod, cur_expr = mod, expr
@@ -3532,7 +3666,6 @@ def _cross_module_sources(
             cur_expr = ast.Name(id=name)
         return None
 
-    kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
     call_names: set[str] = set()
     for mod in repo.mods.values():
         for func, cls in stores._functions(mod.tree):
