@@ -762,3 +762,358 @@ def empty_roles(user_id: str, user: User = Depends(get_current_user)):
 """
     root = _py_app(tmp_path, routes)
     assert _py_found(root) == _py_expected(root)
+
+
+# IDOR (docs/v2/idor.md): a route with a login reads or changes a record by a request id
+# and never scopes the lookup by the caller. `# expect` marks the lookup reported.
+IDOR_MODELS = """from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class Note(Base):
+    __tablename__ = "notes"
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(String)
+    body = Column(String)
+"""
+
+IDOR_DEPS = """from fastapi import Depends, HTTPException
+
+from app.models import Note
+
+
+class User:
+    id: str
+    role: str
+    is_active: bool
+
+
+def get_current_user(token: str = "") -> User:
+    return lookup(token)
+
+
+def get_db():
+    yield None
+
+
+def get_owned_note(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    note = db.query(Note).filter_by(id=note_id, owner_id=user.id).first()
+    if note is None:
+        raise HTTPException(404)
+    return note
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(403)
+    return user
+"""
+
+IDOR_REPO = """from fastapi import HTTPException
+
+from app.models import Note
+
+
+def fetch(db, note_id):
+    return db.get(Note, note_id)  # expect
+
+
+def fetch_checked(db, note_id, user):
+    note = db.get(Note, note_id)
+    if note.owner_id != user.id:
+        raise HTTPException(403)
+    return note
+"""
+
+IDOR_ROUTES = """from fastapi import APIRouter, Depends, HTTPException
+
+from app import repo
+from app.deps import User, get_current_user, get_db, get_owned_note, require_admin
+from app.models import Note
+
+router = APIRouter(prefix="/notes")
+
+
+@router.get("/{note_id}")
+def read_note(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    return db.get(Note, note_id)  # expect
+
+
+@router.get("/via-repo/{note_id}")
+def read_via_repo(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    return repo.fetch(db, note_id)
+
+
+@router.delete("/{note_id}")
+def delete_note(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    note = db.get(Note, note_id)  # expect
+    db.delete(note)
+
+
+@router.get("/active/{note_id}")
+def read_if_active(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    if not user.is_active:
+        raise HTTPException(403)
+    return db.get(Note, note_id)  # expect
+
+
+@router.get("/query")
+def read_by_query(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    return db.query(Note).filter_by(id=note_id).first()  # expect
+
+
+@router.get("/mine/{note_id}")
+def read_filtered(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    return db.query(Note).filter_by(id=note_id, owner_id=user.id).first()
+
+
+@router.get("/checked/{note_id}")
+def read_checked(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):
+    note = db.get(Note, note_id)
+    if note.owner_id != user.id:
+        raise HTTPException(403)
+    return note
+
+
+@router.get("/checked-in-repo/{note_id}")
+def read_checked_in_repo(
+    note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)
+):
+    return repo.fetch_checked(db, note_id, user)
+
+
+@router.get("/owned/{note_id}")
+def read_owned(note: Note = Depends(get_owned_note)):
+    return note
+
+
+@router.get("/admin/{note_id}")
+def read_any(note_id: int, db=Depends(get_db), admin: User = Depends(require_admin)):
+    return db.get(Note, note_id)
+
+
+@router.get("/public/{note_id}")
+def read_public(note_id: int, db=Depends(get_db)):
+    return db.get(Note, note_id)
+
+
+@router.get("/me")
+def read_mine(db=Depends(get_db), user: User = Depends(get_current_user)):
+    return db.query(Note).filter_by(owner_id=user.id).all()
+"""
+
+
+def _idor_app(tmp_path: Path, routes: str = IDOR_ROUTES) -> Path:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "models.py").write_text(IDOR_MODELS)
+    (tmp_path / "app" / "deps.py").write_text(IDOR_DEPS)
+    (tmp_path / "app" / "repo.py").write_text(IDOR_REPO)
+    (tmp_path / "app" / "routes.py").write_text(routes)
+    return tmp_path
+
+
+def _idor_found(root: Path) -> set[tuple[str, int]]:
+    return {(f.sink.file, f.sink.line) for f in authz.scan_py(root) if f.rule == authz.IDOR_RULE}
+
+
+def test_idor_lookups_the_caller_never_scopes_are_reported(tmp_path):
+    root = _idor_app(tmp_path)
+    assert _idor_found(root) == _py_expected(root)
+
+
+def test_idor_finding_shape(tmp_path):
+    root = _idor_app(tmp_path)
+    [f] = [
+        f
+        for f in authz.scan_py(root)
+        if f.rule == authz.IDOR_RULE and f.sink.file == "app/routes.py" and f.sink.line == 12
+    ]
+    assert f.cwe == "CWE-639"
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.severity == Severity.medium
+    assert "GET /notes/{note_id}" in f.message
+    assert f.flow[0].file == "app/routes.py" and f.flow[0].line == 11  # the request id
+    assert "owner-check-not-found" in {a.kind for a in f.assumptions}
+
+
+FLASK_IDOR = """from flask import Blueprint, abort
+from flask_login import current_user, login_required
+
+from app.models import Note
+
+bp = Blueprint("notes", __name__)
+
+
+@bp.route("/notes/<int:note_id>")
+@login_required
+def show(note_id):
+    return Note.query.get_or_404(note_id).body  # expect
+
+
+@bp.route("/mine/<int:note_id>")
+@login_required
+def show_mine(note_id):
+    note = Note.query.get_or_404(note_id)
+    if note.owner_id != current_user.id:
+        abort(403)
+    return note.body
+"""
+
+
+def test_idor_flask_login_required_view(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))  # not called
+    (root / "app" / "views.py").write_text(FLASK_IDOR)
+    assert _idor_found(root) == _py_expected(root) == {("app/views.py", 12)}
+
+
+IDOR_BRANCH_ONLY = """from fastapi import APIRouter, Depends, HTTPException
+
+from app.deps import User, get_current_user, get_db
+from app.models import Note
+
+router = APIRouter()
+
+
+@router.get("/notes/{note_id}")
+def read_note(
+    note_id: int, fmt: str = "json", db=Depends(get_db), user: User = Depends(get_current_user)
+):
+    note = db.get(Note, note_id)  # expect
+    if fmt == "pdf" and note.owner_id != user.id:
+        raise HTTPException(403)
+    return note
+"""
+
+
+@pytest.mark.xfail(strict=True, reason="pending: a check in a non-default branch counts as one")
+def test_idor_check_only_in_a_non_default_branch(tmp_path):
+    root = _idor_app(tmp_path, routes=IDOR_BRANCH_ONLY)
+    assert ("app/routes.py", 13) in _idor_found(root)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_reports_idor_only_with_the_flag(tmp_path):
+    root = _idor_app(tmp_path)
+    rules = load_rules()
+    assert authz.IDOR_RULE not in {f.rule for f in scan(root, rules).findings}
+    found = {f.rule for f in scan(root, rules, authz=True).findings}
+    assert authz.IDOR_RULE in found
+
+
+# Flask with its own login decorator and the caller in flask.g, and the other ways a
+# caller check is written: an else branch that denies, a check helper, a parent record
+# the caller owns.
+FLASK_G_IDOR = """from flask import Blueprint, abort, g
+
+from app.auth import require_auth
+from app.models import Note
+
+bp = Blueprint("g_notes", __name__)
+
+
+def ensure_owner(note, user_id):
+    if note.owner_id != user_id:
+        abort(403)
+
+
+@bp.route("/g/<int:note_id>")
+@require_auth
+def show(note_id):
+    return Note.query.get(note_id)  # expect
+
+
+@bp.route("/g/inverted/<int:note_id>")
+@require_auth
+def show_inverted(note_id):
+    note = Note.query.get(note_id)
+    if note.owner_id == g.user_id:
+        pass
+    else:
+        abort(403)
+    return note
+
+
+@bp.route("/g/helper/<int:note_id>")
+@require_auth
+def show_helper(note_id):
+    note = Note.query.get(note_id)
+    ensure_owner(note, g.user_id)
+    return note
+
+
+@bp.route("/g/logged/<int:note_id>")
+@require_auth
+def show_logged(note_id):
+    note = Note.query.get(note_id)  # expect
+    print(note, g.user_id)
+    return note
+
+
+@bp.route("/g/parent/<int:folder_id>/<int:note_id>")
+@require_auth
+def show_in_folder(folder_id, note_id):
+    folder = Note.query.filter_by(id=folder_id, owner_id=g.user_id).first()
+    return Note.query.filter_by(id=note_id, parent_id=folder.id).first()
+"""
+
+
+def test_idor_flask_g_principal_and_other_check_shapes(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "views.py").write_text(FLASK_G_IDOR)
+    assert _idor_found(root) == _py_expected(root) == {("app/views.py", 17), ("app/views.py", 42)}
+
+
+def test_idor_a_record_with_no_owner_is_not_reported(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "models.py").write_text(
+        IDOR_MODELS + "\n\nclass Article(Base):\n"
+        "    __tablename__ = 'articles'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    status = Column(String)\n"
+    )
+    (root / "app" / "views.py").write_text(
+        "from flask import Blueprint\n"
+        "from flask_login import login_required\n\n"
+        "from app.models import Article\n\n"
+        "bp = Blueprint('articles', __name__)\n\n\n"
+        "@bp.route('/articles/<int:article_id>')\n"
+        "@login_required\n"
+        "def show(article_id):\n"
+        "    return Article.query.get(article_id)\n"
+    )
+    assert _idor_found(root) == set()
+
+
+def test_idor_through_a_generic_get_by_id_helper(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(
+        "from app.models import Note\n\n\n"
+        "def _by_id(db, model, record_id):\n"
+        "    return db.get(model, record_id)\n\n\n"
+        "def fetch(db, note_id):\n"
+        "    return _by_id(db, Note, note_id)  # expect\n\n\n"
+        "def fetch_mine(db, note_id, user_id):\n"
+        "    note = _by_id(db, Note, note_id)\n"
+        "    if note.owner_id != user_id:\n"
+        "        return None\n"
+        "    return note\n"
+    )
+    (root / "app" / "routes.py").write_text(
+        "from fastapi import APIRouter, Depends\n\n"
+        "from app import repo\n"
+        "from app.deps import User, get_current_user, get_db\n\n"
+        "router = APIRouter()\n\n\n"
+        '@router.get("/a/{note_id}")\n'
+        "def a(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return repo.fetch(db, note_id)\n\n\n"
+        '@router.get("/b/{note_id}")\n'
+        "def b(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return repo.fetch_mine(db, note_id, user.id)\n"
+    )
+    assert _idor_found(root) == _py_expected(root) == {("app/repo.py", 9)}

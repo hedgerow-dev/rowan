@@ -31,6 +31,12 @@ a handler parameter that is not a dependency, or Flask's `request.args`, `.form`
 
 Everything here is syntax, so the evidence tier is pattern-only and severity at most
 medium. A gate the handler delegates to a service it calls is not seen.
+
+The same pass reports IDOR (IDOR_RULE, CWE-639, docs/v2/idor.md): a route with a login
+whose request id (a path variable, or a parameter named for an id) keys an ORM read of
+a repo model, in the handler or in a repo function it passes the id to, where no value
+of the logged-in user is in the query or compared with the record in a test that ends
+the request. A role gate on the route suppresses it, as above.
 """
 
 from __future__ import annotations
@@ -49,6 +55,7 @@ from rowan2.schema import (
     Finding,
     FlowStep,
     Severity,
+    SourceKind,
     StepKind,
 )
 
@@ -568,6 +575,8 @@ class _PyRepo:
     funcs: dict = field(default_factory=dict)  # name -> [(file, def)], a class by __call__
     aliases: dict = field(default_factory=dict)  # `CurrentUser = Annotated[.., Depends()]`
     instances: dict = field(default_factory=dict)  # `allow = RoleChecker(...)` -> classes
+    models: set = field(default_factory=set)  # owned ORM model class names (_py_owned)
+    model_info: dict = field(default_factory=dict)  # class -> (table, owner field, keys)
     routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
@@ -577,6 +586,7 @@ def scan_py(root: Path) -> list[Finding]:
     """The rule's findings for the FastAPI and Flask apps under root."""
     repo = _py_repo(root)
     findings = []
+    idor_seen: set[tuple[str, int]] = set()
     for rel, tree in sorted(repo.trees.items()):
         for fn in ast.walk(tree):
             if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -593,6 +603,12 @@ def scan_py(root: Path) -> list[Finding]:
                 ]
                 if found and all(found):
                     findings.append(found[0])
+                # IDOR: one finding per lookup, whichever route reaches it first.
+                for prefix, deps in _py_contexts(repo, key, 0)[:1]:
+                    for f in _py_idor(repo, rel, fn, deco, method, prefix + path, deps):
+                        if (f.sink.file, f.sink.line) not in idor_seen:
+                            idor_seen.add((f.sink.file, f.sink.line))
+                            findings.append(f)
     return findings
 
 
@@ -637,6 +653,7 @@ def _py_repo(root: Path) -> _PyRepo:
         repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
         repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         _py_index(repo, rel, tree)
+    repo.models = _py_owned(repo.model_info)
     includes = []
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):
@@ -673,6 +690,9 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
                 if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
                     if item.name == "__call__":
                         repo.funcs.setdefault(node.name, []).append((rel, item))
+            info = _py_model(node)
+            if info is not None:
+                repo.model_info[node.name] = info
         elif isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, value = node.targets[0], node.value
             if not isinstance(target, ast.Name):
@@ -823,6 +843,298 @@ def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router) -> Finding | 
             "checks no role or permission."
         ),
     )
+
+
+IDOR_RULE = "py-object-without-owner-check"
+# A request value picks a record when it is a path variable or a parameter named for an id.
+ID_NAME = re.compile(r"^(id|pk|uuid|key|slug)$|_(id|uuid|key|pk)$")
+# The calls of an ORM read that take the record's key (stores.yaml's orm shapes, plus
+# Flask-SQLAlchemy's *_or_404 and Django's get_object_or_404).
+LOOKUPS = frozenset(
+    [
+        "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "scalar",
+        "scalars", "filter", "filter_by", "where", "get_one", "execute", "exec",
+        "get_object_or_404",
+    ]
+)  # fmt: skip
+# Flask's principals: the logged-in user, as flask_login and the usual patterns name it;
+# "g.*" is any attribute of flask.g named for a user (g.user, g.user_id, g.current_user).
+FLASK_PRINCIPALS = frozenset(["current_user", "request.user", "g.*"])
+G_USER = re.compile(r"(?i)user|account|principal|identity|member")
+# A model field naming who a record belongs to: owner_id, user_id, created_by, author...
+OWNER_FIELD = re.compile(
+    r"(?i)owner|user|account|author|creator|created_by|tenant|org|workspace|team|member"
+)
+
+
+@dataclass
+class _Lookup:
+    """An ORM read keyed by a request value that the caller does not scope."""
+
+    file: str
+    line: int
+    snippet: str
+
+
+def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Finding]:
+    """The record lookups of one route that a request value keys and that the caller's
+    identity never scopes (docs/v2/idor.md)."""
+    deps = ctx_deps + [(rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
+    deps += [
+        (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
+    ]
+    gated, login = _py_follow(repo, deps, 0, set())
+    if gated or login is None or _py_calls_gate(repo, rel, fn, 0, set()):
+        return []
+    # FastAPI writes `{name:converter}`, Flask `<converter:name>`.
+    variables = {v.split(":")[0] for v in re.findall(r"\{([^}]+)\}", path)}
+    variables |= {v.split(":")[-1] for v in re.findall(r"<([^>]+)>", path)}
+    ids, principals = set(), set(FLASK_PRINCIPALS)
+    for arg, default in _py_params(fn):
+        dep = _py_depends(default) if default is not None else None
+        ann_deps = _py_annotation_deps(repo, rel, arg.annotation)
+        if dep is not None or ann_deps:
+            if _py_follow(repo, [(rel, dep)] if dep is not None else ann_deps, 0, set())[1]:
+                principals.add(arg.arg)
+        elif arg.arg in variables or ID_NAME.search(arg.arg):
+            ids.add(arg.arg)
+    if not ids:
+        return []
+    open_, _ = _py_lookups(repo, rel, fn, ids, principals, 0)
+    source = FlowStep(
+        file=rel,
+        line=fn.lineno,
+        snippet=repo.lines[rel][fn.lineno - 1].strip(),
+        kind=StepKind.source,
+        note=f"{', '.join(sorted(ids))} from the request picks the record",
+    )
+    out = []
+    for look in open_:
+        sink = FlowStep(
+            file=look.file,
+            line=look.line,
+            snippet=look.snippet,
+            kind=StepKind.sink,
+            note="record looked up by that value, with no owner filter or check",
+        )
+        out.append(
+            Finding(
+                rule=IDOR_RULE,
+                cwe="CWE-639",
+                base_severity=Severity.high,
+                evidence_tier=EvidenceTier.pattern_only,
+                source_kind=SourceKind.http_input,
+                flow=[source, sink],
+                assumptions=[
+                    Assumption(
+                        kind="owner-check-not-found",
+                        file=look.file,
+                        line=look.line,
+                        detail="no value of the logged-in user filters this lookup or is "
+                        "compared with the record it returns; a check made elsewhere "
+                        "(row policy, middleware, a call not followed) is not seen",
+                    )
+                ],
+                message=(
+                    f"{method} {path}: any logged-in user can reach another user's record. "
+                    f"{fn.name} looks it up by {', '.join(sorted(ids))} from the request "
+                    "and never filters it by, or compares it with, the caller."
+                ),
+            )
+        )
+    return out
+
+
+def _py_lookups(
+    repo: _PyRepo,
+    rel: str,
+    fn,
+    ids: set,
+    principals: set,
+    depth: int,
+    models: frozenset = frozenset(),
+):
+    """(open, returned): the unscoped lookups keyed by `ids` in fn and in the repo
+    functions it passes them to (by name, a few calls deep), and those of them fn
+    returns. A lookup is scoped when a principal value is in its query, or a principal
+    value is compared with the record in a test that ends the request."""
+    ids, principals = set(ids), set(principals)
+    records: dict[str, list[_Lookup]] = {}  # variable -> the lookups it holds
+    open_: list[_Lookup] = []
+    returned: list[_Lookup] = []
+    statements = [n for n in ast.walk(fn) if isinstance(n, ast.stmt)]
+    statements.sort(key=lambda n: (n.lineno, n.col_offset))
+    for stmt in statements:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name):
+                if _uses(stmt.value, principals):
+                    principals.add(target.id)
+                elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
+                    ids.add(target.id)
+    # The whole `db.query(M).filter_by(...).first()` chain is one lookup: its outer call.
+    calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+    nested = {id(c) for p in calls for c in ast.walk(p) if c is not p and isinstance(c, ast.Call)}
+    for node in calls:
+        if _py_chain_lookup(repo, node, models):
+            if id(node) not in nested and _uses(node, ids) and not _uses(node, principals):
+                open_.append(_Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip()))
+        elif depth < MAX_HELPER_DEPTH:
+            inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models)
+            if inner is not None:
+                open_ += inner[0]
+                for parent in ast.walk(fn):
+                    if isinstance(parent, ast.Return) and parent.value is node:
+                        returned += inner[1]
+                    elif (
+                        isinstance(parent, ast.Assign)
+                        and parent.value is node
+                        and isinstance(parent.targets[0], ast.Name)
+                    ):
+                        records.setdefault(parent.targets[0].id, []).extend(inner[1])
+    for parent in ast.walk(fn):
+        if isinstance(parent, ast.Assign) and isinstance(parent.targets[0], ast.Name):
+            held = [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
+            if held and _py_chain_lookup(repo, parent.value, models):
+                records.setdefault(parent.targets[0].id, []).extend(held)
+        if isinstance(parent, ast.Return) and parent.value is not None:
+            names = {n.id for n in ast.walk(parent.value) if isinstance(n, ast.Name)}
+            returned += [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
+            returned += [o for v in names & records.keys() for o in records[v]]
+    # A check on the record and the caller that can end the request scopes the record:
+    # an if with either branch ending it, an assert, or a check call given both
+    # (`ensure_owner(note, user)`, `authorize(user, note)`).
+    for node in ast.walk(fn):
+        ends = isinstance(node, ast.If) and (_py_ends(node.body) or _py_ends(node.orelse))
+        if ends or isinstance(node, ast.Assert):
+            check = node.test
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            name = _py_name(node.value.func)
+            if not (PREDICATE & set(_words(name)) or PRIV_CALL.search(name)):
+                continue
+            check = node.value
+        else:
+            continue
+        for var, held in records.items():
+            if _uses(check, {var}) and _uses(check, principals):
+                open_ = [o for o in open_ if o not in held]
+                returned = [o for o in returned if o not in held]
+    return open_, [o for o in returned if o in open_]
+
+
+def _py_ends(stmts: list) -> bool:
+    """Whether statements end the request: raise, return or abort()."""
+    return any(
+        isinstance(n, ast.Raise | ast.Return)
+        or (isinstance(n, ast.Call) and _py_name(n.func).startswith("abort"))
+        for stmt in stmts
+        for n in ast.walk(stmt)
+    )
+
+
+def _py_callee_lookups(
+    repo: _PyRepo, rel: str, call, ids: set, principals: set, depth: int, models: frozenset
+):
+    """The lookups of a repo function called with a request id, by name: (open,
+    returned), or None when the call passes no id or names no repo function. The
+    arguments are matched to its parameters by position and keyword; a parameter given
+    a model class is that model inside (a generic `_by_id(Memo, memo_id)` helper)."""
+    if not _uses(call, ids):
+        return None
+    found = repo.funcs.get(_py_name(call.func), [])
+    if not found:
+        return None
+    open_, returned = [], []
+    for f_rel, f in found:
+        params = [a.arg for a, _ in _py_params(f)]
+        if params[:1] in (["self"], ["cls"]) and isinstance(call.func, ast.Attribute):
+            params = params[1:]
+        bound = {params[i]: a for i, a in enumerate(call.args) if i < len(params)}
+        bound |= {k.arg: k.value for k in call.keywords if k.arg in params}
+        f_ids = {p for p, a in bound.items() if _uses(a, ids)}
+        f_principals = {p for p, a in bound.items() if _uses(a, principals)} | FLASK_PRINCIPALS
+        f_models = frozenset(
+            p for p, a in bound.items() if isinstance(a, ast.Name) and a.id in repo.models | models
+        )
+        got = _py_lookups(repo, f_rel, f, f_ids, f_principals, depth + 1, f_models)
+        if f_models:
+            # The call that names the model picks the record: report the lookup there,
+            # so each caller of a generic helper is its own finding.
+            here = _Lookup(rel, call.lineno, repo.lines[rel][call.lineno - 1].strip())
+            got = ([here] if got[0] else [], [here] if got[1] else [])
+        open_ += got[0]
+        returned += got[1]
+    return open_, returned
+
+
+def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bool:
+    """Whether a call is an ORM read on an owned repo model: a LOOKUPS call whose chain
+    names one (`db.get(Note, i)`, `Note.query.get(i)`, `select(Note).where(...)`), or a
+    parameter that holds one (`models`)."""
+    if not (isinstance(node, ast.Call) and _py_name(node.func) in LOOKUPS):
+        return False
+    return any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node))
+
+
+def _uses(node, names: set) -> bool:
+    """Whether node reads one of names: a variable, a dotted name (`request.user`), or
+    for "g.*" an attribute of flask.g named for a user."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id in names:
+            return True
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            if f"{n.value.id}.{n.attr}" in names:
+                return True
+            if n.value.id == "g" and "g.*" in names and G_USER.search(n.attr):
+                return True
+    return False
+
+
+def _py_model(cls: ast.ClassDef):
+    """(table name, has an owner field, foreign key targets) for an ORM model: a class
+    body declaring columns or fields (stores.yaml's shapes). None for any other class."""
+    model = owned = False
+    table, keys = "", set()
+    for item in cls.body:
+        if not isinstance(item, ast.Assign | ast.AnnAssign):
+            continue
+        target = item.targets[0] if isinstance(item, ast.Assign) else item.target
+        value, ann = item.value, getattr(item, "annotation", None)
+        if isinstance(target, ast.Name) and target.id == "__tablename__":
+            table = _py_str(value) if value is not None else ""
+            continue
+        field_ = False
+        if isinstance(value, ast.Call):
+            name = _py_name(value.func)
+            module = _py_name(value.func.value) if isinstance(value.func, ast.Attribute) else ""
+            field_ = name in ("Column", "mapped_column") or (
+                module == "models" and (name.endswith("Field") or name == "ForeignKey")
+            )
+            # ForeignKey("projects.id"), models.ForeignKey(Project), relationship("Project")
+            for n in ast.walk(value):
+                if isinstance(n, ast.Call) and _py_name(n.func) in ("ForeignKey", "relationship"):
+                    for a in n.args[:1]:
+                        keys.add(_py_str(a).split(".")[0] if _py_str(a) else _py_name(a))
+        if ann is not None:
+            head = ann.value if isinstance(ann, ast.Subscript) else ann
+            field_ = field_ or _py_name(head) == "Mapped"
+        model = model or field_
+        if field_ and isinstance(target, ast.Name) and OWNER_FIELD.search(target.id):
+            owned = True
+    return (table, owned, keys) if model else None
+
+
+def _py_owned(info: dict) -> set:
+    """The models a user owns: one with an owner field, or with a foreign key to an
+    owned model (a task of a project its user owns). A record with no owner (a
+    published article) is not another user's, so reading it by id is no IDOR."""
+    owned = {name for name, (_, has_owner, _) in info.items() if has_owner}
+    while True:
+        names = owned | {info[n][0] for n in owned if info[n][0]}
+        more = {n for n, (_, _, keys) in info.items() if n not in owned and keys & names}
+        if not more:
+            return owned
+        owned |= more
 
 
 def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, object]:
