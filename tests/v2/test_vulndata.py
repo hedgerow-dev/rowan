@@ -202,7 +202,7 @@ def test_curated_entries_join_the_table_under_the_canonical_id():
     assert aliases["GHSA-yyyy-yyyy-yyyy"] == "CVE-2099-2"
 
 
-def test_curated_entries_replace_low_guesses_and_earlier_runs():
+def test_curated_entries_sit_beside_low_guesses_and_replace_earlier_runs():
     table = {
         "p": {
             "CVE-1": [
@@ -214,13 +214,19 @@ def test_curated_entries_replace_low_guesses_and_earlier_runs():
     entry = {"package": "p", "ids": ["CVE-1"], "symbols": ["p.f", "p.h"], "source": "https://x"}
     build.add_curated(table, {}, [], [entry])
     assert [(e["qualname"], e["confidence"]) for e in table["p"]["CVE-1"]] == [
+        ("p.f", "low"),
         ("p.g", "low"),
         ("p.f", "high"),
         ("p.h", "high"),
     ]
-    # p.h taken out of the curated file: a rerun on the pack drops it.
-    counts = build.add_curated(table, {}, [], [{**entry, "symbols": ["p.f"]}])
-    assert [e["qualname"] for e in table["p"]["CVE-1"]] == ["p.g", "p.f"]
+    # p.f and p.h taken out of the curated file: a rerun leaves the mined guesses as
+    # they were.
+    counts = build.add_curated(table, {}, [], [{**entry, "symbols": ["p.h"]}])
+    assert [(e["qualname"], e["confidence"]) for e in table["p"]["CVE-1"]] == [
+        ("p.f", "low"),
+        ("p.g", "low"),
+        ("p.h", "high"),
+    ]
     assert counts == {"advisories": 1, "symbols": 1}
 
 

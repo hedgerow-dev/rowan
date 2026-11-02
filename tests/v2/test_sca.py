@@ -1035,6 +1035,49 @@ class TestPoetryLockChainAttribution:
         assert pkgs[0]["chain"] is None
 
 
+class TestLockfileRequiredBy:
+    """Which other installed packages need a package: the repo's own (an editable or
+    virtual uv source, a poetry path dependency) and the package itself do not count."""
+
+    def test_uv_lock(self, tmp_path):
+        _write(
+            tmp_path,
+            "uv.lock",
+            (
+                'version = 1\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n'
+                'source = { editable = "." }\n'
+                'dependencies = [{ name = "anyio" }, { name = "httpx" }]\n\n'
+                '[[package]]\nname = "member"\nversion = "0.1.0"\n'
+                'source = { virtual = "packages/member" }\ndependencies = [{ name = "anyio" }]\n\n'
+                '[[package]]\nname = "httpx"\nversion = "0.28.1"\n'
+                'dependencies = [{ name = "anyio" }, { name = "httpx" }]\n\n'
+                '[[package]]\nname = "anyio"\nversion = "4.14.0"\n\n'
+                '[[package]]\nname = "uvicorn"\nversion = "0.30.0"\n\n'
+                '[package.optional-dependencies]\nstandard = [{ name = "anyio" }]\n'
+            ),
+        )
+        by_name = {pk["name"]: pk for pk in SCAPass()._extract_packages(tmp_path / "uv.lock")}
+        # uvicorn needs anyio only through an extra: still code that may call it
+        assert by_name["anyio"]["required_by"] == ["httpx", "uvicorn"]
+        assert by_name["httpx"]["required_by"] == []
+
+    def test_poetry_lock(self, tmp_path):
+        _write(
+            tmp_path,
+            "poetry.lock",
+            (
+                '[[package]]\nname = "requests"\nversion = "2.28.0"\n'
+                '[package.dependencies]\nurllib3 = ">=1.21.1,<3"\n\n'
+                '[[package]]\nname = "local"\nversion = "0.1.0"\n'
+                '[package.source]\ntype = "directory"\nurl = "libs/local"\n'
+                '[package.dependencies]\nurllib3 = "*"\n\n'
+                '[[package]]\nname = "urllib3"\nversion = "1.26.5"\n'
+            ),
+        )
+        by_name = {pk["name"]: pk for pk in SCAPass()._extract_packages(tmp_path / "poetry.lock")}
+        assert by_name["urllib3"]["required_by"] == ["requests"]
+
+
 class TestNpmLockChainFromInstallPath:
     def test_transitive_package_chain_derived_from_nesting_path(self, tmp_path):
         data = {

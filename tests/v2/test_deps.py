@@ -273,6 +273,45 @@ def test_sarif_reachability_without_resolved_calls(tmp_path, osv):
     assert got == {"GHSA-test-yaml-load": "not_checked", "MAL-2099-1": "malicious"}
 
 
+def _locked_yaml_repo(tmp_path, code: str, users: list[str]):
+    """An app locked with uv: its own package (editable) needs pyyaml 5.3.1, and so do
+    the installed `users`."""
+    (tmp_path / "pyproject.toml").write_text(_pyproject("pyyaml==5.3.1", *users))
+    needs = "".join(f'{{ name = "{n}" }}, ' for n in ["pyyaml", *users])
+    lock = (
+        'version = 1\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n'
+        f'source = {{ editable = "." }}\ndependencies = [{needs}]\n'
+        '\n[[package]]\nname = "pyyaml"\nversion = "5.3.1"\n'
+    )
+    for n in users:
+        lock += f'\n[[package]]\nname = "{n}"\nversion = "1.0"\ndependencies = [{{ name = "pyyaml" }}]\n'
+    (tmp_path / "uv.lock").write_text(lock)
+    (tmp_path / "app.py").write_text(code)
+    return tmp_path
+
+
+@needs_langserver
+@pytest.mark.parametrize(
+    ("users", "reachability"),
+    [([], "no_resolved_call"), (["yamlwrapper"], "dependency_may_call")],
+)
+def test_no_call_from_the_repo_is_not_no_call_when_a_dependency_needs_the_package(
+    tmp_path, osv, users, reachability
+):
+    """Negative control: the repo never calls yaml.load. With nothing but the repo's own
+    package needing pyyaml that is no resolved call; when another installed package
+    needs it, that package may call yaml.load where Rowan does not look."""
+    (f,) = [
+        f
+        for f in _scan(_locked_yaml_repo(tmp_path, SAFE_LOAD, users))[0]
+        if f.sink.file == "uv.lock" and "-vulnerable." in f.rule
+    ]
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert schema._reachability(f) == reachability
+    if users:
+        assert "but yamlwrapper depends on pyyaml and may call it" in f.sink.note
+
+
 def test_input_hash_covers_the_manifests(tmp_path):
     repo = _repo(tmp_path, SAFE_LOAD)
     base = hashlib.sha256(b"sources").hexdigest()

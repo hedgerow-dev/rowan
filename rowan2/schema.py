@@ -294,7 +294,8 @@ def _reachability(f: Finding) -> str | None:
     notes): traced (untrusted input reaches the vulnerable function), called, malicious
     (a known-malicious package), no_resolved_call (the vulnerable functions are known
     and no call the resolver resolved reaches them; an unresolved call may),
-    function_unknown (no vulnerable function is known), or not_checked (calls were not
+    dependency_may_call (the same, but other installed packages depend on the package,
+    and their calls are not resolved), function_unknown (no vulnerable function is known), or not_checked (calls were not
     resolved, the ecosystem is not checked, or anything else). None for any other
     finding."""
     if f.rule.startswith("dep-taint."):
@@ -307,6 +308,8 @@ def _reachability(f: Finding) -> str | None:
         return "malicious"
     if ": calls " in note:
         return "called"
+    if "; no resolved call in the repo reaches " in note:
+        return "dependency_may_call"
     if "; no resolved call reaches " in note:
         return "no_resolved_call"
     if "CVE-specific function unknown" in note:

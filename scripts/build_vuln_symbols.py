@@ -602,9 +602,9 @@ def build(records: list[dict], fetcher: Fetcher) -> tuple[dict, dict, dict]:
 def add_curated(table: dict, aliases: dict, records: list[dict], curated: list[dict]) -> dict:
     """Add CURATED's entries (source "curated", confidence high) to the table and their
     ids to the alias map; return how many advisories and functions the table has from
-    them. A function mining already found at high confidence keeps its entry. Entries an
-    earlier run added are replaced, so running it again on its own result changes
-    nothing."""
+    them. A function mining already found at high confidence keeps its entry alone.
+    Entries an earlier run added are replaced, so running it again on its own result
+    changes nothing."""
     for entry in curated:
         ids, symbols = entry.get("ids") or [], entry.get("symbols") or []
         if not (
@@ -632,13 +632,9 @@ def add_curated(table: dict, aliases: dict, records: list[dict], curated: list[d
     for entry in curated:
         vuln, dist = canonical[entry["ids"][0]], norm(entry["package"])
         listed = table.setdefault(dist, {}).setdefault(vuln, [])
-        # A hand-checked function replaces a low-confidence guess at the same name.
-        listed[:] = [
-            e
-            for e in listed
-            if not (e["qualname"] in entry["symbols"] and e["confidence"] == "low")
-        ]
-        known = {e["qualname"] for e in listed}
+        # Beside a low-confidence guess at the same name, not instead of it: deps keeps
+        # the high entry, and taking the curated one out leaves the guess as it was.
+        known = {e["qualname"] for e in listed if e["confidence"] == "high"}
         for qualname in entry["symbols"]:
             if qualname not in known:
                 listed.append({"qualname": qualname, "source": "curated", "confidence": "high"})

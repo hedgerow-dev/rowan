@@ -41,7 +41,10 @@ Evidence tier, per advisory, best first:
   PyPI, Go or npm, or the version is not pinned (version-unpinned: the installed version may
   not be affected, so a call to the function is no proof). A taint flow into the
   function keeps its tier with an unpinned version, since the flow is computed, but
-  version-unpinned costs it a level: medium at most.
+  version-unpinned costs it a level: medium at most. Only the repo's calls are
+  resolved: when a lockfile shows other packages depend on the vulnerable one
+  (uv.lock, poetry.lock), the note says they may call it, since no call from the
+  repo is not no call at all.
 
 The canonical advisory id (its first CVE alias, else its own id) is in the rule, so a
 finding's id names the vulnerability and does not change with the rest of OSV's data.
@@ -927,6 +930,15 @@ def _finding(
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
             why = "calls were not resolved, so reachability was not checked"
+        elif cve_functions and meta.get("required_by"):
+            # Rowan resolves the repo's calls, not those of the packages it installs.
+            users = list(meta["required_by"])
+            more = f" and {len(users) - 3} more" if len(users) > 3 else ""
+            why = (
+                f"no resolved call in the repo reaches {', '.join(cve_functions)}, but"
+                f" {', '.join(users[:3])}{more} {'depend' if len(users) > 1 else 'depends'}"
+                f" on {name} and may call it"
+            )
         elif cve_functions:
             why = f"no resolved call reaches {', '.join(cve_functions)}"
         elif package_hits:

@@ -582,6 +582,13 @@ class SCAPass:
             # poetry.lock's [package.dependencies] is a {name: version_spec}
             # table -- the keys are this package's own direct dependencies.
             edges[name.lower()] = {dep.lower() for dep in pkg.get("dependencies", {})}
+        # poetry.lock lists no root project; a path dependency is the repo's own code.
+        own = {
+            str(pkg.get("name", "")).lower()
+            for pkg in data.get("package", [])
+            if isinstance(pkg.get("source"), dict) and pkg["source"].get("type") == "directory"
+        }
+        required_by = self._required_by(edges, own)
 
         direct_names = self._direct_pypi_names(file_path.parent)
         chains = self._bfs_chains(direct_names, edges) if direct_names is not None else {}
@@ -599,6 +606,7 @@ class SCAPass:
                     "ecosystem": "PyPI",
                     "direct": True if direct_names is None else key in direct_names,
                     "chain": chain,
+                    "required_by": required_by.get(key, []),
                 }
             )
         return packages
@@ -624,6 +632,26 @@ class SCAPass:
                 for dep in pkg.get("dependencies", [])
                 if dep.get("name")
             }
+        # The repo's own packages (the project, workspace members: an editable or
+        # virtual source) are code Rowan scans; every other package is not.
+        own = {
+            str(pkg.get("name", "")).lower()
+            for pkg in data.get("package", [])
+            if isinstance(pkg.get("source"), dict) and {"editable", "virtual"} & set(pkg["source"])
+        }
+        # An extra a package was installed with is code that may call the dependency too.
+        needs = {name: set(deps) for name, deps in edges.items()}
+        for pkg in data.get("package", []):
+            extras = pkg.get("optional-dependencies")
+            if pkg.get("name") and isinstance(extras, dict):
+                needs[pkg["name"].lower()].update(
+                    str(dep.get("name", "")).lower()
+                    for listed in extras.values()
+                    if isinstance(listed, list)
+                    for dep in listed
+                    if isinstance(dep, dict) and dep.get("name")
+                )
+        required_by = self._required_by(needs, own)
 
         direct_names = self._direct_pypi_names(file_path.parent)
         chains = self._bfs_chains(direct_names, edges) if direct_names is not None else {}
@@ -641,9 +669,23 @@ class SCAPass:
                     "ecosystem": "PyPI",
                     "direct": True if direct_names is None else key in direct_names,
                     "chain": chain,
+                    "required_by": required_by.get(key, []),
                 }
             )
         return packages
+
+    @staticmethod
+    def _required_by(edges: dict[str, set[str]], own: set[str]) -> dict[str, list[str]]:
+        """For each package, the sorted names of the lockfile's other packages that
+        depend on it, leaving out the repo's own (`own`): code in those may call it
+        where Rowan does not look."""
+        out: dict[str, set[str]] = {}
+        for name, deps in edges.items():
+            if name in own:
+                continue
+            for dep in deps - {name}:
+                out.setdefault(dep, set()).add(name)
+        return {dep: sorted(names) for dep, names in out.items()}
 
     @staticmethod
     def _bfs_chains(
@@ -1664,6 +1706,8 @@ class SCAPass:
                     metadata["advisory_hydration_failed"] = True
                 if is_transitive and chain:
                     metadata["dependency_chain"] = chain
+                if pkg.get("required_by"):
+                    metadata["required_by"] = pkg["required_by"]
                 if pkg.get("source_file"):
                     metadata["source_file"] = pkg["source_file"]
                 if indeterminate:
