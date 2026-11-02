@@ -224,6 +224,19 @@ class _Source:
                 self.tokens[self._token(t.lineno, t.col_offset)] = ("alias", *rhs, name)
                 self.aliases.setdefault(t.id, set()).add(name)
             elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, (ast.Name, ast.Attribute))
+            ):
+                # `x = C(...)`: calling x runs C.__call__ (pyasn1's `decode = Decoder()`)
+                t, f = node.targets[0], node.value.func
+                fcol = f.col_offset if isinstance(f, ast.Name) else _attr_col(f)
+                rhs = self._token(f.end_lineno or f.lineno, fcol)
+                name = f.id if isinstance(f, ast.Name) else f.attr
+                self.tokens[self._token(t.lineno, t.col_offset)] = ("instance", *rhs, name)
+            elif (
                 not prefix
                 and isinstance(node, (ast.Assign, ast.AnnAssign))
                 and isinstance(node.value, ast.Dict)
@@ -1124,12 +1137,15 @@ def _path(loc: dict) -> Path:
 def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[list[tuple]]:
     """Per site, the targets as (source, in_repo, ("def", qualname, line)).
 
-    Every distinct repo definition counts. Failing those, an `x = y` alias in the repo is
-    followed with one more definition request at `y` (all of one round go out together),
-    and failing that the first library definition is kept.
+    Every distinct repo definition counts. Failing those, an `x = y` alias is followed
+    with one more definition request at `y` (all of one round go out together), and
+    failing that the first library definition is kept. Aliases in libraries are followed
+    too: pyjwt's API is `decode = _jwt_global_obj.decode`. An `x = C(...)` instance is
+    followed to C and lands on C's __call__ (_called_method).
     """
     targets: list[list[tuple]] = [[] for _ in answers]
     pending = dict(enumerate(answers))
+    instances: set[int] = set()  # sites whose callee is an instance: its class's __call__
     for _ in range(ALIAS_HOPS + 1):
         follow: dict[int, tuple[_Source, int, int, str]] = {}
         for i, locs in pending.items():
@@ -1139,8 +1155,8 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
                 entry = src.tokens.get(_pos(loc)) if src else None
                 if entry is None:
                     continue
-                if entry[0] == "alias":
-                    alias = alias or ((src, *entry[1:]) if in_repo else None)
+                if entry[0] in ("alias", "instance"):
+                    alias = alias or (src, *entry[1:], entry[0] == "instance")
                 elif in_repo:
                     if (src, True, entry) not in local:
                         local.append((src, True, entry))
@@ -1149,7 +1165,9 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
             if local:
                 targets[i] = local
             elif alias:
-                follow[i] = alias
+                follow[i] = alias[:4]
+                if alias[4]:
+                    instances.add(i)
             elif library:
                 targets[i] = library[:1]
         if not follow:
@@ -1160,7 +1178,24 @@ def _follow_aliases(lsp: _Lsp, repo: _Repo, answers: list[list[dict]]) -> list[l
         for k, locs in zip(keys, got, strict=True):
             src, _, _, name = follow[k]
             pending[k] = _named(repo, locs, repo.known_as(src, name, [name]))
+    for i in instances:
+        targets[i] = [t for t in map(_called_method, targets[i]) if t is not None]
     return targets
+
+
+def _called_method(target: tuple) -> tuple | None:
+    """The __call__ that calling an instance of this class target runs, named for the
+    instance's class: its own, or for a class with a base, the one it may inherit (pyasn1's
+    der Decoder takes ber's), at the class's line. None for a function, or a class with no
+    base and no __call__ of its own."""
+    src, in_repo, (_, qualname, line) = target
+    cls = qualname.removesuffix(".__init__")
+    if cls not in src.classes:
+        return None
+    bases, methods = src.classes[cls]
+    if "__call__" not in methods and not [b for b in bases if b != ["object"]]:
+        return None
+    return src, in_repo, ("def", cls + ".__call__", methods.get("__call__", line))
 
 
 # ---------------------------------------------------------------------------
@@ -1334,7 +1369,7 @@ def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
 # dot-directory that a Pyright config names as an extra search path.
 # ---------------------------------------------------------------------------
 
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2  # 2: aliases followed in libraries, instances to __call__
 CONFIG_FILES = ("pyproject.toml", "pyrightconfig.json")  # where basedpyright reads settings
 LIBRARY_FILES = (".py", ".pyi", ".pth", "py.typed")
 HOWS = ("type-resolved", "name-match", "dispatch", "unresolved")

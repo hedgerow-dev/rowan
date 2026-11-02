@@ -7,6 +7,7 @@ Run with ROWAN2_PYRIGHT pointing at a basedpyright-langserver; without one, ever
 
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -711,4 +712,66 @@ def test_a_call_through_a_dispatch_table_reaches_every_function_in_it(tmp_path):
         (f, line, callee, "dispatch")
         for f, line in (("agent.py", 5), ("agent.py", 8), ("agent.py", 12))
         for callee in ("tools.calc", "tools.shell")
+    }
+
+
+# A library that exports module-level objects as its API, as pyjwt does (`decode =
+# _jwt_global_obj.decode`), nltk (`download = _downloader.download`) and pyasn1
+# (`decode = Decoder()`, a class with __call__, or a subclass inheriting it).
+_OBJECT_API = (
+    "class Codec:\n"
+    "    def decode(self, s):\n"
+    "        return s\n\n"
+    "class Decoder:\n"
+    "    def __call__(self, s):\n"
+    "        return s\n\n"
+    "class Plain:\n"
+    "    pass\n\n"
+    "class Strict(Decoder):\n"
+    "    pass\n\n"
+    "def make():\n"
+    "    return Codec()\n\n"
+    "_codec = Codec()\n"
+    "decode = _codec.decode\n"
+    "parse = Decoder()\n"
+    "plain = Plain()\n"
+    "strict = Strict()\n"
+    "made = make()\n"
+)
+
+
+@needs_langserver
+def test_a_library_function_exported_as_an_object_resolves_to_its_method(tmp_path):
+    env = tmp_path / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(env)], check=True)
+    (site,) = (env / "lib").glob("python*/site-packages")
+    (site / "objlib").mkdir()
+    (site / "objlib" / "__init__.py").write_text(
+        "from .api import decode, made, parse, plain, strict\n"
+    )
+    (site / "objlib" / "api.py").write_text(_OBJECT_API)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text(
+        "import objlib\n"
+        "from objlib import decode\n\n"
+        "def use(x):\n"
+        "    objlib.decode(x)\n"
+        "    decode(x)\n"
+        "    objlib.parse(x)\n"
+        "    objlib.plain(x)\n"
+        "    objlib.made(x)\n"
+        "    objlib.strict(x)\n",
+        encoding="utf-8",
+    )
+    found = {(e.line, e.callee) for e in resolve_calls(repo, env / "bin" / "python", cache=False)}
+    assert found == {
+        (5, "objlib.api.Codec.decode"),
+        (6, "objlib.api.Codec.decode"),
+        (7, "objlib.api.Decoder.__call__"),
+        # No __call__ to run, and a function's result is not followed: no target.
+        (8, None),
+        (9, None),
+        # Inherited from Decoder: named for the instance's class.
+        (10, "objlib.api.Strict.__call__"),
     }
