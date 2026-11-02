@@ -508,3 +508,65 @@ def test_fastapi_body_model_imported_from_another_module(tmp_path):
         ("py-command-injection.http_input", "app/routes.py", 14),
         ("py-command-injection.http_input", "app/routes.py", 33),
     }
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_template_safe_filter_makes_a_render_value_a_sink(tmp_path):
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "page.html").write_text(
+        "<h1>{{ title }}</h1>\n"
+        "<div>{{ card | safe }}</div>\n"
+        "{% for h in hits %}<li>{{ h|safe }}</li>{% endfor %}\n"
+        "{% autoescape false %}<p>{{ raw }}</p>{% endautoescape %}\n"
+        '{% include "part.html" %}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "templates" / "part.html").write_text("{{ note.text|safe }}\n", encoding="utf-8")
+    (tmp_path / "templates" / "plain.html").write_text("{{ card }}\n", encoding="utf-8")
+    (tmp_path / "views.py").write_text(
+        "from flask import Flask, render_template, request\n\n"
+        "app = Flask(__name__)\n\n"
+        '@app.route("/a")\n'
+        "def a():\n"
+        '    return render_template("page.html", card=request.args["c"])\n\n'
+        '@app.route("/b")\n'
+        "def b():\n"
+        '    return render_template("page.html", title=request.args["t"])\n\n'
+        '@app.route("/c")\n'
+        "def c():\n"
+        '    return render_template("plain.html", card=request.args["c"])\n\n'
+        '@app.route("/d")\n'
+        "def d():\n"
+        '    return render_template("page.html", hits=[request.args["h"]])\n\n'
+        '@app.route("/e")\n'
+        "def e():\n"
+        '    return render_template("page.html", note=request.args["n"])\n\n'
+        '@app.route("/f")\n'
+        "def f():\n"
+        '    return render_template("page.html", raw=request.args["r"])\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        "from fastapi import FastAPI, Request\n"
+        "from fastapi.templating import Jinja2Templates\n\n"
+        "app = FastAPI()\n"
+        'templates = Jinja2Templates(directory="templates")\n\n'
+        '@app.get("/g")\n'
+        "def g(request: Request, q: str):\n"
+        '    return templates.TemplateResponse(request, "page.html", {"request": request, "card": q})\n\n'
+        '@app.get("/h")\n'
+        "def h(request: Request, q: str):\n"
+        '    return templates.TemplateResponse(request, "page.html", {"request": request, "title": q})\n',
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    # |safe on card, a loop over hits, an autoescape-false block and an included
+    # template's note; not an escaped title or a template without |safe
+    assert found == {
+        ("py-xss.http_input", "views.py", 7),
+        ("py-xss.http_input", "views.py", 19),
+        ("py-xss.http_input", "views.py", 23),
+        ("py-xss.http_input", "views.py", 27),
+        ("py-xss.http_input", "api.py", 9),
+    }

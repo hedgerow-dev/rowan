@@ -4,15 +4,16 @@ TypeScript compiler, Go on its syntax tree), merged into one ScanResult."""
 
 import functools
 import importlib.metadata
+import re
 import subprocess
 from pathlib import Path
 
-from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts
+from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts, stores
 from rowan2.authz import scan_go as scan_authz
 from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
-from rowan2.rules import OPENGREP_LANGUAGES, RuleSet
+from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
 from rowan2.schema import Finding, LanguageCoverage, ScanResult
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
@@ -70,10 +71,107 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
             }
         )
 
+    ruleset = _with_template_sinks(target, ruleset)
     # The cross-file layer's Opengrep runs reuse an earlier scan's answers when nothing
     # they depend on changed (crossfile.Answers).
     with crossfile.saved_answers(target, cache):
         return _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz, suppressed)
+
+
+# Template sinks. Flask, Starlette and Django escape every value a template prints,
+# except one passed through the |safe filter or printed inside {% autoescape false %}.
+# Rowan reads the repo's .html and .htm templates for those names, and a value handed
+# to a render call under one of them, for a template of that name, is a py-xss sink.
+# A loop variable counts as the list it walks (`{% for h in hits %}{{ h|safe }}` makes
+# hits raw), and a template gets the raw names of the templates it extends, includes or
+# imports, which render with its context. A render names its template relative to a
+# templates folder the scan cannot know, so a name matches every file whose path ends
+# with it. Names built at run time, `**context` and {% set %} aliases are not followed.
+_RAW = re.compile(r"\{\{-?\s*([A-Za-z_]\w*)[^{}]*?\|\s*safe\b")
+_UNESCAPED = re.compile(r"\{%-?\s*autoescape\s+false\s*-?%\}")
+_PRINTED = re.compile(r"\{\{-?\s*([A-Za-z_]\w*)")
+_LOOP = re.compile(r"\{%-?\s*for\s+([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s+in\s+([A-Za-z_]\w*)")
+_USES = re.compile(r"\{%-?\s*(?:extends|include|import|from)\s+[\"']([^\"']+)[\"']")
+_RENDERS = [
+    'flask.render_template("$T", ..., $K=$V, ...)',
+    '$X.TemplateResponse("$T", {..., "$K": $V, ...}, ...)',
+    '$X.TemplateResponse($R, "$T", {..., "$K": $V, ...}, ...)',
+    'django.shortcuts.render($R, "$T", {..., "$K": $V, ...}, ...)',
+    'django.template.loader.render_to_string("$T", {..., "$K": $V, ...}, ...)',
+]
+
+
+def _with_template_sinks(root: Path, ruleset: RuleSet) -> RuleSet:
+    """The ruleset with a sink in each Python XSS class for the repo's raw template names."""
+    raw: dict[str, set[str]] = {}  # template file -> names it prints raw
+    uses: dict[str, list[str]] = {}  # template file -> template names it pulls in
+    for rel in opengrep.walk(root, (".html", ".htm")):
+        data = opengrep.read_source(root / rel, root)
+        if data is None:
+            continue
+        text = data.decode("utf-8", "replace")
+        loops = dict(_LOOP.findall(text))
+        names = set(_RAW.findall(text))
+        at = 0
+        while (m := _UNESCAPED.search(text, at)) is not None:
+            end = text.find("endautoescape", m.end())
+            end = len(text) if end < 0 else end
+            names |= set(_PRINTED.findall(text, m.end(), end))
+            at = end
+        for _ in range(len(loops)):  # a loop over another loop's variable
+            names = {loops.get(n, n) for n in names}
+        raw[rel], uses[rel] = names, _USES.findall(text)
+    by_name: dict[str, list[str]] = {}  # every path suffix -> the files it may mean
+    for rel in raw:
+        parts = rel.split("/")
+        for i in range(len(parts)):
+            by_name.setdefault("/".join(parts[i:]), []).append(rel)
+
+    def closure(rel: str) -> set[str]:
+        out, seen, todo = set(), {rel}, [rel]
+        while todo:
+            cur = todo.pop()
+            out |= raw[cur]
+            for other in (o for name in uses[cur] for o in by_name.get(name, [])):
+                if other not in seen:
+                    seen.add(other)
+                    todo.append(other)
+        return out
+
+    names_of = {rel: closure(rel) for rel in raw}
+    groups: dict[frozenset[str], set[str]] = {}  # raw names -> template names
+    for name, rels in by_name.items():
+        found = frozenset().union(*(names_of[r] for r in rels))
+        if found:
+            groups.setdefault(found, set()).add(name)
+    if not groups:
+        return ruleset
+    patterns = []
+    for keys, names in sorted(groups.items(), key=lambda g: sorted(g[1])):
+        key_regex = "^(" + "|".join(sorted(re.escape(k) for k in keys)) + ")$"
+        for name_regex in stores._names_regexes(names):
+            patterns.append(
+                {
+                    "patterns": [
+                        {"pattern-either": [{"pattern": p} for p in _RENDERS]},
+                        {"metavariable-regex": {"metavariable": "$T", "regex": name_regex}},
+                        {"metavariable-regex": {"metavariable": "$K", "regex": key_regex}},
+                        {"focus-metavariable": "$V"},
+                    ]
+                }
+            )
+    sink = Sink(
+        id="template-safe",
+        reason="A template prints this name with |safe or with autoescaping off.",
+        opengrep={"pattern-either": patterns},
+    )
+    classes = [
+        c.model_copy(update={"sinks": [*c.sinks, sink]})
+        if c.language == "python" and c.sink_class == "xss"
+        else c
+        for c in ruleset.classes
+    ]
+    return ruleset.model_copy(update={"classes": classes})
 
 
 def _scan_dir(

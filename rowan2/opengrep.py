@@ -147,6 +147,12 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     exts = tuple(ext for lang in sorted(languages) for ext in EXTENSIONS[lang])
     if target.is_file():
         return target.parent, [target.name]
+    return target, walk(target, exts)
+
+
+def walk(target: Path, exts: tuple[str, ...]) -> list[str]:
+    """The sorted repo-relative paths under a directory with these endings, skipping
+    what discover() skips."""
     files = []
     for dirpath, dirnames, filenames in os.walk(target):  # does not follow symlinks
         here = Path(dirpath)
@@ -170,7 +176,7 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
                 continue
             if path.is_file() and not path.is_symlink():
                 files.append(path.relative_to(target).as_posix())
-    return target, sorted(files)
+    return sorted(files)
 
 
 def excluded(root: Path, files: list[str]) -> dict[str, bool]:

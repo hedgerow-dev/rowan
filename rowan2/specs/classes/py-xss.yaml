@@ -16,7 +16,9 @@
 # Not sinks: jsonify, dict and list returns from Flask views (sent as JSON),
 # FastAPI returns of a str (JSON-encoded), JsonResponse and JSONResponse,
 # render_template and render_template_string context values (Flask turns
-# autoescaping on for them), and Jinja environments built with an
+# autoescaping on for them) unless the repo's template prints that name with
+# |safe or inside {% autoescape false %} (rowan2.scan adds a template-safe
+# sink for those at scan time), and Jinja environments built with an
 # `autoescape` argument other than False (select_autoescape escapes .html).
 # A Jinja render counts only for a template name ending in .html or .htm,
 # because prompt templates are rendered with escaping off on purpose.
