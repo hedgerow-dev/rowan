@@ -310,7 +310,9 @@ class SCAPass:
         if content is None:
             return packages
         try:
-            for line in content.splitlines():
+            # A line ending in `\` continues on the next, as pip reads it: hashed pins
+            # (`--generate-hashes`) put each hash on a line of its own.
+            for line in re.sub(r"\\\r?\n", " ", content).splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or line.startswith("-"):
                     continue

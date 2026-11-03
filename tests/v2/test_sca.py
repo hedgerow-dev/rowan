@@ -903,6 +903,26 @@ def test_ranged_requirements_kept(tmp_path):
     }
 
 
+def test_hashed_pins_continued_over_lines_are_exact(tmp_path):
+    # pip-compile / uv pip compile --generate-hashes writes each pin with a `\`
+    # continuation and its hashes on the next lines; the `\` stayed in the version, so
+    # every pin read as not pinned (111 false alarms on hayward-verify, 2026-11-03).
+    got = _by_name(
+        _parse(
+            tmp_path,
+            "annotated-types==0.8.0 \\\n"
+            "    --hash=sha256:13b2 \\\n"
+            "    --hash=sha256:f072\n"
+            "    # via pydantic\n"
+            "cffi==2.1.1 \\\r\n"
+            "    --hash=sha256:046b\n"
+            "requests[socks]>=2.31 \\\n"
+            "    ; python_version >= '3.8'\n",
+        )
+    )
+    assert got == {"annotated-types": "0.8.0", "cffi": "2.1.1", "requests": ">=2.31"}
+
+
 def test_url_requirement_does_not_crash_or_duplicate(tmp_path):
     # SC-02: a first non-matching line raised UnboundLocalError; a later one
     # re-appended the previous package under stale locals.
