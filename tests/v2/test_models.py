@@ -225,7 +225,7 @@ def test_check_model_fail_on_and_formats(tmp_path):
     assert json.loads(sarif.stdout)["version"] == "2.1.0"
     text = runner.invoke(main, ["check-model", str(evil)])
     assert text.exit_code == 0, text.output
-    assert "model-pickle-denied-callable  inst.pkl:1" in text.stdout
+    assert "CRITICAL  inst.pkl:1  model-pickle-denied-callable" in text.stdout
     assert "models: 1 parsed" in text.stdout
 
 

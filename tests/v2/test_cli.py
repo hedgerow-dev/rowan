@@ -69,7 +69,10 @@ def test_text_on_safe_file_reports_coverage_and_no_findings():
     assert "Coverage" in result.stdout
     assert "Not analyzed" in result.stdout
     assert "calls not followed across files" in result.stdout
-    assert result.stdout.rstrip().endswith("No findings")
+    assert result.stdout.rstrip().endswith(
+        "No problems found. That is not proof the code is safe: see Coverage."
+    )
+    assert "  go:" not in result.stdout  # a language with no files is not listed
 
 
 @needs_opengrep
@@ -77,7 +80,10 @@ def test_text_lists_one_line_per_finding():
     result = _run("scan", str(VULNERABLE), "-f", "text")
     assert result.exit_code == 0, result.stderr
     assert "http_flask_os_system.py:" in result.stdout
-    assert "No findings" not in result.stdout
+    assert "from web request input" in result.stdout
+    assert "Pass arguments as a list" in result.stdout  # the fix, not only the rule id
+    assert "No problems found" not in result.stdout
+    assert result.stdout.rstrip().endswith("(2 critical). Each is a lead to check.")
 
 
 def test_missing_path_exits_2(tmp_path):

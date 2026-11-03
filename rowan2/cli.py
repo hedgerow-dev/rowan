@@ -4,6 +4,7 @@ output formats; no analysis happens here."""
 import json
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 from typing import NoReturn
 
@@ -37,18 +38,39 @@ def _fail(message: str) -> NoReturn:
     sys.exit(2)
 
 
+# What each source kind is, in words a reader of the text report knows.
+SOURCE_WORDS = {
+    "http_input": "web request input",
+    "tool_param": "AI tool arguments",
+    "llm_output": "AI model output",
+    "file": "file contents",
+    "config": "configuration",
+    "store": "stored data",
+}
+
+
 def _text(result: ScanResult, note: str | None = None) -> str:
+    """The report for people: each finding with what is wrong and how to fix it, what
+    was read, and a plain verdict last."""
     lines = []
     for f in result.findings:
-        source = f.source_kind.value if f.source_kind else "none"
-        lines.append(
-            f"{f.severity.value.upper():8} {f.rule}  {f.sink.file}:{f.sink.line}"
-            f"  source={source}  assumptions={len(f.assumptions)}"
+        where = f"{f.sink.file}:{f.sink.line}"
+        source = SOURCE_WORDS.get(f.source_kind.value, f.source_kind.value) if f.source_kind else ""
+        head = f"{f.severity.value.upper():8}  {where}  {f.rule}"
+        lines.append(f"{head}, from {source}" if source else head)
+        lines.extend(
+            textwrap.wrap(_one_line(f.message), 86, initial_indent="  ", subsequent_indent="  ")
         )
-    if lines:
+        if f.assumptions:
+            n = len(f.assumptions)
+            lines.append(
+                f"  Rowan assumed {n} thing{'s' if n > 1 else ''} here; the JSON report lists them."
+            )
         lines.append("")
     lines.append("Coverage:")
     for lang, cov in result.coverage.items():
+        if not (cov.files_parsed or cov.files_failed or cov.failed_files):
+            continue  # nothing of this language in the scan
         lines.append(
             f"  {lang}: {cov.files_parsed} parsed, {cov.files_failed} failed or skipped, "
             f"{cov.bounds_hit} hit a resource bound, "
@@ -72,7 +94,17 @@ def _text(result: ScanResult, note: str | None = None) -> str:
         )
     if note:
         lines.append(note)
-    lines.append(f"{len(result.findings)} findings" if result.findings else "No findings")
+    lines.append("")
+    if result.findings:
+        n = len(result.findings)
+        counts = {}
+        for f in result.findings:
+            counts[f.severity.value] = counts.get(f.severity.value, 0) + 1
+        order = [s.value for s in sorted(Severity, key=lambda s: s.rank, reverse=True)]
+        by = ", ".join(f"{counts[s]} {s}" for s in order if s in counts)
+        lines.append(f"{n} problem{'s' if n > 1 else ''} found ({by}). Each is a lead to check.")
+    else:
+        lines.append("No problems found. That is not proof the code is safe: see Coverage.")
     return "\n".join(lines) + "\n"
 
 
@@ -84,71 +116,97 @@ def _render(result: ScanResult, fmt: str, note: str | None = None) -> str:
     return _text(result, note)
 
 
-@click.group()
+@click.group(context_settings={"max_content_width": 88})
 @click.version_option(__version__, prog_name="rowan")
 def main():
-    """Rowan v2: deterministic evidence for AI and agent code."""
+    """Rowan finds security problems in your code. It reads your files and never runs
+    or uploads them.
+
+    \b
+    First time:
+      rowan install-engine    download the scan engine (once)
+      rowan self-test         check that everything works
+    \b
+    Then:
+      rowan scan .                         scan the current folder
+      rowan scan . -f json -o report.json  save a report for tools
+    """
 
 
-@main.command()
+SCAN_EXAMPLES = """\b
+Examples:
+  rowan scan .                          readable report
+  rowan scan . -f json -o report.json   save a report for tools
+  rowan scan . --fail-on high           for CI: exit 1 on high or critical
+  rowan scan . --diff origin/main       only problems on lines changed since main
+
+Exit codes: 0 scan finished, 1 a --fail-on match, 2 error."""
+
+
+@main.command(epilog=SCAN_EXAMPLES)
 @click.argument("path", type=click.Path(exists=True, path_type=Path))
-@click.option("-f", "--format", "fmt", type=click.Choice(["json", "sarif", "text"]), default="text")
-@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
-@click.option("--fail-on", type=click.Choice(FAIL_ON), help="Exit 1 on a finding this severe.")
 @click.option(
-    "--python",
-    "python",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help=(
-        "The project's Python interpreter, so calls into its dependencies resolve. "
-        "The resolver runs it, so only pass an interpreter you trust."
-    ),
+    "-f",
+    "--format",
+    "fmt",
+    type=click.Choice(["text", "json", "sarif"]),
+    default="text",
+    help="Report format: text for people (default), json for tools, sarif for GitHub "
+    "code scanning.",
 )
-@click.option("--no-cache", is_flag=True, help="Resolve every call again; ignore the cache.")
 @click.option(
-    "--jobs",
-    type=click.IntRange(min=1),
-    default=6,
-    show_default=True,
-    help=(
-        "Cores, and Opengrep runs at once, a scan may use (default 6, about "
-        "1 GB per run on a large repo; lower it on small runners). No adaptive "
-        "cap: a machine-derived default would make scan cost vary by host."
-    ),
+    "-o",
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Save the report to a file.",
+)
+@click.option(
+    "--fail-on",
+    type=click.Choice(FAIL_ON),
+    help="Exit 1 if a problem is this serious or worse (for CI).",
 )
 @click.option(
     "--diff",
     "base",
     metavar="BASE",
-    help="Report only findings whose flow touches a line changed since git ref BASE.",
-)
-@click.option(
-    "--sca",
-    is_flag=True,
-    help=(
-        "Check dependency manifests and lockfiles for known CVEs. This sends package "
-        "names and versions to osv.dev. Off by default: without it, nothing goes over "
-        "the network and dependencies are listed as not analyzed."
-    ),
-)
-@click.option(
-    "--authz",
-    is_flag=True,
-    help=(
-        "Also report Go gin, FastAPI and Flask routes marked admin or internal that "
-        "any logged-in user can call (CWE-862). Pattern-only, so medium at most."
-    ),
+    help="Only report problems on lines changed since git ref BASE. The whole repo is still read.",
 )
 @click.option(
     "--exclude",
     "exclude",
     multiple=True,
     metavar="GLOB",
-    help=(
-        "Leave out paths matching GLOB (repeatable): the repo-relative path or a "
-        "directory on it, so `tests`, `*_pb2.py` or `src/gen/*`."
-    ),
+    help="Skip paths that match, such as `tests` or `src/gen/*`. Repeatable.",
 )
+@click.option(
+    "--sca",
+    is_flag=True,
+    help="Also check your dependencies for known vulnerabilities. Sends package names "
+    "and versions to osv.dev; off by default, so nothing goes over the network.",
+)
+@click.option(
+    "--authz",
+    is_flag=True,
+    help="Also check web routes for missing permission checks: admin routes any "
+    "logged-in user can call, and records fetched by id without checking who owns "
+    "them. Medium severity at most.",
+)
+@click.option(
+    "--python",
+    "python",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Your project's Python (for example .venv/bin/python), so calls into installed "
+    "packages are followed. Rowan runs it: only pass one you trust.",
+)
+@click.option(
+    "--jobs",
+    type=click.IntRange(min=1),
+    metavar="N",
+    default=6,
+    show_default=True,
+    help="CPU cores to use. Lower it on small machines (about 1 GB each on a large repo).",
+)
+@click.option("--no-cache", is_flag=True, help="Ignore saved results and redo everything.")
 def scan(
     path: Path,
     fmt: str,
@@ -162,7 +220,7 @@ def scan(
     authz: bool,
     exclude: tuple[str, ...],
 ):
-    """Scan PATH (a file or directory)."""
+    """Scan a folder (or one file) for security problems."""
     crossfile.set_parallel_runs(jobs)
     changes = None
     if base is not None:
@@ -208,14 +266,18 @@ def scan(
         sys.exit(1)
 
 
-@main.command("check-model")
+@main.command(
+    "check-model",
+    short_help="Check an AI model file for hidden code.",
+    epilog="\b\nExample:\n  rowan check-model model.pt",
+)
 @click.argument("file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-f", "--format", "fmt", type=click.Choice(["json", "sarif", "text"]), default="text")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--fail-on", type=click.Choice(FAIL_ON), help="Exit 1 on a finding this severe.")
 def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
-    """Check one model FILE (pickle, PyTorch, safetensors, GGUF, ONNX, Keras and more)
-    without loading it."""
+    """Check one AI model file for hidden code, without loading it (pickle, PyTorch,
+    safetensors, GGUF, ONNX, Keras and more)."""
     try:
         result = models.check_model(file)
     except OSError as exc:
@@ -234,7 +296,7 @@ def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
         sys.exit(1)
 
 
-@main.command("install-engine")
+@main.command("install-engine", short_help="Download the scan engine (needed once).")
 @click.option(
     "--prefix",
     type=click.Path(path_type=Path),
@@ -254,11 +316,10 @@ def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
     "NOT recommended.",
 )
 def install_engine(prefix: Path | None, version: str | None, allow_unverified: bool):
-    """Download and install the Opengrep taint-analysis engine.
+    """Download the scan engine (Opengrep). Needed once.
 
-    The default version is checked against a SHA-256 built into Rowan, so no extra
-    tool is needed. Any other version needs cosign for signature verification; pass
-    --allow-unverified only if you accept that risk."""
+    The download is checked against a fingerprint built into Rowan. Another version
+    (--version) needs cosign to check its signature."""
     from rowan2.install_opengrep import install
 
     try:
@@ -271,9 +332,9 @@ def install_engine(prefix: Path | None, version: str | None, allow_unverified: b
         _fail(str(exc))
 
 
-@main.command("self-test")
+@main.command("self-test", short_help="Check that Rowan is set up correctly.")
 def self_test():
-    """Check that the rules load, Opengrep is found, and a known bug is found."""
+    """Check that Rowan is set up: three [OK] lines mean it is ready."""
     ok = True
 
     def report(passed: bool, name: str, reason: str = "") -> None:

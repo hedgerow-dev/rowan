@@ -9,13 +9,14 @@ findings are offered as positive answers.
 Every reply is JSON text with sorted keys, so the same question about the same scan
 gets the same bytes.
 
-Requires the optional `mcp` dependency: pip install "rowan[mcp]".
+Requires the optional `mcp` dependency: pipx install "rowan-sast[mcp]".
 Run with: rowan-mcp
 """
 
 import ast
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -589,12 +590,31 @@ def build_server():
     return server
 
 
+HELP = """Usage: rowan-mcp
+
+  Rowan's MCP server for AI coding agents. It talks MCP over stdin and stdout, so an
+  agent's MCP client starts it; it is not run by hand.
+
+  Tools: scan(path) once, then check_flow(file, line) about code you suspect,
+  recheck(file, line) after an edit, explain(finding_id), coverage(). scan returns
+  counts, not a list of findings.
+
+  Settings (environment):
+    ROWAN_MCP_ROOTS    folders it may scan, separated by ':' (default: where it starts)
+    ROWAN_MCP_PYTHONS  interpreters scan(python=...) may run, separated by ':'
+
+  Needs the mcp extra: pipx install "rowan-sast[mcp]"."""
+
+
 def main() -> None:
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(HELP)
+        return
     try:
         server = build_server()
     except ImportError as exc:
         raise SystemExit(
-            'The MCP server needs the optional mcp dependency: pip install "rowan[mcp]"'
+            'The MCP server needs the optional mcp dependency: pipx install "rowan-sast[mcp]"'
         ) from exc
     server.run()
 

@@ -303,7 +303,10 @@ def install(prefix: Path, require_signature: bool = True, version: str | None = 
 
     print(f"Installed: {binary_path}")
     print(f"Version: {tag}")
-    if str(dest) not in os.environ.get("PATH", ""):
+    # Rowan finds the default install itself (opengrep.find_opengrep); a custom prefix
+    # has to be on PATH.
+    default = Path.home() / ".local" / "bin"
+    if dest != default and str(dest) not in os.environ.get("PATH", ""):
         print(
             f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
         )

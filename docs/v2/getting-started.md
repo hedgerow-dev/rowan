@@ -1,11 +1,12 @@
-# Get started with Rowan v2
+# Get started with Rowan
 
-Rowan v2 gives deterministic evidence for AI and agent code: the same input gives the same output.
-Every High or Critical finding carries a computed flow from untrusted input to the dangerous call.
-Every scan says what it could not see.
+Rowan finds places where outside input (a web request, an AI model's reply, an
+agent tool's arguments, stored data) reaches something dangerous, such as a shell
+command or a database query. It shows the path the input takes. The same code
+always gives the same report, and every report says what Rowan could not read.
 
-> **Preview** (`rowan-sast 2.0.0`). v2 replaces v1: the command is still `rowan`.
-> A finding is evidence to check, and a quiet scan is not proof that a project is safe.
+> **Preview** (`rowan-sast 2.0.0`). The command is `rowan`. Treat each problem as a
+> lead to check, and a clean report as "nothing found", not "safe".
 
 ## 1. Install
 
@@ -41,13 +42,16 @@ The scan reads your files. It does not run your project's code, unless you pass 
 |---|---|
 | `-f text` | Readable summary (the default). |
 | `-f json` | Full findings with flow steps. Schema: [`docs/schema/v2-finding.schema.json`](../schema/v2-finding.schema.json). |
-| `-f sarif` | SARIF 2.1.0 for code scanning tools. Flows become code flows; any other finding's evidence (such as why a dependency is or is not reachable) is in its message. A dependency CVE's reachability is also in `properties.reachability` as one word: `traced`, `called`, `malicious`, `no_resolved_call`, `function_unknown` or `not_checked`. |
+| `-f sarif` | SARIF 2.1.0 for GitHub code scanning and similar tools. A dependency CVE's reachability is in `properties.reachability` (`traced`, `called`, `malicious`, `no_resolved_call`, `dependency_may_call`, `function_unknown` or `not_checked`). |
 | `-o FILE` | Write the report to a file. |
 | `--fail-on high` | Exit 1 if any finding is this severe or worse (`low`, `medium`, `high`, `critical`). For CI. |
 | `--python FILE` | Your project's interpreter, so calls into its installed packages resolve. |
 | `--no-cache` | Resolve every call again and ignore the cache. |
 | `--sca` | Check dependency manifests and lockfiles for known CVEs on osv.dev. Off by default. |
 | `--exclude GLOB` | Leave out paths matching GLOB: the repo-relative path or a directory on it (`tests`, `*_pb2.py`, `src/gen/*`). Repeatable. Excluded files are not scanned and not counted. |
+| `--diff BASE` | Only report problems on lines changed since git ref BASE ([below](#in-a-pull-request)). |
+| `--authz` | Also check web routes for missing permission checks ([section 7](#7-what-rowan-covers-today)). Medium at most. |
+| `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, or the engine failed).
 
@@ -92,10 +96,14 @@ so removing a sanitizer or a check still reports the flow it protected. The whol
 need context, so coverage stays repo-wide. The text output says so:
 
 ```text
-CRITICAL py-command-injection.http_input  new.py:7  source=http_input  assumptions=0
+CRITICAL  new.py:7  py-command-injection.http_input, from web request input
+  Untrusted input reaches a shell command. ...
+
+Coverage:
 ...
 coverage is for the whole repo; findings filtered to 1 changed files
-1 findings
+
+1 problem found (1 critical). Each is a lead to check.
 ```
 
 `--fail-on` applies to the filtered findings. If PATH is not in a git repo, or BASE
@@ -108,23 +116,29 @@ clone, a base-version file that is not downloaded is an error, not a fetch.
 
 ## 3. Reading a finding
 
-From the checkout, run `rowan scan tests/v2/fixtures/rules/command -f text`.
-Trimmed output:
+A scan of a folder of command-injection examples, trimmed:
 
 ```text
-CRITICAL py-command-injection.http_input  cross_file/aliased_from_import/c.py:4  source=http_input  assumptions=0
-CRITICAL py-command-injection.llm_output  llm_openai_os_system.py:14  source=llm_output  assumptions=0
-CRITICAL py-command-injection.tool_param  tool_langchain_decorator.py:9  source=tool_param  assumptions=0
+CRITICAL  cross_file/aliased_from_import/c.py:4  py-command-injection.http_input, from web request input
+  Untrusted input reaches a shell command. Pass arguments as a list without
+  shell=True, or quote each value with shlex.quote.
+
+CRITICAL  llm_openai_os_system.py:14  py-command-injection.llm_output, from AI model output
+  Untrusted input reaches a shell command. Pass arguments as a list without
+  shell=True, or quote each value with shlex.quote.
 
 Coverage:
-  python: 71 parsed, 0 failed or skipped, 1 hit a resource bound
-28 findings
+  python: 71 parsed, 0 failed or skipped, 1 hit a resource bound, 0 calls not followed across files
+
+82 problems found (81 critical, 1 high). Each is a lead to check.
 ```
 
-Each line gives the severity, the rule (bug class plus source kind), the dangerous
-call (the sink), where the input came from, and how many assumptions were made.
-Source kinds: `http_input`, `tool_param` (agent tool arguments), `llm_output`,
-`file`, `config` and `store` (data read back from a database, vector store or queue).
+Each problem gives how serious it is, where the dangerous call is (file and line),
+the rule (bug class, then where the input came from), and what to do about it. When
+Rowan had to guess something on the way, it says how many guesses; the JSON report
+lists them. Where input comes from (`source` in JSON): `http_input` (web requests),
+`tool_param` (agent tool arguments), `llm_output` (AI model replies), `file`,
+`config` and `store` (data read back from a database, vector store or queue).
 
 **Evidence tiers.** Every finding has one:
 
@@ -191,7 +205,7 @@ Coverage:
   modules and a few pure-data packages are left out. Names are import names (`jwt`,
   not `PyJWT`), and a package counts as modelled if any spec names it at all.
 
-"No findings" only means something for code that was read, so every scan says which code that was.
+"No problems found" only means something for code that was read, so every scan says which code that was.
 
 ## 5. Model files: `rowan check-model`
 
@@ -200,11 +214,13 @@ rowan check-model model.pkl
 ```
 
 ```text
-CRITICAL model-pickle-denied-callable  model.pkl:1  source=none  assumptions=0
+CRITICAL  model.pkl:1  model-pickle-denied-callable
+  ...
 
 Coverage:
-  models: 1 parsed, 0 failed or skipped, 0 hit a resource bound
-1 findings
+  models: 1 parsed, 0 failed or skipped, 0 hit a resource bound, 0 calls not followed across files
+
+1 problem found (1 critical). Each is a lead to check.
 ```
 
 It checks one file (pickle, PyTorch, safetensors, GGUF, ONNX, Keras and more) without
@@ -213,10 +229,11 @@ and `--fail-on` options. `rowan scan` also checks model files it finds.
 
 ## 6. Using it from an agent (MCP)
 
-`rowan-mcp` is an MCP server with four tools:
+`rowan-mcp` is an MCP server with five tools (`rowan-mcp --help` lists them):
 
 - `scan(path, python)`: scans a repo and returns counts and coverage gaps. **It never lists findings.**
 - `check_flow(file, line)`: does untrusted input reach a sink in this statement? A yes comes with the flow.
+- `recheck(file, line)`: after an edit, scan that file again and answer for the line.
 - `explain(finding_id)`: one finding's full evidence.
 - `coverage()`: what the scan could not see.
 
@@ -247,33 +264,53 @@ through the server. It is a path check, not a sandbox. The `python` option of `s
 the server accepts only interpreters listed in `ROWAN_MCP_PYTHONS` (same separator, empty by
 default), and refuses one inside the scanned repo or an allowed root.
 
-## 7. What v2 covers today
+## 7. What Rowan covers today
 
-**Languages:** Python (cross-file via basedpyright), TypeScript and JavaScript (one rule set, cross-file via the TypeScript compiler).
+**Languages:** Python, TypeScript and JavaScript, and Go, with flows followed across
+files and functions. Java and Kotlin, within one file.
 
-| Bug class | Python | TypeScript / JavaScript |
-|---|---|---|
-| Command injection | yes | yes |
-| Code execution (`eval`, `exec` and similar) | yes | yes |
-| SQL injection | yes | yes |
-| Path traversal | yes | yes |
-| SSRF | yes | yes |
-| Unsafe deserialization | yes | no |
+| Bug class | Python | TypeScript / JavaScript | Go | Java / Kotlin |
+|---|---|---|---|---|
+| Command injection | yes | yes | yes | yes |
+| Code execution (`eval`, `exec` and similar) | yes | yes | no | yes |
+| SQL injection | yes | yes | yes | yes |
+| NoSQL injection | yes | yes | no | no |
+| Path traversal | yes | yes | yes | yes |
+| SSRF | yes | yes | yes | yes |
+| Unsafe deserialization | yes | no | no | yes |
+| Template injection | yes | yes | no | yes |
+| XSS and XXE | yes | yes | no | no |
+| Open redirect | yes | yes | no | no |
+| Untrusted text reaching an AI agent that can call privileged tools | yes | yes | no | no |
+| Prototype pollution | no | yes | no | no |
 
-**Sources it knows:** HTTP input (Flask, FastAPI, Starlette, Django, Express,
-Next.js route handlers, Koa), agent tool arguments (LangChain, MCP servers,
-Pydantic AI, Vercel AI SDK), LLM output (OpenAI, Anthropic, LangChain, OpenAI
-Agents SDK, Pydantic AI, Google ADK, Claude Agent SDK, AI SDK `generateText`),
-Hugging Face Hub downloads, and data read back from stores (SQLAlchemy and
-Django models, LangChain vector stores, LangGraph state, Celery tasks).
+**With `--authz`:** web routes that are missing a permission check. Admin or
+internal routes any logged-in user can call (FastAPI, Flask, Go gin), and records
+read or changed by an id from the request without checking who owns them (FastAPI,
+Flask, Flask-RESTful and RESTX, Django and Django REST framework). These are pattern
+matches, so medium at most. The design is in [idor.md](idor.md).
+
+**Model files:** pickle, PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow and
+more, with `rowan check-model` and during `rowan scan`.
+
+**Dependencies, with `--sca`:** known vulnerabilities from osv.dev, and whether your
+code calls the vulnerable function (section 2).
+
+**Sources it knows:** web input (Flask, FastAPI, Starlette, Django, Express,
+Next.js route handlers, Koa, Go net/http, gin, echo and fiber), agent tool arguments
+(LangChain, MCP servers in Python, TypeScript and Go, Pydantic AI, Vercel AI SDK), AI model replies (OpenAI and compatible
+servers through its SDK, Anthropic, LangChain, LiteLLM, Ollama, Google GenAI,
+Bedrock, Cohere, OpenAI Agents SDK, Pydantic AI, Google ADK, Claude Agent SDK, AI SDK
+`generateText`), Hugging Face Hub downloads, and data read back from stores
+(SQLAlchemy and Django models, LangChain vector stores, LangGraph state, Celery
+tasks).
 
 **Not covered yet:**
 
-- Go, Java, Kotlin, C#, Ruby, PHP and Rust: not scanned at all, so no Go or Java cross-file analysis.
-- Template injection and XSS, XXE, open redirect, NoSQL injection, hardcoded secrets.
-- Unsafe deserialization in TypeScript and JavaScript.
-- v1 features: baselines, HTML reports, `hunt`, and the
-  authorization (BOLA/IDOR) pass. They stay in v1 (`rowan-sast` 0.4.x).
+- C#, Ruby, PHP and Rust: not scanned.
+- Hardcoded secrets.
+- AI model replies fetched with a plain HTTP client instead of an SDK (in progress).
+- v1 features: baselines, HTML reports and `hunt`. They stay in v1 (`rowan-sast` 0.4.x).
 
 ## 8. Troubleshooting
 
