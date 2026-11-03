@@ -73,6 +73,12 @@ PRIV_CALL = re.compile(
     r"|staff|owner|accessible|checkaccess|hasaccess|canaccess"
 )
 PRIV_FIELD = re.compile(r"(?i)admin|superuser|role|permission|privilege|staff|owner")
+# The same without ownership and object access: what makes a route a role gate for the
+# IDOR check, whose own guard logic decides what an owner check scopes.
+ROLE_CALL = re.compile(
+    r"(?i)admin|superuser|role|permission|privilege|rbac|casbin|authoriz|enforce|policy|staff"
+)
+ROLE_FIELD = re.compile(r"(?i)admin|superuser|role|permission|privilege|staff")
 INPUT_CALL = re.compile(
     r"^(Should)?Bind|^(Default|Get)?(Query|PostForm)|^Param$|^FormFile$|^MultipartForm$"
     r"|^GetRawData$"
@@ -561,6 +567,23 @@ ROUTERS = {
 # named for HTTP methods handle the route it is added at.
 RESOURCE_BASES = frozenset(["Resource", "MethodView"])
 RESOURCE_ADD = re.compile(r"^add_\w*resource$")
+DJANGO_ROUTES = frozenset(["path", "re_path", "url"])
+# Views that look up one record by the URL's pk themselves.
+DRF_VIEWS = frozenset(
+    [
+        "ModelViewSet", "ReadOnlyModelViewSet", "RetrieveAPIView", "RetrieveUpdateAPIView",
+        "RetrieveDestroyAPIView", "RetrieveUpdateDestroyAPIView", "UpdateAPIView",
+        "DestroyAPIView", "RetrieveModelMixin", "UpdateModelMixin", "DestroyModelMixin",
+    ]
+)  # fmt: skip
+DJANGO_SINGLE = DRF_VIEWS | {"DetailView", "UpdateView", "DeleteView"}
+DJANGO_LOGIN = frozenset(["LoginRequiredMixin"])
+DJANGO_GATES = frozenset(["PermissionRequiredMixin", "UserPassesTestMixin"])
+DRF_LOGIN = frozenset(["IsAuthenticated", "IsAuthenticatedOrReadOnly"])
+SCOPING = frozenset(["get_queryset", "get_object"])
+# Lookups that raise when nothing matches, so a scoped one is a check.
+RAISING_LOOKUPS = frozenset(["get", "get_object_or_404", "get_or_404", "one", "first_or_404"])
+DJANGO_INPUT = frozenset(["GET", "POST", "body", "FILES", "data", "query_params"])
 PY_METHODS = frozenset(["get", "post", "put", "patch", "delete", "api_route", "route"])
 FLASK_INPUT = frozenset(["args", "form", "json", "get_json", "files", "values", "data", "get_data"])
 REQUEST_INPUT = frozenset(["json", "form", "body", "query_params", "path_params", "stream"])
@@ -614,6 +637,10 @@ def scan_py(root: Path) -> list[Finding]:
                 if (f.sink.file, f.sink.line) not in idor_seen:
                     idor_seen.add((f.sink.file, f.sink.line))
                     findings.append(f)
+    for f in _py_django_class_views(repo):
+        if (f.sink.file, f.sink.line) not in idor_seen:
+            idor_seen.add((f.sink.file, f.sink.line))
+            findings.append(f)
     return findings
 
 
@@ -684,6 +711,7 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
                         registrations.append(
                             (rel, node, node.func.value, node.args[0].id, _py_str(url))
                         )
+    out += _py_django_views(repo)
     for d_rel, call, receiver, name, path in registrations:
         key = _py_resource_router(repo, d_rel, receiver)
         for c_rel, cls in classes.get(name, []):
@@ -692,6 +720,40 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
                 if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
                     if item.name.lower() in METHODS_PY:
                         out.append((c_rel, item, d_rel, call, key, item.name.upper(), path, extra))
+    return out
+
+
+def _py_django_views(repo: _PyRepo) -> list[tuple]:
+    """_py_handlers' rows for Django function views: each `path(route, view)`,
+    `re_path(...)` or `url(...)` in a module that imports from django, its view a
+    repo function named by `views.show` or `show` (when several share the name, the one
+    in the module the name was imported from, else all). Method ANY, path as written
+    (an include() prefix is not added)."""
+    out = []
+    for rel, tree in sorted(repo.trees.items()):
+        imports = repo.imports.get(rel, {})
+        if not any(t.startswith("django.") for t in imports.values()):
+            continue
+        key = (rel, "<urls>")
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and _py_name(node.func) in DJANGO_ROUTES):
+                continue
+            if len(node.args) < 2 or not _py_str(node.args[0]):
+                continue
+            view = node.args[1]
+            if not isinstance(view, ast.Name | ast.Attribute):
+                continue  # a class's as_view() or an include()
+            module = imports.get(_py_name(view.value)) if isinstance(view, ast.Attribute) else None
+            if module is None:
+                module = imports.get(_py_name(view), "").rsplit(".", 1)[0] or None
+            found = repo.funcs.get(_py_name(view), [])
+            if module is not None:
+                found = [f for f in found if repo.modules[f[0]].endswith(module)] or found
+            repo.routers.setdefault(key, _PyRouter("django", "", []))
+            for f_rel, fn in found:
+                if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                    continue
+                out.append((f_rel, fn, rel, node, key, "ANY", _py_str(node.args[0]), []))
     return out
 
 
@@ -987,13 +1049,17 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
         (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
     ]
     gated, login = _py_follow(repo, deps, 0, set())
-    if gated or login is None or _py_calls_gate(repo, rel, fn, 0, set()):
+    if gated or login is None or _py_calls_gate(repo, rel, fn, 0, set(), roles_only=True):
         return []
     # FastAPI writes `{name:converter}`, Flask `<converter:name>`.
     variables = {v.split(":")[0] for v in re.findall(r"\{([^}]+)\}", path)}
     variables |= {v.split(":")[-1] for v in re.findall(r"<([^>]+)>", path)}
     ids, principals = set(), set(FLASK_PRINCIPALS)
-    for arg, default in _py_params(fn):
+    params = _py_params(fn)
+    if _py_name(deco.func) in DJANGO_ROUTES and params:
+        # A Django view's request carries the caller: what a helper makes of it is theirs.
+        principals.add(params[0][0].arg)
+    for arg, default in params:
         dep = _py_depends(default) if default is not None else None
         ann_deps = _py_annotation_deps(repo, rel, arg.annotation)
         if dep is not None or ann_deps:
@@ -1003,49 +1069,162 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
             ids.add(arg.arg)
     if not ids:
         return []
-    open_, _ = _py_lookups(repo, rel, fn, ids, principals, 0)
+    open_, _, _ = _py_lookups(repo, rel, fn, ids, principals, 0)
+    who = ", ".join(sorted(ids))
     source = FlowStep(
         file=rel,
         line=fn.lineno,
         snippet=repo.lines[rel][fn.lineno - 1].strip(),
         kind=StepKind.source,
-        note=f"{', '.join(sorted(ids))} from the request picks the record",
+        note=f"{who} from the request picks the record",
     )
-    out = []
-    for look in open_:
-        sink = FlowStep(
-            file=look.file,
-            line=look.line,
-            snippet=look.snippet,
-            kind=StepKind.sink,
-            note="record looked up by that value, with no owner filter or check",
-        )
-        out.append(
-            Finding(
-                rule=IDOR_RULE,
-                cwe="CWE-639",
-                base_severity=Severity.high,
-                evidence_tier=EvidenceTier.pattern_only,
-                source_kind=SourceKind.http_input,
-                flow=[source, sink],
-                assumptions=[
-                    Assumption(
-                        kind="owner-check-not-found",
-                        file=look.file,
-                        line=look.line,
-                        detail="no value of the logged-in user filters this lookup or is "
-                        "compared with the record it returns; a check made elsewhere "
-                        "(row policy, middleware, a call not followed) is not seen",
-                    )
-                ],
-                message=(
-                    f"{method} {path}: any logged-in user can reach another user's record. "
-                    f"{fn.name} looks it up by {', '.join(sorted(ids))} from the request "
-                    "and never filters it by, or compares it with, the caller."
-                ),
+    message = (
+        f"{method} {path}: any logged-in user can reach another user's record. "
+        f"{fn.name} looks it up by {who} from the request and never filters it by, or "
+        "compares it with, the caller."
+    )
+    return [_idor_finding(source, look, message) for look in open_]
+
+
+def _idor_finding(source: FlowStep, look: _Lookup, message: str) -> Finding:
+    sink = FlowStep(
+        file=look.file,
+        line=look.line,
+        snippet=look.snippet,
+        kind=StepKind.sink,
+        note="record looked up by that value, with no owner filter or check",
+    )
+    return Finding(
+        rule=IDOR_RULE,
+        cwe="CWE-639",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[source, sink],
+        assumptions=[
+            Assumption(
+                kind="owner-check-not-found",
+                file=look.file,
+                line=look.line,
+                detail="no value of the logged-in user filters this lookup or is "
+                "compared with the record it returns; a check made elsewhere "
+                "(row policy, middleware, a call not followed) is not seen",
             )
-        )
+        ],
+        message=message,
+    )
+
+
+def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
+    """IDOR in Django's single-object generic views (DetailView, UpdateView,
+    DeleteView) and DRF's (ModelViewSet, Retrieve...APIView): the view looks up the URL's
+    pk in its `model` or `queryset` itself, so it is reported when that names an owned
+    model, the view requires a login (LoginRequiredMixin, a login_required class
+    decorator, IsAuthenticated in permission_classes or in REST_FRAMEWORK's
+    DEFAULT_PERMISSION_CLASSES), no other permission class or permission mixin is on
+    it, and neither get_queryset nor get_object (its own or a base's) reads
+    `request.user`. Bases are followed by name."""
+    classes: dict[str, list] = {}
+    for rel, tree in repo.trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes.setdefault(node.name, []).append((rel, node))
+    default_login = _drf_default_login(repo)
+    out = []
+    for _, found in sorted(classes.items()):
+        for rel, cls in found:
+            chain = _py_class_chain(classes, rel, cls)
+            names = {_py_name(b) for _, c in chain for b in c.bases}
+            if not names & DJANGO_SINGLE:
+                continue
+            attrs = {}  # first definition along the chain wins, as in Python
+            methods = {}
+            for c_rel, c in chain:
+                for item in c.body:
+                    if isinstance(item, ast.Assign) and isinstance(item.targets[0], ast.Name):
+                        attrs.setdefault(item.targets[0].id, (c_rel, item))
+                    elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                        methods.setdefault(item.name, item)
+            source = attrs.get("queryset") or attrs.get("model")
+            if source is None or not _py_chain_names_model(repo, source[1].value):
+                continue
+            perms = attrs.get("permission_classes")
+            # Each listed class by its last name (`permissions.IsAuthenticated`).
+            listed = getattr(perms[1].value, "elts", None) if perms else []
+            perm_names = {_py_name(e) for e in listed} if listed is not None else {"?"}
+            if names & DJANGO_GATES or perm_names - DRF_LOGIN - {"AllowAny"}:
+                continue  # a permission check of its own
+            login = (
+                names & DJANGO_LOGIN
+                or perm_names & DRF_LOGIN
+                or any(PY_LOGIN.search(_py_name(d)) for _, c in chain for d in c.decorator_list)
+                or (not perms and names & DRF_VIEWS and default_login)
+            )
+            if not login:
+                continue
+            if any(_reads_request_user(m) for k, m in methods.items() if k in SCOPING):
+                continue
+            s_rel, s_item = source
+            look = _Lookup(s_rel, s_item.lineno, repo.lines[s_rel][s_item.lineno - 1].strip())
+            step = FlowStep(
+                file=rel,
+                line=cls.lineno,
+                snippet=repo.lines[rel][cls.lineno - 1].strip(),
+                kind=StepKind.source,
+                note="the URL's pk picks the record this view shows or changes",
+            )
+            message = (
+                f"{cls.name}: any logged-in user can reach another user's record. The view "
+                "looks it up by the pk in the URL, and neither get_queryset nor get_object "
+                "limits it to the caller's records."
+            )
+            out.append(_idor_finding(step, look, message))
     return out
+
+
+def _reads_request_user(fn) -> bool:
+    """Whether fn reads `request.user` or `self.request.user`."""
+    return any(
+        isinstance(n, ast.Attribute) and n.attr == "user" and _py_name(n.value) == "request"
+        for n in ast.walk(fn)
+    )
+
+
+def _py_class_chain(classes: dict, rel: str, cls: ast.ClassDef) -> list:
+    """A class and its repo bases, by name, in lookup order (a few deep)."""
+    chain, todo = [(rel, cls)], [(cls, 0)]
+    while todo:
+        c, depth = todo.pop(0)
+        if depth >= MAX_HELPER_DEPTH:
+            continue
+        for b in c.bases:
+            for b_rel, parent in classes.get(_py_name(b), []):
+                if (b_rel, parent) not in chain:
+                    chain.append((b_rel, parent))
+                    todo.append((parent, depth + 1))
+    return chain
+
+
+def _py_chain_names_model(repo: _PyRepo, expr) -> bool:
+    return any(isinstance(n, ast.Name) and n.id in repo.models for n in ast.walk(expr))
+
+
+def _drf_default_login(repo: _PyRepo) -> bool:
+    """Whether REST_FRAMEWORK's DEFAULT_PERMISSION_CLASSES, in any module, is
+    IsAuthenticated alone (so a DRF view with no permission_classes requires a login)."""
+    for tree in repo.trees.values():
+        for node in tree.body:
+            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)):
+                continue
+            if not any(isinstance(t, ast.Name) and t.id == "REST_FRAMEWORK" for t in node.targets):
+                continue
+            for k, v in zip(node.value.keys, node.value.values, strict=True):
+                if _py_str(k) == "DEFAULT_PERMISSION_CLASSES" and isinstance(
+                    v, ast.List | ast.Tuple
+                ):
+                    names = {_py_str(e).rsplit(".", 1)[-1] for e in v.elts}
+                    return bool(names) and names <= DRF_LOGIN
+    return False
 
 
 def _py_lookups(
@@ -1057,12 +1236,16 @@ def _py_lookups(
     depth: int,
     models: frozenset = frozenset(),
 ):
-    """(open, returned): the unscoped lookups keyed by `ids` in fn and in the repo
-    functions it passes them to (by name, a few calls deep), and those of them fn
-    returns. A lookup is scoped when a principal value is in its query, or a principal
-    value is compared with the record in a test that ends the request."""
+    """(open, returned, shape): the unscoped lookups keyed by `ids` in fn and in the
+    repo functions it passes them to (by name, a few calls deep), those of them fn
+    returns, and for a returned tuple, which element holds which lookups' record or
+    owner check {index: ("record" | "check", lookups)}. A lookup is scoped when a
+    principal value is in its query, or a principal value is compared with the record
+    in a test that ends the request, directly or through a flag set from such a
+    comparison (`allowed = note.owner_id == user.id`), also one a callee returns."""
     ids, principals = set(ids), set(principals)
     records: dict[str, list[_Lookup]] = {}  # variable -> the lookups it holds
+    checks: dict[str, list[_Lookup]] = {}  # flag variable -> the lookups it checks
     open_: list[_Lookup] = []
     returned: list[_Lookup] = []
     statements = [n for n in ast.walk(fn) if isinstance(n, ast.stmt)]
@@ -1071,10 +1254,15 @@ def _py_lookups(
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             target = stmt.targets[0]
             if isinstance(target, ast.Name):
+                if isinstance(stmt.value, ast.Compare | ast.BoolOp | ast.UnaryOp):
+                    continue  # a flag, not a value of the caller
                 if _uses(stmt.value, principals):
                     principals.add(target.id)
                 elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
                     ids.add(target.id)
+            elif isinstance(target, ast.Tuple) and _uses(stmt.value, principals):
+                # `check, rw = _get_check_for_user(request, code)`
+                principals |= {e.id for e in target.elts if isinstance(e, ast.Name)}
     # A check of the id itself against the caller that ends the request scopes it
     # (`if current_user().id != id: abort(403)` before the lookup).
     for node in ast.walk(fn):
@@ -1095,12 +1283,17 @@ def _py_lookups(
                 for parent in ast.walk(fn):
                     if isinstance(parent, ast.Return) and parent.value is node:
                         returned += inner[1]
-                    elif (
-                        isinstance(parent, ast.Assign)
-                        and parent.value is node
-                        and isinstance(parent.targets[0], ast.Name)
-                    ):
-                        records.setdefault(parent.targets[0].id, []).extend(inner[1])
+                    elif isinstance(parent, ast.Assign) and parent.value is node:
+                        target = parent.targets[0]
+                        if isinstance(target, ast.Name):
+                            records.setdefault(target.id, []).extend(inner[1])
+                        elif isinstance(target, ast.Tuple):
+                            # `note, allowed = fetch_checked(...)`
+                            for i, elt in enumerate(target.elts):
+                                kind, held = inner[2].get(i, ("", []))
+                                if isinstance(elt, ast.Name) and held:
+                                    into = records if kind == "record" else checks
+                                    into.setdefault(elt.id, []).extend(held)
     for parent in ast.walk(fn):
         if isinstance(parent, ast.Assign) and isinstance(parent.targets[0], ast.Name):
             held = [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
@@ -1110,6 +1303,15 @@ def _py_lookups(
             names = {n.id for n in ast.walk(parent.value) if isinstance(n, ast.Name)}
             returned += [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
             returned += [o for v in names & records.keys() for o in records[v]]
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
+    # A flag set from a comparison of a record with the caller checks that record.
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            related = principals | records.keys() | checks.keys()
+            if _always(node, node.value, parents, related):
+                for var, held in records.items():
+                    if _uses(node.value, {var}) and _uses(node.value, principals - {var}):
+                        checks.setdefault(node.targets[0].id, []).extend(held)
     # A check on the record and the caller that can end the request scopes the record:
     # an if with either branch ending it, an assert, or a check call given both
     # (`ensure_owner(note, user)`, `authorize(user, note)`).
@@ -1122,13 +1324,55 @@ def _py_lookups(
             if not (PREDICATE & set(_words(name)) or PRIV_CALL.search(name)):
                 continue
             check = node.value
+        elif (
+            isinstance(node, ast.Call)
+            and _py_name(node.func) in RAISING_LOOKUPS
+            and _py_chain_lookup(repo, node, models)
+            and _uses(node, principals)
+        ):
+            # A lookup that raises unless the caller belongs to the record:
+            # get_object_or_404(Member, project=project, user=request.user).
+            check = node
         else:
             continue
-        for var, held in records.items():
-            if _uses(check, {var}) and _uses(check, principals):
-                open_ = [o for o in open_ if o not in held]
-                returned = [o for o in returned if o not in held]
-    return open_, [o for o in returned if o in open_]
+        if not _always(node, check, parents, principals | records.keys() | checks.keys()):
+            continue  # only on some paths: `if mode == "strict": check`
+        # The record's own variable is never the caller (`if note is None: return`).
+        scoped = [
+            h for v, h in records.items() if _uses(check, {v}) and _uses(check, principals - {v})
+        ]
+        scoped += [h for v, h in checks.items() if _uses(check, {v})]
+        for held in scoped:
+            open_ = [o for o in open_ if o not in held]
+            returned = [o for o in returned if o not in held]
+    shape: dict[int, tuple[str, list[_Lookup]]] = {}
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
+            for i, elt in enumerate(node.value.elts):
+                for kind, found in (("record", records), ("check", checks)):
+                    held = [o for v, h in found.items() if _uses(elt, {v}) for o in h]
+                    if held:
+                        shape.setdefault(i, (kind, []))[1].extend(held)
+    return open_, [o for o in returned if o in open_], shape
+
+
+def _always(node, expr, parents: dict, related: set) -> bool:
+    """Whether a check runs on every path: no enclosing if whose test is about
+    something other than the record or the caller (`if mode == "strict":`), no
+    enclosing loop, and no `a and b` in it with a part about something else
+    (`enforce and note.owner_id != user.id`)."""
+    for b in ast.walk(expr):
+        if isinstance(b, ast.BoolOp) and isinstance(b.op, ast.And):
+            if not all(_uses(v, related) for v in b.values):
+                return False
+    child, up = node, parents.get(id(node))
+    while up is not None:
+        if isinstance(up, ast.For | ast.AsyncFor | ast.While) and child is not up.iter:
+            return False
+        if isinstance(up, ast.If) and child is not up.test and not _uses(up.test, related):
+            return False
+        child, up = up, parents.get(id(up))
+    return True
 
 
 def _py_ends(stmts: list) -> bool:
@@ -1145,7 +1389,7 @@ def _py_callee_lookups(
     repo: _PyRepo, rel: str, call, ids: set, principals: set, depth: int, models: frozenset
 ):
     """The lookups of a repo function called with a request id, by name: (open,
-    returned), or None when the call passes no id or names no repo function. The
+    returned, shape) as _py_lookups gives them, or None when the call passes no id or names no repo function. The
     arguments are matched to its parameters by position and keyword; a parameter given
     a model class is that model inside (a generic `_by_id(Memo, memo_id)` helper)."""
     if not _uses(call, ids):
@@ -1153,7 +1397,7 @@ def _py_callee_lookups(
     found = repo.funcs.get(_py_name(call.func), [])
     if not found:
         return None
-    open_, returned = [], []
+    open_, returned, shape = [], [], {}
     for f_rel, f in found:
         params = [a.arg for a, _ in _py_params(f)]
         if params[:1] in (["self"], ["cls"]) and isinstance(call.func, ast.Attribute):
@@ -1170,10 +1414,16 @@ def _py_callee_lookups(
             # The call that names the model picks the record: report the lookup there,
             # so each caller of a generic helper is its own finding.
             here = _Lookup(rel, call.lineno, repo.lines[rel][call.lineno - 1].strip())
-            got = ([here] if got[0] else [], [here] if got[1] else [])
+            got = (
+                [here] if got[0] else [],
+                [here] if got[1] else [],
+                {i: (k, [here]) for i, (k, held) in got[2].items() if held},
+            )
         open_ += got[0]
         returned += got[1]
-    return open_, returned
+        for i, (kind, held) in got[2].items():
+            shape.setdefault(i, (kind, []))[1].extend(held)
+    return open_, returned, shape
 
 
 def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bool:
@@ -1205,9 +1455,15 @@ def _uses(node, names: set) -> bool:
 
 def _py_model(cls: ast.ClassDef):
     """(table name, has an owner field, foreign key targets) for an ORM model: a class
-    body declaring columns or fields (stores.yaml's shapes). None for any other class."""
-    model = owned = False
-    table, keys = "", set()
+    body declaring columns or fields (stores.yaml's shapes), or a SQLModel class with
+    table=True, whose annotated names are its columns and whose table is its name in
+    lower case. None for any other class."""
+    sqlmodel = any(
+        k.arg == "table" and isinstance(k.value, ast.Constant) and k.value.value is True
+        for k in cls.keywords
+    )
+    model, owned = sqlmodel, False
+    table, keys = (cls.name.lower() if sqlmodel else ""), set()
     for item in cls.body:
         if not isinstance(item, ast.Assign | ast.AnnAssign):
             continue
@@ -1229,9 +1485,13 @@ def _py_model(cls: ast.ClassDef):
                 if isinstance(n, ast.Call) and _py_name(n.func) == "ForeignKey":
                     for a in n.args[:1]:
                         keys.add(_py_str(a).split(".")[0] if _py_str(a) else _py_name(a))
+            # SQLModel: Field(foreign_key="user.id")
+            for k in value.keywords:
+                if k.arg == "foreign_key" and _py_str(k.value):
+                    keys.add(_py_str(k.value).split(".")[0])
         if ann is not None:
             head = ann.value if isinstance(ann, ast.Subscript) else ann
-            field_ = field_ or _py_name(head) == "Mapped"
+            field_ = field_ or _py_name(head) == "Mapped" or sqlmodel
         model = model or field_
         if field_ and isinstance(target, ast.Name) and OWNER_FIELD.search(target.id):
             owned = True
@@ -1281,11 +1541,14 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
     return False, login
 
 
-def _py_calls_gate(repo: _PyRepo, rel: str, fn, depth: int, seen: set) -> bool:
+def _py_calls_gate(
+    repo: _PyRepo, rel: str, fn, depth: int, seen: set, roles_only: bool = False
+) -> bool:
     """A gate in a dependency's body or in a repo function it calls, found by name a few
     calls deep: litellm's user_api_key_auth checks the route against the caller's role
-    in a helper. When several functions share a name, a gate in any of them counts."""
-    if _py_has_gate(repo, rel, fn):
+    in a helper. When several functions share a name, a gate in any of them counts.
+    With roles_only, a check of ownership or object access is not a gate."""
+    if _py_has_gate(repo, rel, fn, roles_only):
         return True
     if depth >= MAX_HELPER_DEPTH:
         return False
@@ -1293,7 +1556,7 @@ def _py_calls_gate(repo: _PyRepo, rel: str, fn, depth: int, seen: set) -> bool:
         if isinstance(node, ast.Call) and _py_name(node.func) not in seen:
             seen.add(_py_name(node.func))
             for f_rel, f in repo.funcs.get(_py_name(node.func), []):
-                if _py_calls_gate(repo, f_rel, f, depth + 1, seen):
+                if _py_calls_gate(repo, f_rel, f, depth + 1, seen, roles_only):
                     return True
     return False
 
@@ -1339,14 +1602,15 @@ def _py_depends(node):
     return next((k.value for k in node.keywords if k.arg == "dependency"), None)
 
 
-def _py_has_gate(repo: _PyRepo, rel: str, fn) -> bool:
+def _py_has_gate(repo: _PyRepo, rel: str, fn, roles_only: bool = False) -> bool:
     """A predicate call named for a privilege (`require_role(u, "admin")`, `is_admin(u)`),
     or a test on a privilege field that denies (`if not u.is_superuser: raise`,
     `if u.role != "admin": abort(403)`, an assert). A call that acts on a role
     (`assign_role`) and a test that only logs are not one."""
     modules = {n for n, t in repo.imports.get(rel, {}).items() if n == t.rsplit(".", 1)[-1]}
     for node in ast.walk(fn):
-        if isinstance(node, ast.Call) and PRIV_CALL.search(_py_name(node.func)):
+        call = ROLE_CALL if roles_only else PRIV_CALL
+        if isinstance(node, ast.Call) and call.search(_py_name(node.func)):
             if not PREDICATE & set(_words(_py_name(node.func))):
                 continue
             # A zero-argument function of an imported module asks about the server.
@@ -1355,7 +1619,7 @@ def _py_has_gate(repo: _PyRepo, rel: str, fn) -> bool:
             if not (package and not node.args and not node.keywords):
                 return True
         elif isinstance(node, ast.Assert) or (isinstance(node, ast.If) and _py_denies(node)):
-            if _py_privilege_test(node.test, negated=isinstance(node, ast.If)):
+            if _py_privilege_test(node.test, isinstance(node, ast.If), roles_only):
                 return True
     return False
 
@@ -1375,21 +1639,22 @@ def _words(name: str) -> list[str]:
     return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
 
 
-def _py_privilege_test(test, negated: bool = False) -> bool:
+def _py_privilege_test(test, negated: bool = False, roles_only: bool = False) -> bool:
     """A test on a privilege field. A comparison with None is a presence test, and one
     with a plain role (`role in {"user", "admin"}`) admits ordinary users."""
+    field = ROLE_FIELD if roles_only else PRIV_FIELD
     compares = [n for n in ast.walk(test) if isinstance(n, ast.Compare)]
     for node in compares:
         sides = [node.left, *node.comparators]
-        if not any(_py_mentions(s) for s in sides):
+        if not any(_py_mentions(s, True, roles_only) for s in sides):
             continue
         consts = [n.value for s in sides for n in ast.walk(s) if isinstance(n, ast.Constant)]
         non_bool = [c for c in consts if not isinstance(c, bool)]
         if None in non_bool:
             continue
         if not non_bool or (
-            any(isinstance(c, str) and PRIV_FIELD.search(c) for c in non_bool)
-            and all(PRIV_FIELD.search(c) for c in non_bool if isinstance(c, str))
+            any(isinstance(c, str) and field.search(c) for c in non_bool)
+            and all(field.search(c) for c in non_bool if isinstance(c, str))
         ):
             return True
     # Outside a comparison, any privilege field tested (`not user.is_superuser`).
@@ -1399,17 +1664,19 @@ def _py_privilege_test(test, negated: bool = False) -> bool:
             isinstance(n, ast.UnaryOp)
             and isinstance(n.op, ast.Not)
             and any(
-                id(c) not in inside and _py_mentions(c, deep=False) for c in ast.walk(n.operand)
+                id(c) not in inside and _py_mentions(c, False, roles_only)
+                for c in ast.walk(n.operand)
             )
             for n in ast.walk(test)
         )
-    return any(id(n) not in inside and _py_mentions(n, deep=False) for n in ast.walk(test))
+    return any(id(n) not in inside and _py_mentions(n, False, roles_only) for n in ast.walk(test))
 
 
-def _py_mentions(node, deep: bool = True) -> bool:
+def _py_mentions(node, deep: bool = True, roles_only: bool = False) -> bool:
+    field = ROLE_FIELD if roles_only else PRIV_FIELD
     return any(
-        (isinstance(n, ast.Attribute) and PRIV_FIELD.search(n.attr))
-        or (isinstance(n, ast.Name) and PRIV_FIELD.search(n.id))
+        (isinstance(n, ast.Attribute) and field.search(n.attr))
+        or (isinstance(n, ast.Name) and field.search(n.id))
         for n in (ast.walk(node) if deep else [node])
     )
 
@@ -1417,10 +1684,10 @@ def _py_mentions(node, deep: bool = True) -> bool:
 def _py_reads_input(repo: _PyRepo, fn, kind: str, path: str) -> bool:
     """Whether the handler takes request input: a FastAPI parameter that is not a
     dependency, or Flask's request object or a path variable."""
-    if kind == "flask":
+    if kind in ("flask", "django"):
         if "<" in path:
             return True
-        return _reads_attr(fn, "request", FLASK_INPUT)
+        return _reads_attr(fn, "request", FLASK_INPUT if kind == "flask" else DJANGO_INPUT)
     for arg, default in _py_params(fn):
         if arg.arg in ("self", "cls") or (default is not None and _py_depends(default)):
             continue

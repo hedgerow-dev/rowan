@@ -1,7 +1,7 @@
 # IDOR: an object fetched by the caller's id with no owner check
 
 Status: built 2026-11-02 (rowan2.authz, rule `py-object-without-owner-check`), opt-in
-under `--authz`, Python FastAPI and Flask first.
+under `--authz`, Python FastAPI, Flask and Django.
 
 ## The bug
 
@@ -22,7 +22,8 @@ All of these hold:
    from another module, or an HTTP-method method of a Flask-RESTful or RESTX resource
    registered with `@ns.route(path)` or `add_resource(Cls, path)` (or a wrapper named
    `add_..._resource`), whose `decorators` and `method_decorators` lists (its bases'
-   included) count as its decorators.
+   included) count as its decorators, or a Django function view named by `path()`,
+   `re_path()` or `url()` in a module that imports django (method ANY).
 2. **It knows the caller.** Its dependency chain holds a login dependency (the admin
    check's chain and LOGIN names: `Depends(get_current_user)`, an `Annotated` alias such
    as `CurrentUser`, `@login_required`), and the parameter or name that dependency gives
@@ -35,7 +36,9 @@ All of these hold:
    name, as the admin check follows dependencies, a few calls deep). A record lookup is an ORM read from stores.yaml (`session.get(Model,
    id)`, `Model.query.get(id)`, `Model.objects.get(pk=id)`, `select(Model).where(...)`,
    `.filter(...)`, `.filter_by(...)`) whose chain names an **owned** repo model: a
-   class declaring Column, mapped_column, Mapped or Django model fields, one of them
+   class declaring Column, mapped_column, Mapped or Django model fields, or a SQLModel
+   class with `table=True` (its annotated names are columns, `Field(foreign_key=...)`
+   a foreign key, its table its name in lower case), one of them
    named as a reference to an owner (owner, user_id, account_id, author, created_by,
    tenant_id, org_id, workspace_id, team_id, member_id; not `username`), or with a
    foreign key to an owned model (a task of a project). A relationship() to child
@@ -52,11 +55,33 @@ All of these hold:
      verify, require, can or a privilege word).
 
    A check of the request id itself against the caller that ends the request
-   (`if current_user().id != id: abort(403)`) scopes every lookup keyed by it.
+   (`if current_user().id != id: abort(403)`) scopes every lookup keyed by it. So does
+   a flag set from a record-and-caller comparison and tested later (`allowed =
+   note.owner_id == user.id`, also one a helper returns as `note, allowed`), and a
+   lookup that raises when nothing matches and takes both the record and the caller
+   (`get_object_or_404(Member, project=project, user=request.user)`).
+
+   A check counts only if it runs on every path: not under an `if` about something
+   else (`if mode == "strict":`), not in a loop, and with no `and` part about
+   something else (`enforce and note.owner_id != user.id`). The record's own variable
+   is never the caller, so `if note is None: return` checks nothing.
+
+   A role gate here means roles only (admin, superuser, staff, permission...): a
+   handler that compares ownership is judged by the checks above, not skipped.
 
    Flask's caller is `current_user` (also called, as Flask-HTTPAuth's
    `auth.current_user()`), `request.user`, or an attribute of `flask.g` named for a
-   user (`g.user`, `g.user_id`), behind any login decorator.
+   user (`g.user`, `g.user_id`), behind any login decorator. A Django view's caller is
+   its `request`: what a helper returns from it (`check = _get_check_for_user(request,
+   code)`, also unpacked from a tuple) is the caller's.
+
+   Django's single-object generic views (DetailView, UpdateView, DeleteView) and DRF's
+   (ModelViewSet, Retrieve...APIView) look the pk up themselves: such a view is reported
+   at its `model` or `queryset` when that names an owned model, it requires a login
+   (LoginRequiredMixin, a login class decorator, IsAuthenticated in permission_classes
+   or REST_FRAMEWORK's DEFAULT_PERMISSION_CLASSES), it has no other permission class
+   or permission mixin, and no get_queryset or get_object along its bases reads
+   `request.user`.
 
    A role gate as defined for the admin check (`is_admin`, `has_permission(...)`) on the
    path also suppresses the route: an admin-only route may read anything.
@@ -84,15 +109,13 @@ The rule's base is high; the assumption below lowers it to medium. Assumptions:
 
 ## Known limits (later)
 
-* Django and DRF (permission classes, `get_queryset` scoping).
-* A check that only runs in some branches (`if export_format == "pdf": check(...)`):
-  reported as checked for now.
+* Repository classes whose base methods read `self.model` (needs the receiver's type).
+* Django `include()` prefixes are not added to paths, and class views are not tied to
+  their URL.
 * Mass assignment (CWE-915), a separate rule.
 * Tenancy set outside the code (row-level security, a session-scoped tenant filter).
 * Custom stores that are not an ORM (in-memory repositories, raw SQL): no model, so
   no lookup.
-* A check result returned as a flag for the caller to branch on (`return note,
-  allowed`).
 
 ## Fixtures (tests/v2/test_authz.py, `# expect` on reported lines)
 
@@ -113,5 +136,6 @@ Safe:
 * No login at all (public route).
 * Lookup by `user.id` only (`/me`).
 
-Pending (written, not yet required):
-* The check only in a non-default branch.
+Also covered: the check only in a non-default branch (reported), check flags,
+SQLModel tables, resources, imported blueprints, Django function and class views,
+DRF viewsets, and membership lookups.

@@ -237,15 +237,44 @@ def read_source(path: Path, root: Path | None = None) -> bytes | None:
     return data if len(data) <= MAX_TARGET_BYTES else None
 
 
+# Python 3.14 (PEP 758) allows `except A, B:` without parentheses. On an older
+# interpreter such a file would not parse at all, so it is read as `except(A, B):`: the
+# space after `except` becomes the `(`, so every column stays as written but those
+# after the colon on that line, which move one to the right.
+_BARE_EXCEPT = re.compile(r"^([ \t]*except\*?) (?![(\s])([^\n:#]*,[^\n:#]*?)([ \t]*):", re.M)
+_BARE_EXCEPT_B = re.compile(_BARE_EXCEPT.pattern.encode(), re.M)
+
+
 def parse_python(source: str | bytes, mode: str = "exec") -> ast.AST | None:
     """The syntax tree, or None when it does not parse (bad syntax, a null byte) or
     nests too deep: past what CPython's parser holds (RecursionError, or MemoryError
-    when its parser stack overflows), or past MAX_AST_DEPTH."""
+    when its parser stack overflows), or past MAX_AST_DEPTH. Before Python 3.14, a file
+    that parses only with PEP 758's unparenthesized except lists is read with them
+    parenthesized (_BARE_EXCEPT)."""
     try:
         tree = ast.parse(source, mode=mode)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    except SyntaxError:
+        tree = _parse_pep_758(source, mode)
+        if tree is None:
+            return None
+    except (ValueError, RecursionError, MemoryError):
         return None
     return tree if not _too_deep(tree) else None
+
+
+def _parse_pep_758(source: str | bytes, mode: str) -> ast.AST | None:
+    if sys.version_info >= (3, 14):
+        return None
+    if isinstance(source, bytes):
+        fixed = _BARE_EXCEPT_B.sub(rb"\1(\2)\3:", source)
+    else:
+        fixed = _BARE_EXCEPT.sub(r"\1(\2)\3:", source)
+    if fixed == source:
+        return None
+    try:
+        return ast.parse(fixed, mode=mode)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
 
 
 def _too_deep(tree: ast.AST) -> bool:

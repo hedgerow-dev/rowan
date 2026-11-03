@@ -1,6 +1,7 @@
 """Tests for the v2 rule specs (rules2/), the Opengrep rule generator
 (rowan2.rules) and the Opengrep runner (rowan2.opengrep)."""
 
+import ast
 import os
 import re
 import sys
@@ -768,6 +769,36 @@ def test_parse_python_returns_none_past_the_parser_limits():
     assert opengrep.parse_python("x = " + " + ".join(["1"] * 150) + "\n") is not None
     too_deep = "x = " + " + ".join(["1"] * (opengrep.MAX_AST_DEPTH + 1)) + "\n"
     assert opengrep.parse_python(too_deep) is None
+
+
+# Python 3.14 (PEP 758) drops the parentheses around several exception types.
+PEP_758 = """def f():
+    try:
+        g()
+    except ValueError, KeyError:
+        return 1
+    except (IndexError, NameError) as e:
+        return e
+    try:
+        g()
+    except* OSError, TypeError:
+        return 2
+"""
+
+
+def test_parse_python_reads_unparenthesized_except_lists():
+    tree = opengrep.parse_python(PEP_758)
+    assert tree is not None
+    handlers = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)]
+    names = [sorted(e.id for e in ast.walk(h.type) if isinstance(e, ast.Name)) for h in handlers]
+    assert names == [
+        ["KeyError", "ValueError"],
+        ["IndexError", "NameError"],
+        ["OSError", "TypeError"],
+    ]
+    # Columns are as written: the first type stays where it is in the source.
+    assert handlers[0].type.elts[0].col_offset == PEP_758.splitlines()[3].index("ValueError")
+    assert opengrep.parse_python("except A, B:\n") is None  # still a syntax error
 
 
 def test_deeply_nested_file_is_a_bound_not_a_crash(monkeypatch, tmp_path):

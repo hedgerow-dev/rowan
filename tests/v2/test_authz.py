@@ -989,7 +989,6 @@ def read_note(
 """
 
 
-@pytest.mark.xfail(strict=True, reason="pending: a check in a non-default branch counts as one")
 def test_idor_check_only_in_a_non_default_branch(tmp_path):
     root = _idor_app(tmp_path, routes=IDOR_BRANCH_ONLY)
     assert ("app/routes.py", 13) in _idor_found(root)
@@ -1234,3 +1233,353 @@ def test_idor_users_table_and_id_checks_are_not_reported(tmp_path):
         "    return Note.query.filter_by(owner_id=id).all()\n"
     )
     assert _idor_found(root) == set()
+
+
+SQLMODEL_MODELS = """import uuid
+
+from sqlmodel import Field, SQLModel
+
+
+class ItemBase(SQLModel):
+    title: str
+
+
+class Item(ItemBase, table=True):
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    owner_id: uuid.UUID = Field(foreign_key="user.id")
+
+
+class Tag(SQLModel, table=True):
+    id: int = Field(primary_key=True)
+    item_id: uuid.UUID = Field(foreign_key="item.id")
+
+
+class Banner(SQLModel, table=True):
+    id: int = Field(primary_key=True)
+    text: str
+
+
+class ItemPublic(ItemBase):
+    owner_id: uuid.UUID
+"""
+
+
+def test_idor_sqlmodel_tables(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(IDOR_REPO.replace("  # expect", ""))
+    (root / "app" / "models.py").write_text(SQLMODEL_MODELS)
+    (root / "app" / "routes.py").write_text(
+        "import uuid\n\n"
+        "from fastapi import APIRouter, Depends\n\n"
+        "from app.deps import User, get_current_user, get_db\n"
+        "from app.models import Banner, Item, ItemPublic, Tag\n\n"
+        "router = APIRouter()\n\n\n"
+        '@router.get("/items/{id}")\n'
+        "def item(id: uuid.UUID, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return db.get(Item, id)  # expect\n\n\n"
+        '@router.get("/tags/{id}")\n'
+        "def tag(id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return db.get(Tag, id)  # expect\n\n\n"
+        '@router.get("/banners/{id}")\n'
+        "def banner(id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return db.get(Banner, id)\n\n\n"
+        '@router.get("/public/{id}")\n'
+        "def public(id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    return db.get(ItemPublic, id)\n"
+    )
+    assert _idor_found(root) == _py_expected(root)
+
+
+def test_idor_a_check_returned_as_a_flag(tmp_path):
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(
+        "from app.models import Note\n\n\n"
+        "def fetch_checked(db, note_id, user_id):\n"
+        "    note = db.get(Note, note_id)\n"
+        "    allowed = note is not None and note.owner_id == user_id\n"
+        "    return note, allowed\n"
+    )
+    (root / "app" / "routes.py").write_text(
+        "from fastapi import APIRouter, Depends, HTTPException\n\n"
+        "from app import repo\n"
+        "from app.deps import User, get_current_user, get_db\n"
+        "from app.models import Note\n\n"
+        "router = APIRouter()\n\n\n"
+        '@router.get("/a/{note_id}")\n'
+        "def a(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    note, allowed = repo.fetch_checked(db, note_id, user.id)\n"
+        "    if not allowed:\n"
+        "        raise HTTPException(403)\n"
+        "    return note\n\n\n"
+        '@router.get("/b/{note_id}")\n'
+        "def b(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    note, allowed = repo.fetch_checked(db, note_id, user.id)\n"
+        "    return note\n\n\n"
+        '@router.get("/c/{note_id}")\n'
+        "def c(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    note = db.get(Note, note_id)\n"
+        "    mine = note.owner_id == user.id\n"
+        "    if not mine:\n"
+        "        raise HTTPException(403)\n"
+        "    return note\n"
+    )
+    # b ignores the flag: the lookup in the repo function is reported through it.
+    found = {
+        (f.flow[0].line, f.sink.file, f.sink.line)
+        for f in authz.scan_py(root)
+        if f.rule == authz.IDOR_RULE
+    }
+    assert found == {(19, "app/repo.py", 5)}
+
+
+DJANGO_MODELS = """from django.conf import settings
+from django.db import models
+
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    body = models.TextField()
+"""
+
+DJANGO_VIEWS = """from django.contrib.auth.decorators import login_required, permission_required
+from django.shortcuts import get_object_or_404
+
+from notes.models import Note
+
+
+@login_required
+def show(request, pk):
+    return get_object_or_404(Note, pk=pk)  # expect
+
+
+@login_required
+def show_mine(request, pk):
+    return get_object_or_404(Note, pk=pk, owner=request.user)
+
+
+@login_required
+def show_related(request, pk):
+    return request.user.note_set.get(pk=pk)
+
+
+@login_required
+def edit(request, note_id):
+    note = Note.objects.get(id=note_id)  # expect
+    note.body = request.POST["body"]
+    note.save()
+
+
+@permission_required("notes.view_any")
+def show_any(request, pk):
+    return Note.objects.get(pk=pk)
+
+
+def public(request, pk):
+    return Note.objects.get(pk=pk)
+
+
+def not_routed(request, pk):
+    return Note.objects.get(pk=pk)
+"""
+
+DJANGO_URLS = """from django.urls import path, re_path
+
+from notes import views
+
+urlpatterns = [
+    path("notes/<int:pk>/", views.show),
+    path("mine/<int:pk>/", views.show_mine),
+    path("related/<int:pk>/", views.show_related),
+    re_path(r"^edit/(?P<note_id>[0-9]+)/$", views.edit),
+    path("any/<int:pk>/", views.show_any),
+    path("public/<int:pk>/", views.public),
+]
+"""
+
+
+def _django_app(tmp_path: Path, views: str = DJANGO_VIEWS, urls: str = DJANGO_URLS) -> Path:
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "__init__.py").write_text("")
+    (tmp_path / "notes" / "models.py").write_text(DJANGO_MODELS)
+    (tmp_path / "notes" / "views.py").write_text(views)
+    (tmp_path / "notes" / "urls.py").write_text(urls)
+    return tmp_path
+
+
+def test_idor_django_function_views(tmp_path):
+    root = _django_app(tmp_path)
+    assert _idor_found(root) == _py_expected(root)
+    got = {(m, p) for _, _, kind, m, p in authz.py_routes(root) if kind == "django"}
+    assert ("ANY", "notes/<int:pk>/") in got and ("ANY", "^edit/(?P<note_id>[0-9]+)/$") in got
+
+
+DJANGO_CLASS_VIEWS = """from django.contrib.auth.mixins import LoginRequiredMixin
+from django.views.generic import DetailView, ListView, UpdateView
+from rest_framework import permissions, viewsets
+
+from notes.models import Note
+
+
+class NoteDetail(LoginRequiredMixin, DetailView):
+    model = Note  # expect
+
+
+class NoteEdit(LoginRequiredMixin, UpdateView):
+    model = Note
+
+    def get_queryset(self):
+        return Note.objects.filter(owner=self.request.user)
+
+
+class NoteList(LoginRequiredMixin, ListView):
+    model = Note
+
+
+class PublicDetail(DetailView):
+    model = Note
+
+
+class IsOwner(permissions.BasePermission):
+    def has_object_permission(self, request, view, obj):
+        return obj.owner == request.user
+
+
+class NoteViewSet(viewsets.ModelViewSet):
+    queryset = Note.objects.all()  # expect
+    permission_classes = [permissions.IsAuthenticated]
+
+
+class OwnedViewSet(viewsets.ModelViewSet):
+    queryset = Note.objects.all()
+    permission_classes = [permissions.IsAuthenticated, IsOwner]
+
+
+class ScopedViewSet(viewsets.ModelViewSet):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return Note.objects.filter(owner=self.request.user)
+
+
+class DefaultViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Note.objects.all()  # expect
+
+
+class DottedViewSet(viewsets.ModelViewSet):
+    queryset = Note.objects.all()  # expect
+    permission_classes = [rest_framework.permissions.IsAuthenticated]
+"""
+
+DRF_SETTINGS = """REST_FRAMEWORK = {
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+}
+"""
+
+
+def test_idor_django_class_views_and_drf_viewsets(tmp_path):
+    root = _django_app(tmp_path, views=DJANGO_CLASS_VIEWS, urls="")
+    (root / "notes" / "settings.py").write_text(DRF_SETTINGS)
+    assert _idor_found(root) == _py_expected(root)
+
+
+def test_idor_drf_viewset_without_a_known_login_is_not_reported(tmp_path):
+    root = _django_app(tmp_path, views=DJANGO_CLASS_VIEWS, urls="")
+    assert ("notes/views.py", 50) not in _idor_found(root)  # DefaultViewSet
+
+
+DJANGO_HELPER_VIEWS = """from django.contrib.auth.decorators import login_required
+from django.http import HttpResponseBadRequest
+from django.shortcuts import get_object_or_404
+
+from notes.models import Member, Note, Project
+
+
+def _project_for(request, code):
+    return get_object_or_404(Project, code=code, owner=request.user)
+
+
+def _project_and_role(request, code):
+    return _project_for(request, code), "rw"
+
+
+@login_required
+def ping(request, code, n):
+    project, _rw = _project_and_role(request, code)
+    return get_object_or_404(Note, project=project, n=n)
+
+
+@login_required
+def switch(request, code, note_code):
+    project = _project_for(request, code)
+    note = get_object_or_404(Note, code=note_code)
+    if note.project_id != project.id:
+        return HttpResponseBadRequest()
+    return note
+
+
+@login_required
+def team(request, code):
+    project = get_object_or_404(Project, code=code)
+    if request.user.is_superuser:
+        return project
+    get_object_or_404(Member, project=project, user=request.user)
+    return project
+
+
+@login_required
+def leak(request, code):
+    return get_object_or_404(Project, code=code)  # expect
+"""
+
+DJANGO_HELPER_MODELS = (
+    DJANGO_MODELS
+    + """
+
+class Project(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    code = models.UUIDField()
+
+
+class Member(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+"""
+)
+
+
+def test_idor_django_request_helpers_and_membership_lookups(tmp_path):
+    urls = (
+        "from django.urls import path\n\nfrom notes import views\n\n"
+        "urlpatterns = [\n"
+        '    path("p/<uuid:code>/<int:n>/", views.ping),\n'
+        '    path("s/<uuid:code>/<uuid:note_code>/", views.switch),\n'
+        '    path("t/<uuid:code>/", views.team),\n'
+        '    path("l/<uuid:code>/", views.leak),\n'
+        "]\n"
+    )
+    root = _django_app(tmp_path, views=DJANGO_HELPER_VIEWS, urls=urls)
+    (root / "notes" / "models.py").write_text(DJANGO_HELPER_MODELS)
+    assert _idor_found(root) == _py_expected(root) == {("notes/views.py", 42)}
+
+
+def test_idor_a_presence_check_is_not_an_owner_check(tmp_path):
+    # The helper is given the caller's id but does not use it to scope the lookup.
+    root = _idor_app(tmp_path, routes="")
+    (root / "app" / "repo.py").write_text(
+        "from app.models import Note\n\n\n"
+        "def fetch(db, note_id, user_id):\n"
+        "    return db.get(Note, note_id)  # expect\n"
+    )
+    (root / "app" / "routes.py").write_text(
+        "from fastapi import APIRouter, Depends, HTTPException\n\n"
+        "from app import repo\n"
+        "from app.deps import User, get_current_user, get_db\n\n"
+        "router = APIRouter()\n\n\n"
+        '@router.get("/n/{note_id}")\n'
+        "def n(note_id: int, db=Depends(get_db), user: User = Depends(get_current_user)):\n"
+        "    note = repo.fetch(db, note_id, user.id)\n"
+        "    if note is None:\n"
+        "        raise HTTPException(404)\n"
+        "    return note\n"
+    )
+    assert _idor_found(root) == _py_expected(root) == {("app/repo.py", 5)}
