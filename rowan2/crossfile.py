@@ -564,9 +564,10 @@ def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind], language: str) -> list
     """Search rules that mark where each real source of a kind is."""
     out = []
     for kind in sorted(kinds):
-        # A search rule takes no by-side-effect (a taint option Go's decoding sources set).
+        # A search rule takes no taint options: by-side-effect (Go's decoding sources
+        # set it) and exact (sources whose call's own arguments are not tainted).
         patterns = [
-            {k: v for k, v in s.opengrep.items() if k != "by-side-effect"}
+            {k: v for k, v in s.opengrep.items() if k not in ("by-side-effect", "exact")}
             for s in sorted(ruleset.sources, key=lambda s: s.id)
             if s.language == language and s.kind == kind
         ]

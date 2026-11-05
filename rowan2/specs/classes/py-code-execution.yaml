@@ -131,6 +131,7 @@ fixtures:
     - code/file_hub_runpy.py
     - code/tool_fastmcp_sympy.py
     - code/llm_google_adk_eval.py
+    - code/llm_http_openai_compatible.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py

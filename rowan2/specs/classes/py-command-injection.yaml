@@ -94,6 +94,8 @@ fixtures:
     - command/llm_google_genai.py
     - command/llm_bedrock.py
     - command/llm_cohere.py
+    - command/llm_http_ollama.py
+    - command/llm_http_deepseek.py
     # Cross-file flows, copied from benchmark/ground_truth/cross_file. Found
     # only when the call resolver runs (rowan2.crossfile).
     - command/cross_file/aliased_from_import
@@ -127,6 +129,7 @@ fixtures:
     - command/safe_chat_generate_unrelated.py
     - command/safe_generate_content_unrelated.py
     - command/safe_invoke_model_unrelated.py
+    - command/safe_http_not_llm.py
     # Copied from benchmark/ground_truth/cross_file. Every file there holds
     # either the source or the sink, never both, so these check that the
     # cross-file layer does not join flows that do not exist.
@@ -140,3 +143,10 @@ fixtures:
     - command/cross_file/neg_receiver_module_level_other_class
     - command/cross_file/neg_return_not_consumed
     - command/cross_file/neg_return_unused_by_sink
+  pending:
+    - path: command/pending_http_llm_aiohttp.py
+      reason: >
+        A model's reply fetched with aiohttp inside `async with ... as resp`, and
+        one whose URL is held entirely in another module's settings. Not sources
+        yet (docs/v2/llm-http-sources.md): the first needs a check that the taint
+        follows the `as` binding, the second a name heuristic measured first.

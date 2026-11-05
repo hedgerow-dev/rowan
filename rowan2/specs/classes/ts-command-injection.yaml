@@ -220,8 +220,10 @@ fixtures:
     - ts/command/llm_openai_anthropic_exec.ts
     - ts/command/mcp_oauth_open.ts
     - ts/command/mcp_oauth_open_require.js
+    - ts/command/llm_fetch_deepseek.ts
   safe:
     - ts/command/safe_execfile_array.ts
     - ts/command/safe_number_cast.ts
     - ts/command/safe_unrelated_receivers.ts
+    - ts/command/safe_fetch_own_route.ts
     - ts/command/safe_open_lookalikes.ts

@@ -301,7 +301,8 @@ Next.js route handlers, Koa, Go net/http, gin, echo and fiber), agent tool argum
 (LangChain, MCP servers in Python, TypeScript and Go, Pydantic AI, Vercel AI SDK), AI model replies (OpenAI and compatible
 servers through its SDK, Anthropic, LangChain, LiteLLM, Ollama, Google GenAI,
 Bedrock, Cohere, OpenAI Agents SDK, Pydantic AI, Google ADK, Claude Agent SDK, AI SDK
-`generateText`), Hugging Face Hub downloads, and data read back from stores
+`generateText`, and plain `requests`, `httpx`, `fetch` or `axios` calls to Ollama,
+DeepSeek or another OpenAI-compatible server), Hugging Face Hub downloads, and data read back from stores
 (SQLAlchemy and Django models, LangChain vector stores, LangGraph state, Celery
 tasks).
 
@@ -309,7 +310,8 @@ tasks).
 
 - C#, Ruby, PHP and Rust: not scanned.
 - Hardcoded secrets.
-- AI model replies fetched with a plain HTTP client instead of an SDK (in progress).
+- AI model replies fetched with aiohttp or urllib, or from a URL kept only in another
+  module's settings.
 - v1 features: baselines, HTML reports and `hunt`. They stay in v1 (`rowan-sast` 0.4.x).
 
 ## 8. Troubleshooting

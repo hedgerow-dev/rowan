@@ -928,6 +928,78 @@ sources:
                 - pattern: $CLIENT.chat(...)
                 - pattern: $CLIENT.generate(...)
 
+  - id: py-llm-http-endpoint
+    kind: llm_output
+    language: python
+    reason: >
+      A model's reply fetched with a plain HTTP client instead of an SDK
+      (docs/v2/llm-http-sources.md): requests or httpx, as module functions or
+      on a requests.Session or httpx Client / AsyncClient built in the same
+      scope, sending to a model endpoint. The endpoint is recognised by the
+      URL's text (a literal, an f-string, a concatenation, or a variable
+      assigned one in the same scope) ending with Ollama's /api/chat or
+      /api/generate (local, remote or cloud), /chat/completions (DeepSeek and
+      any OpenAI-compatible server), /v1/completions, /beta/completions (FIM),
+      /v1/responses, or /v1/messages when the URL also names anthropic (SMS
+      APIs use /v1/messages too). A relative URL is the repo's own back end,
+      whose answer its own sources already cover, and embeddings endpoints
+      return vectors, so neither counts.
+    opengrep:
+      # Only the reply is tainted, not the call's own arguments: the URL is also an
+      # SSRF sink of the same call, which is no flow.
+      exact: true
+      pattern-either:
+        # The URL written in the call.
+        - patterns:
+            - &py-llm-http-call
+              pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern: requests.$M($URL, ...)
+                        - pattern: httpx.$M($URL, ...)
+                    - metavariable-regex:
+                        metavariable: $M
+                        regex: ^(get|post|put|patch|stream)$
+                - pattern: requests.request($METHOD, $URL, ...)
+                - pattern: httpx.request($METHOD, $URL, ...)
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            $C = $CTOR(...)
+                            ...
+                        - pattern-inside: |
+                            with $CTOR(...) as $C:
+                              ...
+                        - pattern-inside: |
+                            async with $CTOR(...) as $C:
+                              ...
+                    - metavariable-pattern:
+                        metavariable: $CTOR
+                        pattern-either:
+                          - pattern: requests.Session
+                          - pattern: requests.session
+                          - pattern: httpx.Client
+                          - pattern: httpx.AsyncClient
+                    - pattern-either:
+                        - patterns:
+                            - pattern: $C.$M($URL, ...)
+                            - metavariable-regex:
+                                metavariable: $M
+                                regex: ^(get|post|put|patch|stream)$
+                        - pattern: $C.request($METHOD, $URL, ...)
+            - metavariable-regex:
+                metavariable: $URL
+                regex: '(?:^(?!f?["'']/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!f?["'']/)[\s\S]*/v1/messages)(?:\?[^"'']*)?["'']\s*$'
+        # The URL in a variable assigned in the same scope.
+        - patterns:
+            - pattern-inside: |
+                $URL = $VALUE
+                ...
+            - *py-llm-http-call
+            - metavariable-regex:
+                metavariable: $VALUE
+                regex: '(?:^(?!f?["'']/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!f?["'']/)[\s\S]*/v1/messages)(?:\?[^"'']*)?["'']\s*$'
+
   - id: py-google-genai
     kind: llm_output
     language: python
@@ -1237,6 +1309,47 @@ sources:
                     metavariable: $TOOL
                     regex: ^(DynamicStructuredTool|DynamicTool)$
         - focus-metavariable: $P
+
+  - id: ts-llm-http-endpoint
+    kind: llm_output
+    language: typescript
+    reason: >
+      A model's reply fetched with fetch or axios instead of an SDK
+      (docs/v2/llm-http-sources.md), recognised by the URL's text as for
+      py-llm-http-endpoint: a string, a template string or a concatenation,
+      or a const or let assigned one in the same scope, ending with a model
+      endpoint. Relative URLs (the app's own back end) and embeddings do not
+      count.
+    opengrep:
+      # Only the reply is tainted, not the call's own arguments (the URL is an SSRF
+      # sink of the same call).
+      exact: true
+      pattern-either:
+        - patterns:
+            - &ts-llm-http-call
+              pattern-either:
+                - pattern: fetch($URL, ...)
+                - pattern: axios($URL, ...)
+                - patterns:
+                    - pattern: axios.$M($URL, ...)
+                    - metavariable-regex:
+                        metavariable: $M
+                        regex: ^(get|post|put|patch)$
+            - metavariable-regex:
+                metavariable: $URL
+                regex: '(?:^(?!["''`]/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!["''`]/)[\s\S]*/v1/messages)(?:\?[^"''`]*)?["''`]\s*$'
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    const $URL = $VALUE;
+                    ...
+                - pattern-inside: |
+                    let $URL = $VALUE;
+                    ...
+            - *ts-llm-http-call
+            - metavariable-regex:
+                metavariable: $VALUE
+                regex: '(?:^(?!["''`]/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!["''`]/)[\s\S]*/v1/messages)(?:\?[^"''`]*)?["''`]\s*$'
 
   - id: ts-openai-chat-completion
     kind: llm_output
