@@ -1565,3 +1565,79 @@ def test_curated_functions_never_called_are_pattern_only(tmp_path, osv, curated_
         assert f.evidence_tier == EvidenceTier.pattern_only
         assert "; no resolved call reaches " in f.sink.note
         assert schema._reachability(f) == "no_resolved_call"
+
+
+# Through libraries (docs/v2/dep-summaries.md): the repo calls an installed library that
+# calls yaml.load. The environment is a venv with stub distributions.
+WRAPPER = """import yaml
+
+
+def read(text):
+    return yaml.load(text)
+
+
+def version():
+    return "1.0"
+"""
+LAZY_WRAPPER = """import yaml
+
+
+def read(loader, text):
+    return loader.load(text)
+"""
+
+
+def _wrapper_env(tmp_path, wrapper: str):
+    from test_summaries import _dist
+
+    env = tmp_path / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(env)], check=True)
+    (site,) = (env / "lib").glob("python*/site-packages")
+    _dist(site, "pyyaml", "5.3.1", {"yaml/__init__.py": "def load(s):\n    return s\n"})
+    _dist(site, "yamlwrapper", "1.0", {"yamlwrapper/__init__.py": wrapper})
+    return env / "bin" / "python"
+
+
+@needs_langserver
+@pytest.mark.parametrize(
+    ("wrapper", "call", "reachability"),
+    [
+        (WRAPPER, "yamlwrapper.read(text)", "called"),
+        (WRAPPER, "yamlwrapper.version()", "no_resolved_call"),
+        (LAZY_WRAPPER, "yamlwrapper.read(None, text)", "dependency_may_call"),
+    ],
+)
+def test_a_call_through_an_installed_library_reaches_the_vulnerable_function(
+    tmp_path, osv, wrapper, call, reachability
+):
+    python = _wrapper_env(tmp_path, wrapper)
+    code = f"import yamlwrapper\n\n\ndef handle(text):\n    return {call}\n"
+    (tmp_path / "repo").mkdir()
+    repo = _locked_yaml_repo(tmp_path / "repo", code, ["yamlwrapper"])
+    resolver = Resolver(repo, python, cache=False)
+    try:
+        findings, _ = deps.scan_deps(repo, resolver, network=True)
+    finally:
+        resolver.close()
+    (f,) = [f for f in findings if "-vulnerable." in f.rule]
+    assert schema._reachability(f) == reachability
+    if reachability == "called":
+        assert f.evidence_tier == EvidenceTier.artifact_verified
+        assert "calls yamlwrapper.read, which calls yaml.load" in f.sink.note
+
+
+@needs_langserver
+def test_the_summary_budget_leaves_a_cve_may_call_and_counts_a_bound(tmp_path, osv, monkeypatch):
+    monkeypatch.setattr(deps.summaries, "MAX_SUMMARIES", 0)
+    python = _wrapper_env(tmp_path, WRAPPER)
+    code = "import yamlwrapper\n\n\ndef handle(text):\n    return yamlwrapper.version()\n"
+    (tmp_path / "repo").mkdir()
+    repo = _locked_yaml_repo(tmp_path / "repo", code, ["yamlwrapper"])
+    resolver = Resolver(repo, python, cache=False)
+    try:
+        findings, coverage = deps.scan_deps(repo, resolver, network=True)
+    finally:
+        resolver.close()
+    (f,) = [f for f in findings if "-vulnerable." in f.rule]
+    assert schema._reachability(f) == "dependency_may_call"  # not no_resolved_call
+    assert coverage.bounds_hit >= 1

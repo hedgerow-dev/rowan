@@ -19,10 +19,11 @@ _DATA = Path(__file__).parent / "data" / "vuln_symbols.json"
 class VulnSymbol:
     advisory_id: str  # canonical CVE id when one exists, else the OSV id
     qualname: str  # importable dotted name, e.g. "yaml.load"
-    source: str  # "osv" | "fix-commit" | "curated" | "callgraph"
+    source: str  # "osv" | "fix-commit" | "curated" | "callgraph" | "dependency"
     confidence: str  # "high" | "low"
-    # source "callgraph" only: the calls from qualname, a public function, down to the
-    # advisory's vulnerable function, which is the last name
+    # sources "callgraph" and "dependency" (a function of another installed library,
+    # rowan2.summaries): the calls from qualname down to the advisory's vulnerable
+    # function, which is the last name
     via: tuple[str, ...] = ()
 
 

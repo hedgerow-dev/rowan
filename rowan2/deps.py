@@ -68,7 +68,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
 
-from rowan2 import opengrep
+from rowan2 import opengrep, summaries
 from rowan2.crossfile import DepFlow, Stats
 from rowan2.guards import filter_guarded
 from rowan2.resolve_py import CallEdge, LangserverError, Resolver
@@ -227,6 +227,9 @@ def scan_deps(
 
     raw = _one_per_vulnerability(raw)
     symbols = [_symbols(f.metadata, sca.advisory(f.metadata.get("cve_id"))) for _, f in raw]
+    # The installed libraries' functions that reach them count as calls into them.
+    through, summaries_cut = _through_libraries(resolver, raw, symbols)
+    symbols = [syms + extra for syms, (extra, _) in zip(symbols, through, strict=True)]
     # v1's per-package map of risky APIs: curated, but not about any one CVE
     package = [
         [VulnSymbol("", fn, "curated", "high") for fn in _pypi(f, get_vulnerable_functions)]
@@ -275,10 +278,16 @@ def scan_deps(
             stats.calls_unresolved + got.calls_unresolved, stats.bounds_hit + got.bounds_hit
         )
     findings = [
-        _finding(root, rel, f, sca, by_lang[lang][0], syms, pkg, found, taint[lang], partial[lang])
-        for (rel, f), syms, pkg, found, lang in zip(raw, symbols, package, hits, langs, strict=True)
+        _finding(
+            root, rel, f, sca, by_lang[lang][0], syms, pkg, found, taint[lang], partial[lang], done
+        )
+        for (rel, f), syms, pkg, found, lang, (_, done) in zip(
+            raw, symbols, package, hits, langs, through, strict=True
+        )
     ]
     findings += _lock_drift(sca, root, files)
+    # Packages the summary budget left not fully walked are a bound like any other.
+    stats = Stats(stats.calls_unresolved, stats.bounds_hit + summaries_cut)
     return findings, _coverage(kept, failed, stats)
 
 
@@ -712,6 +721,65 @@ def _spec_packages(ruleset: RuleSet) -> set[str]:
     return out
 
 
+def _through_libraries(
+    resolver: Resolver | None, raw: list, symbols: list[list[VulnSymbol]]
+) -> tuple[list[tuple[list[VulnSymbol], bool | None]], int]:
+    """Per advisory, the functions of installed libraries that reach its vulnerable
+    functions (rowan2.summaries.reach), as symbols with source "dependency" and `via`,
+    and whether those are all of them (None when not known: no interpreter given, no
+    installed libraries, not PyPI, no qualified function); and how many packages the
+    scan's summary budget (summaries.MAX_SUMMARIES) left not fully walked. Packages are
+    walked cheapest first (summaries.cost), then most severe advisory first. Only with
+    the project's own interpreter (--python): Rowan's would describe Rowan's
+    environment."""
+    none: tuple[list[VulnSymbol], bool | None] = ([], None)
+    python = getattr(resolver, "python", None)
+    if python is None:
+        return [none for _ in raw], 0
+    libs = summaries.libraries(summaries.site_dirs(Path(python)))
+    index = summaries.import_index(libs) if libs else {}
+    wanted: list[dict[str, bool] | None] = []
+    by_package: dict[str, dict[str, bool]] = {}  # all advisories of a package: one walk
+    worst: dict[str, int] = {}  # package -> its most severe advisory's rank
+    for (_, f), syms in zip(raw, symbols, strict=True):
+        targets = {s.qualname: s.confidence == "high" for s in syms if "." in s.qualname}
+        if not libs or not targets or _is_go(f) or _is_npm(f):
+            wanted.append(None)
+            continue
+        wanted.append(targets)
+        name = normalize_name(str(f.metadata["package"]))
+        rank = _SEVERITY_RANK.get(str(getattr(f.severity, "value", f.severity)).lower(), 0)
+        worst[name] = max(worst.get(name, 0), rank)
+        merged = by_package.setdefault(name, {})
+        for q, high in targets.items():
+            merged[q] = merged.get(q, False) or high
+    budget = summaries.Budget(summaries.MAX_SUMMARIES)
+    reached, cut = {}, 0
+    # Cheapest first, so walks finish within the budget (a walk cut short settles
+    # nothing); the most severe advisory breaks ties.
+    costs = {p: summaries.cost(libs, p, by_package[p], index) for p in by_package}
+    for pkg in sorted(by_package, key=lambda p: (costs[p], -worst[p], p)):
+        refused = budget.refused
+        reached[pkg] = summaries.reach(libs, pkg, by_package[pkg], Path(python), index, budget)
+        cut += budget.refused > refused  # this package's walk was stopped by the budget
+    out = []
+    for (_, f), syms, targets in zip(raw, symbols, wanted, strict=True):
+        if targets is None:
+            out.append(none)
+            continue
+        found, complete = reached[normalize_name(str(f.metadata["package"]))]
+        extra = [
+            VulnSymbol(syms[0].advisory_id, q, "dependency", "high" if good else "low", path[1:])
+            for q, (good, path) in sorted(found.items())
+            if path[-1] in targets  # this advisory's functions only
+        ]
+        out.append((extra, complete))
+    return out, cut
+
+
+_SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
 def _at(e: CallEdge) -> tuple:
     return (e.file, e.line, e.col, e.callee or "")
 
@@ -839,6 +907,7 @@ def _finding(
     hits: list[CallEdge],
     taint: dict[str, list[DepFlow]] | None,
     partial: bool = False,
+    through: bool | None = None,
 ) -> Finding:
     meta = v1.metadata
     name, version = str(meta["package"]), str(meta.get("version", "*"))
@@ -923,13 +992,24 @@ def _finding(
         ]
     else:
         package_hits = _npm_hits(edges, name) if npm else _hits(edges, package_symbols, name)
-        cve_functions = [s.qualname for s in symbols]
+        cve_functions = [s.qualname for s in symbols if s.source != "dependency"]
         # npm is checked only for calls into the package, so without them it is not.
         checked = ecosystem.lower() in ("pypi", "go") or (npm and edges is not None)
         if not checked:
             why = f"reachability is not checked for {ecosystem} packages"
         elif edges is None:
             why = "calls were not resolved, so reachability was not checked"
+        elif cve_functions and through:
+            # Every installed library that imports it was followed (rowan2.summaries).
+            why = (
+                f"no resolved call reaches {', '.join(cve_functions)}, in the repo or through"
+                f" the installed libraries that use {name}"
+            )
+        elif cve_functions and through is False:
+            why = (
+                f"no resolved call in the repo reaches {', '.join(cve_functions)}, but"
+                f" installed libraries use {name} and not every call in them could be followed"
+            )
         elif cve_functions and meta.get("required_by"):
             # Rowan resolves the repo's calls, not those of the packages it installs.
             users = list(meta["required_by"])

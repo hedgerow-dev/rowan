@@ -50,6 +50,7 @@ from pathlib import Path
 from packaging.version import InvalidVersion, Version
 
 from rowan2.resolve_py import LangserverError, Resolver
+from rowan2.summaries import definitions, entry_points
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache" / "vuln_symbols"
@@ -844,119 +845,6 @@ def bare_python() -> Path:
     return python
 
 
-def _module_defs(body: list[ast.stmt]):
-    """The function and class definitions a module body makes, also under if/try."""
-    for node in body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            yield node
-        elif isinstance(node, (ast.If, ast.Try, ast.With)):
-            inner = [*node.body, *getattr(node, "orelse", []), *getattr(node, "finalbody", [])]
-            for handler in getattr(node, "handlers", []):
-                inner += handler.body
-            yield from _module_defs(inner)
-
-
-def _exported(tree: ast.Module) -> set[str] | None:
-    """The module's `__all__`, or None when it sets none or builds it at run time."""
-    names: set[str] = set()
-    seen = dynamic = False
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
-            continue
-        seen = True
-        if isinstance(value, (ast.List, ast.Tuple)) and all(
-            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
-        ):
-            names.update(e.value for e in value.elts)
-        else:
-            dynamic = True
-    return names if seen and not dynamic else None
-
-
-def definitions(root: Path) -> tuple[dict[str, str], set[str]]:
-    """(every function and method -> its root-relative file, the public ones).
-
-    Public: in a module with no leading underscore in its dotted path, a top-level
-    function or a method of a top-level class (or of a class nested in one), with no
-    leading underscore in any name but `__init__` (the constructor), and when the module
-    sets `__all__`, the function or class is listed in it."""
-    every: dict[str, str] = {}
-    public: set[str] = set()
-
-    def walk(node: ast.AST, prefix: str, rel: str, shown: bool) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = f"{prefix}.{child.name}"
-                ok = shown and (not child.name.startswith("_") or child.name == "__init__")
-                if not isinstance(child, ast.ClassDef):
-                    every.setdefault(name, rel)
-                    if ok:
-                        public.add(name)
-                    ok = False  # a function's nested functions cannot be called from outside
-                walk(child, name, rel, ok)
-            else:
-                walk(child, prefix, rel, False)
-
-    for path in sorted(root.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
-        parts = rel[: -len(".py")].split("/")
-        if parts[-1] == "__init__":
-            parts.pop()
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(path.read_bytes())
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            continue
-        module = ".".join(parts)
-        exported = _exported(tree)
-        module_ok = not any(p.startswith("_") for p in parts)
-        for node in _module_defs(tree.body):
-            shown = module_ok and (exported is None or node.name in exported)
-            holder = ast.Module(body=[node], type_ignores=[])
-            walk(holder, module, rel, shown)
-    return every, public
-
-
-def entry_points(
-    resolver: Resolver, every: dict[str, str], public: set[str], targets: dict[str, bool]
-) -> dict[str, tuple[bool, tuple[str, ...]]]:
-    """Public function -> (whether the path is good, the path from it down to one of
-    `targets`), the shortest within DEPTH calls. `targets` maps a vulnerable function to
-    whether its symbol is high confidence; a path is good when that is so and every call
-    on it is type-resolved. Of two paths of one length, a good one wins, then the one
-    that sorts first. A good path also wins over a shorter one that is not, so a guessed
-    edge (a name match, a subclass override) never hides a type-resolved path. Targets
-    the release does not define are skipped."""
-    frontier = {q: (high, (q,)) for q, high in sorted(targets.items()) if q in every}
-    files = {q: every[q] for q in frontier}
-    seen = dict(frontier)
-    for _ in range(DEPTH):
-        if not frontier:
-            break
-        found: dict[str, tuple[bool, tuple[str, ...]]] = {}
-        for e in resolver.calls_to({(files[q], q) for q in frontier}):
-            if e.callee not in frontier:
-                continue
-            good, path = frontier[e.callee]
-            new = (good and e.how == "type-resolved", (e.caller, *path))
-            if e.caller in seen and (seen[e.caller][0] or not new[0]):
-                continue
-            old = found.get(e.caller)
-            if old is None or (not new[0], new[1]) < (not old[0], old[1]):
-                found[e.caller] = new
-                files[e.caller] = e.file
-        seen.update(found)
-        frontier = found
-    return {q: v for q, v in sorted(seen.items()) if q in public and len(v[1]) > 1}
-
-
 def add_entry_points(
     table: dict[str, dict[str, list[dict]]],
     versions: dict[tuple[str, str], set[str]],
@@ -1007,7 +895,7 @@ def add_entry_points(
                             stats["advisories_symbols_absent"] += 1
                         continue
                     stats["advisories_analysed"] += 1
-                    found = entry_points(resolver, every, public, targets)
+                    found = entry_points(resolver, every, public, targets, DEPTH)
                     added = [
                         {
                             "qualname": q,
