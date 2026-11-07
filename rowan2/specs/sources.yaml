@@ -169,6 +169,72 @@ sources:
               - pattern: langchain.agents.tool
         - pattern: $PARAM
 
+  - id: py-function-tool-decorator
+    kind: tool_param
+    language: python
+    reason: >
+      The OpenAI Agents SDK's @function_tool and CrewAI's @tool turn a plain
+      function into a tool whose arguments the model chooses. The decorator
+      must resolve to one of those SDKs, so another library's `function_tool`
+      or `tool` does not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$TOOL
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @$TOOL(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+        - metavariable-pattern:
+            metavariable: $TOOL
+            pattern-either:
+              - pattern: agents.function_tool
+              - pattern: crewai.tools.tool
+              - pattern: crewai.tool
+        - pattern: $PARAM
+
+  - id: py-tool-schema-dispatch
+    kind: tool_param
+    language: python
+    reason: >
+      Hand-rolled function calling declares each tool as a schema dict, OpenAI's
+      {"name": ..., "parameters": ...} (bare or under "function") or Anthropic's
+      {"name": ..., "input_schema": ...}, and a dispatcher calls the function of
+      that name with the model's arguments, often getattr(self, name)(**args).
+      A function or method named by such a dict, assigned in the same file, is
+      the tool. A dict with a name but no parameter schema (a route table, a
+      config row) does not count.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $SPECS = <... {..., "name": "$NAME", ..., "parameters": $SCHEMA, ...} ...>
+                ...
+            - pattern-inside: |
+                $SPECS = <... {..., "name": "$NAME", ..., "input_schema": $SCHEMA, ...} ...>
+                ...
+        - pattern-either:
+            - pattern-inside: |
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+        - metavariable-comparison:
+            comparison: str($FUNC) == str($NAME)
+        - pattern: $PARAM
+
   - id: py-langchain-basetool-run
     kind: tool_param
     language: python

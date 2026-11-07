@@ -70,6 +70,7 @@ sinks:
 # misses, run as strict expected failures so a fix shows up.
 fixtures:
   vulnerable:
+    - command/tool_crewai_shell.py
     - command/http_flask_os_system.py
     - command/http_fastapi_shell_true.py
     - command/http_django_popen.py
