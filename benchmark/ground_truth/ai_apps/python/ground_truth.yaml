@@ -426,7 +426,7 @@ decoys:
 
   - id: PYD-05
     resembles: "PY-01 (function_tool parameter to shell)"
-    why_safe: "run_shell_guarded() carries tool_input_guardrails=[allowlist_binary], which rejects any command whose first word is not in ALLOWED_BINARIES, and the agent has input_guardrails=[reject_destructive]"
+    why_safe: "run_shell_guarded() carries tool_input_guardrails=[allowlist_binary], which rejects any command whose first word is not in ALLOWED_BINARIES, and the command runs as an argv list with no shell, so the allowed binary is the only program started; the agent also has input_guardrails=[reject_destructive]"
     location: {file: app/openai_agents.py, symbol: run_shell_guarded}
     expected_rule_ids: [AGENT-TOOL-001, tnt-py-ai-hitl-001]
 

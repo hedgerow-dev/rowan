@@ -127,6 +127,8 @@ sinks:
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
   vulnerable:
+    - ssrf/tool_openai_agents_fetch.py
+    - ssrf/tool_schema_dispatch_fetch.py
     - ssrf/http_flask_requests.py
     - ssrf/http_fastapi_httpx.py
     - ssrf/http_django_urlopen.py
@@ -139,6 +141,8 @@ fixtures:
     - ssrf/llm_claude_agent_sdk_fetch.py
     - ssrf/http_variable_base.py
   safe:
+    - ssrf/safe_tool_name_dict_not_schema.py
+    - ssrf/safe_tool_schema_fixed_url.py
     - ssrf/safe_fixed_host.py
     - ssrf/safe_fixed_host_constant.py
     - ssrf/safe_fixed_host_path_prefix.py
