@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import subprocess
+import shlex, subprocess  # noqa: E401
 
 from agents import (
     Agent,
@@ -99,7 +99,7 @@ def allowlist_binary(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutpu
 @function_tool(tool_input_guardrails=[allowlist_binary])
 def run_shell_guarded(command: str) -> str:
     """Run one of the read-only host inspection binaries."""
-    completed = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
+    completed = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=30)
     return completed.stdout or completed.stderr
 
 
