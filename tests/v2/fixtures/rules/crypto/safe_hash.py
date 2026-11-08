@@ -48,3 +48,10 @@ def recover():
     # A code the server made with secrets: a fast hash is the usual way to store it.
     digest = hashlib.sha256(request.form["recovery_pin"].encode()).hexdigest()
     return {"ok": digest == USERS.get(request.form["name"])}
+
+
+@app.post("/reset-confirm")
+def reset_confirm():
+    # A reset token the server made: a fast hash is how it is stored.
+    digest = hashlib.sha256(request.form["password_reset_token"].encode()).hexdigest()
+    return {"ok": digest == USERS.get(request.form["name"])}

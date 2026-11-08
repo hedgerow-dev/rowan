@@ -8,6 +8,7 @@ from jose import jwt as jose_jwt
 
 app = Flask(__name__)
 api = FastAPI()
+KEYS = {"t1": "secret-one"}
 
 
 @app.get("/me")
@@ -45,3 +46,10 @@ def whoami(authorization: str = Header()):
         options={"verify_signature": False},
     )
     return {"user": claims["sub"]}
+
+
+@app.get("/tenant-none")
+def tenant_none():
+    token = request.cookies["id_token"]
+    tid = jwt.decode(token, options={"verify_signature": False})["tid"]
+    return jwt.decode(token, KEYS[tid], algorithms=["RS256", "none"])  # expect: http_input

@@ -8,7 +8,9 @@
 # reason an unverified decode is not a sink when the same token is decoded
 # again later in the function with a key and an algorithm list: multi-tenant
 # apps read the issuer or tenant first to know which keys to fetch. Options held in a
-# variable (`opts = {...}; jwt.decode(t, options=opts)`) are not matched.
+# variable (`opts = {...}; jwt.decode(t, options=opts)`) are not matched, and
+# a later decode that has a key and algorithms but also turns verify_signature
+# off still excuses the earlier read (rare; not modelled).
 #
 # Request input and tool arguments are the sources: a token the code made
 # itself and reads back unverified (to see its expiry) is not an attack.
@@ -34,15 +36,19 @@ sinks:
     opengrep:
       patterns:
         - pattern-either:
-            - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
-            - pattern: jwt.decode($T, ..., verify=False, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
+                    - pattern: jwt.decode($T, ..., verify=False, ...)
+                    - pattern: 'jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
+                    - pattern: 'jwt.api_jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
+                - pattern-not-inside: |
+                    $C = <... jwt.decode($T, ...) ...>
+                    ...
+                    jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
+            # Outside the exclusion: a later decode that accepts "none" is the bug,
+            # not the verification that excuses an earlier read.
             - pattern: 'jwt.decode($T, ..., algorithms=[..., "none", ...], ...)'
-            - pattern: 'jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
-            - pattern: 'jwt.api_jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
-        - pattern-not-inside: |
-            $C = <... jwt.decode($T, ...) ...>
-            ...
-            jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
         - focus-metavariable: $T
 
   - id: jose-unverified

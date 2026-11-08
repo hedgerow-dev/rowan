@@ -26,3 +26,8 @@ def avatar_color() -> str:
 def retry_delay(attempt: int) -> float:
     jitter = random.random()
     return 2**attempt + jitter
+
+
+def mail_record_id(email: str) -> str:
+    email_id = uuid.uuid5(uuid.NAMESPACE_DNS, email).hex
+    return email_id
