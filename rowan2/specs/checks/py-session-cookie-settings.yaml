@@ -1,0 +1,50 @@
+# Django or Flask setting that turns HttpOnly or Secure off for the framework's own
+# session cookie (see py-session-cookie-flags for the reasons). On by default.
+#
+# Matched: SESSION_COOKIE_HTTPONLY or SESSION_COOKIE_SECURE set to False, as a
+# module setting (Django), in app.config or in app.config.update (Flask). A value
+# from the environment or a variable is not matched. Settings files for local runs
+# are skipped (dev.py, local.py, development.py, test settings and the like):
+# turning Secure off there is how a project runs over http://localhost, and the
+# production file sets its own value.
+
+id: py-session-cookie-settings
+language: python
+cwe: CWE-1004
+base_severity: medium
+reason: >
+  The setting applies to every session the framework issues, so one False turns the
+  flag off for all logins.
+message: >
+  This setting turns HttpOnly or Secure off for the session cookie, so a script on the
+  page can read it or it is sent over plain HTTP. Leave SESSION_COOKIE_HTTPONLY and
+  SESSION_COOKIE_SECURE True in the settings that production uses.
+opengrep:
+  pattern-either:
+    - pattern: SESSION_COOKIE_HTTPONLY = False
+    - pattern: SESSION_COOKIE_SECURE = False
+    - pattern: $APP.config["SESSION_COOKIE_HTTPONLY"] = False
+    - pattern: $APP.config["SESSION_COOKIE_SECURE"] = False
+    - pattern: $APP.config.update(..., SESSION_COOKIE_HTTPONLY=False, ...)
+    - pattern: $APP.config.update(..., SESSION_COOKIE_SECURE=False, ...)
+  paths:
+    exclude:
+      - dev.py
+      - "*_dev.py"
+      - "dev_*.py"
+      - development.py
+      - "*_development.py"
+      - local.py
+      - "*_local.py"
+      - "local_*.py"
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+
+fixtures:
+  vulnerable:
+    - checks/settings/production.py
+  safe:
+    - checks/settings/dev.py
+    - checks/settings/base.py

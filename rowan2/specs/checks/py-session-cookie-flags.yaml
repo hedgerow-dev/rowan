@@ -1,0 +1,56 @@
+# Python session or token cookie that scripts on the page can read, or that is sent
+# over plain HTTP. Without HttpOnly, one XSS bug hands the attacker the session;
+# without Secure, anyone on the network path reads it from an http:// request. On by
+# default: the fix is two keyword arguments. See docs/v2/crypto-session.md.
+#
+# Matched: set_cookie (Flask, Werkzeug, Django, Starlette, FastAPI: all default to
+# httponly and secure off) whose cookie name (a string, or a constant such as
+# SESSION_COOKIE) or value (issue_token(...)) names a session or token, without both
+# httponly=True and secure=True. The SESSION_COOKIE_* settings are
+# py-session-cookie-settings. Flags passed from a variable (secure=settings.SECURE)
+# count as set. Other cookies (a theme, a language) are not matched, nor a CSRF
+# cookie: the double-submit pattern needs scripts to read it, so HttpOnly would break
+# it.
+
+id: py-session-cookie-flags
+language: python
+cwe: CWE-1004
+base_severity: medium
+reason: >
+  The cookie's name or value says it carries a session or a token, and the call
+  leaves HttpOnly or Secure off.
+message: >
+  This session or token cookie is missing HttpOnly or Secure, so a script on the page
+  can read it or it is sent over plain HTTP. Set httponly=True and secure=True (and
+  samesite="Lax").
+opengrep:
+  patterns:
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $R.set_cookie($NAME, ...)
+                - pattern: $R.set_cookie(..., key=$NAME, ...)
+            - metavariable-regex:
+                metavariable: $NAME
+                regex: (?i)^["']?[\w.-]*(session|sess_?id|token|jwt|auth|remember)[\w.-]*["']?$
+        - patterns:
+            - pattern-either:
+                - pattern: $R.set_cookie($N, $V, ...)
+                - pattern: $R.set_cookie(..., value=$V, ...)
+            - metavariable-regex:
+                metavariable: $V
+                regex: (?is).*?(session|token|jwt)
+    - pattern-not: $R.set_cookie(..., httponly=$H, ..., secure=$S, ...)
+    - pattern-not: $R.set_cookie(..., secure=$S, ..., httponly=$H, ...)
+    - pattern-not-regex: (?i)csrf|xsrf
+    # A test client (client.set_cookie("localhost", "session", v)) sets the
+    # cookie on its own side: there is no browser to send flags to.
+    - metavariable-regex:
+        metavariable: $R
+        regex: (?i)^(?!.*client)
+
+fixtures:
+  vulnerable:
+    - checks/session_cookie_flags.py
+  safe:
+    - checks/safe_cookies.py

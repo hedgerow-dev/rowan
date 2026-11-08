@@ -136,7 +136,7 @@ def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
     """
     rules = load_rules(fixtures=FIXTURES_DIR)
     ids = [s.id for s in rules.sources] + [s.id for s in rules.sanitizers]
-    ids += [c.id for c in rules.classes]
+    ids += [c.id for c in rules.classes] + [c.id for c in rules.checks]
     assert len(ids) == len(set(ids)), (
         f"duplicate spec ids: {sorted(set(i for i in ids if ids.count(i) > 1))}"
     )
@@ -147,7 +147,10 @@ def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
         assert cls.fixtures.safe, f"{cls.id} has no safe fixtures"
         for sink in cls.sinks:
             assert sink.reason.strip(), f"{cls.id} sink {sink.id} has a blank reason"
+    for check in rules.checks:
+        assert check.reason.strip(), f"{check.id} has a blank reason"
     doc = yaml.safe_load(generate(rules))
+    doc["rules"] = [r for r in doc["rules"] if r.get("mode") == "taint"]
     used_sources = {s for r in doc["rules"] for s in r["metadata"]["sources"]}
     used_sanitizers = {s for r in doc["rules"] for s in r["metadata"]["sanitizers"]}
     unused_sources = sorted(s.id for s in rules.sources if s.id not in used_sources)
@@ -199,7 +202,7 @@ def test_generator_is_deterministic():
 def test_one_rule_per_class_and_source_kind():
     rules = load_rules()
     doc = yaml.safe_load(generate(rules))
-    ids = [r["id"] for r in doc["rules"]]
+    ids = [r["id"] for r in doc["rules"] if r.get("mode") == "taint"]
     pairs = {
         (c.id, s.kind.value)
         for c in rules.classes
@@ -211,6 +214,10 @@ def test_one_rule_per_class_and_source_kind():
     assert "py-command-injection.http_input" in ids
     assert "py-command-injection.tool_param" in ids
     assert "py-command-injection.llm_output" in ids
+    # Setting checks follow, one search rule each, after the taint rules.
+    checks = [r["id"] for r in doc["rules"][len(ids) :]]
+    assert checks == sorted(c.id for c in rules.checks)
+    assert all("mode" not in r for r in doc["rules"][len(ids) :])
 
 
 def test_sanitizers_apply_only_to_the_sink_classes_they_clear(tmp_path):
@@ -255,9 +262,14 @@ def _findings_in(result, rel: str, class_id: str):
     return [
         f
         for f in result.findings
-        if f.rule.startswith(class_id + ".")
+        if (f.rule == class_id or f.rule.startswith(class_id + "."))
         and (f.sink.file == rel or f.sink.file.startswith(rel + "/"))
     ]
+
+
+def _mark(f) -> str:
+    """What an `# expect:` marker names: the source kind, or `check` for a setting check."""
+    return f.source_kind.value if f.source_kind else "check"
 
 
 def _have_langserver() -> bool:
@@ -282,7 +294,8 @@ def fixture_scan():
 
 def _fixture_cases(kind: str):
     cases = []
-    for cls in load_rules().classes:
+    rules = load_rules()
+    for cls in [*rules.classes, *rules.checks]:
         for rel in getattr(cls.fixtures, kind):
             path = rel if kind != "pending" else rel.path
             marks = [needs_langserver] if "/cross_file/" in path and kind == "vulnerable" else []
@@ -296,9 +309,7 @@ def test_vulnerable_fixture_found(fixture_scan, rel, class_id):
     _, result = fixture_scan
     expected = _expected_sinks(rel)
     assert expected, f"{rel} has no `# expect:` markers"
-    got = {
-        (f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel, class_id)
-    }
+    got = {(f.sink.file, f.sink.line, _mark(f)) for f in _findings_in(result, rel, class_id)}
     assert expected <= got, f"missed: {sorted(expected - got)}"
     assert got <= expected, f"unexpected: {sorted(got - expected)}"
 
@@ -318,9 +329,7 @@ def test_pending_fixture_still_missed(fixture_scan, rel, class_id):
     _, result = fixture_scan
     expected = _expected_sinks(rel)
     assert expected, f"{rel} has no `# expect:` markers"
-    got = {
-        (f.sink.file, f.sink.line, f.source_kind.value) for f in _findings_in(result, rel, class_id)
-    }
+    got = {(f.sink.file, f.sink.line, _mark(f)) for f in _findings_in(result, rel, class_id)}
     if expected <= got:
         pytest.fail(f"{rel} is now found; move it from pending to vulnerable")
 
@@ -329,8 +338,16 @@ def test_pending_fixture_still_missed(fixture_scan, rel, class_id):
 def test_findings_carry_taint_evidence(fixture_scan):
     rules, result = fixture_scan
     by_rule = rules.rules()
+    checks = {c.id: c for c in rules.checks}
     assert result.findings
     for f in result.findings:
+        if f.rule in checks:
+            # A setting check: the matched line alone, pattern-only, medium at most.
+            assert f.evidence_tier == EvidenceTier.pattern_only
+            assert f.source_kind is None
+            assert f.cwe == checks[f.rule].cwe
+            assert [s.kind for s in f.flow] == [StepKind.sink]
+            continue
         cls, kind = by_rule[f.rule]
         assert f.evidence_tier == EvidenceTier.taint_flow
         assert f.source_kind == kind

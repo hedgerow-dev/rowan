@@ -45,7 +45,7 @@ from typing import Any
 import yaml
 
 from rowan2 import __version__
-from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, _NoAliasDumper, generate
+from rowan2.rules import OPENGREP_LANGUAGES, BugClass, Check, RuleSet, _NoAliasDumper, generate
 from rowan2.schema import (
     EvidenceTier,
     Finding,
@@ -530,6 +530,27 @@ def _sink_steps(node: list) -> list[FlowStep]:
     return steps + _sink_steps(inner)
 
 
+def _check_finding(result: dict[str, Any], check: Check) -> Finding:
+    """A setting check's result: the matched line, pattern-only, no source."""
+    start = result["start"]
+    return Finding(
+        rule=check.id,
+        cwe=check.cwe,
+        base_severity=check.base_severity,
+        evidence_tier=EvidenceTier.pattern_only,
+        flow=[
+            FlowStep(
+                file=result["path"],
+                line=start["line"],
+                column=start.get("col"),
+                snippet=" ".join(result["extra"]["lines"].split()),
+                kind=StepKind.sink,
+            )
+        ],
+        message=" ".join(check.message.split()),
+    )
+
+
 def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind]]) -> Finding:
     rule_id = result["extra"]["metadata"]["rowan_rule"]
     cls, kind = rules[rule_id]
@@ -705,6 +726,13 @@ def _reduce(out: dict) -> dict:
                 "metadata": {"rowan_rule": r["extra"]["metadata"]["rowan_rule"]},
                 "dataflow_trace": r["extra"]["dataflow_trace"],
             }
+        elif r["extra"].get("metadata", {}).get("rowan_check"):
+            extra = {
+                "metadata": {"rowan_rule": r["extra"]["metadata"]["rowan_rule"]},
+                "lines": r["extra"].get("lines", ""),
+            }
+            results.append({"path": r["path"], "start": r["start"], "extra": extra})
+            continue
         results.append({"path": r["path"], "extra": extra})
     paths = out.get("paths", {})
     return {
@@ -736,6 +764,11 @@ def _parse(part: dict, rules: dict) -> tuple:
             raise TypeError("path")
         if "dataflow_trace" in r["extra"]:
             findings.append(_finding(r, rules))
+        elif "lines" in r["extra"]:
+            check = rules[r["extra"]["metadata"]["rowan_rule"]][0]
+            if not isinstance(check, Check):
+                raise TypeError("lines")
+            findings.append(_check_finding(r, check))
         else:
             untraced.append(r["path"])
     for err in part["errors"]:
@@ -771,15 +804,19 @@ def scan(
     binary = find_opengrep()
     if binary is None:
         raise OpengrepError("opengrep not found; run `rowan install-engine`")
-    unknown = sorted({cls.language for cls in ruleset.classes} - OPENGREP_LANGUAGES.keys())
+    unknown = sorted(
+        {c.language for c in [*ruleset.classes, *ruleset.checks]} - OPENGREP_LANGUAGES.keys()
+    )
     if unknown:
         raise OpengrepError(f"no file discovery for languages {unknown}")
-    languages = {lang for cls in ruleset.classes for lang in OPENGREP_LANGUAGES[cls.language]}
+    specs = [*ruleset.classes, *ruleset.checks]
+    languages = {lang for spec in specs for lang in OPENGREP_LANGUAGES[spec.language]}
 
     root, files = discover(Path(target).resolve(), languages)
     # Excluded files are left out of the runs; they end up listed as not analyzed.
     left_out = excluded(root, files)
-    rules = ruleset.rules()
+    # A check's entry has no source kind: its results are pattern-only (_check_finding).
+    rules = {**ruleset.rules(), **{c.id: (c, None) for c in ruleset.checks}}
     rules_yaml = generate(ruleset)
     # The store specs change what the cross-file layer reports, so they version it too.
     stores = [s.model_dump() for s in ruleset.stores]
@@ -788,6 +825,8 @@ def scan(
     if sanitizers and any(sanitizers.values()):
         doc = yaml.safe_load(rules_yaml)
         for rule in doc["rules"]:
+            if rule.get("mode") != "taint":
+                continue  # a setting check: no taint to sanitize
             extra = sanitizers.get(rules[rule["id"]][0].language, [])
             rule["pattern-sanitizers"] = [*rule.get("pattern-sanitizers", []), *extra]
         run_yaml = yaml.dump(doc, Dumper=_NoAliasDumper, sort_keys=True, width=1000)

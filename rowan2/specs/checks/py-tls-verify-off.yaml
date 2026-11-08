@@ -1,0 +1,51 @@
+# Python HTTPS client that does not check the server's certificate. Anyone on the
+# network path (a Wi-Fi hotspot, a proxy, a compromised router) can then answer in the
+# server's place and read or change the traffic, credentials included. On by default:
+# the false positives are rare and the fix is one line. See docs/v2/crypto-session.md.
+#
+# Matched: verify=False on a requests or httpx call or client, called through the
+# module or a name imported from it (also a Session's .verify = False), aiohttp's
+# ssl=False or verify_ssl=False, urllib3's
+# cert_reqs="CERT_NONE", and the ssl module's unverified context or CERT_NONE.
+# Not matched: verify=False on other calls (jwt.decode has its own rule), and
+# urllib3.disable_warnings alone, which only hides the warning.
+
+id: py-tls-verify-off
+language: python
+cwe: CWE-295
+base_severity: medium
+reason: >
+  Each pattern turns off certificate checking for an HTTPS client, whatever URL it
+  is later given.
+message: >
+  This HTTPS client does not check the server's certificate, so anyone on the network
+  path can pose as the server. Remove verify=False (or ssl=False, CERT_NONE); for a
+  private CA, pass its bundle, for example verify="/path/to/ca.pem".
+opengrep:
+  pattern-either:
+    - patterns:
+        - pattern-either:
+            - pattern: $X.$M(..., verify=False, ...)
+            - pattern: $X.$M(..., ssl=False, ...)
+            - pattern: $X.$M(..., verify_ssl=False, ...)
+            # A name imported from the library (`from requests import get`):
+            # Opengrep resolves it to the module's own call.
+            - pattern: requests.$M(..., verify=False, ...)
+            - pattern: httpx.$M(..., verify=False, ...)
+            - pattern: aiohttp.$M(..., ssl=False, ...)
+            - pattern: aiohttp.$M(..., verify_ssl=False, ...)
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(get|post|put|patch|delete|head|options|request|send|stream|ws_connect|Client|AsyncClient|Session|ClientSession|TCPConnector|HTTPTransport|AsyncHTTPTransport)$
+    - pattern: $S.verify = False
+    - pattern: urllib3.$POOL(..., cert_reqs="CERT_NONE", ...)
+    - pattern: urllib3.$POOL(..., cert_reqs=ssl.CERT_NONE, ...)
+    - pattern: ssl._create_unverified_context(...)
+    - pattern: ssl._create_default_https_context = ssl._create_unverified_context
+    - pattern: $CTX.verify_mode = ssl.CERT_NONE
+
+fixtures:
+  vulnerable:
+    - checks/tls_verify_off.py
+  safe:
+    - checks/safe_tls.py

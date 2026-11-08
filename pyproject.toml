@@ -57,7 +57,7 @@ rowan-mcp = "rowan2.mcp_server:main"
 include = ["rowan2*"]
 
 [tool.setuptools.package-data]
-rowan2 = ["specs/*.yaml", "specs/classes/*.yaml", "ts/*.js", "ts/vendor/*", "data/*"]
+rowan2 = ["specs/*.yaml", "specs/classes/*.yaml", "specs/checks/*.yaml", "ts/*.js", "ts/vendor/*", "data/*"]
 
 [tool.ruff]
 target-version = "py310"

@@ -1,6 +1,6 @@
 # Crypto and session checks
 
-Status: spec, 2026-11-08. Phase 1 built and measured (py-jwt-unverified, py-weak-password-hash, py-predictable-secret).
+Status: spec, 2026-11-08. Phase 1 built and measured (py-jwt-unverified, py-weak-password-hash, py-predictable-secret). Phase 2 started: py-tls-verify-off, py-session-cookie-flags and py-session-cookie-settings built, measured, on by default.
 
 ## The gap
 
@@ -123,9 +123,10 @@ Each is one Opengrep search rule, no taint. Candidates, most common first:
 * **CSRF off** (CWE-352): Django `@csrf_exempt` on a view that accepts POST, Flask-WTF
   `csrf.exempt`, `WTF_CSRF_ENABLED = False`.
 
-Open decision (Kenneth): ship phase 2 on by default, or behind a flag like `--authz`.
-Recommendation: on by default for TLS and cookies (rare false positives, clear fix),
-the rest behind a flag until measured.
+Decided (Kenneth, 2026-11-08): TLS and cookies on by default; the rest behind a flag
+until measured. Each check is a spec in `rowan2/specs/checks/`: one Opengrep search
+rule (no taint), whose result is a pattern-only finding with the matched line as its
+only flow step and no source kind. Checks are not part of the cross-file layer.
 
 ## Not in scope
 
@@ -210,6 +211,25 @@ full-stack-fastapi-template, healthchecks, paperless-ngx, babybuddy):
 * polar's full scan crashed in the TypeScript cross-file layer (`_index_ts`,
   `variadic` holding lists), unrelated to these classes; the Python server was scanned
   alone.
+
+Phase 2 (checks-only run, same benchmarks and apps):
+
+* py-session-cookie-flags finds V80 in all three suites (Langfail `ui/views.py:88`,
+  mutant `web/pages.py:88`, larchway `routers/studio.py:65`), a session cookie set
+  without HttpOnly. The cookie name there is a constant, so the check also reads a
+  value from a session or token minting call.
+* Fixed on real code before shipping: redash's `csrf_token` cookie (a double-submit
+  CSRF cookie must be script-readable, so CSRF cookies are left out) and CTFd's test
+  client `set_cookie("localhost", "session", v)` (a test client has no browser).
+* The apps' own session cookies all set both flags, and none turns off TLS
+  verification: 0 findings on the ten apps after the two fixes.
+* py-tls-verify-off: no benchmark id and no real-app hit; it is shipped on its
+  fixtures and its low false-positive risk (verify=False only on HTTP client calls).
+* Review fixes: py-tls-verify-off also matches a name imported from requests or httpx
+  (`from requests import get`). The SESSION_COOKIE_* settings moved to their own check,
+  py-session-cookie-settings, which skips settings files for local runs (dev.py,
+  local.py, test settings): Secure off there is how a project serves
+  http://localhost. Same results on the suites and apps after both.
 
 ## Steps
 

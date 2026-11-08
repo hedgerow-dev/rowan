@@ -4,7 +4,9 @@ The specs in specs/ are the single source of truth: sources.yaml and
 sanitizers.yaml are shared, and each specs/classes/<class>.yaml names its
 sinks and fixtures. `generate` emits one Opengrep taint rule per
 (class, source kind) with id `<class-id>.<source_kind>`, so every result's
-source kind is known from the rule that produced it.
+source kind is known from the rule that produced it. Each specs/checks/<check>.yaml
+is a setting check instead: one Opengrep search rule, no source, whose results are
+pattern-only findings (medium at most).
 """
 
 from pathlib import Path
@@ -98,11 +100,26 @@ class BugClass(_Spec):
     fixtures: Fixtures
 
 
+class Check(_Spec):
+    """A line that is wrong whatever the input reaching it, such as TLS verification
+    turned off. Its fixtures mark each expected line `# expect: check`."""
+
+    id: Id
+    language: Text
+    cwe: Annotated[str, Field(pattern=r"^CWE-[0-9]+$")]
+    base_severity: Severity
+    reason: Text
+    message: Text
+    opengrep: Pattern
+    fixtures: Fixtures
+
+
 class RuleSet(_Spec):
     sources: list[Source]
     sanitizers: list[Sanitizer]
     classes: list[BugClass]
     stores: list[Store] = []
+    checks: list[Check] = []
 
     def rules(self) -> dict[str, tuple[BugClass, SourceKind]]:
         """Generated rule id -> (class, source kind), sorted by id."""
@@ -127,10 +144,11 @@ def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
         sanitizers=_read_yaml(root / "sanitizers.yaml")["sanitizers"],
         classes=[_read_yaml(p) for p in sorted((root / "classes").glob("*.yaml"))],
         stores=load_stores(root / "stores.yaml"),
+        checks=[_read_yaml(p) for p in sorted((root / "checks").glob("*.yaml"))],
     )
 
     ids = [s.id for s in ruleset.sources] + [s.id for s in ruleset.sanitizers]
-    ids += [c.id for c in ruleset.classes]
+    ids += [c.id for c in ruleset.classes] + [c.id for c in ruleset.checks]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
     if dupes:
         raise ValueError(f"duplicate spec ids: {dupes}")
@@ -141,7 +159,7 @@ def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
         if unknown:
             raise ValueError(f"sanitizer {san.id} clears unknown sink classes {unknown}")
 
-    for cls in ruleset.classes if fixtures else []:
+    for cls in [*ruleset.classes, *ruleset.checks] if fixtures else []:
         missing = [p for p in cls.fixtures.paths() if not (fixtures / p).exists()]
         if missing:
             raise ValueError(f"class {cls.id} names missing fixtures {missing}")
@@ -182,6 +200,18 @@ def generate(ruleset: RuleSet) -> str:
         if sanitizers:
             rule["pattern-sanitizers"] = [s.opengrep for s in sanitizers]
         rules.append(rule)
+    for check in sorted(ruleset.checks, key=lambda c: c.id):
+        rules.append(
+            {
+                # The patterns first, so a spec's keys cannot replace the rule's own.
+                **check.opengrep,
+                "id": check.id,
+                "languages": list(OPENGREP_LANGUAGES[check.language]),
+                "severity": "WARNING",
+                "message": check.message.strip(),
+                "metadata": {"cwe": check.cwe, "rowan_rule": check.id, "rowan_check": True},
+            }
+        )
     return yaml.dump(
         {"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, allow_unicode=True, width=1000
     )
