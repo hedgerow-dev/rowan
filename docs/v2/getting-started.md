@@ -138,7 +138,8 @@ the rule (bug class, then where the input came from), and what to do about it. W
 Rowan had to guess something on the way, it says how many guesses; the JSON report
 lists them. Where input comes from (`source` in JSON): `http_input` (web requests),
 `tool_param` (agent tool arguments), `llm_output` (AI model replies), `file`,
-`config` and `store` (data read back from a database, vector store or queue).
+`config`, `store` (data read back from a database, vector store or queue) and
+`weak_random` (a predictable generator such as `random`, for secrets made with it).
 
 **Evidence tiers.** Every finding has one:
 

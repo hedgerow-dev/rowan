@@ -28,6 +28,9 @@ class SourceKind(str, Enum):
     file = "file"
     config = "config"
     store = "store"
+    # Not attacker input: a predictable generator (random, uuid1) whose output an
+    # attacker can guess, so a secret made from it is the weakness.
+    weak_random = "weak_random"
 
 
 class EvidenceTier(str, Enum):

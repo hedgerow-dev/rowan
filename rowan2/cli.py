@@ -46,6 +46,7 @@ SOURCE_WORDS = {
     "file": "file contents",
     "config": "configuration",
     "store": "stored data",
+    "weak_random": "a predictable random generator",
 }
 
 

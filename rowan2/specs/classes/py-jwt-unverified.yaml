@@ -1,0 +1,68 @@
+# Python JWT decoded without checking its signature. A sink is the token
+# argument of a decode that skips the signature check or accepts the "none"
+# algorithm, so a caller can write any claims ("sub": "admin") and sign them
+# with nothing.
+#
+# jwt.get_unverified_header is not a sink: libraries read the header on
+# purpose to choose the key (kid) before a verified decode. For the same
+# reason an unverified decode is not a sink when the same token is decoded
+# again later in the function with a key and an algorithm list: multi-tenant
+# apps read the issuer or tenant first to know which keys to fetch. Options held in a
+# variable (`opts = {...}; jwt.decode(t, options=opts)`) are not matched.
+#
+# Request input and tool arguments are the sources: a token the code made
+# itself and reads back unverified (to see its expiry) is not an attack.
+# See docs/v2/crypto-session.md.
+
+id: py-jwt-unverified
+language: python
+cwe: CWE-347
+base_severity: high
+sink_class: jwt
+source_kinds: [http_input, tool_param]
+message: >
+  This token is decoded without checking its signature, so anyone can send a
+  token with the claims they want. Decode with the key and a fixed list such as
+  algorithms=["HS256"], and read unverified claims only to choose the key.
+
+sinks:
+  - id: pyjwt-no-verify
+    reason: >
+      PyJWT's jwt.decode (and decode_complete) skips the signature with
+      options={"verify_signature": False}, or verify=False in PyJWT 1.x, and
+      accepts an unsigned token when "none" is in algorithms.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
+            - pattern: jwt.decode($T, ..., verify=False, ...)
+            - pattern: 'jwt.decode($T, ..., algorithms=[..., "none", ...], ...)'
+            - pattern: 'jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
+            - pattern: 'jwt.api_jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
+        - pattern-not-inside: |
+            $C = <... jwt.decode($T, ...) ...>
+            ...
+            jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
+        - focus-metavariable: $T
+
+  - id: jose-unverified
+    reason: >
+      python-jose's jwt.get_unverified_claims returns the claims without any
+      check, and its jwt.decode skips the signature with
+      options={"verify_signature": False}.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: jose.jwt.get_unverified_claims($T)
+            - pattern: 'jose.jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
+        - pattern-not-inside: |
+            $C = <... jose.jwt.$READ($T, ...) ...>
+            ...
+            jose.jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
+        - focus-metavariable: $T
+
+fixtures:
+  vulnerable:
+    - crypto/jwt_unverified.py
+  safe:
+    - crypto/safe_jwt.py

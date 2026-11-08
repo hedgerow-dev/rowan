@@ -5,6 +5,28 @@
 # code the pattern models and why its receiver is constrained.
 
 sources:
+  - id: py-weak-random
+    kind: weak_random
+    language: python
+    reason: >
+      The random module's functions share one Mersenne Twister, whose state an
+      attacker recovers from 624 outputs, and uuid1 is the time and the MAC
+      address. uuid3 and uuid5 hash a name the caller passes, usually public
+      (an email). random.SystemRandom and secrets do not match.
+    opengrep:
+      pattern-either:
+        - pattern: random.random()
+        - pattern: random.randint(...)
+        - pattern: random.randrange(...)
+        - pattern: random.getrandbits(...)
+        - pattern: random.choice(...)
+        - pattern: random.choices(...)
+        - pattern: random.sample(...)
+        - pattern: random.randbytes(...)
+        - pattern: uuid.uuid1(...)
+        - pattern: uuid.uuid3(...)
+        - pattern: uuid.uuid5(...)
+
   - id: py-flask-request
     kind: http_input
     language: python

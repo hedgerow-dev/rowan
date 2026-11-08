@@ -245,7 +245,8 @@
         "llm_output",
         "file",
         "config",
-        "store"
+        "store",
+        "weak_random"
       ],
       "title": "SourceKind",
       "type": "string"
