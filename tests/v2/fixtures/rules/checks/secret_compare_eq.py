@@ -1,0 +1,29 @@
+"""Secrets checked with == or != (py-secret-compare-eq)."""
+
+import hashlib
+import hmac
+
+from flask import Flask, abort, request
+
+app = Flask(__name__)
+API_KEY = "x"
+WEBHOOK_SECRET = b"y"
+
+
+@app.get("/data")
+def data():
+    if request.headers.get("X-Api-Key") != API_KEY:  # expect: check
+        abort(401)
+    return "ok"
+
+
+@app.post("/hook")
+def hook():
+    expected = hmac.new(WEBHOOK_SECRET, request.get_data(), hashlib.sha256).hexdigest()
+    if request.headers["X-Signature"] == expected:  # expect: check
+        return "ok"
+    abort(403)
+
+
+def check_csrf(form, session) -> bool:
+    return form["csrf_token"] == session["csrf_token"]  # expect: check

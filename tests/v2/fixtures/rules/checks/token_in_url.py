@@ -1,0 +1,25 @@
+"""Credentials read from the query string (py-token-in-url)."""
+
+from fastapi import FastAPI, Query
+from flask import Flask, request
+
+app = Flask(__name__)
+api = FastAPI()
+
+
+@app.get("/export")
+def export():
+    key = request.args.get("api_key")  # expect: check
+    return {"ok": key is not None}
+
+
+@app.get("/feed")
+def feed():
+    return {"ok": bool(request.args["access_token"])}  # expect: check
+
+
+@api.get("/items")
+def items(access_token: str = Query(...)):  # expect: check
+    if not access_token:
+        return {"ok": False}
+    return {"ok": access_token != ""}

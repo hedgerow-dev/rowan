@@ -112,6 +112,8 @@ class Check(_Spec):
     message: Text
     opengrep: Pattern
     fixtures: Fixtures
+    # Still being measured on real code: run only with `rowan scan --more-checks`.
+    opt_in: bool = False
 
 
 class RuleSet(_Spec):
@@ -135,10 +137,13 @@ def _read_yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
+def load_rules(
+    root: Path = RULES_DIR, fixtures: Path | None = None, opt_in: bool = False
+) -> RuleSet:
     """Load and validate the specs under `root`. Raises ValueError (pydantic's
     ValidationError is one) on any problem. Fixtures are not shipped, so their
-    files are only checked when `fixtures` names the directory holding them."""
+    files are only checked when `fixtures` names the directory holding them. Checks
+    marked opt_in are left out unless `opt_in` is true (`--more-checks`)."""
     ruleset = RuleSet(
         sources=_read_yaml(root / "sources.yaml")["sources"],
         sanitizers=_read_yaml(root / "sanitizers.yaml")["sanitizers"],
@@ -163,6 +168,8 @@ def load_rules(root: Path = RULES_DIR, fixtures: Path | None = None) -> RuleSet:
         missing = [p for p in cls.fixtures.paths() if not (fixtures / p).exists()]
         if missing:
             raise ValueError(f"class {cls.id} names missing fixtures {missing}")
+    if not opt_in:
+        ruleset = ruleset.model_copy(update={"checks": [c for c in ruleset.checks if not c.opt_in]})
     return ruleset
 
 

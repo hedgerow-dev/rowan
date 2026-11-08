@@ -193,6 +193,13 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error."""
     "them. Medium severity at most.",
 )
 @click.option(
+    "--more-checks",
+    is_flag=True,
+    help="Also run the setting checks still being measured on real code: literal "
+    "signing keys, secrets compared with ==, tokens in URLs and CSRF protection turned "
+    "off. Medium severity at most.",
+)
+@click.option(
     "--python",
     "python",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -219,6 +226,7 @@ def scan(
     base: str | None,
     sca: bool,
     authz: bool,
+    more_checks: bool,
     exclude: tuple[str, ...],
 ):
     """Scan a folder (or one file) for security problems."""
@@ -232,7 +240,7 @@ def scan(
     try:
         result = run_scan(
             path,
-            load_rules(),
+            load_rules(opt_in=more_checks),
             python,
             cache=not no_cache,
             sca=sca,

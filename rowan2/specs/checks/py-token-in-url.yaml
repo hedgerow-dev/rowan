@@ -1,0 +1,47 @@
+# Python credential read from the URL's query string. A URL is written to server and
+# proxy logs, browser history and the Referer header of the next page, so a session
+# token or API key in it leaks to everyone who reads those. Opt in (--more-checks)
+# until measured. See docs/v2/crypto-session.md.
+#
+# Matched: Flask request.args, Django request.GET and Starlette or FastAPI
+# request.query_params read by a credential's name (access_token, api_key,
+# auth_token, session_id, jwt, id_token), and a FastAPI parameter of that name
+# declared with Query(). Not matched: a bare `token` or `code`, which is how
+# password-reset and email-verification links and OAuth callbacks work: a one-time
+# value made for the URL.
+
+id: py-token-in-url
+language: python
+cwe: CWE-598
+base_severity: medium
+opt_in: true
+reason: >
+  The query string is logged and forwarded where headers and bodies are not, so a
+  long-lived credential read from it has already leaked by the time it is checked.
+message: >
+  This credential is read from the URL's query string, which ends up in logs, browser
+  history and Referer headers. Accept it in a header (Authorization: Bearer ...) or
+  the request body instead, and rotate any that were sent this way.
+opengrep:
+  patterns:
+    - pattern-either:
+        - pattern: request.args.get($NAME, ...)
+        - pattern: request.args[$NAME]
+        - pattern: request.GET.get($NAME, ...)
+        - pattern: request.GET[$NAME]
+        - pattern: $REQ.query_params.get($NAME, ...)
+        - pattern: $REQ.query_params[$NAME]
+        - patterns:
+            - pattern: |
+                def $F(..., $NAME: $T = Query(...), ...):
+                    ...
+            - focus-metavariable: $NAME
+    - metavariable-regex:
+        metavariable: $NAME
+        regex: (?i)^["']?(access_?token|api_?key|apikey|auth_?token|bearer|jwt|id_?token|session(_?id|_?token)?|sid)["']?$
+
+fixtures:
+  vulnerable:
+    - checks/token_in_url.py
+  safe:
+    - checks/safe_token_in_url.py

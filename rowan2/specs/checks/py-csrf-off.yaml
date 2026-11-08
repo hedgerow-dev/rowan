@@ -1,0 +1,136 @@
+# Python view or app with CSRF protection turned off. A logged-in user's browser
+# sends their session cookie with any form another site submits, so without the CSRF
+# check any page they visit can post to this view as them. Opt in (--more-checks)
+# until measured. See docs/v2/crypto-session.md.
+#
+# Matched: Django @csrf_exempt (also through method_decorator) or Flask-WTF
+# @csrf.exempt on a view that uses the logged-in user (request.user, current_user,
+# @login_required, LoginRequiredMixin); csrf.exempt(blueprint); and WTF_CSRF_ENABLED
+# set to False as a setting or in app.config. Not matched: an exempt view that does
+# not use the login session (an API authenticated by a key, a signed link, a ping
+# endpoint), a view whose name says it is a webhook or a provider callback (it
+# authenticates by a signature, not a cookie, so CSRF does not apply), a config class for tests or local runs (TestingConfig, DevConfig), and
+# settings files for local runs or tests.
+
+id: py-csrf-off
+language: python
+cwe: CWE-352
+base_severity: medium
+opt_in: true
+reason: >
+  The exemption or setting removes the CSRF check from every request it covers, so a
+  cookie-authenticated request from another site is accepted.
+message: >
+  CSRF protection is turned off here, so another site can submit requests as a
+  logged-in user. Keep the CSRF check on; for an API authenticated by a header token
+  (not a cookie), say so in a comment, and for a webhook verify its signature.
+opengrep:
+  patterns:
+    - pattern-either:
+        # An exempt view that knows its caller from the login cookie: an API or
+        # webhook authenticated by a key, a signed link or a signature is not
+        # exposed to CSRF, whatever its decorator.
+        - patterns:
+            - pattern-either:
+                - pattern: |
+                    @csrf_exempt
+                    def $F(...):
+                        ...
+                - patterns:
+                    - pattern: |
+                        @$CSRF.exempt
+                        def $F(...):
+                            ...
+                    # Flask-WTF's CSRFProtect, not Flask-Limiter's limiter.exempt.
+                    - metavariable-regex:
+                        metavariable: $CSRF
+                        regex: (?i)csrf
+                - pattern: |
+                    @method_decorator(csrf_exempt, ...)
+                    class $F(...):
+                        ...
+                - pattern: |
+                    @method_decorator(csrf_exempt, ...)
+                    def $F(...):
+                        ...
+            - pattern-either:
+                - pattern: |
+                    @login_required
+                    def $F(...):
+                        ...
+                - pattern: |
+                    def $F(...):
+                        ...
+                        <... $REQ.user ...>
+                        ...
+                - pattern: |
+                    def $F(...):
+                        ...
+                        <... current_user ...>
+                        ...
+                - pattern: |
+                    class $F(...):
+                        ...
+                        def $M(...):
+                            ...
+                            <... $REQ.user ...>
+                            ...
+                        ...
+                - pattern: |
+                    class $F(LoginRequiredMixin, ...):
+                        ...
+            - metavariable-regex:
+                metavariable: $F
+                regex: (?i)^(?!.*(webhook|hook|callback|notify|ipn)).*
+        - patterns:
+            - pattern: $CSRF.exempt($BP)
+            - metavariable-regex:
+                metavariable: $CSRF
+                regex: (?i)csrf
+        - pattern: $APP.config["WTF_CSRF_ENABLED"] = False
+        - pattern: $APP.config.update(..., WTF_CSRF_ENABLED=False, ...)
+        # A module setting, or one in a config class not meant for tests or local runs.
+        - patterns:
+            - pattern: WTF_CSRF_ENABLED = False
+            - pattern-not-inside: |
+                class $C(...):
+                    ...
+            - pattern-not-inside: |
+                class $C:
+                    ...
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    class $C(...):
+                        ...
+                - pattern-inside: |
+                    class $C:
+                        ...
+            - pattern: WTF_CSRF_ENABLED = False
+            - metavariable-regex:
+                metavariable: $C
+                regex: (?i)^(?!.*(test|dev|local|debug)).*
+  paths:
+    exclude:
+      - dev.py
+      - "*_dev.py"
+      - "dev_*.py"
+      - development.py
+      - "*_development.py"
+      - local.py
+      - "*_local.py"
+      - "local_*.py"
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+      - ci.py
+      - "*_ci.py"
+      - tests
+      - test
+
+fixtures:
+  vulnerable:
+    - checks/csrf_off.py
+  safe:
+    - checks/safe_csrf.py

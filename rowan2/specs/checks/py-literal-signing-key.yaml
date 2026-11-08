@@ -1,0 +1,89 @@
+# Python signing key written into the source. Anyone who can read the code (a public
+# repo, a leaked image, a former contractor) can sign session cookies, CSRF tokens and
+# JWTs the app will accept, so the key is no longer a secret. Opt in (--more-checks)
+# until measured. See docs/v2/crypto-session.md.
+#
+# Matched: Django or Flask SECRET_KEY (also JWT_SECRET_KEY) set to a string literal,
+# app.secret_key, app.config["SECRET_KEY"] and config.update(SECRET_KEY=...), and
+# jwt.encode or jwt.decode with a literal key. Not matched: a default in
+# os.getenv("SECRET_KEY", "dev") or os.environ.get(...), which most projects use for
+# local runs, an empty string, and settings files or config classes for local
+# runs, CI or tests (dev.py, ci.py, tests/, TestingConfig), where a fixed key is how
+# tests stay repeatable.
+
+id: py-literal-signing-key
+language: python
+cwe: CWE-798
+base_severity: medium
+opt_in: true
+reason: >
+  The literal is the key the framework or PyJWT signs with, so whoever reads the
+  source can forge what it signs.
+message: >
+  This signing key is written in the source, so anyone who can read the code can forge
+  sessions or tokens. Read it from the environment or a secret store
+  (os.environ["SECRET_KEY"]) and rotate the one that was committed.
+opengrep:
+  patterns:
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $NAME = "$K"
+                - pattern: $APP.config[$NAME] = "$K"
+                - pattern: $APP.config.update(..., $NAME="$K", ...)
+            - metavariable-regex:
+                metavariable: $NAME
+                regex: ^["']?(JWT_)?SECRET_KEY["']?$
+            # Not in a config class for tests or local runs (TestingConfig, DevConfig).
+            - pattern-not-inside: |
+                class $C(...):
+                    ...
+            - pattern-not-inside: |
+                class $C:
+                    ...
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    class $C(...):
+                        ...
+                - pattern-inside: |
+                    class $C:
+                        ...
+            - pattern: $NAME = "$K"
+            - metavariable-regex:
+                metavariable: $NAME
+                regex: ^(JWT_)?SECRET_KEY$
+            - metavariable-regex:
+                metavariable: $C
+                regex: (?i)^(?!.*(test|dev|local|debug|ci)).*
+        - pattern: $APP.secret_key = "$K"
+        - pattern: jwt.encode($P, "$K", ...)
+        - pattern: jwt.decode($T, "$K", ...)
+    # Not an empty string: that is "no key set", which the framework refuses.
+    - metavariable-regex:
+        metavariable: $K
+        regex: .
+  paths:
+    exclude:
+      - dev.py
+      - "*_dev.py"
+      - "dev_*.py"
+      - development.py
+      - "*_development.py"
+      - local.py
+      - "*_local.py"
+      - "local_*.py"
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+      - ci.py
+      - "*_ci.py"
+      - tests
+      - test
+
+fixtures:
+  vulnerable:
+    - checks/literal_signing_key.py
+  safe:
+    - checks/safe_signing_key.py

@@ -66,6 +66,7 @@ rowan scan PATH --fail-on high           # CI: exit 1 on a high or critical find
 rowan scan PATH --diff origin/main       # only findings touching changed lines
 rowan scan PATH --sca                    # also check dependencies for known vulnerabilities
 rowan scan PATH --authz                  # also check web routes for missing permission checks
+rowan scan PATH --more-checks            # also run setting checks still being measured
 rowan scan PATH --exclude tests          # leave paths out (repeatable glob)
 rowan scan PATH --python .venv/bin/python  # follow calls into installed packages (Rowan runs it)
 rowan check-model model.pt               # one model file, without loading it

@@ -112,7 +112,7 @@ def test_fixture_files_must_exist(tmp_path):
 
 
 def test_shipped_specs_name_existing_fixtures():
-    load_rules(fixtures=FIXTURES_DIR)
+    load_rules(fixtures=FIXTURES_DIR, opt_in=True)
 
 
 def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
@@ -134,7 +134,7 @@ def test_every_shipped_spec_entry_is_used_reasoned_and_unique():
     coverage is already enforced end to end by test_vulnerable_fixture_found
     and test_safe_fixture_clean.
     """
-    rules = load_rules(fixtures=FIXTURES_DIR)
+    rules = load_rules(fixtures=FIXTURES_DIR, opt_in=True)
     ids = [s.id for s in rules.sources] + [s.id for s in rules.sanitizers]
     ids += [c.id for c in rules.classes] + [c.id for c in rules.checks]
     assert len(ids) == len(set(ids)), (
@@ -288,13 +288,13 @@ needs_langserver = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def fixture_scan():
-    rules = load_rules()
+    rules = load_rules(opt_in=True)
     return rules, scan(FIXTURES_DIR, rules)
 
 
 def _fixture_cases(kind: str):
     cases = []
-    rules = load_rules()
+    rules = load_rules(opt_in=True)
     for cls in [*rules.classes, *rules.checks]:
         for rel in getattr(cls.fixtures, kind):
             path = rel if kind != "pending" else rel.path
@@ -846,3 +846,10 @@ def test_discovery_leaves_out_excluded_paths(tmp_path):
     assert len(opengrep.discover(tmp_path, {"python"})[1]) == 5  # and none after
     with opengrep.excluding(["./tests/"]):  # spelled as a shell path
         assert "tests/test_app.py" not in opengrep.discover(tmp_path, {"python"})[1]
+
+
+def test_opt_in_checks_run_only_when_asked():
+    every = load_rules(opt_in=True).checks
+    default = load_rules().checks
+    assert any(c.opt_in for c in every), "no opt-in check to test"
+    assert [c.id for c in default] == [c.id for c in every if not c.opt_in]

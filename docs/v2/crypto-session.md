@@ -1,6 +1,6 @@
 # Crypto and session checks
 
-Status: spec, 2026-11-08. Phase 1 built and measured (py-jwt-unverified, py-weak-password-hash, py-predictable-secret). Phase 2 started: py-tls-verify-off, py-session-cookie-flags and py-session-cookie-settings built, measured, on by default.
+Status: spec, 2026-11-08. Phase 1 built and measured (py-jwt-unverified, py-weak-password-hash, py-predictable-secret). Phase 2 built: py-tls-verify-off, py-session-cookie-flags and py-session-cookie-settings on by default; py-literal-signing-key, py-secret-compare-eq, py-token-in-url and py-csrf-off opt in (`--more-checks`).
 
 ## The gap
 
@@ -230,6 +230,27 @@ Phase 2 (checks-only run, same benchmarks and apps):
   py-session-cookie-settings, which skips settings files for local runs (dev.py,
   local.py, test settings): Secure off there is how a project serves
   http://localhost. Same results on the suites and apps after both.
+
+Opt-in checks (`--more-checks`, `opt_in: true` in the spec; `load_rules()` leaves
+them out unless asked, so the MCP server and self-test never run them):
+
+* First run on the ten apps: about 170 findings, nearly all py-secret-compare-eq
+  (SQLAlchemy `Model.api_key == x` lookups, asserts in tests, enum compares such as
+  `token_type == TokenType.access_token`, fields like `access_token_revoked_at == 0`)
+  and 21 py-csrf-off on healthchecks (API, ping and webhook views authenticated by a
+  key or signed link, not the login cookie).
+* Fixes, each for that reason: a compare side must end in the secret's name and not
+  be a class attribute or a call's result; database filters, asserts and test files
+  are skipped; `digest` dropped. An exempt view counts only if it uses the logged-in
+  user (request.user, current_user, @login_required, LoginRequiredMixin). Signing
+  keys in config classes or settings files for tests, CI or local runs are skipped
+  (CTFd TestingConfig, babybuddy settings/ci.py).
+* After: 10 py-secret-compare-eq, 7 of them plausible timing compares of an API key
+  or signature (redash `signature == calculated_signature` twice and two api_key
+  compares, healthchecks api_key, open-webui app signature, larchway reset secret)
+  and 3 not (open-webui cache check, two polar config compares). One py-token-in-url
+  (redash `?api_key=`, real) and one py-csrf-off (redash `csrf.exempt(blueprint)`).
+  0 py-literal-signing-key. The leads are not reported anywhere.
 
 ## Steps
 

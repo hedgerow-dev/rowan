@@ -51,6 +51,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--exclude GLOB` | Leave out paths matching GLOB: the repo-relative path or a directory on it (`tests`, `*_pb2.py`, `src/gen/*`). Repeatable. Excluded files are not scanned and not counted. |
 | `--diff BASE` | Only report problems on lines changed since git ref BASE ([below](#in-a-pull-request)). |
 | `--authz` | Also check web routes for missing permission checks ([section 7](#7-what-rowan-covers-today)). Medium at most. |
+| `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs and CSRF protection turned off. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, or the engine failed).
