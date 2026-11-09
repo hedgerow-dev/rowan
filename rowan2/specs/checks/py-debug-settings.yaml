@@ -1,0 +1,50 @@
+# Django settings module with DEBUG = True (see py-debug-mode for why). On by
+# default.
+#
+# Matched: a module-level DEBUG = True in a settings file (settings.py, or any file
+# in a settings/ folder). A value from the environment or a variable is not
+# matched. Settings files for local runs and tests are skipped (dev.py, local.py,
+# test settings and the like), as for py-session-cookie-settings.
+
+id: py-debug-settings
+language: python
+cwe: CWE-215
+base_severity: medium
+reason: >
+  With DEBUG on, Django answers every error with a page holding the traceback, the
+  local variables and the settings, and serves the URL list on a 404.
+message: >
+  These settings turn Django's DEBUG on, so every error page shows tracebacks,
+  local variables and settings to whoever caused it. Read DEBUG from the
+  environment, off by default, and turn it on only for local runs.
+opengrep:
+  patterns:
+    - pattern: DEBUG = True
+    - pattern-not-inside: |
+        class $C:
+          ...
+    - pattern-not-inside: |
+        def $F(...):
+          ...
+  paths:
+    include:
+      - settings.py
+      - "settings/*.py"
+    exclude:
+      - dev.py
+      - "*_dev.py"
+      - "dev_*.py"
+      - development.py
+      - local.py
+      - "*_local.py"
+      - "local_*.py"
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+
+fixtures:
+  vulnerable:
+    - checks/debug/settings/settings.py
+  safe:
+    - checks/debug/settings/local.py

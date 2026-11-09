@@ -1,0 +1,84 @@
+# Python exception details sent back to the client. The source is a broad catch's
+# exception or a traceback helper (the exception kind), not attacker input; the
+# sink is what the client receives: a response body, an HTTP error's detail, or a
+# value returned from a route. See docs/v2/data-exposure.md.
+#
+# A narrow catch (except ValueError as e) is not a source: its message is written
+# for the user, as in a form's "invalid date". Logging the exception is not a sink.
+
+id: py-error-exposure
+language: python
+cwe: CWE-209
+base_severity: low
+sink_class: error-detail
+source_kinds: [exception]
+message: >
+  The details of a caught exception are sent to the client, which can show
+  queries, file paths, library versions or the stack. Log the exception on the
+  server and answer with a fixed message (and an id to find the log line).
+
+sinks:
+  - id: response-body
+    reason: >
+      These build the response the client receives: Flask's jsonify, Response and
+      make_response, Django's HttpResponse and JsonResponse, Starlette's and
+      FastAPI's responses, and Django REST Framework's Response.
+    opengrep:
+      pattern-either:
+        - pattern: flask.jsonify(...)
+        - pattern: flask.make_response(...)
+        - pattern: flask.Response(...)
+        - pattern: django.http.HttpResponse(...)
+        - pattern: django.http.JsonResponse(...)
+        - pattern: django.http.HttpResponseServerError(...)
+        - pattern: django.http.HttpResponseBadRequest(...)
+        - pattern: starlette.responses.$R(...)
+        - pattern: fastapi.responses.$R(...)
+        - pattern: rest_framework.response.Response(...)
+
+  - id: http-error-detail
+    reason: >
+      FastAPI's and Starlette's HTTPException send their detail to the client as
+      the JSON body, and Flask's abort puts its description in the error page.
+    opengrep:
+      pattern-either:
+        - pattern: fastapi.HTTPException(..., detail=$D, ...)
+        - pattern: fastapi.HTTPException($C, $D, ...)
+        - pattern: starlette.exceptions.HTTPException(..., detail=$D, ...)
+        - pattern: starlette.exceptions.HTTPException($C, $D, ...)
+        - pattern: flask.abort($C, $D, ...)
+        - pattern: flask.abort(..., description=$D, ...)
+
+  - id: route-return
+    reason: >
+      Flask sends a view's return value as the response, and FastAPI encodes a
+      route's return value as the JSON body. A route is a function under an
+      $APP.route, get, post, put, patch or delete decorator.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                @$APP.$ROUTE(...)
+                def $VIEW(...):
+                  ...
+            - pattern-inside: |
+                @$APP.$ROUTE(...)
+                async def $VIEW(...):
+                  ...
+        - metavariable-regex:
+            metavariable: $ROUTE
+            regex: ^(route|get|post|put|patch|delete)$
+        - pattern-either:
+            - pattern: return $BODY
+            - pattern: return $BODY, $STATUS
+        # A returned response object is already a response-body sink: one finding.
+        - metavariable-regex:
+            metavariable: $BODY
+            regex: ^(?!(\w+\.)*(jsonify|make_response|Response|JsonResponse|JSONResponse|HTMLResponse|PlainTextResponse|HttpResponse\w*)\()
+        - focus-metavariable: $BODY
+
+fixtures:
+  vulnerable:
+    - exposure/error_exposure.py
+  safe:
+    - exposure/safe_errors.py

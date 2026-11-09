@@ -47,6 +47,8 @@ SOURCE_WORDS = {
     "config": "configuration",
     "store": "stored data",
     "weak_random": "a predictable random generator",
+    "exception": "a caught exception's details",
+    "credential": "a password, key or token",
 }
 
 
@@ -196,8 +198,8 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error."""
     "--more-checks",
     is_flag=True,
     help="Also run the setting checks still being measured on real code: literal "
-    "signing keys, secrets compared with ==, tokens in URLs and CSRF protection turned "
-    "off. Medium severity at most.",
+    "signing keys, secrets compared with ==, tokens in URLs, CSRF protection turned "
+    "off and user records sent whole. Medium severity at most.",
 )
 @click.option(
     "--python",

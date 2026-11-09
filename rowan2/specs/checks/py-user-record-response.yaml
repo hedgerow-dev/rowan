@@ -1,0 +1,82 @@
+# Python user record serialised whole, so its password hash, flags and tokens leave
+# the server. See docs/v2/data-exposure.md.
+#
+# Matched: a Django REST Framework ModelSerializer for User (or get_user_model())
+# with fields = "__all__" and no write_only setting for the password; and a user
+# turned into a dict whole (model_to_dict(user), user.__dict__, User.objects.values()
+# with no field list, serializers.serialize(..., User.objects...)) inside a response.
+# Not matched: a FastAPI route returning an ORM user without a response_model, since
+# the model's fields live in another file.
+
+id: py-user-record-response
+language: python
+cwe: CWE-213
+base_severity: medium
+opt_in: true
+reason: >
+  Django's User row holds the password hash, is_superuser and is_staff, and a
+  serializer or dict built from every field sends them to the client.
+message: >
+  A user record is sent to the client with every field, including its password
+  hash. List the fields the client needs (fields = ["id", "username"]), or mark
+  the password write_only.
+opengrep:
+  pattern-either:
+    - patterns:
+        - pattern: |
+            class $S(...):
+              ...
+              class Meta:
+                ...
+                model = $M
+                ...
+                fields = "__all__"
+                ...
+        - pattern-not: |
+            class $S(...):
+              ...
+              class Meta:
+                ...
+                extra_kwargs = {..., "password": {..., "write_only": True, ...}, ...}
+                ...
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^([\w.]*\.)?(User|get_user_model\(\))$
+    - patterns:
+        - pattern-either:
+            - pattern-inside: django.http.JsonResponse(...)
+            - pattern-inside: flask.jsonify(...)
+            - pattern-inside: rest_framework.response.Response(...)
+            - pattern-inside: return ...
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: django.forms.models.model_to_dict($U)
+                    - pattern: $U.__dict__
+                    - pattern: vars($U)
+                - metavariable-regex:
+                    metavariable: $U
+                    regex: (?i)^([\w.]*\.)?\w*user$
+            - patterns:
+                - pattern-either:
+                    - pattern: $M.objects.values()
+                    - pattern: $M.objects.$Q(...).values()
+                    - pattern: django.core.serializers.serialize($F, $M.objects.$Q(...), ...)
+                # Inside each branch: an unbound metavariable drops the branch.
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^([\w.]*\.)?(User|get_user_model\(\))$
+  paths:
+    exclude:
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+      - tests
+      - test
+
+fixtures:
+  vulnerable:
+    - checks/user_record_response.py
+  safe:
+    - checks/safe_user_record.py

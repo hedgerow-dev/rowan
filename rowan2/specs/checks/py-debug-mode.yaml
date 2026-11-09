@@ -1,0 +1,57 @@
+# Python app started with a debug switch that answers requests with tracebacks or a
+# code console. See docs/v2/data-exposure.md. On by default.
+#
+# Matched: Flask's or Werkzeug's dev server run with the debugger on and bound to
+# all interfaces (app.run(debug=True, host="0.0.0.0"), run_simple("0.0.0.0", ...,
+# use_debugger=True)), and FastAPI(debug=True) or Starlette(debug=True). The dev
+# server with the debugger on 127.0.0.1, its default, is the normal local loop and
+# is not matched. Django's DEBUG setting is py-debug-settings. Files for local runs
+# and tests are skipped.
+
+id: py-debug-mode
+language: python
+cwe: CWE-489
+base_severity: medium
+reason: >
+  On 0.0.0.0 the Werkzeug debugger's console is reachable from the network,
+  guarded only by a PIN derived from machine details, and FastAPI and Starlette in
+  debug mode send the full traceback with every unhandled error.
+message: >
+  This app runs in debug mode where others can reach it: the Werkzeug debugger
+  runs Python for whoever unlocks it, and FastAPI and Starlette send tracebacks to
+  the client. Take debug from the environment and leave it off in production.
+opengrep:
+  pattern-either:
+    - patterns:
+        - pattern-either:
+            - pattern: $APP.run(..., debug=True, ..., host="$H", ...)
+            - pattern: $APP.run(..., host="$H", ..., debug=True, ...)
+            - pattern: $APP.run("$H", $PORT, True, ...)
+            - pattern: werkzeug.serving.run_simple("$H", ..., use_debugger=True, ...)
+            - pattern: werkzeug.serving.run_simple(..., use_debugger=True, ..., hostname="$H", ...)
+            - pattern: werkzeug.serving.run_simple(..., hostname="$H", ..., use_debugger=True, ...)
+        - metavariable-regex:
+            metavariable: $H
+            regex: ^(0\.0\.0\.0|::)$
+    - pattern: fastapi.FastAPI(..., debug=True, ...)
+    - pattern: starlette.applications.Starlette(..., debug=True, ...)
+  paths:
+    exclude:
+      - dev.py
+      - "*_dev.py"
+      - "dev_*.py"
+      - development.py
+      - local.py
+      - "*_local.py"
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+      - tests
+      - test
+
+fixtures:
+  vulnerable:
+    - checks/debug/debug_mode.py
+  safe:
+    - checks/debug/safe_debug.py

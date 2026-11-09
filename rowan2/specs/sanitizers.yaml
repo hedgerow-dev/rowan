@@ -1177,3 +1177,60 @@ sanitizers:
                   metavariable: $B
                   patterns:
                     - pattern: '"=~/^(.*[\/:])?$/"'
+
+  - id: py-secret-masked
+    language: python
+    clears: [log]
+    reason: >
+      A length, a truth test, a short slice and a hash say something about a
+      secret without being it, and a function named mask, redact, obfuscate or
+      censor is how code writes a secret's last characters into a log line.
+    opengrep:
+      pattern-either:
+        - pattern: len(...)
+        - pattern: bool(...)
+        - pattern: $X is None
+        - pattern: $X is not None
+        - pattern: $X[:$N]
+        - pattern: $X[-$N:]
+        - pattern: hashlib.$H(...)
+        - patterns:
+            - pattern: $F(...)
+            - metavariable-regex:
+                metavariable: $F
+                regex: (?i)(mask|redact|obfuscat|censor|anonymi)
+
+  - id: py-call-result-not-secret
+    language: python
+    clears: [log]
+    reason: >
+      What a call returns is not the secret passed into it: a request sent with an
+      API key returns the server's answer, and a user built from a password is a
+      user. Without this, every response and object downstream of a key reaches
+      the log as that key. Calls that keep the text (str, repr, format, join,
+      json.dumps, dict and list, and the string methods) still carry it, as do
+      logging calls, which are the sinks.
+    opengrep:
+      patterns:
+        - pattern: $F(...)
+        - metavariable-regex:
+            metavariable: $F
+            regex: ^(?!(str|repr|dict|list|tuple|json\.dumps|[\w.]*\.(format|join|strip|lstrip|rstrip|lower|upper|encode|decode|replace|copy|items|values)|[\w.]*\b_?(log|logger|logging|LOG|LOGGER)\.\w+|logging\.\w+)$)
+
+  - id: py-attribute-of-secret
+    language: python
+    clears: [log]
+    reason: >
+      A record named for a token (a refresh_token row, an access_token model)
+      has fields that are not the token: its id, client_id, scope or expiry. An
+      attribute read counts as the secret only when the attribute itself has a
+      secret's name, is how a wrapper hands out its value (form.password.data,
+      SecretStr.get_secret_value()), or is a string method that keeps the text
+      (password.strip()).
+    opengrep:
+      patterns:
+        - pattern: $X.$A
+        - metavariable-regex:
+            metavariable: $A
+            regex: (?i)^(?!(\w*_)?(password|passwd|secret|secret_?key|api_?key|client_?secret|private_?key|(access|refresh|auth|id|bearer)_?token)$|(data|value|get_secret_value|plain|strip|lstrip|rstrip|lower|upper|encode|decode|replace|format|split)$)
+

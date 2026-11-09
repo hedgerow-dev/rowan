@@ -27,6 +27,60 @@ sources:
         - pattern: uuid.uuid3(...)
         - pattern: uuid.uuid5(...)
 
+  - id: py-broad-exception
+    kind: exception
+    language: python
+    reason: >
+      A handler that catches Exception or BaseException gets whatever failed: a
+      database error quoting the query, an OS error naming a path, a library
+      error with its version. A narrow catch (except ValueError as e) is left
+      out, since its message is usually written for the user. The traceback
+      helpers return the whole stack as text.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    try:
+                      ...
+                    except Exception as $E:
+                      ...
+                - pattern-inside: |
+                    try:
+                      ...
+                    except BaseException as $E:
+                      ...
+            - pattern: $E
+        - pattern: traceback.format_exc(...)
+        - pattern: traceback.format_exception(...)
+        - pattern: traceback.format_tb(...)
+        - pattern: sys.exc_info()
+
+  - id: py-credential-value
+    kind: credential
+    language: python
+    reason: >
+      A value whose own name says it is a password, API key, client secret,
+      private key or a qualified token: a variable or parameter, an attribute
+      (form.password, settings.SECRET_KEY), a dict key or a .get() key. The name
+      must end in the word, so password_hash, api_key_id and token counts do
+      not match, nor flags such as has_api_key or requires_password, and a bare
+      `token` is left out: AI code logs token counts.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $V
+            - metavariable-regex:
+                metavariable: $V
+                regex: (?i)^([A-Za-z_][\w]*\.)*(?!(is|has|use|uses|need|needs|require|requires|with|no|show|validate|check|verify)_)(\w*_)?(password|passwd|secret|secret_?key|api_?key|client_?secret|private_?key|(access|refresh|auth|id|bearer)_?token)$
+        - patterns:
+            - pattern-either:
+                - pattern: $M[$K]
+                - pattern: $M.get($K, ...)
+            - metavariable-regex:
+                metavariable: $K
+                regex: (?i)^["'](?!(is|has|use|uses|need|needs|require|requires|with|no|show|validate|check|verify)_)(\w*_)?(password|passwd|secret|secret_?key|api_?key|client_?secret|private_?key|(access|refresh|auth|id|bearer)_?token)["']$
+
   - id: py-flask-request
     kind: http_input
     language: python

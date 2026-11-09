@@ -246,7 +246,9 @@
         "file",
         "config",
         "store",
-        "weak_random"
+        "weak_random",
+        "exception",
+        "credential"
       ],
       "title": "SourceKind",
       "type": "string"

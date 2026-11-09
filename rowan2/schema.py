@@ -31,6 +31,11 @@ class SourceKind(str, Enum):
     # Not attacker input: a predictable generator (random, uuid1) whose output an
     # attacker can guess, so a secret made from it is the weakness.
     weak_random = "weak_random"
+    # Not attacker input either: the details of a caught exception, or a password,
+    # key or token the app holds. Each is the weakness when it reaches the wrong
+    # place (a response, a log).
+    exception = "exception"
+    credential = "credential"
 
 
 class EvidenceTier(str, Enum):
