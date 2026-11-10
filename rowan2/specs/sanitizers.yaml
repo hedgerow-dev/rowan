@@ -20,7 +20,7 @@ sanitizers:
 
   - id: py-constant-map-lookup
     language: python
-    clears: [code, sql]
+    clears: [code, sql, config, regex]
     reason: >
       Looking input up in a module-level dict literal with an UPPER_CASE
       name, such as SORT_COLUMNS[request.args["sort"]], returns one of the
@@ -28,7 +28,8 @@ sanitizers:
       table name that cannot be a bound parameter. Opengrep taints a
       subscript through its index, so without this the lookup result stays
       tainted. Plugin loaders use the same shape to allowlist a module name
-      before importlib.import_module. `.get` counts too, but only with no
+      before importlib.import_module, and settings pages to allowlist the
+      setting a request may change. `.get` counts too, but only with no
       default or a constant one, since a tainted default would pass through.
     opengrep:
       patterns:
@@ -1234,3 +1235,49 @@ sanitizers:
             metavariable: $A
             regex: (?i)^(?!(\w*_)?(password|passwd|secret|secret_?key|api_?key|client_?secret|private_?key|(access|refresh|auth|id|bearer)_?token)$|(data|value|get_secret_value|plain|strip|lstrip|rstrip|lower|upper|encode|decode|replace|format|split)$)
 
+  - id: py-re-escape
+    language: python
+    clears: [regex]
+    reason: >
+      re.escape (and regex.escape) backslash-escapes every metacharacter, so the
+      result matches the input as literal text and cannot backtrack.
+    opengrep:
+      pattern-either:
+        - pattern: re.escape(...)
+        - pattern: regex.escape(...)
+
+  - id: py-pydantic-dump-keys
+    language: python
+    clears: [config]
+    reason: >
+      The keys of a pydantic model's model_dump() or dict() are the field names
+      its class declares, so the key variable of a loop over them (for field,
+      value in body.model_dump().items(): setattr(settings, field, value))
+      names only settings the schema names. Only that loop variable is cleared:
+      the values, and anything read from the dump by subscript, stay input.
+      Django's QueryDict has a dict() too, with the client's keys, so POST and
+      GET receivers are left out. Known gap: a model declared with
+      extra="allow" also dumps keys the client added.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                for $K, $V in $M.model_dump(...).items():
+                  ...
+            - pattern-inside: |
+                for $K, $V in $M.dict(...).items():
+                  ...
+            - pattern-inside: |
+                $D = $M.model_dump(...)
+                ...
+                for $K, $V in $D.items():
+                  ...
+            - pattern-inside: |
+                $D = $M.dict(...)
+                ...
+                for $K, $V in $D.items():
+                  ...
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?!.*\.(POST|GET)$)
+        - pattern: $K

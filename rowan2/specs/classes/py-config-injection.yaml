@@ -1,0 +1,71 @@
+# Python setting chosen by input. The sink is the place that decides WHICH setting is
+# written: an environment variable's name, a config key, or a whole dict merged into
+# the environment or the app's config. An environment name from input can set
+# LD_PRELOAD or PYTHONPATH for every child process, and a config dict can replace
+# SECRET_KEY or turn debug on. See docs/v2/untrusted-code-dos.md.
+#
+# A fixed key with a value from input (an admin page saving an API key into
+# app.config["SMTP_HOST"]) is not matched: the code chose the setting.
+
+id: py-config-injection
+language: python
+cwe: CWE-15
+base_severity: high
+sink_class: config
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input chooses which setting is written, so it can change any of them
+  (LD_PRELOAD, PYTHONPATH, SECRET_KEY, DEBUG). Write only settings named in the
+  code: look the name up in an allow-list and reject the rest.
+
+sinks:
+  - id: environ-key
+    reason: >
+      The key of an os.environ write, os.putenv or os.environ.setdefault names the
+      variable, and os.environ.update merges every key of the dict it is given.
+      Child processes inherit the result.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: os.environ[$KEY] = $V
+            - pattern: os.putenv($KEY, $V)
+            - pattern: os.environ.setdefault($KEY, $V)
+            - pattern: os.environ.update($KEY, ...)
+        - focus-metavariable: $KEY
+
+  - id: app-config-key
+    reason: >
+      Flask's app.config (and current_app.config) holds SECRET_KEY, DEBUG and the
+      session settings. A key from input, or a dict from input passed to update or
+      from_mapping, writes any of them.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $APP.config[$KEY] = $V
+            - pattern: $APP.config.update($KEY, ...)
+            - pattern: $APP.config.from_mapping($KEY, ...)
+        # A Flask app by name: many other objects have a .config (a model, a
+        # pipeline, an API client) that holds no secrets or debug switches.
+        - metavariable-regex:
+            metavariable: $APP
+            regex: (?i)^([\w.]*\.)?_?(app|current_app|application|flask_app)$
+        - focus-metavariable: $KEY
+
+  - id: settings-setattr
+    reason: >
+      setattr with a name from input on an object named settings or config (Django's
+      settings, a pydantic settings object, an app's config) writes whichever
+      attribute the input names.
+    opengrep:
+      patterns:
+        - pattern: setattr($OBJ, $KEY, $V)
+        - metavariable-regex:
+            metavariable: $OBJ
+            regex: (?i)^([\w.]*\.)?_?(settings|config|cfg|conf)$
+        - focus-metavariable: $KEY
+
+fixtures:
+  vulnerable:
+    - config/http_config_write.py
+  safe:
+    - config/safe_config.py

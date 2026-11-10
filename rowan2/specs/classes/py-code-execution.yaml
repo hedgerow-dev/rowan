@@ -116,6 +116,73 @@ sinks:
             - pattern: sympy.S($EXPR, ...)
         - focus-metavariable: $EXPR
 
+  - id: remote-code-model
+    reason: >
+      With trust_remote_code on (True, or a setting that may be True),
+      transformers, datasets and
+      sentence-transformers download the Python files in the named Hub repo
+      and import them, so whoever picks the name picks the code that runs.
+      Only the name is the sink; without trust_remote_code these loaders read
+      weights and config only.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $CLS.from_pretrained($NAME, ..., trust_remote_code=$T, ...)
+            - pattern: $CLS.from_pretrained(..., pretrained_model_name_or_path=$NAME, ..., trust_remote_code=$T, ...)
+            - pattern: $CLS.from_pretrained(..., trust_remote_code=$T, ..., pretrained_model_name_or_path=$NAME, ...)
+            - pattern: transformers.pipeline($TASK, $NAME, ..., trust_remote_code=$T, ...)
+            - pattern: transformers.pipeline(..., model=$NAME, ..., trust_remote_code=$T, ...)
+            - pattern: transformers.pipeline(..., trust_remote_code=$T, ..., model=$NAME, ...)
+            - pattern: datasets.load_dataset($NAME, ..., trust_remote_code=$T, ...)
+            - pattern: sentence_transformers.SentenceTransformer($NAME, ..., trust_remote_code=$T, ...)
+        # A flag from settings counts: when it is on, the name picks the code.
+        - metavariable-regex:
+            metavariable: $T
+            regex: ^(?!(False|None|0)$)
+        - focus-metavariable: $NAME
+
+  - id: torch-hub-load
+    reason: >
+      torch.hub.load downloads the named GitHub repo (or reads a local one)
+      and imports its hubconf.py, so the repo argument picks the code that
+      runs. PyTorch documents it as running the repo's code.
+    opengrep:
+      patterns:
+        - pattern: torch.hub.load($REPO, ...)
+        - focus-metavariable: $REPO
+
+  - id: package-install
+    reason: >
+      Installing a package runs its build code (setup.py, a build backend),
+      so a package name, path or URL chosen by input runs that code. These
+      are list-form calls, which py-command-injection leaves out because no
+      shell is involved. The whole argument list is the sink.
+    opengrep:
+      patterns:
+        # <... ...> also matches the list inside a concatenation:
+        # [sys.executable, "-m", "pip", "install"] + packages.
+        - pattern-either:
+            - patterns:
+                - pattern: subprocess.$FUNC($ARGS, ...)
+                - metavariable-pattern:
+                    metavariable: $ARGS
+                    pattern-either:
+                      - pattern: '<... ["pip", "install", ...] ...>'
+                      - pattern: '<... ["pip3", "install", ...] ...>'
+                      - pattern: '<... [$PY, "-m", "pip", "install", ...] ...>'
+                      - pattern: '<... ["uv", "pip", "install", ...] ...>'
+                      - pattern: '<... ["uv", "add", ...] ...>'
+            # pip's own entry point takes the arguments without the program
+            # name. With subprocess, ["install", ...] is the Unix file copier.
+            - patterns:
+                - pattern-either:
+                    - pattern: pip.main($ARGS, ...)
+                    - pattern: pip._internal.main($ARGS, ...)
+                - metavariable-pattern:
+                    metavariable: $ARGS
+                    pattern: '<... ["install", ...] ...>'
+        - focus-metavariable: $ARGS
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -132,9 +199,12 @@ fixtures:
     - code/tool_fastmcp_sympy.py
     - code/llm_google_adk_eval.py
     - code/llm_http_openai_compatible.py
+    - code/http_remote_code_load.py
+    - code/tool_package_install.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py
     - code/safe_allowlisted_module.py
     - code/safe_allowlisted_module_subscript.py
     - code/safe_unrelated_receivers.py
+    - code/safe_remote_code.py

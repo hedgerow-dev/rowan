@@ -1,0 +1,46 @@
+# Python regular expression built from input. Python's re engine backtracks, so a
+# pattern such as (a+)+$ run against a short string takes minutes and holds the
+# worker: one request is a denial of service. The sink is the pattern argument, not
+# the text searched. See docs/v2/untrusted-code-dos.md.
+#
+# re.escape makes input a literal and clears it (see sanitizers.yaml). The google-re2
+# module does not backtrack and is not a sink.
+
+id: py-regex-injection
+language: python
+cwe: CWE-1333
+base_severity: medium
+sink_class: regex
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input is used as a regular expression, so a crafted pattern can keep
+  this worker busy for minutes. Wrap the input in re.escape to match it literally,
+  or use a non-backtracking engine (google-re2) if users must write patterns.
+
+sinks:
+  - id: re-pattern
+    reason: >
+      The first argument of these re functions (and the same ones in the regex
+      module) is compiled and run as a pattern.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: re.$F($PATTERN, ...)
+            # Only the imported module: `regex` is also what code calls a
+            # compiled pattern, whose first argument is the text searched.
+            - patterns:
+                - pattern-inside: |
+                    import regex
+                    ...
+                - pattern: regex.$F($PATTERN, ...)
+        - metavariable-regex:
+            metavariable: $F
+            regex: ^(compile|search|match|fullmatch|findall|finditer|sub|subn|split)$
+        - focus-metavariable: $PATTERN
+
+fixtures:
+  vulnerable:
+    - regex/http_regex_search.py
+    - regex/tool_regex_grep.py
+  safe:
+    - regex/safe_regex.py

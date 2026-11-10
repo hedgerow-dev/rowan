@@ -1,0 +1,46 @@
+# Python model or dataset loaded with trust_remote_code=True and no pinned revision.
+# The Python files in the Hub repo are imported on every load, and without a commit
+# hash whoever controls the repo (its owner, or someone who took over the account)
+# can change that code later. See docs/v2/untrusted-code-dos.md.
+#
+# Matched: trust_remote_code=True with no revision= in the same call, or in the
+# same kwargs dict (model_kwargs={"trust_remote_code": True}). Pinning a
+# revision makes the code the code that was reviewed, so it is not matched. A name
+# chosen by input is the py-code-execution remote-code-model sink.
+
+id: py-trust-remote-code
+language: python
+cwe: CWE-829
+base_severity: medium
+reason: >
+  trust_remote_code=True imports the repo's own Python, and an unpinned load takes
+  whatever the repo holds at that moment.
+message: >
+  This load runs the model repo's own Python with no pinned revision, so a later
+  change to the repo runs on this host. Pass revision="<commit hash>" of the code
+  you reviewed, or drop trust_remote_code if the model has a native class.
+opengrep:
+  pattern-either:
+    - patterns:
+        - pattern: $F(..., trust_remote_code=True, ...)
+        - pattern-not: $F(..., revision=$R, ...)
+        - pattern-not: $F(..., code_revision=$R, ...)
+    # The same flag passed on in a kwargs dict, as LangChain's and
+    # sentence-transformers' wrappers take it (model_kwargs={...}).
+    - patterns:
+        - pattern: '{..., "trust_remote_code": True, ...}'
+        - pattern-not: '{..., "revision": $R, ...}'
+  paths:
+    exclude:
+      - "test*.py"
+      - "*_test.py"
+      - "*_tests.py"
+      - conftest.py
+      - tests
+      - test
+
+fixtures:
+  vulnerable:
+    - checks/remote/trust_remote_code.py
+  safe:
+    - checks/remote/safe_trust_remote_code.py
