@@ -72,7 +72,14 @@ from rowan2.resolve_py import (
     _unsubscript,
     run_target,
 )
-from rowan2.rules import OPENGREP_LANGUAGES, BugClass, RuleSet, Sink, _NoAliasDumper
+from rowan2.rules import (
+    OPENGREP_LANGUAGES,
+    PROPAGATORS,
+    BugClass,
+    RuleSet,
+    Sink,
+    _NoAliasDumper,
+)
 from rowan2.schema import (
     Assumption,
     EvidenceTier,
@@ -549,6 +556,8 @@ def _rule(
     patterns += extra
     if patterns:
         rule["pattern-sanitizers"] = patterns
+    if cls.language in PROPAGATORS:
+        rule["pattern-propagators"] = [dict(p) for p in PROPAGATORS[cls.language]]
     return rule
 
 
@@ -819,6 +828,73 @@ def _innermost(node: list) -> dict:
     return data[0] if tag == "CliLoc" else _innermost(data[2])
 
 
+def _is_expression(text: bytes) -> bool:
+    try:
+        ast.parse(text.strip(), mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _trace_span(root: Path, loc: dict, texts: dict[str, bytes], done: dict) -> tuple[str, int, int]:
+    """(file, start, end) of a trace location, with its parentheses made whole.
+
+    In Python, Opengrep's trace leaves out a parenthesis the expression begins or
+    ends with: it gives `x or "").strip()` for `(x or "").strip()` and `"-" * (n` for
+    `"-" * (n)`. A search result keeps it, and so do the syntax trees the walk matches
+    spans against, so such a return value, argument or real source matched nothing
+    and the flow through it was lost. Each unmatched parenthesis inside the span is
+    given back its partner just outside it.
+
+    The count below does not know comments or triple quotes, so its answer is taken
+    only when the span as given is no expression and the wider one is."""
+    path, start, end = key = (loc["path"], loc["start"]["offset"], loc["end"]["offset"])
+    if not path.endswith(".py"):
+        return key
+    if key in done:
+        return done[key]
+    if path not in texts:
+        texts[path] = opengrep.read_source(root / path, root) or b""
+    data = texts[path]
+    done[key] = key
+    if _is_expression(data[start:end]):
+        return key
+    opened = closed = 0  # unmatched "(" and ")" inside the span
+    quote = None
+    i = start
+    while i < min(end, len(data)):
+        c = data[i : i + 1]
+        if quote:
+            if c == b"\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in (b"'", b'"'):
+            quote = c
+        elif c == b"(":
+            opened += 1
+        elif c == b")":
+            opened, closed = (opened - 1, closed) if opened else (0, closed + 1)
+        i += 1
+    for _ in range(closed):
+        k = start - 1
+        while k >= 0 and data[k : k + 1].isspace():
+            k -= 1
+        if k < 0 or data[k : k + 1] != b"(":
+            break
+        start = k
+    for _ in range(opened):
+        k = end
+        while data[k : k + 1].isspace():
+            k += 1
+        if data[k : k + 1] != b")":
+            break
+        end = k + 1
+    if (start, end) != key[1:] and _is_expression(data[start:end]):
+        done[key] = (path, start, end)
+    return done[key]
+
+
 @dataclass(frozen=True)
 class _Hit:
     cls: str
@@ -889,6 +965,8 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
                 return None
             results += out.get("results", [])
     hits, kinds = [], {}
+    texts: dict[str, bytes] = {}  # the files read for _trace_span, and its answers
+    spans: dict[tuple[str, int, int], tuple[str, int, int]] = {}
     for r in results:
         meta = r["extra"]["metadata"]
         if "rowan_kind" in meta:
@@ -896,9 +974,8 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
             kinds.setdefault(at, set()).add(SourceKind(meta["rowan_kind"]))
             continue
         trace = r["extra"]["dataflow_trace"]
-        src, snk = _innermost(trace["taint_source"]), _innermost(trace["taint_sink"])
-        origin = (src["path"], src["start"]["offset"], src["end"]["offset"])
-        sink = (snk["path"], snk["start"]["offset"], snk["end"]["offset"])
+        origin = _trace_span(root, _innermost(trace["taint_source"]), texts, spans)
+        sink = _trace_span(root, _innermost(trace["taint_sink"]), texts, spans)
         if origin[0] == sink[0] and origin[1:] != sink[1:]:
             # a call source also matches the very call whose argument is the sink
             if origin[1] <= sink[1] and sink[2] <= origin[2]:
@@ -1169,11 +1246,12 @@ def _annotated_class(ann: ast.AST | None) -> ast.AST | None:
 def _library_typed_calls(root: Path, sites: dict[str, set[tuple[int, str]]]) -> set[str]:
     """The method names, among these unresolved Python call sites (file -> {(line,
     name)}), called on a parameter whose annotation is a class imported from outside
-    the repo, as `archive.read()` on `archive: UploadFile` from fastapi. The
-    annotation says whose method it is even when Pyright cannot find the library.
-    Without this, a repo method that happens to be called `read` made every `.read()`
-    a call into the repo, whose result does not carry its receiver's taint, and the
-    upload never reached a sink."""
+    the repo, as `archive.read()` on `archive: UploadFile` from fastapi, or on a
+    name imported from outside the repo, as `ollama.chat(...)` after `import ollama`.
+    The annotation or the import says whose method it is even when Pyright cannot
+    find the library. Without this, a repo method that happens to be called `read`
+    made every `.read()` a call into the repo, whose result does not carry its
+    receiver's taint, and the upload never reached a sink."""
     # Every dotted suffix of a repo module's path: a src/ layout imports by one. The
     # root's own name comes first, for a scan pointed at the package folder itself.
     in_repo = set()
@@ -1181,30 +1259,36 @@ def _library_typed_calls(root: Path, sites: dict[str, set[tuple[int, str]]]) -> 
         parts = [root.name, *_module_name(Path(f)).split(".")]
         in_repo.update(".".join(parts[i:]) for i in range(len(parts)))
 
+    def outside(mod: stores._Module, parts: list[str] | None) -> bool:
+        """True for a dotted name that starts at an import from outside the repo."""
+        if not parts or parts[0] in mod.defs or parts[0] not in mod.imports:
+            return False
+        target = [*mod.imports[parts[0]].split("."), *parts[1:]]
+        return not any(".".join(target[:i]) in in_repo for i in range(1, len(target) + 1))
+
     out = set()
     for rel, wanted in sorted(sites.items()):
         mod = stores._parse(root, rel)
         if mod is None:
             continue
         for func, _ in stores._functions(mod.tree):
-            library = set()  # parameters typed with a library class
-            for p in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs):
-                parts = _dotted(_annotated_class(p.annotation))
-                if not parts or parts[0] in mod.defs or parts[0] not in mod.imports:
-                    continue
-                target = [*mod.imports[parts[0]].split("."), *parts[1:]]
-                if not any(".".join(target[:i]) in in_repo for i in range(1, len(target) + 1)):
-                    library.add(p.arg)
-            if not library:
-                continue
+            params = (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)
+            names = {p.arg for p in params}
+            typed = {p.arg for p in params if outside(mod, _dotted(_annotated_class(p.annotation)))}
             for node in stores._body_nodes(func):
-                if (
+                if not (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in library
                     and (node.func.end_lineno, node.func.attr) in wanted
                 ):
+                    continue
+                receiver = _dotted(node.func.value)
+                if not receiver:
+                    continue
+                if receiver[0] in names:  # a parameter hides an import of the same name
+                    if len(receiver) == 1 and receiver[0] in typed:
+                        out.add(node.func.attr)
+                elif outside(mod, receiver):
                     out.add(node.func.attr)
     return out
 
@@ -3572,12 +3656,14 @@ _PYDANTIC_AI_CTORS = frozenset({"pydantic_ai.Agent", "pydantic_ai.agent.Agent"})
 _ROUTE_METHODS = frozenset(("get", "post", "put", "patch", "delete", "api_route"))
 _NUMERIC = frozenset(("int", "float", "bool"))
 _INJECTED = frozenset(("Depends", "Security"))
+_REQUEST_MARKS = frozenset(("Query", "Body", "Form", "Header", "Cookie"))
 
 
 def _body_models(repo: stores._Repo) -> dict[tuple[str, int, int], set[SourceKind]]:
     """FastAPI route parameters typed with a Pydantic model the py-fastapi-body-model
     source cannot see: one imported from another repo module, as a schemas module
-    holds them, or one that subclasses another repo model. A field the model (or a model
+    holds them, one that subclasses another repo model, or one wrapped as
+    `Annotated[Model, Query()]`. A field the model (or a model
     it extends) declares as int, float or bool is no source, since Pydantic has already
     checked it, but the whole parameter is marked: a handler that uses a number field
     and a string field of one body gets both as sources, where that rule has only the
@@ -3632,6 +3718,15 @@ def _body_models(repo: stores._Repo) -> dict[tuple[str, int, int], set[SourceKin
         return out
 
     def model(mod: stores._Module, ann: ast.AST | None) -> frozenset[str] | None:
+        # Annotated[Model, Query()] binds the model from the request (FastAPI's query,
+        # form, header and cookie parameter models); under Depends it is injected.
+        marked = False
+        if isinstance(ann, ast.Subscript) and (_dotted(ann.value) or [""])[-1] == "Annotated":
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else []
+            marks = {(_dotted(e.func) or [""])[-1] for e in elts[1:] if isinstance(e, ast.Call)}
+            if not marks & _REQUEST_MARKS:
+                return None
+            ann, marked = elts[0], True
         if isinstance(ann, ast.Subscript) and (_dotted(ann.value) or [""])[-1] == "Optional":
             ann = ann.slice
         elif isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
@@ -3646,7 +3741,10 @@ def _body_models(repo: stores._Repo) -> dict[tuple[str, int, int], set[SourceKin
         found = find_class(mod, ann)
         if found is None:
             return None
-        if found[0] is mod and any(repo.qualify(mod, b) in _BASE_MODELS for b in found[1].bases):
+        same_file = found[0] is mod and any(
+            repo.qualify(mod, b) in _BASE_MODELS for b in found[1].bases
+        )
+        if same_file and not marked:
             return None  # py-fastapi-body-model has it already
         return numeric(*found)
 

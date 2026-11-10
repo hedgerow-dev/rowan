@@ -30,6 +30,29 @@ OPENGREP_LANGUAGES = {
     "kotlin": ("kotlin",),
 }
 
+# Calls that put a value into a container. Opengrep carries taint through an
+# assignment (`d[k] = x`) but not through a method that changes its receiver, so
+# `parts.append(x)` left parts clean and a flow through a list, a buffer or a dict built
+# up step by step ended there. Each entry copies taint from the argument to the
+# receiver, in every taint rule of the language. Left out on purpose: `.add`
+# (session.add(row) would taint the database session and all that is read through it)
+# and `.write` (a file handle is not its contents).
+PROPAGATORS: dict[str, tuple[dict[str, str], ...]] = {
+    "python": tuple(
+        {"pattern": pattern, "from": "$X", "to": "$L"}
+        for pattern in (
+            "$L.append($X)",
+            "$L.appendleft($X)",
+            "$L.extend($X)",
+            "$L.extendleft($X)",
+            "$L.insert($I, $X)",
+            "$L.setdefault($K, $X)",
+            "$L.update($X)",
+            "$L.update(..., $K=$X, ...)",
+        )
+    ),
+}
+
 Text = Annotated[str, Field(min_length=1)]
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
 # One entry of an Opengrep pattern list, such as {"pattern": "..."} or
@@ -206,6 +229,8 @@ def generate(ruleset: RuleSet) -> str:
         }
         if sanitizers:
             rule["pattern-sanitizers"] = [s.opengrep for s in sanitizers]
+        if cls.language in PROPAGATORS:
+            rule["pattern-propagators"] = [dict(p) for p in PROPAGATORS[cls.language]]
         rules.append(rule)
     for check in sorted(ruleset.checks, key=lambda c: c.id):
         rules.append(

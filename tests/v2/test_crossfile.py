@@ -680,3 +680,243 @@ def test_opaque_calls_reads_the_annotation_of_an_unresolved_receiver(tmp_path):
         edge(13, 10, None, "unresolved"),  # store.load(): the repo's own class
     ]
     assert crossfile.opaque_calls(root, edges, load_rules()) == {"load"}
+
+
+def test_opaque_calls_reads_a_library_module_receiver(tmp_path):
+    """`ollama.chat(...)` is the library's chat although the repo has a function by
+    that name: the receiver is a module imported from outside the repo. A parameter
+    that shadows the import says nothing."""
+    (tmp_path / "helper.py").write_text(
+        "def chat(text):\n    return text\n\ndef embed(text):\n    return text\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import ollama\n"
+        "import helper\n\n"
+        "def ask(q):\n"
+        "    helper.chat(q)\n"
+        "    helper.embed(q)\n"
+        "    return ollama.chat(model='m', messages=[q])\n\n"
+        "def other(ollama, q):\n"
+        "    return ollama.embed(q)\n",
+        encoding="utf-8",
+    )
+
+    def edge(line, col, callee, how):
+        file = "helper.py" if callee else None
+        return crossfile.CallEdge("app.f", "app.py", line, col, callee, file, 1, how)
+
+    edges = [
+        edge(5, 11, "helper.chat", "type-resolved"),
+        edge(6, 11, "helper.embed", "type-resolved"),
+        edge(7, 18, None, "unresolved"),  # ollama.chat(): the library module's
+        edge(10, 18, None, "unresolved"),  # ollama.embed() on a parameter of that name
+    ]
+    assert crossfile.opaque_calls(tmp_path, edges, load_rules()) == {"embed"}
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_fastapi_query_parameter_model_is_a_source(tmp_path):
+    """FastAPI binds `Annotated[Model, Query()]` from the query string (its documented
+    query parameter models), from this file or another. A model under Depends is
+    injected, not input."""
+    (tmp_path / "schemas.py").write_text(
+        "from pydantic import BaseModel\n\nclass Filter(BaseModel):\n    name: str\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "import os\n"
+        "from typing import Annotated\n"
+        "from fastapi import APIRouter, Depends, Query\n"
+        "from pydantic import BaseModel\n"
+        "from schemas import Filter\n\n"
+        "router = APIRouter()\n\n"
+        "class Local(BaseModel):\n"
+        "    name: str\n\n"
+        '@router.get("/a")\n'
+        "def a(q: Annotated[Filter, Query()]):\n"
+        "    os.system(q.name)\n\n"
+        '@router.get("/b")\n'
+        "def b(q: Annotated[Local, Query()]):\n"
+        "    os.system(q.name)\n\n"
+        '@router.get("/c")\n'
+        "def c(q: Annotated[Filter, Depends(Filter)]):\n"
+        "    os.system(q.name)\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert ("py-command-injection.http_input", "routes.py", 14) in found
+    assert ("py-command-injection.http_input", "routes.py", 18) in found
+    assert not any(line == 22 for _, _, line in found)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_template_safe_filter_covers_every_value_in_the_expression(tmp_path):
+    """`{{ highlight(row.name, q)|safe }}` prints q raw as well as row. The helper's
+    name, a filter's name, a keyword argument's name and a quoted word are not values."""
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "search.html").write_text(
+        "{% for row in rows %}<li>{{ highlight(row.name, q)|safe }}</li>{% endfor %}\n"
+        "<p>{{ label|default('mode', boolean=flag)|safe }}</p>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "views.py").write_text(
+        "from flask import Flask, render_template, request\n\n"
+        "app = Flask(__name__)\n\n"
+        '@app.route("/q")\n'
+        "def q():\n"
+        '    return render_template("search.html", rows=[], q=request.args["q"])\n\n'
+        '@app.route("/flag")\n'
+        "def flag():\n"
+        '    return render_template("search.html", rows=[], flag=request.args["f"])\n\n'
+        '@app.route("/names")\n'
+        "def names():\n"
+        "    v = request.args['v']\n"
+        '    return render_template("search.html", highlight=v, default=v, mode=v, boolean=v)\n',
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert found == {("py-xss.http_input", "views.py", 7), ("py-xss.http_input", "views.py", 11)}
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_value_that_begins_or_ends_with_a_parenthesis_is_followed(tmp_path):
+    """Opengrep's trace location leaves out a parenthesis an expression begins or ends
+    with, so `(x or "").strip()` came back as `x or "").strip()` and matched no return
+    value or argument."""
+    (tmp_path / "clean.py").write_text(
+        "import os\n\n"
+        "def tidy(x):\n"
+        '    return (x or "").strip()\n\n'
+        "def pad(x, n):\n"
+        '    return "-" * (n) + (x)\n\n'
+        "def run(cmd):\n"
+        "    os.system(cmd)\n\n"
+        "def relay(x):\n"
+        '    run((x or "").strip())\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from flask import Flask, request\n\n"
+        "from clean import pad, relay, tidy\n\n"
+        "app = Flask(__name__)\n\n"
+        '@app.route("/a")\n'
+        "def a():\n"
+        '    os.system(tidy(request.args["q"]))\n'
+        '    return "ok"\n\n'
+        '@app.route("/b")\n'
+        "def b():\n"
+        '    os.system(pad(request.args["q"], 2))\n'
+        '    return "ok"\n\n'
+        '@app.route("/c")\n'
+        "def c():\n"
+        '    relay(request.args["q"])\n'
+        '    return "ok"\n',
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert found == {
+        ("py-command-injection.http_input", "app.py", 10),
+        ("py-command-injection.http_input", "app.py", 15),
+        ("py-command-injection.http_input", "clean.py", 10),
+    }
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_a_value_put_into_a_container_taints_the_container(tmp_path):
+    """`parts.append(x)` puts x in parts, in one function and through a helper in
+    another file. A value appended to some other list does not taint this one."""
+    (tmp_path / "build.py").write_text(
+        "def words(x):\n    parts = ['echo']\n    parts.append(x)\n    return parts\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from flask import Flask, request\n\n"
+        "from build import words\n\n"
+        "app = Flask(__name__)\n\n"
+        '@app.route("/append")\n'
+        "def via_append():\n"
+        "    parts = []\n"
+        '    parts.append(request.args["cmd"])\n'
+        '    os.system(" ".join(parts))\n'
+        '    return "ok"\n\n'
+        '@app.route("/extend")\n'
+        "def via_extend():\n"
+        "    buf = bytearray()\n"
+        "    buf.extend(request.get_data())\n"
+        "    os.system(bytes(buf).decode())\n"
+        '    return "ok"\n\n'
+        '@app.route("/helper")\n'
+        "def via_helper():\n"
+        '    os.system(" ".join(words(request.args["cmd"])))\n'
+        '    return "ok"\n\n'
+        '@app.route("/other")\n'
+        "def other_list():\n"
+        "    seen, parts = [], ['ls']\n"
+        '    seen.append(request.args["cmd"])\n'
+        '    os.system(" ".join(parts))\n'
+        '    return "ok"\n\n'
+        '@app.route("/dict")\n'
+        "def via_dict():\n"
+        "    a, b, c = {}, {}, {}\n"
+        "    a.update(request.args)\n"
+        '    b.update(cmd=request.args["cmd"])\n'
+        '    c.setdefault("cmd", request.args["cmd"])\n'
+        '    os.system(a["cmd"])\n'
+        '    os.system(b["cmd"])\n'
+        '    os.system(c["cmd"])\n'
+        '    return "ok"\n\n'
+        '@app.route("/deque")\n'
+        "def via_deque():\n"
+        "    from collections import deque\n"
+        "    a, b, c = deque(), deque(), []\n"
+        '    a.appendleft(request.args["cmd"])\n'
+        '    b.extendleft([request.args["cmd"]])\n'
+        '    c.insert(0, request.args["cmd"])\n'
+        "    os.system(a[0])\n"
+        "    os.system(b[0])\n"
+        "    os.system(c[0])\n"
+        '    return "ok"\n',
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    sinks = (12, 19, 24, 40, 41, 42, 52, 53, 54)
+    assert found == {("py-command-injection.http_input", "app.py", line) for line in sinks}
+
+
+def test_trace_span_gives_back_only_a_missing_parenthesis(tmp_path):
+    """Spans as Opengrep's trace gives them: a clipped one is made whole, and one
+    that is already an expression is left alone whatever its comments, quotes or
+    neighbours look like."""
+    py = (
+        'a = (x or "").strip()\n'
+        'b = "-" * (n)\n'
+        "c = run(build(base,  # the user's dir\n"
+        "              name))\n"
+        'd = run(f("""don\'t""", x))\n'
+        "e = run((x))\n"
+    )
+    ts = "const a = (x || '').trim()\n"
+    (tmp_path / "m.py").write_text(py, encoding="utf-8")
+    (tmp_path / "m.ts").write_text(ts, encoding="utf-8")
+
+    def span(path, raw):
+        text = py if path == "m.py" else ts
+        at = text.index(raw)
+        loc = {"path": path, "start": {"offset": at}, "end": {"offset": at + len(raw)}}
+        _, start, end = crossfile._trace_span(tmp_path, loc, {}, {})
+        return text[start:end]
+
+    assert span("m.py", 'x or "").strip()') == '(x or "").strip()'
+    assert span("m.py", '"-" * (n') == '"-" * (n)'
+    whole = "build(base,  # the user's dir\n              name)"
+    assert span("m.py", whole) == whole
+    assert span("m.py", 'f("""don\'t""", x)') == 'f("""don\'t""", x)'
+    assert span("m.py", "x))") == "x))"  # no expression either way: left as given
+    assert span("m.ts", "x || '').trim()") == "x || '').trim()"  # Python only

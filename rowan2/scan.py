@@ -87,7 +87,14 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
 # imports, which render with its context. A render names its template relative to a
 # templates folder the scan cannot know, so a name matches every file whose path ends
 # with it. Names built at run time, `**context` and {% set %} aliases are not followed.
-_RAW = re.compile(r"\{\{-?\s*([A-Za-z_]\w*)[^{}]*?\|\s*safe\b")
+# Every value in a |safe expression is raw, as q is in `{{ highlight(row.name, q)|safe }}`
+# (_raw_names).
+_RAW = re.compile(r"\{\{-?([^{}]*?)\|\s*safe\b")
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+_WORD = re.compile(r"[A-Za-z_]\w*")
+_JINJA_WORDS = frozenset(
+    ("and", "or", "not", "in", "is", "if", "else", "true", "false", "none", "True", "False", "None")
+)
 _UNESCAPED = re.compile(r"\{%-?\s*autoescape\s+false\s*-?%\}")
 _PRINTED = re.compile(r"\{\{-?\s*([A-Za-z_]\w*)")
 _LOOP = re.compile(r"\{%-?\s*for\s+([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s+in\s+([A-Za-z_]\w*)")
@@ -101,6 +108,23 @@ _RENDERS = [
 ]
 
 
+def _raw_names(expr: str) -> set[str]:
+    """The context names a template expression reads: every word that is not an
+    attribute (`.name`), a filter (`|default`), a function called (`highlight(`), a
+    keyword argument's name (`boolean=`), a Jinja keyword or inside quotes."""
+    expr = _QUOTED.sub("", expr)
+    out = set()
+    for m in _WORD.finditer(expr):
+        before, after = expr[: m.start()].rstrip(), expr[m.end() :].lstrip()
+        if before.endswith((".", "|")) or after.startswith("("):
+            continue
+        if after.startswith("=") and not after.startswith("=="):
+            continue
+        if m.group() not in _JINJA_WORDS:
+            out.add(m.group())
+    return out
+
+
 def _with_template_sinks(root: Path, ruleset: RuleSet) -> RuleSet:
     """The ruleset with a sink in each Python XSS class for the repo's raw template names."""
     raw: dict[str, set[str]] = {}  # template file -> names it prints raw
@@ -111,7 +135,7 @@ def _with_template_sinks(root: Path, ruleset: RuleSet) -> RuleSet:
             continue
         text = data.decode("utf-8", "replace")
         loops = dict(_LOOP.findall(text))
-        names = set(_RAW.findall(text))
+        names = set().union(*map(_raw_names, _RAW.findall(text)))
         at = 0
         while (m := _UNESCAPED.search(text, at)) is not None:
             end = text.find("endautoescape", m.end())
