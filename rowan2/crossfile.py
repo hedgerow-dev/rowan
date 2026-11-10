@@ -1104,7 +1104,10 @@ def opaque_calls(
     and counts it in calls_unresolved instead of guessing. Names of str, bytes, dict,
     list, set and tuple methods are the exception: an untyped value, such as parsed
     JSON, is often one of those, so `data.get(k)` may well be dict.get. In Go
-    (strict_opaque) every unresolved call counts against its name.
+    (strict_opaque) every unresolved call counts against its name. So does a Python
+    call on a parameter annotated with a class from outside the repo
+    (_library_typed_calls): Pyright cannot resolve it when the library is not
+    installed where Rowan runs, but it is not the repo's function.
 
     A name-match edge in TypeScript or Go (guessed_receivers) counts against its name
     too when a sink pattern of the language names it: it guesses the target of a call
@@ -1117,11 +1120,14 @@ def opaque_calls(
     lines = _Lines(Path(root).resolve())
     sink_words = _sink_words(ruleset, syntax) if syntax.guessed_receivers else set()
     repo, other = set(), set()
+    unresolved: dict[str, set[tuple[int, str]]] = {}  # file -> {(line, name)}
     for e in edges:
         token = _token(lines, e, syntax)
         if e.how == "unresolved" and token not in syntax.builtin_methods:
             if syntax.strict_opaque and token:
                 other.add(token)
+            elif token:
+                unresolved.setdefault(e.file, set()).add((e.line, token))
             continue
         ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
         if e.callee_file and e.callee_line and not ctor:
@@ -1129,7 +1135,78 @@ def opaque_calls(
         guess = e.how == "name-match" and token in sink_words
         if token:
             (repo if e.callee_file and not ctor and not guess else other).add(token)
-    return repo - other
+    opaque = repo - other
+    if language == "python":
+        # Only the unresolved calls by a name that would be opaque can change it.
+        sites = {
+            f: hits
+            for f, calls in unresolved.items()
+            if (hits := {c for c in calls if c[1] in opaque})
+        }
+        if sites:
+            opaque -= _library_typed_calls(Path(root).resolve(), sites)
+    return opaque
+
+
+def _annotated_class(ann: ast.AST | None) -> ast.AST | None:
+    """The class an annotation names: X in `X`, `X | None`, `Optional[X]` and
+    `Annotated[X, ...]`."""
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        sides = [
+            s
+            for s in (ann.left, ann.right)
+            if not (isinstance(s, ast.Constant) and s.value is None)
+        ]
+        return _annotated_class(sides[0]) if len(sides) == 1 else None
+    if isinstance(ann, ast.Subscript):
+        if (_dotted(ann.value) or [""])[-1] not in ("Optional", "Annotated"):
+            return None
+        inner = ann.slice.elts[:1] if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        return _annotated_class(inner[0]) if inner else None
+    return ann if isinstance(ann, (ast.Name, ast.Attribute)) else None
+
+
+def _library_typed_calls(root: Path, sites: dict[str, set[tuple[int, str]]]) -> set[str]:
+    """The method names, among these unresolved Python call sites (file -> {(line,
+    name)}), called on a parameter whose annotation is a class imported from outside
+    the repo, as `archive.read()` on `archive: UploadFile` from fastapi. The
+    annotation says whose method it is even when Pyright cannot find the library.
+    Without this, a repo method that happens to be called `read` made every `.read()`
+    a call into the repo, whose result does not carry its receiver's taint, and the
+    upload never reached a sink."""
+    # Every dotted suffix of a repo module's path: a src/ layout imports by one. The
+    # root's own name comes first, for a scan pointed at the package folder itself.
+    in_repo = set()
+    for f in opengrep.sources(root, {"python"}):
+        parts = [root.name, *_module_name(Path(f)).split(".")]
+        in_repo.update(".".join(parts[i:]) for i in range(len(parts)))
+
+    out = set()
+    for rel, wanted in sorted(sites.items()):
+        mod = stores._parse(root, rel)
+        if mod is None:
+            continue
+        for func, _ in stores._functions(mod.tree):
+            library = set()  # parameters typed with a library class
+            for p in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs):
+                parts = _dotted(_annotated_class(p.annotation))
+                if not parts or parts[0] in mod.defs or parts[0] not in mod.imports:
+                    continue
+                target = [*mod.imports[parts[0]].split("."), *parts[1:]]
+                if not any(".".join(target[:i]) in in_repo for i in range(1, len(target) + 1)):
+                    library.add(p.arg)
+            if not library:
+                continue
+            for node in stores._body_nodes(func):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in library
+                    and (node.func.end_lineno, node.func.attr) in wanted
+                ):
+                    out.add(node.func.attr)
+    return out
 
 
 def opaque_sanitizers(opaque: set[str], language: str = "python") -> list[dict]:

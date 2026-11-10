@@ -604,3 +604,79 @@ def test_model_tool_call_through_a_dispatch_table_reaches_the_tool(tmp_path):
         ("py-code-execution.llm_output", "tools.py", 4, (("dispatch-call", "agent.py", 11),)),
         ("py-command-injection.llm_output", "tools.py", 7, (("dispatch-call", "agent.py", 11),)),
     }
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_library_method_sharing_a_repo_method_name_still_passes_taint(tmp_path):
+    """`await archive.read()` on a FastAPI UploadFile is the library's read, whatever
+    the repo names its own methods. FastAPI is not installed where the resolver runs,
+    so the call is unresolved, and only the annotation says whose method it is."""
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "__init__.py").write_text("", encoding="utf-8")
+    (app / "probes.py").write_text(
+        "class Probe:\n    def read(self, sample: dict) -> dict:\n        return {'n': len(sample)}\n",
+        encoding="utf-8",
+    )
+    (app / "schemas.py").write_text(
+        "from pydantic import BaseModel\n\nclass ProbeBody(BaseModel):\n    sample: dict\n",
+        encoding="utf-8",
+    )
+    (app / "shell.py").write_text(
+        "import os\n\ndef run(data):\n    os.system(data)\n", encoding="utf-8"
+    )
+    (app / "routes.py").write_text(
+        "from fastapi import APIRouter, UploadFile\n"
+        "from .probes import Probe\n"
+        "from .schemas import ProbeBody\n"
+        "from .shell import run\n\n"
+        "router = APIRouter()\n"
+        "head = Probe()\n\n"
+        '@router.post("/probe")\n'
+        "def probe(body: ProbeBody):\n"
+        "    return head.read(body.sample)\n\n"
+        '@router.post("/upload")\n'
+        "async def upload(archive: UploadFile):\n"
+        "    run(await archive.read())\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    found = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert ("py-command-injection.http_input", "app/shell.py", 4) in found
+
+
+def test_opaque_calls_reads_the_annotation_of_an_unresolved_receiver(tmp_path):
+    """The rule by itself, with hand-made edges: it does not depend on which libraries
+    the resolver can see. The scan root is the package folder itself."""
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "probes.py").write_text(
+        "class Probe:\n    def read(self, sample):\n        return sample\n"
+        "    def load(self, name):\n        return name\n",
+        encoding="utf-8",
+    )
+    (root / "routes.py").write_text(
+        "from typing import Annotated\n"
+        "from fastapi import File, UploadFile\n"
+        "from pkg.probes import Probe\n\n"
+        "def probe(head: Probe, body):\n"
+        "    head.read(body)\n"
+        "    head.load(body)\n\n"
+        "async def upload(archive: Annotated[UploadFile | None, File()], odd: Annotated[()]):\n"
+        "    await archive.read()\n\n"
+        "def other(store: Probe):\n"
+        "    store.load()\n",
+        encoding="utf-8",
+    )
+
+    def edge(line, col, callee, how):
+        file = "probes.py" if callee else None
+        return crossfile.CallEdge("routes.f", "routes.py", line, col, callee, file, 2, how)
+
+    edges = [
+        edge(6, 9, "probes.Probe.read", "type-resolved"),
+        edge(7, 9, "probes.Probe.load", "type-resolved"),
+        edge(10, 18, None, "unresolved"),  # archive.read(): a library class's method
+        edge(13, 10, None, "unresolved"),  # store.load(): the repo's own class
+    ]
+    assert crossfile.opaque_calls(root, edges, load_rules()) == {"load"}
