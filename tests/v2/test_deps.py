@@ -1641,3 +1641,82 @@ def test_the_summary_budget_leaves_a_cve_may_call_and_counts_a_bound(tmp_path, o
     (f,) = [f for f in findings if "-vulnerable." in f.rule]
     assert schema._reachability(f) == "dependency_may_call"  # not no_resolved_call
     assert coverage.bounds_hit >= 1
+
+
+def _write_tree(root: Path, files: dict[str, str]) -> list[str]:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return sorted(files)
+
+
+def test_a_workspace_member_is_covered_by_the_root_lockfile(tmp_path):
+    # Cargo, pnpm and npm workspaces keep one lockfile at the root; it lists each
+    # member (Cargo by crate name, pnpm and npm by folder), so the member's loose
+    # ranges add only duplicates of what the lockfile pins.
+    pkg = '{"dependencies": {"left-pad": "^1.0.0"}}'
+    files = _write_tree(
+        tmp_path,
+        {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "Cargo.lock": (
+                '[[package]]\nname = "app"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "rustls"\nversion = "0.23.46"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            ),
+            "crates/app/Cargo.toml": '[package]\nname = "app"\n\n[dependencies]\nrustls = "0.23"\n',
+            "crates/stray/Cargo.toml": '[package]\nname = "stray"\n\n[dependencies]\nrustls = "0.23"\n',
+            # A crates.io package sharing a name is not a member.
+            "crates/rustls/Cargo.toml": '[package]\nname = "rustls"\n\n[dependencies]\nring = "0.17"\n',
+            "pnpm-lock.yaml": (
+                "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  web:\n    dependencies: {}\n"
+                "packages:\n  left-pad@1.3.0: {}\n"
+            ),
+            "package.json": pkg,
+            "web/package.json": pkg,
+            "tools/package.json": pkg,
+            "npmws/package-lock.json": json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {"": {}, "app": {}, "node_modules/left-pad": {"version": "1.3.0"}},
+                }
+            ),
+            "npmws/package.json": pkg,
+            "npmws/app/package.json": pkg,
+        },
+    )
+    kept = deps._prefer_lockfiles(v1_sca.SCAPass(scan_root=tmp_path), tmp_path, files)
+    assert kept == [
+        "Cargo.lock",
+        "crates/rustls/Cargo.toml",
+        "crates/stray/Cargo.toml",
+        "npmws/package-lock.json",
+        "pnpm-lock.yaml",
+        "tools/package.json",
+    ]
+
+
+def test_a_workspace_lockfile_without_packages_covers_nothing(tmp_path):
+    files = _write_tree(
+        tmp_path,
+        {
+            "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  web: {}\n",
+            "web/package.json": '{"dependencies": {"left-pad": "^1.0.0"}}',
+        },
+    )
+    kept = deps._prefer_lockfiles(v1_sca.SCAPass(scan_root=tmp_path), tmp_path, files)
+    assert "web/package.json" in kept
+
+
+def test_the_nearest_workspace_lockfile_decides(tmp_path):
+    lock = '[[package]]\nname = "core"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+x"\n'
+    files = _write_tree(
+        tmp_path,
+        {
+            "Cargo.lock": lock,
+            "tools/Cargo.lock": lock.replace('"core"', '"other"'),
+            "tools/core/Cargo.toml": '[package]\nname = "core"\n\n[dependencies]\nserde = "1"\n',
+        },
+    )
+    kept = deps._prefer_lockfiles(v1_sca.SCAPass(scan_root=tmp_path), tmp_path, files)
+    assert "tools/core/Cargo.toml" in kept

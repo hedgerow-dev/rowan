@@ -511,8 +511,8 @@ class TestCargo:
         )
         pkgs = SCAPass()._extract_packages(p)
         by_name = {pkg["name"]: pkg for pkg in pkgs}
-        assert by_name["serde"]["version"] == "1.0"
-        assert by_name["tokio"]["version"] == "1.36"
+        assert by_name["serde"]["version"] == "^1.0"
+        assert by_name["tokio"]["version"] == "^1.36"
         assert all(pkg["direct"] for pkg in pkgs)
 
     def test_cargo_toml_parses_dependencies(self, tmp_path):
@@ -523,9 +523,22 @@ class TestCargo:
         )
         pkgs = SCAPass()._extract_packages(p)
         by_name = {pk["name"]: pk for pk in pkgs}
-        assert by_name["serde"]["version"] == "1.0"
-        assert by_name["tokio"]["version"] == "1"
+        assert by_name["serde"]["version"] == "^1.0"
+        assert by_name["tokio"]["version"] == "^1"
         assert by_name["serde"]["ecosystem"] == "crates.io"
+
+    def test_cargo_bare_version_is_a_caret_range_not_a_pin(self, tmp_path):
+        # In Cargo "0.23" means ^0.23: the lockfile may hold 0.23.46, not 0.23.0.
+        p = _write(
+            tmp_path,
+            "Cargo.toml",
+            '[dependencies]\nrustls = "0.23"\nring = ">=0.17, <0.18"\nrand = "~0.8"\n',
+        )
+        by_name = {pk["name"]: pk for pk in SCAPass()._extract_packages(p)}
+        assert by_name["rustls"]["version"] == "^0.23"
+        assert not is_exact_version(by_name["rustls"]["version"])
+        assert by_name["ring"]["version"] == ">=0.17, <0.18"
+        assert by_name["rand"]["version"] == "~0.8"
 
     def test_cargo_lock_parses_packages(self, tmp_path):
         p = _write(tmp_path, "Cargo.lock", '[[package]]\nname = "serde"\nversion = "1.0.150"\n')

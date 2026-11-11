@@ -148,6 +148,30 @@ class TestOsvAffectedIntervals:
 
 
 class TestSpecOverlapsVulnerableIntervals:
+    def test_range_past_every_listed_version_returns_false(self):
+        # OSV's malicious-package feed lists exact versions and no ranges.
+        affected = [{"versions": ["5.11.3", "5.13.3", "4.18.1"]}]
+        assert spec_overlaps_vulnerable_intervals("^5.61.1", affected) is False
+
+    def test_range_holding_a_listed_version_returns_true(self):
+        affected = [{"versions": ["7.73.0"]}]
+        assert spec_overlaps_vulnerable_intervals("^7.72.0", affected) is True
+
+    def test_unparseable_listed_version_is_indeterminate(self):
+        affected = [{"versions": ["5.11.3", "not-a-version"]}]
+        assert spec_overlaps_vulnerable_intervals("^5.61.1", affected) is None
+
+    def test_listed_versions_ignored_when_ranges_exist(self):
+        affected = [
+            {
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.5.0"}]}
+                ],
+                "versions": ["1.0.0", "not-a-version"],
+            }
+        ]
+        assert spec_overlaps_vulnerable_intervals(">=2.0.0", affected) is False
+
     def test_overlapping_range_returns_true(self):
         affected = [
             {

@@ -183,12 +183,44 @@ class SCAPass:
     MANIFEST_LOCKFILES: ClassVar[dict[str, tuple[str, ...]]] = {
         "pyproject.toml": ("uv.lock", "poetry.lock"),
         "Pipfile": ("Pipfile.lock",),
-        "package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock"),
+        "package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"),
         "Cargo.toml": ("Cargo.lock",),
         "Gemfile": ("Gemfile.lock",),
         "composer.json": ("composer.lock",),
         "packages.config": ("packages.lock.json",),
     }
+
+    def workspace_members(self, lock: Path) -> set[str]:
+        """The workspace members a root lockfile pins: crate names for Cargo.lock (its
+        packages with no registry source), member folders for pnpm-lock.yaml
+        (importers) and package-lock.json (packages). Empty for any other lockfile or
+        one that does not parse."""
+        content = self._read_text(lock)
+        if content is None:
+            return set()
+        if lock.name == "Cargo.lock":
+            data = self._load_toml(content) or {}
+            return {
+                str(p["name"])
+                for p in data.get("package", [])
+                if isinstance(p, dict) and "name" in p and "source" not in p
+            }
+        try:
+            if lock.name == "pnpm-lock.yaml":
+                members = (yaml.safe_load(content) or {}).get("importers")
+            elif lock.name in ("package-lock.json", "npm-shrinkwrap.json"):
+                members = json.loads(content).get("packages")
+            else:
+                return set()
+        except (yaml.YAMLError, json.JSONDecodeError, AttributeError):
+            return set()
+        return {str(k) for k in members} if isinstance(members, dict) else set()
+
+    def crate_name(self, manifest: Path) -> str | None:
+        """[package].name of a Cargo.toml, or None."""
+        content = self._read_text(manifest)
+        package = (self._load_toml(content) or {}).get("package") if content else None
+        return str(package["name"]) if isinstance(package, dict) and "name" in package else None
 
     def extract_packages(self, dep_file: Path) -> list[dict[str, str]]:
         """The packages a manifest or lockfile lists; [] when it lists none or
@@ -993,6 +1025,9 @@ class SCAPass:
                     if isinstance(spec, dict)
                     else "*"
                 )
+                if isinstance(version, str) and version[:1].isdigit():
+                    # Cargo reads a bare "0.23" as ^0.23, a range, not a pin of 0.23.0.
+                    version = "^" + version
                 packages.append(
                     {
                         "name": name.lower(),

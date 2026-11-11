@@ -237,9 +237,17 @@ def osv_affected_intervals(
     vuln's `affected[].ranges[].events` -- the general form is a sequence of
     introduced/fixed(-or-last_affected) event pairs (rarely more than one
     pair, but the schema allows several disjoint vulnerable windows).
+    An entry with no such ranges counts each of its `versions` as a one-version
+    interval: OSV's malicious-package feed lists exact versions and no ranges.
     Returns None if any event's version doesn't parse (indeterminate)."""
     intervals: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
     for entry in affected:
+        if not any(r.get("type") in ("ECOSYSTEM", "SEMVER") for r in entry.get("ranges", [])):
+            for raw in entry.get("versions", []):
+                exact = parse_version_tuple(str(raw).removeprefix("v"))
+                if exact is None:
+                    return None
+                intervals.append((exact, _next_tuple(exact)))
         for rng in entry.get("ranges", []):
             if rng.get("type") not in ("ECOSYSTEM", "SEMVER"):
                 continue

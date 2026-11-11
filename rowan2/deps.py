@@ -113,11 +113,10 @@ _NPM_SYMBOL = re.compile(r"^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)?$")
 # third-party code that is not pinned (a CI action by tag, say): what gets installed is
 # whatever the index serves at install time, not what was locked.
 DRIFT_CWE = "CWE-829"
-# The lockfiles a manifest's direct dependencies are compared with: v1's pairs, plus
-# pnpm's lockfile, which v1 parses but does not pair with package.json.
+# The lockfiles a manifest's direct dependencies are compared with.
 _DRIFT_LOCKFILES = {
     "pyproject.toml": SCAPass.MANIFEST_LOCKFILES["pyproject.toml"],
-    "package.json": (*SCAPass.MANIFEST_LOCKFILES["package.json"], "pnpm-lock.yaml"),
+    "package.json": SCAPass.MANIFEST_LOCKFILES["package.json"],
 }
 # Operator-and-version constraints only, which range_could_include reads exactly.
 # Wildcards (1.x, 1.2.*), bare or partial versions and `||` are not compared.
@@ -341,16 +340,53 @@ def _coverage(kept: list[str], failed: set[str], stats: Stats | None = None) -> 
 
 def _prefer_lockfiles(sca: SCAPass, root: Path, files: list[str]) -> list[str]:
     """The manifests to check: one beside a lockfile that pins its packages is
-    covered by the lockfile (v1's rule). A lockfile that does not parse covers
+    covered by the lockfile (v1's rule), and so is a workspace member that a
+    lockfile in a folder above it lists. A lockfile that does not parse covers
     nothing, and is checked, and fails, on its own."""
     present = set(files)
+    members: dict[str, set[str]] = {}  # workspace lockfile -> the members it lists
     kept = []
     for rel in files:
         here = PurePosixPath(rel)
-        locks = [(here.parent / n).as_posix() for n in sca.MANIFEST_LOCKFILES.get(here.name, ())]
-        if not any(lock in present and _parses(sca, root / lock) for lock in locks):
-            kept.append(rel)
+        names = sca.MANIFEST_LOCKFILES.get(here.name, ())
+        locks = [(here.parent / n).as_posix() for n in names]
+        if any(lock in present and _parses(sca, root / lock) for lock in locks):
+            continue
+        if _in_workspace_lock(sca, root, here, names, present, members):
+            continue
+        kept.append(rel)
     return kept
+
+
+def _in_workspace_lock(
+    sca: SCAPass,
+    root: Path,
+    manifest: PurePosixPath,
+    names: tuple[str, ...],
+    present: set[str],
+    members: dict[str, set[str]],
+) -> bool:
+    """Is `manifest` a member that the nearest workspace lockfile above it pins?
+    Cargo, pnpm and npm keep one lockfile at the workspace root, listing each member:
+    Cargo by crate name, pnpm and npm by the member's folder. A lockfile that yields
+    no packages covers nothing, as beside the manifest."""
+    crate = sca.crate_name(root / manifest) if manifest.name == "Cargo.toml" else None
+    for folder in manifest.parent.parents:
+        locks = [(folder / n).as_posix() for n in names if (folder / n).as_posix() in present]
+        if not locks:
+            continue
+        for lock in locks:
+            if lock not in members:
+                parses = _parses(sca, root / lock)
+                members[lock] = sca.workspace_members(root / lock) if parses else set()
+            if manifest.name == "Cargo.toml":
+                member = crate
+            else:
+                member = manifest.parent.relative_to(folder).as_posix()
+            if member in members[lock]:
+                return True
+        return False  # the nearest workspace root decides
+    return False
 
 
 def _parses(sca: SCAPass, path: Path) -> bool:
