@@ -29,3 +29,8 @@ func (p *repo) searchTickets(ctx context.Context, request mcp.CallToolRequest) (
 func (p *repo) gin(c *gin.Context) {
 	p.db.Exec("UPDATE users SET name = $1 WHERE id = $2", c.PostForm("name"), c.Param("id"))
 }
+
+func (p *repo) contexts(c *gin.Context) {
+	p.db.Query("SELECT id FROM contexts WHERE owner = $1", c.Query("owner"))
+	p.db.Exec("UPDATE user_context SET v = $1 WHERE id = $2", c.PostForm("v"), c.Param("id"))
+}

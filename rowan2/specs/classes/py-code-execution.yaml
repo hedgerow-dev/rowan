@@ -201,6 +201,7 @@ fixtures:
     - code/llm_http_openai_compatible.py
     - code/http_remote_code_load.py
     - code/tool_package_install.py
+    - code/llm_langchain_named_receivers.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py

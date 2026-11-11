@@ -373,9 +373,13 @@ sources:
         - pattern-either:
             - pattern: $LLM.invoke(...)
             - pattern: $LLM.ainvoke(...)
+        # Opengrep matches a metavariable-regex from the start of the text, so a bare
+        # word list only fits a receiver that begins with the word. The word must start
+        # a name part: the very start, after punctuation (self.llm, qa_chain), or a
+        # camelCase hump (notesAgent).
         - metavariable-regex:
             metavariable: $LLM
-            regex: (?i)(llm|model|chat|chain|agent|gpt|claude)
+            regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:llm|model|chat|chain|agent|gpt|claude))|.*[a-z0-9](?:Agent|Chain|Chat|Claude|GPT|Gpt|LLM|Llm|Model))
 
   - id: py-flask-request-body
     kind: http_input

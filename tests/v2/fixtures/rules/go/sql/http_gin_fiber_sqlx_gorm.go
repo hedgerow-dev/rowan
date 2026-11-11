@@ -35,6 +35,10 @@ func (a *api) fiberSearch(c *fiber.Ctx) error {
 	return err
 }
 
+func (a *api) ginSearch(c *gin.Context) {
+	a.pool.Query(c.Request.Context(), "SELECT * FROM docs WHERE tag = '"+c.Query("tag")+"'") // expect: http_input
+}
+
 type filter struct {
 	Where string `json:"where"`
 }

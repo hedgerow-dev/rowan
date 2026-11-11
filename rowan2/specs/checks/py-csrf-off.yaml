@@ -44,7 +44,7 @@ opengrep:
                     # Flask-WTF's CSRFProtect, not Flask-Limiter's limiter.exempt.
                     - metavariable-regex:
                         metavariable: $CSRF
-                        regex: (?i)csrf
+                        regex: (?i).*csrf
                 - pattern: |
                     @method_decorator(csrf_exempt, ...)
                     class $F(...):
@@ -86,7 +86,7 @@ opengrep:
             - pattern: $CSRF.exempt($BP)
             - metavariable-regex:
                 metavariable: $CSRF
-                regex: (?i)csrf
+                regex: (?i).*csrf
         - pattern: $APP.config["WTF_CSRF_ENABLED"] = False
         - pattern: $APP.config.update(..., WTF_CSRF_ENABLED=False, ...)
         # A module setting, or one in a config class not meant for tests or local runs.

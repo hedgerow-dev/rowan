@@ -19,3 +19,10 @@ def classify(text: str) -> str:
     model = torch.nn.Linear(4, 2)
     model.eval()
     return runner.run(text)
+
+
+def run_report(lambda_client, wrapper, payload: str) -> None:
+    """boto3's Lambda client and a wrapper also have an invoke."""
+    exec(compile(lambda_client.invoke(Payload=payload)["Body"], "<report>", "exec"))
+    exec(wrapper.invoke(payload))
+

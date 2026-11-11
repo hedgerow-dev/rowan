@@ -41,9 +41,13 @@ sinks:
             - pattern: $LLM.ainvoke($IN, ...)
             - pattern: $LLM.stream($IN, ...)
             - pattern: $LLM.astream($IN, ...)
+        # Opengrep matches a metavariable-regex from the start of the text, so a bare
+        # word list only fits a receiver that begins with the word. The word must start
+        # a name part: the very start, after punctuation (self.llm, qa_chain), or a
+        # camelCase hump (notesAgent).
         - metavariable-regex:
             metavariable: $LLM
-            regex: (?i)(llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude)
+            regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude))|.*[a-z0-9](?:APP|Agent|App|Chain|Chat|Claude|Executor|GPT|Gpt|Graph|LLM|Llm|Model|Runnable|Workflow))
         - focus-metavariable: $IN
 
   - id: openai-messages
@@ -96,9 +100,13 @@ sinks:
                 - pattern: $AGENT.run_sync($IN, ...)
                 - pattern: $AGENT.run_stream($IN, ...)
                 - pattern: $AGENT.arun($IN, ...)
+            # Opengrep matches a metavariable-regex from the start of the text, so a bare
+            # word list only fits a receiver that begins with the word. The word must start
+            # a name part: the very start, after punctuation (self.llm, qa_chain), or a
+            # camelCase hump (notesAgent).
             - metavariable-regex:
                 metavariable: $AGENT
-                regex: (?i)(agent|executor|crew)
+                regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:agent|executor|crew))|.*[a-z0-9](?:Agent|Crew|Executor))
             - focus-metavariable: $IN
         - patterns:
             - pattern-either:
@@ -342,6 +350,8 @@ fixtures:
     - agent/cross_file/google_genai_tool_loop
     - agent/cross_file/bedrock_tool_loop
     - agent/cross_file/cohere_tool_loop
+    - agent/cross_file/langchain_named_receivers
+    - agent/cross_file/pydantic_ai_named_agent
   safe:
     - agent/cross_file/safe_no_privileged_tool
     - agent/cross_file/safe_constant_prompt

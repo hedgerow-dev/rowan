@@ -34,3 +34,14 @@ class TransferView(View):
 @app.post("/settings")
 def save_settings():
     return str(current_user.id)
+
+
+def register(extensions, admin_blueprint):
+    extensions.csrf.exempt(admin_blueprint)  # expect: check
+
+
+@extensions.csrf.exempt  # expect: check
+@app.post("/profile")
+def save_profile():
+    return str(current_user.id)
+

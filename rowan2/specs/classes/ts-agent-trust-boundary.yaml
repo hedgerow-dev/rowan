@@ -76,9 +76,13 @@ sinks:
             - pattern: $LLM.invoke($IN, ...)
             - pattern: $LLM.stream($IN, ...)
             - pattern: $LLM.streamEvents($IN, ...)
+        # Opengrep matches a metavariable-regex from the start of the text, so a bare
+        # word list only fits a receiver that begins with the word. The word must start
+        # a name part: the very start, after punctuation (self.llm, qa_chain), or a
+        # camelCase hump (notesAgent).
         - metavariable-regex:
             metavariable: $LLM
-            regex: (?i)(llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude)
+            regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:llm|model|chat|chain|agent|executor|graph|app|workflow|runnable|gpt|claude))|.*[a-z0-9](?:APP|Agent|App|Chain|Chat|Claude|Executor|GPT|Gpt|Graph|LLM|Llm|Model|Runnable|Workflow))
         - focus-metavariable: $IN
 
   - id: openai-agents-run
@@ -121,6 +125,7 @@ fixtures:
     - agent/cross_file/ts_langgraph_react_agent
     - agent/cross_file/ts_openai_agents_run
     - agent/cross_file/ts_anthropic_reply_exec
+    - agent/cross_file/ts_langgraph_named_receiver
   safe:
     - agent/cross_file/ts_safe_read_only_tool
     - agent/cross_file/ts_safe_prompt_without_tools

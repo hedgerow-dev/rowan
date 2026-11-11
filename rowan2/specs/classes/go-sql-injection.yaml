@@ -46,9 +46,13 @@ sinks:
                 - metavariable-regex:
                     metavariable: $METHOD
                     regex: ^(?:Query|QueryRow|Exec)$
+                # A name or selector holding the word, with or without a call:
+                # ctx, r.Context(), c.Request.Context(), context.Background().
+                # Not any text holding it: a query string that names a `contexts`
+                # table is the SQL, and its second argument a bound value.
                 - metavariable-regex:
                     metavariable: $CTX
-                    regex: (?i)(?:ctx|context)
+                    regex: (?i)^[\w.]*(?:ctx|context)[\w.]*(?:\(.*\))?$
             - patterns:
                 - pattern-either:
                     - pattern: $DB.Select(&$DEST, $SQL, ...)
