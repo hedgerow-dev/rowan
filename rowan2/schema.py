@@ -20,7 +20,7 @@ import json
 from collections.abc import Iterable
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -172,6 +172,25 @@ class Validation(_Frozen):
     reason: str | None = None
 
 
+class Entry(_Frozen):
+    """How an attacker reaches a finding's source, for a validator to drive it
+    (rowan2.entries): the route that owns the source and the request field the
+    tainted value comes from. One per place the route is mounted."""
+
+    kind: Literal["http"]
+    framework: str
+    methods: list[str] = Field(description="Empty when the route's methods are not known.")
+    path: str = Field(
+        description="The full path, prefixes included, in the framework's own syntax."
+    )
+    field: str | None = Field(
+        default=None, description="The request field, when the flow shows which."
+    )
+    location: str | None = Field(
+        default=None, description="form, query, json, path, header or cookie, when known."
+    )
+
+
 class Finding(_Frozen):
     """One result. `id` and `severity` are always computed; values passed in
     for them are ignored, so a loaded document is re-derived, not trusted."""
@@ -190,6 +209,10 @@ class Finding(_Frozen):
     validation: list[Validation] = Field(
         default=[],
         description="Live validations a validator attached; absent from a plain scan's output.",
+    )
+    entries: list[Entry] = Field(
+        default=[],
+        description="How an attacker reaches the source (rowan2.entries); absent when not known.",
     )
 
     @property
@@ -222,11 +245,12 @@ class Finding(_Frozen):
         return self
 
     @model_serializer(mode="wrap")
-    def _drop_empty_validation(self, handler):
-        # A plain scan's output stays byte-identical: no empty "validation" key.
+    def _drop_empty_lists(self, handler):
+        # No empty "validation" or "entries" key: they appear only when they say something.
         data = handler(self)
-        if not data.get("validation"):
-            data.pop("validation", None)
+        for key in ("validation", "entries"):
+            if not data.get(key):
+                data.pop(key, None)
         return data
 
 

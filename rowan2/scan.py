@@ -8,7 +8,17 @@ import re
 import subprocess
 from pathlib import Path
 
-from rowan2 import agents, crossfile, deps, models, opengrep, resolve_go, resolve_ts, stores
+from rowan2 import (
+    agents,
+    crossfile,
+    deps,
+    entries,
+    models,
+    opengrep,
+    resolve_go,
+    resolve_ts,
+    stores,
+)
 from rowan2.authz import scan_go as scan_authz
 from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded, with_near_misses
@@ -365,6 +375,8 @@ def _scan_dir(
     findings = with_near_misses(target, findings)
     if authz:
         findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
+    # How an attacker reaches each web finding's source, for validators (rowan2.entries).
+    findings = entries.attach(target, findings)
     skipped = 0
     if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()

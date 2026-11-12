@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Finding entries**: a web finding inside a Flask, FastAPI or Django route now says
+  how an attacker reaches its source (`entries`): methods, the full path with blueprint
+  and router prefixes, and the request field and its location when the flow shows
+  which. Validators such as ai-red use it instead of re-deriving routes from source.
+- **Fix**: a Flask `register_blueprint(bp, url_prefix=...)` now replaces the
+  blueprint's own prefix, as Flask does (it was prepended), in route paths used by
+  `--authz` and second-order store matching.
+
 - **`exploit-confirmed` evidence tier**: a taint-flow finding that a validator proved
   live against a running copy of the app (ai-red's `validate --annotate`). A scan never
   produces it; it is accepted only with a `confirmed` record in the new `validation`

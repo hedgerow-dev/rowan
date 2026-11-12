@@ -1583,3 +1583,28 @@ def test_idor_a_presence_check_is_not_an_owner_check(tmp_path):
         "    return note\n"
     )
     assert _idor_found(root) == _py_expected(root) == {("app/repo.py", 5)}
+
+
+def test_flask_registration_prefix_replaces_the_blueprints_own(tmp_path):
+    """Flask (checked on 3.1): register_blueprint(bp, url_prefix=X) replaces bp's url_prefix;
+    FastAPI's include_router(prefix=) is prepended to the router's."""
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask, Blueprint\n"
+        "from fastapi import FastAPI, APIRouter\n"
+        "bp = Blueprint('s', __name__, url_prefix='/search')\n"
+        "kept = Blueprint('k', __name__, url_prefix='/kept')\n"
+        "@bp.post('/ask')\n"
+        "def ask(): return 'ok'\n"
+        "@kept.get('/x')\n"
+        "def x(): return 'ok'\n"
+        "app = Flask(__name__)\n"
+        "app.register_blueprint(bp, url_prefix='/v2')\n"
+        "app.register_blueprint(kept)\n"
+        "router = APIRouter(prefix='/items')\n"
+        "@router.get('/run')\n"
+        "def run(): return 'ok'\n"
+        "api = FastAPI()\n"
+        "api.include_router(router, prefix='/api')\n"
+    )
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
+    assert {("POST", "/v2/ask"), ("GET", "/kept/x"), ("GET", "/api/items/run")} <= got

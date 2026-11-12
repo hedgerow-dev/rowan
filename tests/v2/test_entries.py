@@ -1,0 +1,153 @@
+"""Tests for rowan2.entries: how an attacker reaches a finding's source, for a validator."""
+
+import textwrap
+
+from rowan2 import entries
+from rowan2.schema import EvidenceTier, Finding, FlowStep, Severity, SourceKind, StepKind
+
+
+def write(root, files):
+    for name, src in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(src))
+
+
+def finding(source, *later, sink=("app.py", 99), kind=SourceKind.http_input):
+    file, line, snippet = source
+    flow = [FlowStep(file=file, line=line, snippet=snippet, kind=StepKind.source)]
+    flow += [FlowStep(file=f, line=n, snippet=s, kind=StepKind.propagate) for f, n, s in later]
+    flow.append(FlowStep(file=sink[0], line=sink[1], snippet="x", kind=StepKind.sink))
+    return Finding(
+        rule="py-code-execution.http_input",
+        cwe="CWE-94",
+        base_severity=Severity.critical,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=kind,
+        flow=flow,
+        message="m",
+    )
+
+
+def entries_of(root, f):
+    (out,) = entries.attach(root, [f])
+    return [e.model_dump(mode="json") for e in out.entries]
+
+
+FLASK = {
+    "app.py": """\
+        from flask import Flask, request
+        from api import search
+        app = Flask(__name__)
+        app.register_blueprint(search.bp, url_prefix="/v2")
+
+        @app.route("/run", methods=["POST", "GET"])
+        def run():
+            expr = request.form["expr"]
+            return str(eval(expr))
+        """,
+    "api/search.py": """\
+        from flask import Blueprint, request
+        bp = Blueprint("search", __name__, url_prefix="/search")
+
+        @bp.post("/ask")
+        def ask():
+            data = request.get_json(force=True, silent=True) or {}
+            limit = data.get("limit", 10)
+            question = data.get("question", "")
+            return str(eval(question))
+        """,
+}
+
+
+def test_flask_form_field_on_the_source_line(tmp_path):
+    write(tmp_path, FLASK)
+    got = entries_of(tmp_path, finding(("app.py", 8, "request.form")))
+    assert got == [
+        {
+            "kind": "http",
+            "framework": "flask",
+            "methods": ["POST", "GET"],
+            "path": "/run",
+            "field": "expr",
+            "location": "form",
+        }
+    ]
+
+
+def test_flask_body_bound_to_a_variable_follows_the_flow_to_its_field(tmp_path):
+    write(tmp_path, FLASK)
+    f = finding(
+        ("api/search.py", 6, "request.get_json(force=True, silent=True)"),
+        ("api/search.py", 6, "data"),
+        ("api/search.py", 8, "question"),
+    )
+    (entry,) = entries_of(tmp_path, f)
+    assert entry["path"] == "/v2/ask"  # the registration's url_prefix replaces the blueprint's
+    assert (entry["field"], entry["location"]) == ("question", "json")
+
+
+def test_a_flask_field_the_flow_does_not_show_is_left_unknown(tmp_path):
+    write(tmp_path, FLASK)
+    f = finding(("api/search.py", 6, "request.get_json(force=True, silent=True)"))
+    (entry,) = entries_of(tmp_path, f)
+    assert entry["field"] is None and entry["location"] == "json"
+
+
+FASTAPI = {
+    "main.py": """\
+        from typing import Annotated
+        from fastapi import APIRouter, FastAPI, Header, Query
+        app = FastAPI()
+        router = APIRouter(prefix="/items")
+
+        @router.get("/{item_id}/run")
+        def run(item_id: str, expr: str, token: Annotated[str, Header()] = ""):
+            return str(eval(expr + item_id + token))
+
+        app.include_router(router, prefix="/api")
+        """,
+}
+
+
+def test_fastapi_parameters_get_their_location(tmp_path):
+    write(tmp_path, FASTAPI)
+    got = {}
+    for name in ("item_id", "expr", "token"):
+        (entry,) = entries_of(tmp_path, finding(("main.py", 7, name), sink=("main.py", 8)))
+        assert (entry["framework"], entry["methods"], entry["path"]) == (
+            "fastapi",
+            ["GET"],
+            "/api/items/{item_id}/run",
+        )
+        got[name] = entry["location"]
+    assert got == {"item_id": "path", "expr": "query", "token": "header"}
+
+
+def test_only_http_findings_inside_a_route_get_an_entry(tmp_path):
+    write(tmp_path, FLASK)
+    outside = finding(("app.py", 3, "request.form"))  # not inside any handler
+    tool = finding(("app.py", 8, "request.form"), kind=SourceKind.tool_param)
+    assert [f.entries for f in entries.attach(tmp_path, [outside, tool])] == [[], []]
+
+
+def test_a_handler_mounted_twice_gets_an_entry_per_mount(tmp_path):
+    write(
+        tmp_path,
+        {
+            "main.py": """\
+                from fastapi import APIRouter, FastAPI
+                app = FastAPI()
+                router = APIRouter()
+
+                @router.post("/run")
+                def run(expr: str):
+                    return str(eval(expr))
+
+                app.include_router(router, prefix="/v1")
+                app.include_router(router, prefix="/v2")
+                """
+        },
+    )
+    got = entries_of(tmp_path, finding(("main.py", 6, "expr"), sink=("main.py", 7)))
+    assert sorted(e["path"] for e in got) == ["/v1/run", "/v2/run"]

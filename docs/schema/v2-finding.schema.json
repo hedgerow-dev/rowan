@@ -31,6 +31,68 @@
       "title": "Assumption",
       "type": "object"
     },
+    "Entry": {
+      "additionalProperties": false,
+      "description": "How an attacker reaches a finding's source, for a validator to drive it\n(rowan2.entries): the route that owns the source and the request field the\ntainted value comes from. One per place the route is mounted.",
+      "properties": {
+        "field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The request field, when the flow shows which.",
+          "title": "Field"
+        },
+        "framework": {
+          "title": "Framework",
+          "type": "string"
+        },
+        "kind": {
+          "const": "http",
+          "title": "Kind",
+          "type": "string"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "form, query, json, path, header or cookie, when known.",
+          "title": "Location"
+        },
+        "methods": {
+          "description": "Empty when the route's methods are not known.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Methods",
+          "type": "array"
+        },
+        "path": {
+          "description": "The full path, prefixes included, in the framework's own syntax.",
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "framework",
+        "methods",
+        "path"
+      ],
+      "title": "Entry",
+      "type": "object"
+    },
     "EvidenceTier": {
       "enum": [
         "taint-flow",
@@ -60,6 +122,15 @@
           "pattern": "^CWE-[0-9]+$",
           "title": "Cwe",
           "type": "string"
+        },
+        "entries": {
+          "default": [],
+          "description": "How an attacker reaches the source (rowan2.entries); absent when not known.",
+          "items": {
+            "$ref": "#/$defs/Entry"
+          },
+          "title": "Entries",
+          "type": "array"
         },
         "evidence_tier": {
           "$ref": "#/$defs/EvidenceTier"

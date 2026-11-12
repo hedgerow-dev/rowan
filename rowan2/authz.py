@@ -820,7 +820,9 @@ def _py_repo(root: Path) -> _PyRepo:
         if isinstance(call.func.value, ast.Name):
             key = (rel, call.func.value.id)
             parent = key if key in repo.routers else None
-        prefix = _py_kwarg_str(call, "prefix", "url_prefix")
+        # None when the call sets no prefix: Flask then keeps the blueprint's own.
+        named = any(k.arg in ("prefix", "url_prefix") for k in call.keywords)
+        prefix = _py_kwarg_str(call, "prefix", "url_prefix") if named else None
         deps = [(rel, d) for d in _py_dep_list(call)]
         for child in _py_router_keys(repo, rel, call.args[0]):
             repo.mounts.setdefault(child, []).append((parent, prefix, deps))
@@ -916,8 +918,12 @@ def _py_contexts(repo: _PyRepo, key, depth: int) -> list[tuple[str, list]]:
     out = []
     for parent, prefix, deps in mounts:
         outer = _py_contexts(repo, parent, depth + 1) if parent is not None else [("", [])]
+        if router.kind == "flask" and prefix is not None:
+            own = prefix  # Flask: register_blueprint(url_prefix=) replaces the blueprint's
+        else:
+            own = (prefix or "") + router.prefix  # FastAPI: include_router(prefix=) prepends
         for p_prefix, p_deps in outer:
-            out.append((p_prefix + prefix + router.prefix, p_deps + deps + router.deps))
+            out.append((p_prefix + own, p_deps + deps + router.deps))
     return out
 
 

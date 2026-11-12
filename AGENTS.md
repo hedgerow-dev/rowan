@@ -32,6 +32,10 @@ rowan scan . -f json | jq -r '.findings[] | "\(.severity) \(.evidence_tier) \(.r
 - `message`: what is wrong and how to fix it
 - `flow`: steps from source to sink, each with `file`, `line`, `snippet`. The last
   step is the dangerous call.
+- `entries` (web findings in Flask, FastAPI or Django routes): how an attacker reaches
+  the source, one per place the route is mounted: `methods`, the full `path` with
+  prefixes, and the request `field` and its `location` (form, query, json, path,
+  header, cookie) when the flow shows which. Absent when not known.
 - `assumptions`: guesses the analysis made. Each one lowers severity by one level.
 - `coverage` (top level): files and calls not analyzed. No finding there is not
   evidence of safety.
