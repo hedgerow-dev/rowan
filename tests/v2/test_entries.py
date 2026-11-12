@@ -69,6 +69,7 @@ def test_flask_form_field_on_the_source_line(tmp_path):
             "framework": "flask",
             "methods": ["POST", "GET"],
             "path": "/run",
+            "tool": None,
             "field": "expr",
             "location": "form",
         }
@@ -151,3 +152,142 @@ def test_a_handler_mounted_twice_gets_an_entry_per_mount(tmp_path):
     )
     got = entries_of(tmp_path, finding(("main.py", 6, "expr"), sink=("main.py", 7)))
     assert sorted(e["path"] for e in got) == ["/v1/run", "/v2/run"]
+
+
+def test_fastapi_model_parameters_are_the_json_body_and_enums_the_query(tmp_path):
+    write(
+        tmp_path,
+        {
+            "models.py": """\
+                from enum import Enum
+                from pydantic import BaseModel
+                class Code(BaseModel):
+                    code: str
+                class Mode(str, Enum):
+                    fast = "fast"
+                """,
+            "main.py": """\
+                from fastapi import FastAPI
+                from models import Code, Mode
+                app = FastAPI()
+
+                @app.post("/code")
+                def run(raw: Code, mode: Mode, n: int | None = None):
+                    return str(eval(raw.code + mode + str(n)))
+                """,
+        },
+    )
+    got = {}
+    for name in ("raw", "mode", "n"):
+        (entry,) = entries_of(tmp_path, finding(("main.py", 6, name), sink=("main.py", 7)))
+        got[name] = (entry["field"], entry["location"])
+    # The body is the model itself: its field the flow reads, not the parameter's name.
+    assert got == {"raw": ("code", "json"), "mode": ("mode", "query"), "n": ("n", "query")}
+
+
+MCP = {
+    "server.py": """\
+        from enum import Enum
+        from mcp.server import Server
+        from mcp.server.fastmcp import FastMCP
+
+        class Tools(str, Enum):
+            RUN = "run_script"
+        STATUS = "git_status"
+
+        server = Server("s")
+        fast = FastMCP("f")
+
+        @server.call_tool()
+        async def call(name: str, arguments: dict):
+            if name == Tools.RUN:
+                script = arguments.get("script")
+                return exec(script)
+            elif name == STATUS:
+                path = arguments["repo_path"]
+                return open(path).read()
+            match name:
+                case Tools.RUN:
+                    other = arguments["code"]
+                    return exec(other)
+                case unknown.NAME:
+                    guessed = arguments["code"]
+                    return exec(guessed)
+
+        @fast.tool(name="calc")
+        def compute(expr: str) -> str:
+            return str(eval(expr))
+
+        @fast.tool()
+        def read_file(path: str) -> str:
+            return open(path).read()
+        """,
+}
+
+
+def test_mcp_tools_get_the_name_the_server_serves(tmp_path):
+    write(tmp_path, MCP)
+    cases = {
+        15: ("arguments", "run_script", "script"),
+        18: ("arguments", "git_status", "repo_path"),
+        22: ("arguments", "run_script", "code"),
+        29: ("expr", "calc", "expr"),
+        33: ("path", "read_file", "path"),
+    }
+    for line, (snippet, tool, field) in cases.items():
+        f = finding(
+            ("server.py", line, snippet), sink=("server.py", line + 1), kind=SourceKind.tool_param
+        )
+        (entry,) = entries_of(tmp_path, f)
+        assert (entry["kind"], entry["tool"], entry["field"]) == ("mcp", tool, field), line
+        assert entry["location"] == "arguments"
+
+
+def test_an_mcp_branch_whose_tool_name_cannot_be_resolved_gets_no_entry(tmp_path):
+    write(tmp_path, MCP)
+    f = finding(("server.py", 25, "guessed"), sink=("server.py", 26), kind=SourceKind.tool_param)
+    assert entries_of(tmp_path, f) == []
+
+
+def test_only_a_fastmcp_tool_is_an_mcp_tool_and_its_source_is_the_named_parameter(tmp_path):
+    write(
+        tmp_path,
+        {
+            "tools.py": """\
+                from langchain.tools import tool
+                from mcp.server.fastmcp import FastMCP
+                mcp = FastMCP("f")
+
+                @tool
+                def lc(expr: str) -> str:
+                    return str(eval(expr))
+
+                @mcp.tool()
+                def two(a: str, b: str) -> str:
+                    return str(eval(b))
+                """,
+        },
+    )
+    lc = finding(("tools.py", 6, "expr"), sink=("tools.py", 7), kind=SourceKind.tool_param)
+    assert entries_of(tmp_path, lc) == []  # a LangChain tool is not served over MCP
+    two = finding(("tools.py", 10, "b"), sink=("tools.py", 11), kind=SourceKind.tool_param)
+    (entry,) = entries_of(tmp_path, two)
+    assert (entry["tool"], entry["field"]) == ("two", "b")
+
+
+def test_a_fastapi_request_object_is_not_a_body_model(tmp_path):
+    write(
+        tmp_path,
+        {
+            "main.py": """\
+                from fastapi import FastAPI, Request
+                app = FastAPI()
+
+                @app.post("/run")
+                async def run(request: Request):
+                    return str(eval(request.query_params["q"]))
+                """,
+        },
+    )
+    (entry,) = entries_of(tmp_path, finding(("main.py", 5, "request"), sink=("main.py", 6)))
+    assert (entry["field"], entry["location"]) == (None, None)
