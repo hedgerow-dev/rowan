@@ -26,8 +26,9 @@ rowan scan . -f json | jq -r '.findings[] | "\(.severity) \(.evidence_tier) \(.r
 
 - `rule`: bug class, then where the input came from, e.g. `py-command-injection.http_input`
 - `severity`: `low`, `medium`, `high` or `critical`
-- `evidence_tier`: `taint-flow` (the path was computed), `artifact-verified`, or
-  `pattern-only` (nothing proven, medium at most)
+- `evidence_tier`: `taint-flow` (the path was computed), `artifact-verified`,
+  `pattern-only` (nothing proven, medium at most), or `exploit-confirmed` (proven live
+  by a validator such as ai-red; never set by a scan, see `validation`)
 - `message`: what is wrong and how to fix it
 - `flow`: steps from source to sink, each with `file`, `line`, `snippet`. The last
   step is the dangerous call.

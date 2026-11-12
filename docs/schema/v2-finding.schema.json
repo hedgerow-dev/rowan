@@ -35,7 +35,8 @@
       "enum": [
         "taint-flow",
         "artifact-verified",
-        "pattern-only"
+        "pattern-only",
+        "exploit-confirmed"
       ],
       "title": "EvidenceTier",
       "type": "string"
@@ -107,6 +108,15 @@
             }
           ],
           "default": null
+        },
+        "validation": {
+          "default": [],
+          "description": "Live validations a validator attached; absent from a plain scan's output.",
+          "items": {
+            "$ref": "#/$defs/Validation"
+          },
+          "title": "Validation",
+          "type": "array"
         }
       },
       "required": [
@@ -262,6 +272,70 @@
       ],
       "title": "StepKind",
       "type": "string"
+    },
+    "Validation": {
+      "additionalProperties": false,
+      "description": "One live validation of a finding, as a validator recorded it (ai-red's\nledger row): its verdict, how it was reached, and which model, if any.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "route": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Route"
+        },
+        "verdict": {
+          "minLength": 1,
+          "title": "Verdict",
+          "type": "string"
+        }
+      },
+      "required": [
+        "verdict"
+      ],
+      "title": "Validation",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

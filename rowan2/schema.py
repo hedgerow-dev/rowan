@@ -9,6 +9,10 @@ Two promises are enforced here rather than by convention:
   in the model.
 * No High or Critical without computed proof. Severity is derived from the
   evidence tier and the assumptions made; callers cannot set it.
+
+The ``exploit-confirmed`` tier is never produced by a scan: a validator that
+proved the finding live (ai-red's ``validate --annotate``) sets it, and it is
+only accepted with a ``confirmed`` validation record attached.
 """
 
 import hashlib
@@ -18,7 +22,7 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 class SourceKind(str, Enum):
@@ -42,6 +46,12 @@ class EvidenceTier(str, Enum):
     taint_flow = "taint-flow"
     artifact_verified = "artifact-verified"
     pattern_only = "pattern-only"
+    # Set by a validator that proved the taint flow live, never by a scan.
+    exploit_confirmed = "exploit-confirmed"
+
+
+# Tiers whose flow is a computed source-to-sink path.
+FLOW_TIERS = frozenset({EvidenceTier.taint_flow, EvidenceTier.exploit_confirmed})
 
 
 class StepKind(str, Enum):
@@ -123,9 +133,13 @@ def derive_severity(base: Severity, tier: EvidenceTier, n_assumptions: int) -> S
     Each assumption lowers severity one level, with a floor of info. Pattern-only
     evidence is then capped at medium, so high and critical need taint-flow or
     artifact-verified evidence. The result never exceeds the rule's base.
+    Exploit-confirmed evidence keeps the base: the live run showed the path the
+    assumptions guessed at exists.
     """
     if n_assumptions < 0:
         raise ValueError("n_assumptions must be >= 0")
+    if tier == EvidenceTier.exploit_confirmed:
+        return Severity(base)
     rank = max(Severity(base).rank - n_assumptions, 0)
     if tier == EvidenceTier.pattern_only:
         rank = min(rank, Severity.medium.rank)
@@ -147,6 +161,17 @@ def fingerprint(
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
+class Validation(_Frozen):
+    """One live validation of a finding, as a validator recorded it (ai-red's
+    ledger row): its verdict, how it was reached, and which model, if any."""
+
+    verdict: Annotated[str, Field(min_length=1)]
+    level: str | None = None
+    route: str | None = None
+    model: str | None = None
+    reason: str | None = None
+
+
 class Finding(_Frozen):
     """One result. `id` and `severity` are always computed; values passed in
     for them are ignored, so a loaded document is re-derived, not trusted."""
@@ -162,6 +187,10 @@ class Finding(_Frozen):
     assumptions: list[Assumption] = []
     sanitizers_seen: list[str] = []
     message: str
+    validation: list[Validation] = Field(
+        default=[],
+        description="Live validations a validator attached; absent from a plain scan's output.",
+    )
 
     @property
     def sink(self) -> FlowStep:
@@ -171,8 +200,12 @@ class Finding(_Frozen):
     def _derive(self):
         if self.sink.kind != StepKind.sink:
             raise ValueError("the last flow step must be the sink")
-        if self.evidence_tier == EvidenceTier.taint_flow and self.source_kind is None:
-            raise ValueError("taint-flow findings need a source_kind")
+        if self.evidence_tier in FLOW_TIERS and self.source_kind is None:
+            raise ValueError(f"{self.evidence_tier.value} findings need a source_kind")
+        if self.evidence_tier == EvidenceTier.exploit_confirmed and not any(
+            v.verdict == "confirmed" for v in self.validation
+        ):
+            raise ValueError("exploit-confirmed findings need a confirmed validation record")
         derived = {
             "id": fingerprint(self.rule, self.sink.file, self.sink.snippet, self.source_kind),
             "severity": derive_severity(
@@ -187,6 +220,14 @@ class Finding(_Frozen):
         for name, value in derived.items():
             object.__setattr__(self, name, value)
         return self
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_validation(self, handler):
+        # A plain scan's output stays byte-identical: no empty "validation" key.
+        data = handler(self)
+        if not data.get("validation"):
+            data.pop("validation", None)
+        return data
 
 
 class LanguageCoverage(_Frozen):
@@ -360,14 +401,14 @@ def to_sarif(result: ScanResult) -> dict:
             },
         }
         reason = f.sink.note
-        if f.evidence_tier != EvidenceTier.taint_flow and reason:
+        if f.evidence_tier not in FLOW_TIERS and reason:
             res["message"]["text"] = f"{f.message}\n{reason}"
             res["locations"][0]["message"] = {"text": reason}
             res["properties"]["reason"] = reason
         reachability = _reachability(f)
         if reachability:
             res["properties"]["reachability"] = reachability
-        if f.evidence_tier == EvidenceTier.taint_flow:
+        if f.evidence_tier in FLOW_TIERS:
             steps = []
             for step in f.flow:
                 location = _sarif_location(step)

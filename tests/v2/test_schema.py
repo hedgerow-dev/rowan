@@ -424,3 +424,67 @@ def test_sarif_reachability_is_only_for_dependency_cve_rules():
     )
     (res,) = to_sarif(make_result([drift]))["runs"][0]["results"]
     assert "reachability" not in res["properties"]
+
+
+# --- exploit-confirmed: a finding a validator (ai-red) proved live -------------
+
+CONFIRMED = EvidenceTier.exploit_confirmed
+
+
+def confirmed_by(verdict="confirmed"):
+    return [
+        {
+            "verdict": verdict,
+            "level": "agent",
+            "route": "agent:read_file",
+            "model": "qwen3.5:9b",
+            "reason": "path predicate fired in a read_file call",
+        }
+    ]
+
+
+def test_exploit_confirmed_needs_a_confirmed_validation():
+    make_finding(tier=CONFIRMED, validation=confirmed_by())
+    with pytest.raises(ValidationError, match="confirmed validation"):
+        make_finding(tier=CONFIRMED)
+    with pytest.raises(ValidationError, match="confirmed validation"):
+        make_finding(tier=CONFIRMED, validation=confirmed_by("confirmed_unattributed"))
+
+
+def test_exploit_confirmed_needs_a_source_kind():
+    with pytest.raises(ValidationError):
+        make_finding(tier=CONFIRMED, source_kind=None, validation=confirmed_by())
+
+
+def test_a_live_exploit_proves_the_assumptions():
+    """Confirmed live, the path the assumptions guessed at is shown to exist: full base severity."""
+    f = make_finding(tier=CONFIRMED, base=S.critical, n_assumptions=2, validation=confirmed_by())
+    assert f.severity == S.critical
+    assert derive_severity(S.high, CONFIRMED, 3) == S.high
+
+
+def test_validation_records_are_allowed_on_any_tier_and_left_out_when_empty():
+    f = make_finding(validation=confirmed_by("unconfirmed"))
+    assert f.validation[0].verdict == "unconfirmed"
+    plain = json.loads(to_canonical_json(make_result([make_finding()])))
+    assert "validation" not in plain["findings"][0]  # a plain scan's output is unchanged
+
+
+def test_an_annotated_report_validates_against_the_schema():
+    """The shape ai-red's `validate --annotate` writes."""
+    doc = json.loads(to_canonical_json(make_result(mixed_findings())))
+    i = next(n for n, f in enumerate(doc["findings"]) if f["evidence_tier"] == "taint-flow")
+    doc["findings"][i]["evidence_tier"] = (
+        "exploit-confirmed"  # only taint-flow findings are upgraded
+    )
+    doc["findings"][i]["validation"] = confirmed_by()
+    jsonschema.Draft202012Validator(export_schema.build_schema()).validate(doc)
+    reloaded = ScanResult.model_validate(doc)
+    assert reloaded.findings[i].evidence_tier == CONFIRMED
+
+
+def test_sarif_keeps_the_code_flow_of_an_exploit_confirmed_finding():
+    f = make_finding(tier=CONFIRMED, validation=confirmed_by())
+    (res,) = to_sarif(make_result([f]))["runs"][0]["results"]
+    assert res["properties"]["evidence_tier"] == "exploit-confirmed"
+    assert "codeFlows" in res

@@ -149,10 +149,12 @@ lists them. Where input comes from (`source` in JSON): `http_input` (web request
 | `taint-flow` | Rowan computed the path from the source to the sink, step by step, including into a dependency's vulnerable function (`--sca`). |
 | `artifact-verified` | A model file's own structure shows the danger (section 5), or your code calls a dependency's vulnerable function (`--sca`). |
 | `pattern-only` | The shape matched, but nothing was proven. Capped at Medium. |
+| `exploit-confirmed` | A taint-flow finding a validator then proved live against a running copy of the app (ai-red's `validate --annotate`). Never set by a scan; the finding carries the `validation` records that show it. |
 
 **Severity is computed, not set.** Each bug class has a base severity. Each
 assumption lowers it by one level. Pattern-only evidence is capped at Medium.
-So a High or Critical always rests on computed evidence.
+So a High or Critical always rests on computed evidence. An exploit-confirmed
+finding keeps its full base severity: the live run showed the path exists.
 
 **Assumptions** are things the analysis took on trust. From
 `rowan scan tests/v2/fixtures/crossfile_ts/name_match -f json`, trimmed:

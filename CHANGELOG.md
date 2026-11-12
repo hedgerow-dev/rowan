@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **`exploit-confirmed` evidence tier**: a taint-flow finding that a validator proved
+  live against a running copy of the app (ai-red's `validate --annotate`). A scan never
+  produces it; it is accepted only with a `confirmed` record in the new `validation`
+  field, which carries each validator verdict and is left out of a plain scan's output.
+  Exploit-confirmed findings keep their full base severity, count as proven in the MCP
+  server, and keep their code flow in SARIF.
+
 ## v2.0.0 (alpha)
 
 Complete rewrite of Rowan (`rowan2`) around deterministic taint evidence, language-specific call-graph resolvers, and honest coverage reporting.

@@ -29,7 +29,7 @@ from rowan2.guards import (
 )
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
-from rowan2.schema import EvidenceTier, Finding, FlowStep, ScanResult, Severity
+from rowan2.schema import FLOW_TIERS, EvidenceTier, Finding, FlowStep, ScanResult, Severity
 
 UNPROVEN_NOTE = "Pattern match only: no flow from untrusted input was computed. Not a proven bug."
 
@@ -361,7 +361,7 @@ def check_flow(file: str, line: int) -> str:
         source = (root / rel).read_bytes().decode("utf-8", errors="replace")
         lo, hi = _statement_lines(source, line)
     matches = [f for f in cached.result.findings if f.sink.file == rel and lo <= f.sink.line <= hi]
-    proven = [f for f in matches if f.evidence_tier == EvidenceTier.taint_flow]
+    proven = [f for f in matches if f.evidence_tier in FLOW_TIERS]
     near_misses: list[dict] = []
     seen_misses: set[tuple[int, str]] = set()
     for f in matches:
@@ -541,7 +541,7 @@ def explain(finding_id: str) -> str:
             if f.id == finding_id:
                 doc = {
                     "root": str(root),
-                    "proven": f.evidence_tier == EvidenceTier.taint_flow,
+                    "proven": f.evidence_tier in FLOW_TIERS,
                     "near_miss_guards": explain_near_misses(root, f),
                 }
                 if not doc["proven"]:
