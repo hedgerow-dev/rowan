@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fix**: route paths (in `entries` and `--authz`) missed the prefix in two common
+  layouts (#114). A FastAPI router built and returned by a function
+  (`app.include_router(get_items_router(), prefix="/api/v1/items")`) now gets the
+  prefix. A Flask-RESTX Namespace now serves at `/<name>` unless given `path=`, and
+  `api.add_namespace(ns, path=...)` and the `Api`'s own `prefix=` now apply. A
+  Namespace added in a loop, or on an `Api` subclass, still gets only its own path.
 - **Fix**: `--authz` crashed when an owner check sat inside a `while` loop (#107). A
   `while` loop's body now counts like a `for` loop's: it may not run, so a check there
   does not cover every request.

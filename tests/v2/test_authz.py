@@ -1655,6 +1655,91 @@ def test_a_router_reexported_by_a_package_keeps_its_mount_prefixes(tmp_path):
     assert got == {("POST", "/api/v1/validate/code")}
 
 
+def test_a_router_returned_by_a_factory_function_gets_its_include_prefix(tmp_path):
+    """`app.include_router(get_items_router(), prefix=...)`, where the function builds the
+    router and returns it: the routes get the prefix, also an empty path (the root)."""
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/routers/__init__.py": "from pkg.routers.items import get_items_router\n",
+        "pkg/routers/items.py": (
+            "from fastapi import APIRouter\n"
+            "def get_items_router() -> APIRouter:\n"
+            "    router = APIRouter()\n"
+            "    @router.post('')\n"
+            "    def create(name: str): return name\n"
+            "    @router.get('/{item_id}')\n"
+            "    def read(item_id: str): return item_id\n"
+            "    return router\n"
+        ),
+        "pkg/main.py": (
+            "from fastapi import FastAPI\n"
+            "from pkg.routers import get_items_router\n"
+            "from .routers.items import get_items_router as items_again\n"
+            "app = FastAPI()\n"
+            "app.include_router(get_items_router(), prefix='/api/v1/items')\n"
+            "app.include_router(items_again(), prefix='/v2/items')\n"
+        ),
+    }
+    for name, src in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(src)
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
+    assert got == {
+        ("POST", "/api/v1/items"),
+        ("GET", "/api/v1/items/{item_id}"),
+        ("POST", "/v2/items"),
+        ("GET", "/v2/items/{item_id}"),
+    }
+
+
+def test_restx_namespace_paths_and_add_namespace_mounts(tmp_path):
+    """Flask-RESTX (checked on 1.3): a Namespace serves at `/<name>` unless given path=,
+    add_namespace(ns, path=X) replaces that, and the Api's prefix= goes in front."""
+    files = {
+        "ns_files.py": (
+            "from flask_restx import Namespace, Resource\n"
+            "ns = Namespace('files', description='Files')\n"
+            "@ns.route('/<name>')\n"
+            "class File(Resource):\n"
+            "    def put(self, name): return name\n"
+        ),
+        "ns_jobs.py": (
+            "from flask_restx import Namespace, Resource\n"
+            "jobs = Namespace('jobs', path='/own-jobs/')\n"
+            "@jobs.route('/')\n"
+            "class Jobs(Resource):\n"
+            "    def get(self): return []\n"
+        ),
+        "ns_tags.py": (
+            "from flask_restx import Namespace, Resource\n"
+            "tags = Namespace('tags')\n"
+            "@tags.route('/x')\n"
+            "class Tags(Resource):\n"
+            "    def get(self): return []\n"
+        ),
+        "app.py": (
+            "from flask import Flask\n"
+            "from flask_restx import Api\n"
+            "from ns_files import ns\n"
+            "from ns_jobs import jobs\n"
+            "from ns_tags import tags\n"
+            "app = Flask(__name__)\n"
+            "api = Api(app, prefix='/api')\n"
+            "api.add_namespace(ns)\n"
+            "api.add_namespace(jobs)\n"
+            "api.add_namespace(tags, path='/v2/tags')\n"
+        ),
+    }
+    for name, src in files.items():
+        (tmp_path / name).write_text(src)
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
+    assert got == {
+        ("PUT", "/api/files/<name>"),
+        ("GET", "/api/own-jobs/"),
+        ("GET", "/api/v2/tags/x"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Python: a route with no login in an app whose routes otherwise require one (CWE-306)
 # ---------------------------------------------------------------------------
