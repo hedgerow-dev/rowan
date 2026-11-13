@@ -191,8 +191,9 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed.""
     "--authz",
     is_flag=True,
     help="Also check web routes for missing permission checks: admin routes any "
-    "logged-in user can call, and records fetched by id without checking who owns "
-    "them. Medium severity at most.",
+    "logged-in user can call, records fetched by id without checking who owns "
+    "them, and routes with no login in an app that otherwise requires one. Medium "
+    "severity at most.",
 )
 @click.option(
     "--more-checks",

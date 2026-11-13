@@ -292,8 +292,10 @@ files and functions. Java and Kotlin, within one file.
 **With `--authz`:** web routes that are missing a permission check. Admin or
 internal routes any logged-in user can call (FastAPI, Flask, Go gin), and records
 read or changed by an id from the request without checking who owns them (FastAPI,
-Flask, Flask-RESTful and RESTX, Django and Django REST framework). These are pattern
-matches, so medium at most. The design is in [idor.md](idor.md).
+Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route with
+no login at all in a FastAPI or Flask app whose routes mostly require one; routes meant
+to be public (sign-in, health, docs) are left out. These are pattern matches, so
+medium at most. The design is in [idor.md](idor.md).
 
 **Model files:** pickle, PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow and
 more, with `rowan check-model` and during `rowan scan`.

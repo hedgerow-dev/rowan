@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Missing login check** (`--authz`, rule `py-route-without-login`, CWE-306): a
+  FastAPI or Flask route with no login in an app whose routes mostly require one. A
+  route that may check auth in a way Rowan does not model (an API key header, a
+  session read, a guard named for access, a hook whose body checks auth), a route
+  meant to be public (sign-in, health, docs), and an app with an auth middleware are
+  left out. The finding carries the route's `entries`, so a validator can call it
+  without a login.
 - **Fix**: a scan where no source file could be analyzed (for example every file hit
   the time limit on a busy machine) now exits 2 with a message on stderr. It exited 0
   with no findings, which looked like a clean result (#92). The report is still

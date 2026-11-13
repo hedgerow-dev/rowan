@@ -1641,3 +1641,206 @@ def test_a_router_reexported_by_a_package_keeps_its_mount_prefixes(tmp_path):
         (tmp_path / name).write_text(src)
     got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
     assert got == {("POST", "/api/v1/validate/code")}
+
+
+# ---------------------------------------------------------------------------
+# Python: a route with no login in an app whose routes otherwise require one (CWE-306)
+# ---------------------------------------------------------------------------
+
+OPEN_DEPS = """from fastapi import Depends, Header, HTTPException
+
+
+def get_current_user(authorization: str = Header("")):
+    if not authorization:
+        raise HTTPException(401)
+    return authorization
+
+
+def get_db():
+    yield None
+"""
+
+OPEN_ROUTES = """from fastapi import APIRouter, Depends
+
+from app.deps import get_current_user, get_db
+
+router = APIRouter(prefix="/api")
+
+
+@router.get("/notes")
+def list_notes(user=Depends(get_current_user)):
+    return []
+
+
+@router.post("/notes")
+def add_note(text: str, user=Depends(get_current_user)):
+    return text
+
+
+@router.delete("/notes/{note_id}")
+def drop_note(note_id: str, user=Depends(get_current_user)):
+    return note_id
+
+
+%s
+"""
+
+OPEN_MAIN = """from fastapi import FastAPI
+
+from app.routes import router
+
+app = FastAPI()
+app.include_router(router)
+%s
+"""
+
+
+def _open_app(tmp_path: Path, routes: str, main: str = "") -> Path:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "deps.py").write_text(OPEN_DEPS)
+    (tmp_path / "app" / "routes.py").write_text(OPEN_ROUTES % routes)
+    (tmp_path / "app" / "main.py").write_text(OPEN_MAIN % main)
+    return tmp_path
+
+
+def _open_found(root: Path) -> set[tuple[str, int]]:
+    return {(f.sink.file, f.sink.line) for f in authz.scan_py(root) if f.rule == authz.AUTHN_RULE}
+
+
+UPLOAD = """@router.post("/files/upload")  # expect
+def upload(name: str, db=Depends(get_db)):
+    return name
+"""
+
+
+def test_py_route_without_login_among_protected_routes_is_reported(tmp_path):
+    root = _open_app(tmp_path, UPLOAD)
+    assert _open_found(root) == _py_expected(root) == {("app/routes.py", 23)}
+
+
+def test_py_route_without_login_finding_shape(tmp_path):
+    root = _open_app(tmp_path, UPLOAD)
+    [f] = [f for f in authz.scan_py(root) if f.rule == authz.AUTHN_RULE]
+    assert f.cwe == "CWE-306"
+    assert f.evidence_tier == EvidenceTier.pattern_only
+    assert f.severity == Severity.medium
+    assert f.source_kind.value == "http_input"
+    assert "POST /api/files/upload" in f.message
+    assert [(s.file, s.line) for s in f.flow] == [("app/routes.py", 24), ("app/routes.py", 23)]
+
+
+def test_py_public_routes_are_not_reported(tmp_path):
+    routes = """@router.get("/health")
+def health():
+    return "ok"
+
+
+@router.get("/utils/health-check/")
+def health_check():
+    return True
+
+
+@router.post("/auth/login")
+def login(name: str, password: str):
+    return name
+"""
+    root = _open_app(tmp_path, routes, '\n\n@app.get("/")\ndef index():\n    return "hi"\n')
+    assert _open_found(root) == set()
+
+
+def test_py_open_routes_in_an_app_mostly_without_login_are_not_reported(tmp_path):
+    routes = "\n\n".join(
+        f'@router.get("/public/{n}")\ndef page_{n}():\n    return {n}\n' for n in range(4)
+    )
+    root = _open_app(tmp_path, routes)
+    assert _open_found(root) == set()
+
+
+def test_py_route_checking_a_key_itself_is_not_reported(tmp_path):
+    routes = """@router.post("/files/upload")
+def upload(name: str, x_api_key: str = Header("")):
+    if x_api_key != KEY:
+        raise HTTPException(403)
+    return name
+"""
+    root = _open_app(tmp_path, routes)
+    assert _open_found(root) == set()
+
+
+def test_py_route_with_an_unknown_guard_dependency_is_not_reported(tmp_path):
+    routes = """@router.post("/files/upload")
+def upload(name: str, ok=Depends(require_write_access)):
+    return name
+"""
+    root = _open_app(tmp_path, routes)
+    assert _open_found(root) == set()
+
+
+def test_py_app_wide_auth_middleware_reports_nothing(tmp_path):
+    main = "app.add_middleware(AuthMiddleware)\n"
+    root = _open_app(tmp_path, UPLOAD.replace("  # expect", ""), main)
+    assert _open_found(root) == set()
+
+
+def test_py_flask_view_without_login_required_is_reported(tmp_path):
+    (tmp_path / "views.py").write_text(
+        """from flask import Blueprint, request
+from flask_login import login_required
+
+bp = Blueprint("notes", __name__, url_prefix="/notes")
+
+
+@bp.route("/")
+@login_required
+def index():
+    return "[]"
+
+
+@bp.route("/<int:note_id>")
+@login_required
+def show(note_id):
+    return str(note_id)
+
+
+@bp.route("/export", methods=["POST"])  # expect
+def export():
+    return request.form["fmt"]
+"""
+    )
+    assert _open_found(tmp_path) == _py_expected(tmp_path)
+    assert _py_expected(tmp_path)
+
+
+def test_py_route_behind_a_hook_that_checks_auth_is_not_reported(tmp_path):
+    (tmp_path / "views.py").write_text(
+        """from flask import Blueprint, abort, request
+from flask_login import current_user, login_required
+
+bp = Blueprint("notes", __name__, url_prefix="/notes")
+
+
+@bp.before_request
+def gate():
+    if request.endpoint == "notes.export" and not current_user.is_authenticated:
+        abort(401)
+
+
+@bp.route("/a")
+@login_required
+def a():
+    return "a"
+
+
+@bp.route("/b")
+@login_required
+def b():
+    return "b"
+
+
+@bp.route("/export", methods=["POST"])
+def export():
+    return request.form["fmt"]
+"""
+    )
+    assert _open_found(tmp_path) == set()
