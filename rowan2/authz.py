@@ -37,6 +37,16 @@ whose request id (a path variable, or a parameter named for an id) keys an ORM r
 a repo model, in the handler or in a repo function it passes the id to, where no value
 of the logged-in user is in the query or compared with the record in a test that ends
 the request. A role gate on the route suppresses it, as above.
+
+It also reports a route with no login at all (AUTHN_RULE, CWE-306) in an app whose
+routes mostly require one: at least two routes have a login (or a gate) and they are
+no fewer than the open ones. A route is open only when nothing in its chain or its
+handler may be an auth check this pass does not model (AUTH_WORD: an API key header, a
+session read, a guard named for access, a dependency or hook whose body checks auth).
+Routes meant to be public (sign-in, health,
+docs, PUBLIC_SEGMENT) and the root path are left out, and an app with an auth-named
+middleware (add_middleware, Middleware(...), or an @app.middleware function that
+mentions auth) is skipped whole, since its routes are guarded outside their chains.
 """
 
 from __future__ import annotations
@@ -554,6 +564,21 @@ def _import_names(root) -> set[str]:
 PY_RULE = "py-privileged-route-login-only"
 # Not "session": in FastAPI `Depends(get_session)` is the database.
 PY_LOGIN = re.compile(r"(?i)auth|jwt|token|login|current_?(active_?)?user|verified_?user")
+AUTHN_RULE = "py-route-without-login"
+# A name or string that may be an auth check the pass does not model: a route that
+# holds one is not called open.
+AUTH_WORD = re.compile(
+    r"(?i)auth|jwt|token|login|session|api_?key|credential|password|secret|signature"
+    r"|access|permission|role|admin|verify|guard|protect|principal|identity|current_?user"
+)
+# Path segments of routes meant to be public: sign-in flows, health checks, API docs.
+# Words may be joined by - or _ (health-check, sign_up).
+PUBLIC_SEGMENT = re.compile(
+    r"(?i)^(log[_-]?(in|out)|sign[_-]?(in|up|out)|register|auth[\w-]*|oauth[\w-]*|callback"
+    r"|token|refresh|(reset|forgot|recover)[\w-]*|health[\w-]*|ready[\w-]*|live[\w-]*|status"
+    r"|ping|version|docs|redoc|openapi(\.json)?|swagger[\w-]*|static|assets|metrics"
+    r"|favicon\.ico|robots\.txt|\.well-known)$"
+)
 METHODS_PY = frozenset(["get", "post", "put", "patch", "delete", "head", "options"])
 ROUTERS = {
     "FastAPI": "fastapi",
@@ -622,8 +647,14 @@ def scan_py(root: Path) -> list[Finding]:
     repo = _py_repo(root)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
+    states: dict[tuple[str, int], list] = {}  # handler -> [state per mount, route]
     for rel, fn, d_rel, deco, key, method, path, extra in _py_handlers(repo):
         contexts = [(prefix, deps + extra) for prefix, deps in _py_contexts(repo, key, 0)]
+        if repo.routers[key].kind != "django":
+            row = states.setdefault((rel, fn.lineno), [[], None])
+            for prefix, deps in contexts:
+                row[0].append(_py_login_state(repo, rel, fn, deco, prefix + path, deps, d_rel))
+                row[1] = row[1] or (rel, fn, deco, method, prefix + path, d_rel)
         # Reported only if every place the router is mounted leaves it unguarded.
         found = [
             _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key], d_rel)
@@ -641,6 +672,11 @@ def scan_py(root: Path) -> list[Finding]:
         if (f.sink.file, f.sink.line) not in idor_seen:
             idor_seen.add((f.sink.file, f.sink.line))
             findings.append(f)
+    # A handler is open only if every place it is mounted leaves it open.
+    logins = sum("login" in found for found, _ in states.values())
+    opened = [route for found, route in states.values() if found and set(found) == {"open"}]
+    if logins >= 2 and logins >= len(opened) and not _py_auth_middleware(repo):
+        findings += [_py_open_finding(repo, *route, logins) for route in opened]
     return findings
 
 
@@ -975,11 +1011,7 @@ def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router, d_rel=None) -
     ]
     if not marked and not any(MARK_COMMENT.search(c) for c in comments):
         return None
-    deps = ctx_deps + [(d_rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
-    # Flask's guards are decorators on the view: @login_required, @admin_required.
-    deps += [
-        (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
-    ]
+    deps = _py_route_deps(repo, rel, fn, deco, ctx_deps, d_rel)
     gated, login = _py_follow(repo, deps, 0, set())
     if gated or login is None or _py_has_gate(repo, rel, fn):
         return None
@@ -1021,6 +1053,103 @@ def _py_check(repo, rel, fn, deco, method, path, ctx_deps, router, d_rel=None) -
             f"{method} {path} is marked admin or internal but any logged-in user can "
             f"call it: its only dependency check is {name} and the handler {fn.name} "
             "checks no role or permission."
+        ),
+    )
+
+
+def _py_route_deps(repo, rel, fn, deco, ctx_deps, d_rel) -> list:
+    """What a route depends on: its mount's, its decorator's and its parameters'."""
+    deps = ctx_deps + [(d_rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
+    # Flask's guards are decorators on the view: @login_required, @admin_required.
+    return deps + [
+        (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
+    ]
+
+
+def _py_login_state(repo, rel, fn, deco, path, ctx_deps, d_rel) -> str | None:
+    """ "login" when the route has a login or a gate, "open" when nothing in its chain or
+    handler may be an auth check, None when it is public by intent or not known."""
+    segments = [s for s in path.split("/") if s and s[0] not in "{<"]
+    if not segments or any(PUBLIC_SEGMENT.match(s) for s in segments):
+        return None
+    deps = _py_route_deps(repo, rel, fn, deco, ctx_deps, d_rel or rel)
+    gated, login = _py_follow(repo, deps, 0, set())
+    if gated or login is not None:
+        return "login"
+    names = [_py_name(e) for _, e in deps]
+    if any(AUTH_WORD.search(n) for n in names) or _py_mentions_auth(fn):
+        return None
+    # A dependency or hook may check auth in its body under any name.
+    if any(_py_mentions_auth(f) for n in names for _, f in repo.funcs.get(n, [])):
+        return None
+    return "open"
+
+
+def _py_mentions_auth(fn) -> bool:
+    """Whether a function's parameters or body name something AUTH_WORD matches."""
+    nodes = [*fn.args.args, *fn.args.kwonlyargs, *fn.body]
+    for node in (n for top in nodes for n in ast.walk(top)):
+        text = (
+            node.arg if isinstance(node, ast.arg)
+            else node.id if isinstance(node, ast.Name)
+            else node.attr if isinstance(node, ast.Attribute)
+            else node.value if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            else ""
+        )  # fmt: skip
+        if AUTH_WORD.search(text):
+            return True
+    return False
+
+
+def _py_auth_middleware(repo: _PyRepo) -> bool:
+    """Whether an app adds an auth-named middleware, or an @app.middleware function that
+    mentions auth: its routes are then guarded outside their chains."""
+    for tree in repo.trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _py_name(node.func) in (
+                "add_middleware",
+                "Middleware",
+            ):
+                if node.args and AUTH_WORD.search(_py_name(node.args[0])):
+                    return True
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                marked = any(
+                    isinstance(d, ast.Call) and _py_name(d.func) == "middleware"
+                    for d in node.decorator_list
+                )
+                if marked and _py_mentions_auth(node):
+                    return True
+    return False
+
+
+def _py_open_finding(repo, rel, fn, deco, method, path, d_rel, logins: int) -> Finding:
+    d_rel = d_rel or rel
+    return Finding(
+        rule=AUTHN_RULE,
+        cwe="CWE-306",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(
+                file=rel,
+                line=fn.lineno,
+                snippet=repo.lines[rel][fn.lineno - 1].strip(),
+                kind=StepKind.source,
+                note="handler takes requests with no login dependency or check",
+            ),
+            FlowStep(
+                file=d_rel,
+                line=deco.lineno,
+                snippet=repo.lines[d_rel][deco.lineno - 1].strip(),
+                kind=StepKind.sink,
+                note=f"{method} {path} requires no login",
+            ),
+        ],
+        message=(
+            f"{method} {path} requires no login, while {logins} other routes of this app "
+            f"do. Anyone who can reach the app can call {fn.name}. If it is not meant to be "
+            "public, add the login the other routes use."
         ),
     )
 
