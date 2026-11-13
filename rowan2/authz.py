@@ -1513,7 +1513,10 @@ def _always(node, expr, parents: dict, related: set) -> bool:
                 return False
     child, up = node, parents.get(id(node))
     while up is not None:
-        if isinstance(up, ast.For | ast.AsyncFor | ast.While) and child is not up.iter:
+        # A loop's body may not run; its header (a for's iterable, a while's test) does.
+        if isinstance(up, ast.For | ast.AsyncFor) and child is not up.iter:
+            return False
+        if isinstance(up, ast.While) and child is not up.test:
             return False
         if isinstance(up, ast.If) and child is not up.test and not _uses(up.test, related):
             return False

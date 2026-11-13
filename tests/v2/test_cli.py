@@ -255,3 +255,17 @@ def test_scan_with_some_files_analyzed_still_exits_0(tmp_path, monkeypatch):
     _coverage_only(monkeypatch, parsed=1, failed=3)
     result = _run("scan", str(tmp_path))
     assert result.exit_code == 0, result.stderr
+
+
+def test_scan_that_crashes_exits_2_not_1(tmp_path, monkeypatch):
+    # Issue #107: an unexpected error exited 1, which CI reads as a --fail-on match.
+    from rowan2 import cli
+
+    def boom(*a, **k):
+        raise AttributeError("'While' object has no attribute 'iter'")
+
+    monkeypatch.setattr(cli, "run_scan", boom)
+    result = _run("scan", str(tmp_path))
+    assert result.exit_code == 2
+    assert "rowan: error: internal error" in result.stderr
+    assert "AttributeError" in result.stderr
