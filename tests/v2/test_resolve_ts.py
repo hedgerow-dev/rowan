@@ -422,3 +422,23 @@ def test_store_writes_are_each_field_of_a_call_tool_or_request_body(tmp_path):
         (6, "http_route", "POST /api/run", None, "arg", "post#1", "data"),
         (8, "mcp_tool", None, ["cmd"], "prop", "cmd", "x"),
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_timeout_survives_eperm_from_killpg(tmp_path, monkeypatch):
+    # Issue #93: macOS answers EPERM for a group whose members are all zombies.
+    stuck = tmp_path / "node"
+    stuck.write_text("#!/bin/sh\nexec sleep 60\n")
+    stuck.chmod(0o755)
+    monkeypatch.setattr(resolve_ts, "find_node", lambda: stuck)
+    monkeypatch.setattr(resolve_ts, "find_typescript", lambda: tmp_path)
+    monkeypatch.setattr(resolve_ts, "TIMEOUT", 0.5)
+    real = os.killpg
+
+    def killpg(pid, sig):
+        real(pid, sig)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(resolve_ts.ResolverError, match="no answer"):
+        resolve_ts._run({})

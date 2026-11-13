@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fix**: a scan where no source file could be analyzed (for example every file hit
+  the time limit on a busy machine) now exits 2 with a message on stderr. It exited 0
+  with no findings, which looked like a clean result (#92). The report is still
+  written.
+- **Fix**: on macOS, stopping a stuck language server or TypeScript extractor no
+  longer crashes the scan when the process group is already exiting (#93).
 - **Finding entries**: a web finding inside a Flask, FastAPI or Django route now says
   how an attacker reaches its source (`entries`): methods, the full path with blueprint
   and router prefixes, and the request field and its location when the flow shows

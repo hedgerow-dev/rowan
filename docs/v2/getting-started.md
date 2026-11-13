@@ -54,7 +54,8 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs, CSRF protection turned off and user records sent whole. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
 
-Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, or the engine failed).
+Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, the engine failed, or no file could be analyzed; the report
+is still written).
 
 **`--python` runs that interpreter** to learn where packages are installed.
 A project's virtualenv can run project code when Python starts, so only pass

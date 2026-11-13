@@ -216,3 +216,42 @@ def test_exclude_leaves_paths_out_of_the_scan(tmp_path):
     assert doc["coverage"]["python"]["files_parsed"] == 1
     text = _run("scan", str(tmp_path), "--exclude", "tests")
     assert "Excluded by --exclude: tests" in text.stdout
+
+
+def _coverage_only(monkeypatch, parsed, failed):
+    from rowan2 import cli
+    from rowan2.schema import LanguageCoverage, ScanResult, hash_inputs
+
+    files = [f"f{i}.py" for i in range(failed)]
+    cov = LanguageCoverage(
+        files_parsed=parsed,
+        files_failed=failed,
+        calls_unresolved=0,
+        bounds_hit=failed,
+        failed_files=files,
+    )
+    deps = LanguageCoverage(files_parsed=0, files_failed=1, calls_unresolved=0, bounds_hit=0)
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"python": cov, "dependencies": deps},
+        findings=[],
+    )
+    monkeypatch.setattr(cli, "run_scan", lambda *a, **k: result)
+
+
+def test_scan_where_no_file_was_analyzed_exits_2(tmp_path, monkeypatch):
+    # Issue #92: under load every file hit the time bound, and the scan looked clean.
+    _coverage_only(monkeypatch, parsed=0, failed=3)
+    out = tmp_path / "report.json"
+    result = _run("scan", str(tmp_path), "-f", "json", "-o", str(out))
+    assert result.exit_code == 2
+    assert "no file was analyzed" in result.stderr
+    assert json.loads(out.read_text())["coverage"]["python"]["files_failed"] == 3
+
+
+def test_scan_with_some_files_analyzed_still_exits_0(tmp_path, monkeypatch):
+    _coverage_only(monkeypatch, parsed=1, failed=3)
+    result = _run("scan", str(tmp_path))
+    assert result.exit_code == 0, result.stderr
