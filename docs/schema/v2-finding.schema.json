@@ -33,7 +33,7 @@
     },
     "Entry": {
       "additionalProperties": false,
-      "description": "How an attacker reaches a finding's source, for a validator to drive it\n(rowan2.entries): the route that owns the source and the request field the\ntainted value comes from. One per place the route is mounted.",
+      "description": "How an attacker reaches a finding's source, for a validator to drive it\n(rowan2.entries): the route or MCP tool that owns the source and the field the\ntainted value comes from. One per place the route is mounted.",
       "properties": {
         "field": {
           "anyOf": [
@@ -45,7 +45,7 @@
             }
           ],
           "default": null,
-          "description": "The request field, when the flow shows which.",
+          "description": "The request field or tool argument, when the flow shows which.",
           "title": "Field"
         },
         "framework": {
@@ -53,7 +53,10 @@
           "type": "string"
         },
         "kind": {
-          "const": "http",
+          "enum": [
+            "http",
+            "mcp"
+          ],
           "title": "Kind",
           "type": "string"
         },
@@ -67,11 +70,11 @@
             }
           ],
           "default": null,
-          "description": "form, query, json, path, header or cookie, when known.",
+          "description": "form, query, json, path, header or cookie; arguments for an MCP tool.",
           "title": "Location"
         },
         "methods": {
-          "description": "Empty when the route's methods are not known.",
+          "description": "HTTP: empty when the route's methods are not known.",
           "items": {
             "type": "string"
           },
@@ -79,16 +82,35 @@
           "type": "array"
         },
         "path": {
-          "description": "The full path, prefixes included, in the framework's own syntax.",
-          "title": "Path",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "HTTP: the full path, prefixes included, in the framework's own syntax.",
+          "title": "Path"
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "MCP: the tool name the server serves.",
+          "title": "Tool"
         }
       },
       "required": [
         "kind",
-        "framework",
-        "methods",
-        "path"
+        "framework"
       ],
       "title": "Entry",
       "type": "object"

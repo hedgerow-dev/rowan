@@ -1608,3 +1608,36 @@ def test_flask_registration_prefix_replaces_the_blueprints_own(tmp_path):
     )
     got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
     assert {("POST", "/v2/ask"), ("GET", "/kept/x"), ("GET", "/api/items/run")} <= got
+
+
+def test_a_router_reexported_by_a_package_keeps_its_mount_prefixes(tmp_path):
+    """`from pkg.api.v1 import validate_router`, where pkg/api/v1/__init__.py only re-exports
+    `from pkg.api.v1.validate import router as validate_router`: the mount still counts."""
+    files = {
+        "src/pkg/__init__.py": "",
+        "src/pkg/api/__init__.py": "from pkg.api.router import router\n",
+        "src/pkg/api/v1/__init__.py": "from pkg.api.v1.validate import router as validate_router\n",
+        "src/pkg/api/v1/validate.py": (
+            "from fastapi import APIRouter\n"
+            "router = APIRouter(prefix='/validate')\n"
+            "@router.post('/code')\n"
+            "def code(): return 'ok'\n"
+        ),
+        "src/pkg/api/router.py": (
+            "from fastapi import APIRouter\n"
+            "from pkg.api.v1 import validate_router\n"
+            "router = APIRouter(prefix='/api/v1')\n"
+            "router.include_router(validate_router)\n"
+        ),
+        "src/pkg/main.py": (
+            "from fastapi import FastAPI\n"
+            "from pkg.api import router\n"
+            "app = FastAPI()\n"
+            "app.include_router(router)\n"
+        ),
+    }
+    for name, src in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(src)
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path)}
+    assert got == {("POST", "/api/v1/validate/code")}

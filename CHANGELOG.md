@@ -6,6 +6,10 @@
   how an attacker reaches its source (`entries`): methods, the full path with blueprint
   and router prefixes, and the request field and its location when the flow shows
   which. Validators such as ai-red use it instead of re-deriving routes from source.
+  An AI tool argument finding inside an MCP tool gets an `mcp` entry with the tool name
+  the server serves (FastMCP `@tool(name=...)`, or the `call_tool` dispatcher branch).
+  Router prefixes are followed through packages that re-export a router, and a FastAPI
+  parameter typed as a model is the JSON body.
 - **Fix**: a Flask `register_blueprint(bp, url_prefix=...)` now replaces the
   blueprint's own prefix, as Flask does (it was prepended), in route paths used by
   `--authz` and second-order store matching.

@@ -902,11 +902,22 @@ def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
             return []
     else:
         return []
-    return [
-        (f, var)
-        for f, m in repo.modules.items()
-        if (m == module or m.endswith("." + module)) and (f, var) in repo.routers
-    ]
+    return _py_router_in(repo, module, var, 0)
+
+
+def _py_router_in(repo: _PyRepo, module: str, var: str, depth: int) -> list[tuple[str, str]]:
+    """The router `var` of `module`, following a package that only re-exports it
+    (`from pkg.v1.validate import router as validate_router` in pkg/v1/__init__.py)."""
+    files = [f for f, m in repo.modules.items() if m == module or m.endswith("." + module)]
+    found = [(f, var) for f in files if (f, var) in repo.routers]
+    if found or depth >= MAX_HELPER_DEPTH:
+        return found
+    for f in files:
+        target = repo.imports.get(f, {}).get(var)
+        if target is not None and "." in target:
+            inner, name = target.rsplit(".", 1)
+            found += _py_router_in(repo, inner, name, depth + 1)
+    return found
 
 
 def _py_contexts(repo: _PyRepo, key, depth: int) -> list[tuple[str, list]]:

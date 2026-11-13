@@ -174,20 +174,25 @@ class Validation(_Frozen):
 
 class Entry(_Frozen):
     """How an attacker reaches a finding's source, for a validator to drive it
-    (rowan2.entries): the route that owns the source and the request field the
+    (rowan2.entries): the route or MCP tool that owns the source and the field the
     tainted value comes from. One per place the route is mounted."""
 
-    kind: Literal["http"]
+    kind: Literal["http", "mcp"]
     framework: str
-    methods: list[str] = Field(description="Empty when the route's methods are not known.")
-    path: str = Field(
-        description="The full path, prefixes included, in the framework's own syntax."
+    methods: list[str] = Field(
+        default_factory=list, description="HTTP: empty when the route's methods are not known."
     )
+    path: str | None = Field(
+        default=None,
+        description="HTTP: the full path, prefixes included, in the framework's own syntax.",
+    )
+    tool: str | None = Field(default=None, description="MCP: the tool name the server serves.")
     field: str | None = Field(
-        default=None, description="The request field, when the flow shows which."
+        default=None, description="The request field or tool argument, when the flow shows which."
     )
     location: str | None = Field(
-        default=None, description="form, query, json, path, header or cookie, when known."
+        default=None,
+        description="form, query, json, path, header or cookie; arguments for an MCP tool.",
     )
 
 
