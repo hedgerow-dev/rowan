@@ -143,7 +143,7 @@ Examples:
   rowan scan . --fail-on high           for CI: exit 1 on high or critical
   rowan scan . --diff origin/main       only problems on lines changed since main
 
-Exit codes: 0 scan finished, 1 a --fail-on match, 2 error."""
+Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed."""
 
 
 @main.command(epilog=SCAN_EXAMPLES)
@@ -273,6 +273,16 @@ def scan(
         except OSError as exc:
             _fail(f"cannot write {output}: {exc.strerror}")
 
+    # Every source file failed (for example all hit the time limit on a busy machine):
+    # the report has no findings because nothing was read, which must not pass as clean.
+    source = [cov for lang, cov in result.coverage.items() if lang in opengrep.EXTENSIONS]
+    failed = sum(cov.files_failed for cov in source)
+    if failed and not any(cov.files_parsed for cov in source):
+        _fail(
+            f"no file was analyzed: all {failed} failed "
+            f"({sum(cov.bounds_hit for cov in source)} at a resource bound such as the time "
+            "limit), so the report is not a clean result"
+        )
     if fail_on and any(f.severity >= Severity(fail_on) for f in result.findings):
         sys.exit(1)
 

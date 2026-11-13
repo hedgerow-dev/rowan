@@ -775,3 +775,20 @@ def test_a_library_function_exported_as_an_object_resolves_to_its_method(tmp_pat
         # Inherited from Decoder: named for the instance's class.
         (10, "objlib.api.Strict.__call__"),
     }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_kill_survives_eperm_from_killpg(monkeypatch):
+    # Issue #93: macOS answers EPERM for a group whose members are all zombies.
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    real = os.killpg
+
+    def killpg(pid, sig):
+        real(pid, sig)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    lsp = object.__new__(resolve_py._Lsp)
+    lsp.proc = proc
+    lsp._kill()
+    assert proc.wait(timeout=10) != 0

@@ -31,7 +31,6 @@ asks for, up to SITE_LIMIT of them (see Resolution on demand).
 from __future__ import annotations
 
 import ast
-import contextlib
 import hashlib
 import json
 import os
@@ -658,8 +657,13 @@ class _Lsp:
         if os.name == "nt":
             self.proc.kill()
         else:
-            with contextlib.suppress(ProcessLookupError):
+            try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # macOS refuses a group holding a zombie; still stop the child itself.
+                self.proc.kill()
 
     def _stuck(self) -> LangserverError:
         self._kill()

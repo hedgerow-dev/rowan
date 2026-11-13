@@ -21,7 +21,6 @@ the compiler read or probed: a rescan of an unchanged repo starts no Node.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -155,8 +154,13 @@ def _run(request: dict) -> bytes:
         if os.name == "nt":
             proc.kill()
         else:
-            with contextlib.suppress(ProcessLookupError):
+            try:
                 os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # macOS refuses a group holding a zombie; still stop the child itself.
+                proc.kill()
         proc.wait()
         raise ResolverError(f"the TypeScript extractor gave no answer in {TIMEOUT}s") from exc
     if proc.returncode:

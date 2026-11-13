@@ -20,7 +20,8 @@ rowan scan . -f json | jq -r '.findings[] | "\(.severity) \(.evidence_tier) \(.r
 ```
 
 `-f json` without `-o` writes to stdout. Exit codes: 0 the scan finished, 1 a
-`--fail-on` threshold matched, 2 error (read stderr: the scan is incomplete).
+`--fail-on` threshold matched, 2 error or no file analyzed (read stderr: the scan is
+incomplete).
 
 ## Read a finding (JSON)
 
