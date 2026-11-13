@@ -591,6 +591,13 @@ ROUTERS = {
 # A Flask-RESTful or RESTX resource: a class of these (or of a subclass) whose methods
 # named for HTTP methods handle the route it is added at.
 RESOURCE_BASES = frozenset(["Resource", "MethodView"])
+# Calls that mount a router on an app or another router, and the keyword that sets the
+# prefix there. A Flask or RESTX one replaces the router's own; FastAPI's goes in front.
+MOUNT_CALLS = {
+    "include_router": "prefix",
+    "register_blueprint": "url_prefix",
+    "add_namespace": "path",
+}
 RESOURCE_ADD = re.compile(r"^add_\w*resource$")
 DJANGO_ROUTES = frozenset(["path", "re_path", "url"])
 # Views that look up one record by the URL's pk themselves.
@@ -849,7 +856,7 @@ def _py_repo(root: Path) -> _PyRepo:
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in ("include_router", "register_blueprint") and node.args:
+                if node.func.attr in MOUNT_CALLS and node.args:
                     includes.append((rel, node))
     for rel, call in includes:
         parent = None
@@ -857,8 +864,9 @@ def _py_repo(root: Path) -> _PyRepo:
             key = (rel, call.func.value.id)
             parent = key if key in repo.routers else None
         # None when the call sets no prefix: Flask then keeps the blueprint's own.
-        named = any(k.arg in ("prefix", "url_prefix") for k in call.keywords)
-        prefix = _py_kwarg_str(call, "prefix", "url_prefix") if named else None
+        kw = MOUNT_CALLS[call.func.attr]
+        named = any(k.arg == kw for k in call.keywords)
+        prefix = _py_kwarg_str(call, kw) if named else None
         deps = [(rel, d) for d in _py_dep_list(call)]
         for child in _py_router_keys(repo, rel, call.args[0]):
             repo.mounts.setdefault(child, []).append((parent, prefix, deps))
@@ -894,6 +902,10 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
             if ctor in ROUTERS:
                 deps = [(rel, d) for d in _py_dep_list(value)]
                 prefix = _py_kwarg_str(value, "prefix", "url_prefix", "path")
+                if ctor == "Namespace":
+                    # Flask-RESTX: path= or else /<its name>, without a trailing slash.
+                    name = _py_str(value.args[0]) if value.args else ""
+                    prefix = (prefix or "/" + name).rstrip("/")
                 repo.routers[(rel, target.id)] = _PyRouter(ROUTERS[ctor], prefix, deps)
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
@@ -923,7 +935,10 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
 
 def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
     """The routers an include_router() argument names: a local one, `admin.router` with
-    admin an imported module, or a router imported by name."""
+    admin an imported module, a router imported by name, or the router a function call
+    returns (`get_items_router()`)."""
+    if isinstance(expr, ast.Call):
+        return _py_factory_routers(repo, rel, expr.func)
     if isinstance(expr, ast.Name):
         if (rel, expr.id) in repo.routers:
             return [(rel, expr.id)]
@@ -939,6 +954,34 @@ def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
     else:
         return []
     return _py_router_in(repo, module, var, 0)
+
+
+def _py_factory_routers(repo: _PyRepo, rel: str, func) -> list[tuple[str, str]]:
+    """The routers a called function returns (`return router`, a router it built): the
+    function of that name in this file, or in the module (or package) it is imported from."""
+    name = _py_name(func)
+    imports = repo.imports.get(rel, {})
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        module = imports.get(func.value.id)
+    elif name in imports:
+        if "." not in imports[name]:
+            return []
+        module, name = imports[name].rsplit(".", 1)  # its own name, not an `as` alias
+    else:
+        module = repo.modules.get(rel)
+    if module is None:
+        return []
+    out = []
+    for f_rel, fn in repo.funcs.get(name, []):
+        # The module itself, a package re-exporting from inside it, or a relative import.
+        if f".{module}." not in f".{repo.modules[f_rel]}.":
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Name):
+                key = (f_rel, node.value.id)
+                if key in repo.routers and key not in out:
+                    out.append(key)
+    return out
 
 
 def _py_router_in(repo: _PyRepo, module: str, var: str, depth: int) -> list[tuple[str, str]]:
