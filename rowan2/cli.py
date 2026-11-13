@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import textwrap
+import traceback
 from pathlib import Path
 from typing import NoReturn
 
@@ -252,6 +253,11 @@ def scan(
         )
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
+    except Exception as exc:  # a bug in Rowan: exit 2 (error), never 1 (a --fail-on match)
+        traceback.print_exc()
+        _fail(
+            f"internal error, please report it with the traceback above: {type(exc).__name__}: {exc}"
+        )
 
     notes = []
     if exclude:

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Fix**: `--authz` crashed when an owner check sat inside a `while` loop (#107). A
+  `while` loop's body now counts like a `for` loop's: it may not run, so a check there
+  does not cover every request.
+- **Fix**: an unexpected error during `rowan scan` now exits 2 with a one-line message
+  after the traceback. It exited 1, which CI reads as a `--fail-on` match.
 - **Missing login check** (`--authz`, rule `py-route-without-login`, CWE-306): a
   FastAPI or Flask route with no login in an app whose routes mostly require one. A
   route that may check auth in a way Rowan does not model (an API key header, a

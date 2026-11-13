@@ -994,6 +994,18 @@ def test_idor_check_only_in_a_non_default_branch(tmp_path):
     assert ("app/routes.py", 13) in _idor_found(root)
 
 
+def test_idor_check_inside_a_while_loop_is_not_always_run(tmp_path):
+    # Issue #107: a while loop enclosing the check crashed the pass (While has no .iter).
+    routes = IDOR_BRANCH_ONLY.replace(
+        '    if fmt == "pdf" and note.owner_id != user.id:\n        raise HTTPException(403)\n',
+        "    while fmt:\n        if note.owner_id != user.id:\n            raise HTTPException(403)\n"
+        "        fmt = fmt[1:]\n",
+    )
+    assert routes != IDOR_BRANCH_ONLY
+    root = _idor_app(tmp_path, routes=routes)
+    assert ("app/routes.py", 13) in _idor_found(root)
+
+
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_scan_reports_idor_only_with_the_flag(tmp_path):
     root = _idor_app(tmp_path)
