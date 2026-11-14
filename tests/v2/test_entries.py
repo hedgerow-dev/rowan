@@ -291,3 +291,68 @@ def test_a_fastapi_request_object_is_not_a_body_model(tmp_path):
     )
     (entry,) = entries_of(tmp_path, finding(("main.py", 5, "request"), sink=("main.py", 6)))
     assert (entry["field"], entry["location"]) == (None, None)
+
+
+def _flow(f):
+    return [(s.kind.value, s.line, s.snippet) for s in f.flow]
+
+
+def test_a_tool_param_source_inside_the_body_moves_to_the_parameter(tmp_path):
+    """opengrep matches a tool parameter's name anywhere in the function, so the source
+    can be a use on the sink line. The validator needs the parameter itself: the source
+    moves there and the use stays as the next step. The finding id does not change."""
+    write(
+        tmp_path,
+        {
+            "tools.py": """\
+                import requests
+                TOOLS = [{"name": "fetch", "parameters": {"type": "object"}}]
+
+                class Box:
+                    def call(self, name, args):
+                        return getattr(self, name)(**args)
+
+                    def fetch(self, url: str) -> str:
+                        if not url.startswith("http"):
+                            return "no"
+                        return requests.get(url).text
+                """,
+        },
+    )
+    f = finding(("tools.py", 11, "url"), sink=("tools.py", 11), kind=SourceKind.tool_param)
+    (out,) = entries.attach(tmp_path, [f])
+    assert _flow(out)[:2] == [("source", 8, "url"), ("propagate", 11, "url")]
+    assert out.id == f.id and out.entries == []
+
+
+def test_a_fastmcp_tool_read_in_its_body_gets_its_field(tmp_path):
+    """A multi-line signature, the argument passed on to a helper in the body."""
+    write(
+        tmp_path,
+        {
+            "server.py": """\
+                from mcp.server.fastmcp import FastMCP
+                mcp = FastMCP("x")
+
+                @mcp.tool()
+                def write_file(
+                    filepath: str,
+                    data: str,
+                ) -> str:
+                    full = resolve(filepath)
+                    return open(full, "w").write(data)
+                """,
+        },
+    )
+    f = finding(("server.py", 9, "filepath"), sink=("server.py", 10), kind=SourceKind.tool_param)
+    (out,) = entries.attach(tmp_path, [f])
+    (entry,) = [e.model_dump(mode="json") for e in out.entries]
+    assert (entry["tool"], entry["field"]) == ("write_file", "filepath")
+    assert _flow(out)[0] == ("source", 6, "filepath")
+
+
+def test_a_tool_param_source_already_at_the_parameter_is_unchanged(tmp_path):
+    write(tmp_path, {"t.py": "def f(x):\n    return eval(x)\n"})
+    f = finding(("t.py", 1, "x"), sink=("t.py", 2), kind=SourceKind.tool_param)
+    (out,) = entries.attach(tmp_path, [f])
+    assert out.flow == f.flow

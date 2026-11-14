@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fix**: an AI tool argument finding (`tool_param`) now starts at the tool's parameter
+  (#119). The source was a use of the parameter inside the function, often on the sink
+  line, so a validator could not tell which tool to call; it stays in the flow as the
+  next step. A FastMCP tool that passes its argument on in its body now also gets the
+  argument in its `mcp` entry (`field`). Finding ids do not change.
+
 - **MCP server with no auth** (`--authz`, CWE-306, #108): two new rules for FastMCP
   servers (the MCP SDK's and fastmcp). `py-mcp-http-without-auth`: a server served over
   HTTP (`run(transport="http"/"streamable-http"/"sse")`, or its HTTP app under
