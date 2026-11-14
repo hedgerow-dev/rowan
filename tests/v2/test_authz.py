@@ -1941,3 +1941,137 @@ def export():
 """
     )
     assert _open_found(tmp_path) == set()
+
+
+# ---------------------------------------------------------------------------
+# Python: an MCP server over HTTP with no auth, and FastMCP custom routes (CWE-306)
+# Shapes from the MCP Python SDK (mcp.server.fastmcp, checked on 1.25) and fastmcp
+# (checked on the 4.2 docs): both default to host 127.0.0.1, take auth in the
+# constructor, and never put a custom_route behind the server's auth.
+# ---------------------------------------------------------------------------
+
+
+def _mcp_findings(tmp_path, files, rule):
+    for name, src in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(src)
+    return [f for f in authz.scan_py(tmp_path) if f.rule == rule]
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        # MCP SDK: host in the constructor, transport at run().
+        "mcp = FastMCP('demo', host='0.0.0.0')\nmcp.run(transport='streamable-http')\n",
+        # fastmcp: host at run().
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host='0.0.0.0', port=8000)\n",
+        "mcp = FastMCP('demo')\nmcp.run('sse', host='0.0.0.0')\n",
+        # The HTTP app served by uvicorn, directly or through a variable.
+        "mcp = FastMCP('demo')\nuvicorn.run(mcp.http_app(), host='0.0.0.0')\n",
+        "mcp = FastMCP('demo')\napp = mcp.streamable_http_app()\nuvicorn.run(app, host='::')\n",
+        # auth=None is no auth.
+        "mcp = FastMCP('demo', auth=None)\nmcp.run(transport='http', host='0.0.0.0')\n",
+        # A host read from the environment ships with its default.
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host=os.getenv('HOST', '0.0.0.0'))\n",
+        "mcp = FastMCP('demo')\nmcp.run('http', host=os.environ.get('HOST', '0.0.0.0'))\n",
+    ],
+)
+def test_mcp_server_over_http_without_auth_on_all_interfaces_is_reported(tmp_path, server):
+    src = "import os, uvicorn\nfrom fastmcp import FastMCP\n" + server
+    [f] = _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE)
+    assert (f.cwe, f.evidence_tier, f.base_severity) == (
+        "CWE-306",
+        EvidenceTier.pattern_only,
+        Severity.medium,
+    )
+    assert f.flow[0].line == 3 and f.flow[-1].file == "server.py"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        "mcp = FastMCP('demo', host='0.0.0.0', auth=AuthSettings(issuer_url='https://a'))\n"
+        "mcp.run(transport='streamable-http')\n",
+        "mcp = FastMCP('demo', token_verifier=Verifier())\nmcp.run('http', host='0.0.0.0')\n",
+        "mcp = FastMCP('demo', auth=provider)\nmcp.run(transport='http', host='0.0.0.0')\n",
+        "mcp = FastMCP('demo')\nmcp.run(transport='http')\n",  # default 127.0.0.1
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host='127.0.0.1')\n",
+        "mcp = FastMCP('demo')\nmcp.run()\n",  # stdio
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host=os.environ['HOST'])\n",
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host=os.getenv('HOST', '127.0.0.1'))\n",
+        "mcp = FastMCP('demo')\nmcp.run(transport='http', host=os.getenv('HOST'))\n",
+        "mcp = FastMCP('demo')\nuvicorn.run(mcp.http_app())\n",  # uvicorn's default 127.0.0.1
+        "mcp = FastMCP('demo')\n"
+        "app = mcp.http_app(middleware=[Middleware(BearerAuthMiddleware)])\n"
+        "uvicorn.run(app, host='0.0.0.0')\n",
+    ],
+)
+def test_mcp_server_with_auth_or_on_localhost_is_not_reported(tmp_path, server):
+    src = "import os\nimport uvicorn\nfrom fastmcp import FastMCP\n" + server
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE) == []
+
+
+def test_mcp_server_run_from_another_module_is_reported(tmp_path):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/server.py": "from mcp.server.fastmcp import FastMCP\nmcp = FastMCP('demo')\n",
+        "pkg/main.py": (
+            "from pkg.server import mcp\n"
+            "def main():\n"
+            "    mcp.run(transport='sse', host='0.0.0.0')\n"
+        ),
+    }
+    [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
+    assert (f.flow[0].file, f.flow[-1].file, f.flow[-1].line) == ("pkg/server.py", "pkg/main.py", 3)
+
+
+def test_mcp_custom_write_route_without_auth_is_reported_with_its_entry(tmp_path):
+    src = (
+        "from fastmcp import FastMCP\n"
+        "mcp = FastMCP('demo', auth=provider)\n"
+        "@mcp.custom_route('/api/settings/tools', methods=['POST', 'GET'])\n"
+        "async def save_tools(request):\n"
+        "    data = await request.json()\n"
+        "    return store(data)\n"
+    )
+    [f] = _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_ROUTE_RULE)
+    assert f.cwe == "CWE-306" and f.flow[0].line == 4
+    [e] = f.entries
+    assert (e.kind, e.framework, e.methods, e.path) == (
+        "http",
+        "fastmcp",
+        ["POST", "GET"],
+        "/api/settings/tools",
+    )
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "@mcp.custom_route('/api/items', methods=['GET'])\nasync def h(request): return 1\n",
+        "@mcp.custom_route('/health', methods=['POST'])\nasync def h(request): return 1\n",
+        "@mcp.custom_route('/oauth/callback', methods=['POST'])\nasync def h(request): return 1\n",
+        "@mcp.custom_route('/api/items', methods=['POST'])\n"
+        "async def h(request):\n"
+        "    if request.headers.get('Authorization') != KEY: return deny()\n"
+        "    return 1\n",
+    ],
+)
+def test_mcp_custom_routes_that_read_public_or_check_auth_are_not_reported(tmp_path, route):
+    src = "from fastmcp import FastMCP\nmcp = FastMCP('demo')\n" + route
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_ROUTE_RULE) == []
+
+
+def test_mcp_custom_route_registered_by_a_call_on_any_server_object(tmp_path):
+    """`server.custom_route(path, methods=...)(handler)`, the server held on an attribute
+    or passed in: custom_route is FastMCP's own name, so any receiver counts."""
+    src = (
+        "async def save(request):\n"
+        "    return store(await request.json())\n"
+        "def register(mcp):\n"
+        "    mcp.custom_route('/api/items', methods=['POST'])(save)\n"
+        "    mcp.custom_route('/api/items', methods=['GET'])(save)\n"
+        "    mcp.custom_route('/api/other', methods=['POST'])(HANDLERS['x'])\n"
+    )
+    [f] = _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE)
+    assert (f.flow[0].line, f.flow[-1].line, f.entries[0].path) == (1, 4, "/api/items")

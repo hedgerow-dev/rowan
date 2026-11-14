@@ -294,8 +294,10 @@ internal routes any logged-in user can call (FastAPI, Flask, Go gin), and record
 read or changed by an id from the request without checking who owns them (FastAPI,
 Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route with
 no login at all in a FastAPI or Flask app whose routes mostly require one; routes meant
-to be public (sign-in, health, docs) are left out. These are pattern matches, so
-medium at most. The design is in [idor.md](idor.md).
+to be public (sign-in, health, docs) are left out. And a FastMCP server served over
+HTTP on a non-loopback host with no auth, or a custom write route on one whose handler
+checks no auth (custom routes are never behind the server's auth). These are pattern
+matches, so medium at most. The design is in [idor.md](idor.md).
 
 **Model files:** pickle, PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow and
 more, with `rowan check-model` and during `rowan scan`.

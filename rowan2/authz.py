@@ -47,6 +47,13 @@ Routes meant to be public (sign-in, health,
 docs, PUBLIC_SEGMENT) and the root path are left out, and an app with an auth-named
 middleware (add_middleware, Middleware(...), or an @app.middleware function that
 mentions auth) is skipped whole, since its routes are guarded outside their chains.
+
+For MCP servers built with FastMCP (the MCP SDK's or fastmcp's), it reports a server
+served over HTTP on a non-loopback host with no auth argument (MCP_HTTP_RULE, CWE-306),
+and a custom write route whose handler checks no auth (MCP_ROUTE_RULE, CWE-306): both
+libraries document that the server's auth never covers custom routes. A host is read
+only as a literal or an environment default; a server reached through a config object
+is not seen.
 """
 
 from __future__ import annotations
@@ -61,6 +68,7 @@ from rowan2.resolve_go import _Offsets, _parser, _text
 from rowan2.resolve_py import CallEdge
 from rowan2.schema import (
     Assumption,
+    Entry,
     EvidenceTier,
     Finding,
     FlowStep,
@@ -684,7 +692,7 @@ def scan_py(root: Path) -> list[Finding]:
     opened = [route for found, route in states.values() if found and set(found) == {"open"}]
     if logins >= 2 and logins >= len(opened) and not _py_auth_middleware(repo):
         findings += [_py_open_finding(repo, *route, logins) for route in opened]
-    return findings
+    return findings + _py_mcp_findings(repo)
 
 
 def py_routes(root: Path) -> list[tuple[str, int, str, str, str]]:
@@ -956,6 +964,21 @@ def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
     return _py_router_in(repo, module, var, 0)
 
 
+def _py_imported(repo: _PyRepo, rel: str, name: str) -> tuple[str, str] | None:
+    """(module, original name) of a name imported by `from module import name`."""
+    target = repo.imports.get(rel, {}).get(name, "")
+    if "." not in target:
+        return None
+    module, original = target.rsplit(".", 1)
+    return module, original
+
+
+def _py_in_module(repo: _PyRepo, f_rel: str, module: str) -> bool:
+    """Whether a file is the module, inside it (a package re-exporting it), or the module
+    a relative import names (`from .routers import x` gives `routers`)."""
+    return f".{module}." in f".{repo.modules[f_rel]}."
+
+
 def _py_factory_routers(repo: _PyRepo, rel: str, func) -> list[tuple[str, str]]:
     """The routers a called function returns (`return router`, a router it built): the
     function of that name in this file, or in the module (or package) it is imported from."""
@@ -964,17 +987,17 @@ def _py_factory_routers(repo: _PyRepo, rel: str, func) -> list[tuple[str, str]]:
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         module = imports.get(func.value.id)
     elif name in imports:
-        if "." not in imports[name]:
+        imported = _py_imported(repo, rel, name)
+        if imported is None:
             return []
-        module, name = imports[name].rsplit(".", 1)  # its own name, not an `as` alias
+        module, name = imported  # its own name, not an `as` alias
     else:
         module = repo.modules.get(rel)
     if module is None:
         return []
     out = []
     for f_rel, fn in repo.funcs.get(name, []):
-        # The module itself, a package re-exporting from inside it, or a relative import.
-        if f".{module}." not in f".{repo.modules[f_rel]}.":
+        if not _py_in_module(repo, f_rel, module):
             continue
         for node in ast.walk(fn):
             if isinstance(node, ast.Return) and isinstance(node.value, ast.Name):
@@ -1193,6 +1216,244 @@ def _py_open_finding(repo, rel, fn, deco, method, path, d_rel, logins: int) -> F
             f"{method} {path} requires no login, while {logins} other routes of this app "
             f"do. Anyone who can reach the app can call {fn.name}. If it is not meant to be "
             "public, add the login the other routes use."
+        ),
+    )
+
+
+MCP_HTTP_RULE = "py-mcp-http-without-auth"
+MCP_ROUTE_RULE = "py-mcp-custom-route-without-auth"
+# FastMCP constructor arguments that put the server behind auth (MCP SDK and fastmcp).
+MCP_AUTH_ARGS = frozenset(["auth", "token_verifier", "auth_server_provider"])
+MCP_HTTP_TRANSPORTS = frozenset(["http", "streamable-http", "streamable_http", "sse"])
+MCP_RUNS = {"run": "stdio", "run_async": "stdio", "run_http_async": "http"}  # default transport
+MCP_HTTP_APPS = frozenset(["http_app", "streamable_http_app", "sse_app"])
+LOOPBACK = frozenset(["127.0.0.1", "localhost", "::1"])
+WRITE_METHODS = frozenset(["POST", "PUT", "PATCH", "DELETE"])
+
+
+def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
+    """FastMCP servers (MCP SDK or fastmcp) served over HTTP on a literal non-loopback
+    host with no auth argument (MCP_HTTP_RULE), and their custom write routes, which the
+    server's auth never covers, whose handler shows no auth check (MCP_ROUTE_RULE). Both
+    libraries bind 127.0.0.1 unless told otherwise; a host read from config is reported
+    only by its literal default (`os.getenv("HOST", "0.0.0.0")`). A custom route counts
+    on any receiver, as a decorator or a call (`x.custom_route(path, methods)(handler)`),
+    when its handler is a function found by name. An app with an auth middleware is
+    skipped, as for AUTHN_RULE."""
+    servers = {}  # (file, var) -> FastMCP(...) call
+    for rel, tree in repo.trees.items():
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Call)
+                and _py_name(node.value.func) == "FastMCP"
+            ):
+                servers[(rel, node.targets[0].id)] = node.value
+    if _py_auth_middleware(repo):
+        return []
+    findings = []
+    for rel, tree in sorted(repo.trees.items()):
+        apps = {}  # `app = mcp.http_app(...)` -> the http_app call
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                if isinstance(node.targets[0], ast.Name) and _py_mcp_app(node.value):
+                    apps[node.targets[0].id] = node.value
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                served = _py_mcp_served(repo, servers, rel, node, apps) if servers else None
+                if served is not None:
+                    key, host = served
+                    findings.append(_py_mcp_http_finding(repo, servers, key, rel, node, host))
+                # `x.custom_route(path, methods)(handler)`
+                if _py_custom_route(node.func) and node.args:
+                    handler = _py_handler_fn(repo, rel, node.args[0])
+                    if handler is not None:
+                        f = _py_mcp_route_finding(repo, rel, node.func, *handler)
+                        findings += [f] if f else []
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for deco in node.decorator_list:
+                    if _py_custom_route(deco):
+                        f = _py_mcp_route_finding(repo, rel, deco, rel, node)
+                        findings += [f] if f else []
+    return findings
+
+
+def _py_custom_route(node) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "custom_route"
+    )
+
+
+def _py_handler_fn(repo: _PyRepo, rel: str, expr):
+    """(file, function) a handler name refers to: defined in this file, or imported."""
+    if not isinstance(expr, ast.Name):
+        return None
+    for f_rel, fn in repo.funcs.get(expr.id, []):
+        if f_rel == rel:
+            return f_rel, fn
+    imported = _py_imported(repo, rel, expr.id)
+    if imported is None:
+        return None
+    module, name = imported
+    return next(
+        ((f, fn) for f, fn in repo.funcs.get(name, []) if _py_in_module(repo, f, module)), None
+    )
+
+
+def _py_mcp_app(node) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and (node.func.attr in MCP_HTTP_APPS)
+    )
+
+
+def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr):
+    """The FastMCP server key an expression names: local, or imported by name."""
+    if not isinstance(expr, ast.Name):
+        return None
+    if (rel, expr.id) in servers:
+        return (rel, expr.id)
+    imported = _py_imported(repo, rel, expr.id)
+    if imported is None:
+        return None
+    module, var = imported
+    return next((k for k in servers if k[1] == var and _py_in_module(repo, k[0], module)), None)
+
+
+def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps: dict):
+    """(server key, host) when this call serves an unauthenticated FastMCP server over
+    HTTP on a literal non-loopback host, else None."""
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr == "run" and isinstance(func.value, ast.Name) and func.value.id == "uvicorn":
+        app = call.args[0] if call.args else None
+        if isinstance(app, ast.Name):
+            app = apps.get(app.id)
+        if not _py_mcp_app(app):
+            return None
+        middleware = _py_kwarg(app, "middleware")
+        if middleware is not None and any(
+            AUTH_WORD.search(_py_name(n)) for n in ast.walk(middleware)
+        ):
+            return None
+        key = _py_mcp_server(repo, servers, rel, app.func.value)
+        if key is None:
+            return None
+        host = _py_kwarg(call, "host")
+    elif func.attr in MCP_RUNS:
+        key = _py_mcp_server(repo, servers, rel, func.value)
+        if key is None:
+            return None
+        transport = _py_kwarg_str(call, "transport") or (
+            _py_str(call.args[0]) if call.args else MCP_RUNS[func.attr]
+        )
+        if transport not in MCP_HTTP_TRANSPORTS:
+            return None
+        host = _py_kwarg(call, "host") or _py_kwarg(servers[key], "host")
+    else:
+        return None
+    if any(
+        k.arg in MCP_AUTH_ARGS and not (isinstance(k.value, ast.Constant) and k.value.value is None)
+        for k in servers[key].keywords
+    ):
+        return None
+    if host is None:
+        return None  # the libraries' and uvicorn's default, 127.0.0.1
+    if isinstance(host, ast.Call) and _py_name(host.func) in ("getenv", "get"):
+        # Read from the environment: what ships is its default.
+        host = host.args[1] if len(host.args) > 1 else _py_kwarg(host, "default")
+    if not (isinstance(host, ast.Constant) and isinstance(host.value, str)):
+        return None  # read from config with no literal default: not shown
+    return None if host.value in LOOPBACK else (key, host.value)
+
+
+def _py_kwarg(call, name: str):
+    return next((k.value for k in call.keywords if k.arg == name), None)
+
+
+def _py_mcp_http_finding(repo, servers, key, rel, call, host: str) -> Finding:
+    s_rel, var = key
+    ctor = servers[key]
+    return Finding(
+        rule=MCP_HTTP_RULE,
+        cwe="CWE-306",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(
+                file=s_rel,
+                line=ctor.lineno,
+                snippet=repo.lines[s_rel][ctor.lineno - 1].strip(),
+                kind=StepKind.source,
+                note="MCP server built with no auth argument",
+            ),
+            FlowStep(
+                file=rel,
+                line=call.lineno,
+                snippet=repo.lines[rel][call.lineno - 1].strip(),
+                kind=StepKind.sink,
+                note=f"served over HTTP on {host}",
+            ),
+        ],
+        message=(
+            f"MCP server {var} is served over HTTP on {host} with no auth: anyone who can "
+            "reach that address can list and call every tool. Pass auth= (or token_verifier=) "
+            "to FastMCP, or bind to 127.0.0.1 if it is meant to be local."
+        ),
+    )
+
+
+def _py_mcp_route_finding(repo, rel, deco, h_rel, fn) -> Finding | None:
+    """A `custom_route(path, methods=[...])` write route registered at rel, not a public
+    path, whose handler (in h_rel) shows no auth check."""
+    path = _py_str(deco.args[0]) if deco.args else _py_kwarg_str(deco, "path")
+    listed = _py_kwarg(deco, "methods") or (deco.args[1] if len(deco.args) > 1 else None)
+    methods = [
+        e.value.upper()
+        for e in getattr(listed, "elts", [])
+        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+    ]
+    segments = [s for s in path.split("/") if s]
+    if not segments or not WRITE_METHODS & set(methods):
+        return None
+    if any(PUBLIC_SEGMENT.match(s) for s in segments) or _py_mentions_auth(fn):
+        return None
+    method = "/".join(methods)
+    return Finding(
+        rule=MCP_ROUTE_RULE,
+        cwe="CWE-306",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(
+                file=h_rel,
+                line=fn.lineno,
+                snippet=repo.lines[h_rel][fn.lineno - 1].strip(),
+                kind=StepKind.source,
+                note="handler checks no auth",
+            ),
+            FlowStep(
+                file=rel,
+                line=deco.lineno,
+                snippet=repo.lines[rel][deco.lineno - 1].strip(),
+                kind=StepKind.sink,
+                note=f"{method} {path} is a custom route: the server's auth does not cover it",
+            ),
+        ],
+        entries=[Entry(kind="http", framework="fastmcp", methods=methods, path=path)],
+        message=(
+            f"{method} {path} is a FastMCP custom route, which the server's auth never "
+            f"covers, and its handler checks no auth. Anyone who can reach the server can "
+            f"call {fn.name}. Check auth in the handler, or serve the route from an app "
+            "with its own auth."
         ),
     )
 
