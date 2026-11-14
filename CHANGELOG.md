@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **MCP server with no auth** (`--authz`, CWE-306, #108): two new rules for FastMCP
+  servers (the MCP SDK's and fastmcp). `py-mcp-http-without-auth`: a server served over
+  HTTP (`run(transport="http"/"streamable-http"/"sse")`, or its HTTP app under
+  uvicorn) on a non-loopback host, with no `auth=`, `token_verifier=` or
+  `auth_server_provider=`. `py-mcp-custom-route-without-auth`: a `custom_route` that
+  takes writes, is not a public path and whose handler checks no auth; the server's
+  auth never covers custom routes. The route finding carries `entries`. A host is read
+  as a literal or an environment default; a server whose host or transport comes
+  through a config object, or whose route handler is not found by name, is not seen.
+
 - **Fix**: route paths (in `entries` and `--authz`) missed the prefix in two common
   layouts (#114). A FastAPI router built and returned by a function
   (`app.include_router(get_items_router(), prefix="/api/v1/items")`) now gets the

@@ -193,7 +193,8 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed.""
     is_flag=True,
     help="Also check web routes for missing permission checks: admin routes any "
     "logged-in user can call, records fetched by id without checking who owns "
-    "them, and routes with no login in an app that otherwise requires one. Medium "
+    "them, routes with no login in an app that otherwise requires one, and MCP "
+    "servers served over HTTP with no auth (and their custom routes). Medium "
     "severity at most.",
 )
 @click.option(
