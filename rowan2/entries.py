@@ -21,6 +21,11 @@ For a tool_param finding inside an MCP tool, one Entry with the tool name the se
 serves: a `@x.tool(name=...)` function with `x = FastMCP(...)`, or the branch of a low-level
 `@x.call_tool()` dispatcher (`if name == X` or `case X`) whose X is a string literal, a
 module constant or a class attribute of the same file. An unresolved X gets no entry.
+
+A tool_param finding's source is also moved to the tool's parameter: opengrep matches the
+parameter's name anywhere in the function, so the reported source can be a use (often on
+the sink line), and a validator finds the tool by its parameter. The use stays as the
+next step; the finding id, built from the sink, does not change.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ import functools
 from pathlib import Path
 
 from rowan2 import authz, opengrep
-from rowan2.schema import Entry, Finding, FlowStep, SourceKind
+from rowan2.schema import Entry, Finding, FlowStep, SourceKind, StepKind
 
 # Attributes of a request object and where in the request each one reads.
 REQUEST_PARTS = {
@@ -68,8 +73,13 @@ def attach(root: Path, findings: list[Finding]) -> list[Finding]:
     for f in findings:
         if f.source_kind == SourceKind.tool_param:
             source = f.flow[0]
-            tool = _mcp_tool(_tree(root, trees, source.file), source.line, source.snippet.strip())
-            out.append(f.model_copy(update={"entries": [tool]}) if tool else f)
+            tree = _tree(root, trees, source.file)
+            # The entry first: a dispatcher's branch is the one holding the use.
+            tool = _mcp_tool(tree, source.line, source.snippet.strip())
+            update = {"flow": _at_parameter(tree, f.flow)}
+            if tool:
+                update["entries"] = [tool]
+            out.append(f.model_copy(update=update))
             continue
         found = (
             _handler(root, trees, mounts, f.flow[0])
@@ -362,7 +372,7 @@ def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
             named = [k.value for k in (call.keywords if call else []) if k.arg == "name"]
             name = named[0].value if named and isinstance(named[0], ast.Constant) else fn.name
             args = fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
-            field = snippet if any(a.arg == snippet and a.lineno == line for a in args) else None
+            field = snippet if any(a.arg == snippet for a in args) else None
             return Entry(
                 kind="mcp", framework="fastmcp", tool=name, field=field, location="arguments"
             )
@@ -373,6 +383,37 @@ def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
             field = _arg_read(fn, params[1], line)
             return Entry(kind="mcp", framework="mcp", tool=name, field=field, location="arguments")
     return None
+
+
+def _at_parameter(tree, flow: list[FlowStep]) -> list[FlowStep]:
+    """The flow with its source on the tool's parameter. A tool_param source matches the
+    parameter's name anywhere in the function (a use, often on the sink line); the
+    innermost function around it with a parameter of that name holds the parameter. The
+    use stays as the next step. Unchanged when the source is already the parameter."""
+    source = flow[0]
+    name = source.snippet.strip()
+    fn = None
+    for node in ast.walk(tree) if tree is not None else []:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
+            node.lineno <= source.line <= (node.end_lineno or node.lineno)
+        ):
+            if fn is None or node.lineno > fn.lineno:
+                fn = node
+    if fn is None:
+        return flow
+    a = fn.args
+    param = next((p for p in [*a.posonlyargs, *a.args, *a.kwonlyargs] if p.arg == name), None)
+    if param is None or param.lineno == source.line:
+        return flow
+    moved = FlowStep(
+        file=source.file,
+        line=param.lineno,
+        column=param.col_offset + 1,
+        snippet=name,
+        kind=StepKind.source,
+        note="the tool's parameter",
+    )
+    return [moved, source.model_copy(update={"kind": StepKind.propagate}), *flow[1:]]
 
 
 def _fastmcp_names(tree) -> set[str]:
