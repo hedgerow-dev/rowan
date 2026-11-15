@@ -199,6 +199,42 @@ def test_rescan_reuses_saved_opengrep_answers(monkeypatch):
 
 
 @needs_engines
+def test_a_cross_file_run_that_times_out_is_counted(monkeypatch):
+    # Issue #121: on a slower host one run over most of the repo hit the time limit,
+    # its whole round was dropped, and the scan looked like a clean one.
+    assert _scan("two_hop").coverage["python"].runs_timed_out == 0
+    monkeypatch.setattr(crossfile, "_run_opengrep", lambda *args: None)
+    got = scan(FIXTURES / "two_hop", load_rules(), cache=False)
+    assert got.findings == []
+    assert got.coverage["python"].runs_timed_out > 0
+
+
+def test_timeouts_go_to_one_language_each():
+    # One walk covers TypeScript and JavaScript: its count goes to the first with files,
+    # so the counts add up to the runs; a language with no files gets none.
+    from rowan2.scan import _with_timeouts
+    from rowan2.schema import LanguageCoverage, hash_inputs
+
+    def cov(parsed):
+        return LanguageCoverage(
+            files_parsed=parsed, files_failed=0, calls_unresolved=0, bounds_hit=0
+        )
+
+    def result(**langs):
+        return ScanResult(
+            engine_version="t", rules_version="r", input_hash=hash_inputs([]), coverage=langs
+        )
+
+    timed = {"typescript": 1, "python": 2, "go": 3}
+    both = _with_timeouts(result(typescript=cov(1), javascript=cov(1), python=cov(1)), timed)
+    got = {lang: c.runs_timed_out for lang, c in both.coverage.items()}
+    assert got == {"typescript": 1, "javascript": 0, "python": 2}
+    js_only = _with_timeouts(result(typescript=cov(0), javascript=cov(2)), {"typescript": 1})
+    assert js_only.coverage["javascript"].runs_timed_out == 1
+    assert js_only.coverage["typescript"].runs_timed_out == 0
+
+
+@needs_engines
 def test_rescan_after_an_edit_reruns_only_the_edited_file(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURES / "two_hop", repo)

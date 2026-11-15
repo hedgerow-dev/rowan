@@ -309,6 +309,13 @@
           "title": "Files Parsed",
           "type": "integer"
         },
+        "runs_timed_out": {
+          "default": 0,
+          "description": "Cross-file Opengrep runs that hit the time limit. Each drops the step it was for, which can be a whole round of the walk, so findings through calls may be missing. The steps they drop are in bounds_hit too.",
+          "minimum": 0,
+          "title": "Runs Timed Out",
+          "type": "integer"
+        },
         "unmodelled_packages": {
           "additionalProperties": {
             "minimum": 0,

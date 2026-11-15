@@ -63,14 +63,17 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
         kept, dropped = filter_guarded(target.parent, result.findings, scanned=[target.name])
         if suppressed is not None:
             suppressed += dropped
-        kept, bounds = agents.link(target.parent, ruleset, kept, [target.name], [], set(), timeout)
+        with crossfile.counting_timeouts(target.parent) as timed:
+            kept, bounds = agents.link(
+                target.parent, ruleset, kept, [target.name], [], set(), timeout
+            )
         kept = with_near_misses(target.parent, kept)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
         coverage = _with_bounds(dict(result.coverage), bounds)
         dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
-        return ScanResult(
+        single = ScanResult(
             **{
                 **dict(result),
                 "findings": [*kept, *dep_findings],
@@ -80,12 +83,29 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
                 else result.input_hash,
             }
         )
+        return _with_timeouts(single, timed)
 
     ruleset = _with_template_sinks(target, ruleset)
     # The cross-file layer's Opengrep runs reuse an earlier scan's answers when nothing
     # they depend on changed (crossfile.Answers).
-    with crossfile.saved_answers(target, cache):
-        return _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz, suppressed)
+    with crossfile.saved_answers(target, cache), crossfile.counting_timeouts(target) as timed:
+        result = _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz, suppressed)
+    return _with_timeouts(result, timed)
+
+
+def _with_timeouts(result: ScanResult, timed: dict[str, int]) -> ScanResult:
+    """Each language's cross-file runs that hit the time limit (crossfile.counting_timeouts).
+    One walk covers TypeScript and JavaScript; its count goes to the first of them the
+    scan has files in, so the counts add up to the runs that timed out."""
+    coverage = dict(result.coverage)
+    for walk, n in timed.items():
+        langs = TS_LANGUAGES if walk == "typescript" else (walk,)
+        for lang in langs:
+            cov = coverage.get(lang)
+            if cov is not None and (cov.files_parsed or cov.files_failed):
+                coverage[lang] = cov.model_copy(update={"runs_timed_out": n})
+                break
+    return result.model_copy(update={"coverage": coverage})
 
 
 # Template sinks. Flask, Starlette and Django escape every value a template prints,
