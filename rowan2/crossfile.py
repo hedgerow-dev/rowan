@@ -1112,6 +1112,29 @@ def saved_answers(root: Path, enabled: bool = True):
         answers.save()
 
 
+# A run that hits the time limit drops the step it was for, which can be a whole round
+# (issue #121: on a slower host round 0 timed out and a scan found 3 of 13 flows). Stats
+# counts it once in bounds_hit, where it looks like a depth bound, so it is counted
+# here too, by scan root and the walk's language, while a scan of the root counts them.
+_TIMED_OUT: dict[Path, dict[str, int]] = {}
+_TIMED_OUT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def counting_timeouts(root: Path):
+    """Within this, each cross-file Opengrep run over root that hits the time limit
+    counts in the dict yielded, under the language of the walk that asked."""
+    root = Path(root).resolve()
+    if root in _TIMED_OUT:  # a scan of root already counts them
+        yield _TIMED_OUT[root]
+        return
+    _TIMED_OUT[root] = counts = {}
+    try:
+        yield counts
+    finally:
+        del _TIMED_OUT[root]
+
+
 # Line ends as the resolvers count lines: Python's tokenizer at \r\n, \r or \n (not \f
 # or the other breaks str.splitlines knows), the TypeScript compiler at U+2028 and
 # U+2029 too, tree-sitter (for Go) at \n only.
@@ -2730,9 +2753,15 @@ class _Walk:
         return hits
 
     def ask_one(self, files: list[str], rules: list[dict]):
-        """_run, once a slot is free."""
+        """_run, once a slot is free. A run that times out is counted (counting_timeouts)."""
         with _SLOTS:
-            return _run(self.binary, self.root, files, rules, self.timeout)
+            got = _run(self.binary, self.root, files, rules, self.timeout)
+        if got is None:
+            with _TIMED_OUT_LOCK:
+                counts = _TIMED_OUT.get(Path(self.root).resolve())
+                if counts is not None:
+                    counts[self.language] = counts.get(self.language, 0) + 1
+        return got
 
     def ask_all(self, groups: list[tuple[list[str], list[dict]]]) -> list[_Hit] | None:
         """ask() for each (files, rules) group, as Opengrep runs side by side. One run

@@ -75,10 +75,13 @@ def _text(result: ScanResult, note: str | None = None) -> str:
     for lang, cov in result.coverage.items():
         if not (cov.files_parsed or cov.files_failed or cov.failed_files):
             continue  # nothing of this language in the scan
+        timed_out = (
+            f", {cov.runs_timed_out} cross-file runs timed out" if cov.runs_timed_out else ""
+        )
         lines.append(
             f"  {lang}: {cov.files_parsed} parsed, {cov.files_failed} failed or skipped, "
             f"{cov.bounds_hit} hit a resource bound, "
-            f"{cov.calls_unresolved} calls not followed across files"
+            f"{cov.calls_unresolved} calls not followed across files{timed_out}"
         )
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
         if cov.unmodelled_packages:
@@ -290,6 +293,15 @@ def scan(
             f"no file was analyzed: all {failed} failed "
             f"({sum(cov.bounds_hit for cov in source)} at a resource bound such as the time "
             "limit), so the report is not a clean result"
+        )
+    # A timed-out cross-file run drops a step of the walk, possibly a whole round (issue
+    # #121), so findings through calls may be missing. Said on stderr in every format.
+    timed_out = sum(cov.runs_timed_out for cov in source)
+    if timed_out:
+        click.echo(
+            f"rowan: warning: {timed_out} cross-file runs hit the time limit, so findings "
+            "through calls may be missing; a faster or less busy machine may finish them",
+            err=True,
         )
     if fail_on and any(f.severity >= Severity(fail_on) for f in result.findings):
         sys.exit(1)

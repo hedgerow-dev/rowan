@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Fix**: a cross-file run that hits the time limit is now reported (#121). It dropped
+  the step it was for, which can be a whole round, and showed only as one more
+  resource bound, so a scan on a slower machine found 3 of 13 flows and looked clean.
+  Each language's coverage now has `runs_timed_out`, the text report shows it, and the
+  scan warns on stderr in every format. The exit code does not change. The MCP server's
+  `check_flow` answer says so too, with `repo_runs_timed_out`.
+
 - **Fix**: an AI tool argument finding (`tool_param`) now starts at the tool's parameter
   (#119). The source was a use of the parameter inside the function, often on the sink
   line, so a validator could not tell which tool to call; it stays in the flow as the

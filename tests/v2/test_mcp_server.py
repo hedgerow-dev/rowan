@@ -491,6 +491,28 @@ def test_check_flow_labels_pattern_only_findings_unproven(tmp_path, monkeypatch)
     assert _call(mcp_server.check_flow, "app.py", 3)["flow_found"] is True
 
 
+def test_check_flow_with_no_flow_says_when_runs_timed_out(tmp_path, monkeypatch):
+    # Issue #121: "no flow found" must not read as clean when a round was dropped.
+    monkeypatch.setenv("ROWAN_MCP_ROOTS", str(tmp_path))
+    (tmp_path / "app.py").write_text("import os\nos.system(x2)\n", encoding="utf-8")
+    cov = LanguageCoverage(
+        files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=1, runs_timed_out=1
+    )
+    result = ScanResult(
+        engine_version="test",
+        rules_version="test",
+        input_hash="0" * 64,
+        coverage={"python": cov},
+        findings=[],
+    )
+    hashes, languages = mcp_server._inputs(tmp_path.resolve())
+    mcp_server._CACHE[tmp_path.resolve()] = mcp_server._Cached(result, hashes, None, languages, {})
+    answer = _call(mcp_server.check_flow, "app.py", 2)
+    assert answer["flow_found"] is False
+    assert answer["repo_runs_timed_out"] == 1
+    assert "1 cross-file runs hit the time limit" in answer["answer"]
+
+
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp extra not installed")
 def test_tools_register_over_mcp():
     import asyncio

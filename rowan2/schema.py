@@ -273,6 +273,12 @@ class LanguageCoverage(_Frozen):
         "sink or sanitizer spec names, each with the number of files importing it. "
         "A flow through one of them is not seen.",
     )
+    runs_timed_out: Count = Field(
+        default=0,
+        description="Cross-file Opengrep runs that hit the time limit. Each "
+        "drops the step it was for, which can be a whole round of the walk, so findings "
+        "through calls may be missing. The steps they drop are in bounds_hit too.",
+    )
 
     @model_validator(mode="after")
     def _sort(self):

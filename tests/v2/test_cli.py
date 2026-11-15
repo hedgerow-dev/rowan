@@ -218,7 +218,7 @@ def test_exclude_leaves_paths_out_of_the_scan(tmp_path):
     assert "Excluded by --exclude: tests" in text.stdout
 
 
-def _coverage_only(monkeypatch, parsed, failed):
+def _coverage_only(monkeypatch, parsed, failed, timed_out=0):
     from rowan2 import cli
     from rowan2.schema import LanguageCoverage, ScanResult, hash_inputs
 
@@ -227,8 +227,9 @@ def _coverage_only(monkeypatch, parsed, failed):
         files_parsed=parsed,
         files_failed=failed,
         calls_unresolved=0,
-        bounds_hit=failed,
+        bounds_hit=failed + timed_out,
         failed_files=files,
+        runs_timed_out=timed_out,
     )
     deps = LanguageCoverage(files_parsed=0, files_failed=1, calls_unresolved=0, bounds_hit=0)
     result = ScanResult(
@@ -249,6 +250,18 @@ def test_scan_where_no_file_was_analyzed_exits_2(tmp_path, monkeypatch):
     assert result.exit_code == 2
     assert "no file was analyzed" in result.stderr
     assert json.loads(out.read_text())["coverage"]["python"]["files_failed"] == 3
+
+
+def test_scan_with_a_timed_out_run_warns_and_exits_0(tmp_path, monkeypatch):
+    # Issue #121: a timed-out cross-file run drops findings; the report must say so.
+    _coverage_only(monkeypatch, parsed=3, failed=0, timed_out=2)
+    out = tmp_path / "report.json"
+    result = _run("scan", str(tmp_path), "-f", "json", "-o", str(out))
+    assert result.exit_code == 0, result.stderr
+    assert "2 cross-file runs hit the time limit" in result.stderr
+    assert json.loads(out.read_text())["coverage"]["python"]["runs_timed_out"] == 2
+    text = _run("scan", str(tmp_path))
+    assert "2 cross-file runs timed out" in text.stdout
 
 
 def test_scan_with_some_files_analyzed_still_exits_0(tmp_path, monkeypatch):

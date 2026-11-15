@@ -372,6 +372,7 @@ def check_flow(file: str, line: int) -> str:
                 near_misses.append(miss)
     full = _fully_analyzed(cached, rel)
     unresolved = sum(cov.calls_unresolved for cov in cached.result.coverage.values())
+    timed_out = sum(cov.runs_timed_out for cov in cached.result.coverage.values())
     where = f"{rel} lines {lo}-{hi}" if lo != hi else f"{rel} line {lo}"
     if proven:
         answer = f"Untrusted input reaches a sink at {where}: {len(proven)} computed flow(s)."
@@ -382,6 +383,11 @@ def check_flow(file: str, line: int) -> str:
         if unresolved:
             answer += (
                 f" {unresolved} calls in the repo were not followed; flows through them are unseen."
+            )
+        if timed_out:  # issue #121: a timed-out run can drop a whole round of the walk
+            answer += (
+                f" {timed_out} cross-file runs hit the time limit, so flows through calls"
+                " may be missing."
             )
     return _json(
         {
@@ -394,6 +400,7 @@ def check_flow(file: str, line: int) -> str:
             "near_miss_guards": near_misses,
             "file_fully_analyzed": full,
             "repo_calls_unresolved": unresolved,
+            "repo_runs_timed_out": timed_out,
             "answer": answer,
             **({} if rechecked is None else {"rechecked": rechecked}),
         }
