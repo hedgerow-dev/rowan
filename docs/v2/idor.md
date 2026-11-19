@@ -44,6 +44,18 @@ All of these hold:
    foreign key to an owned model (a task of a project). A relationship() to child
    rows does not make a model owned, so the users table itself is not. A model class passed to a generic helper (`_by_id(Note, note_id)`) counts
    inside it, and the lookup is reported at that call.
+   On raw SQL (sqlite3, psycopg, pymysql) a record lookup is an `execute` of a
+   literal `SELECT ... FROM t`, or the fetch on it, where table `t` is **owned**: its
+   CREATE TABLE, or an INSERT or UPDATE into it, written as a string literal, names an
+   owner column by the same names. A SELECT fixed to public rows (`AND state =
+   'released'`, `AND is_public = 1`) is no lookup, as a model without an owner is not.
+   SQL held in a variable is not read.
+   A call is followed by name only where it can run: a bare-name call into the
+   function of that name in the caller's file, else the one it imports; a method call
+   into the receiver's class, as the caller annotates it (`vault: Vault`, or an
+   `Annotated` alias of it) or builds it (`Shelf(conn).get(i)`), and for a
+   `typing.Protocol` into each class defining all its methods; with neither, only
+   when one class alone defines a method by that name.
 4. **The principal never scopes it.** No principal-derived value (the principal itself
    or one of its attributes such as `user.id`, `user.org_id`) reaches:
    * an argument of that lookup, or of a filter on the same query (`filter_by(id=x,
@@ -114,8 +126,8 @@ The rule's base is high; the assumption below lowers it to medium. Assumptions:
   their URL.
 * Mass assignment (CWE-915), a separate rule.
 * Tenancy set outside the code (row-level security, a session-scoped tenant filter).
-* Custom stores that are not an ORM (in-memory repositories, raw SQL): no model, so
-  no lookup.
+* Custom stores that are neither an ORM nor raw SQL (in-memory repositories): no
+  model, so no lookup. Raw SQL tables owned only through a foreign key are not owned.
 
 ## Fixtures (tests/v2/test_authz.py, `# expect` on reported lines)
 
