@@ -32,15 +32,19 @@ sinks:
     reason: >
       PyJWT's jwt.decode (and decode_complete) skips the signature with
       options={"verify_signature": False}, or verify=False in PyJWT 1.x, and
-      accepts an unsigned token when "none" is in algorithms.
+      accepts an unsigned token when "none" is in algorithms. Verification
+      turned on by whether a key is set, {"verify_signature": bool(key)}, fails
+      open: while the key is empty or unset, every token passes.
     opengrep:
       patterns:
         - pattern-either:
             - patterns:
                 - pattern-either:
                     - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
+                    - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": bool($K), ...}, ...)'
                     - pattern: jwt.decode($T, ..., verify=False, ...)
                     - pattern: 'jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
+                    - pattern: 'jwt.decode_complete($T, ..., options={..., "verify_signature": bool($K), ...}, ...)'
                     - pattern: 'jwt.api_jwt.decode_complete($T, ..., options={..., "verify_signature": False, ...}, ...)'
                 - pattern-not-inside: |
                     $C = <... jwt.decode($T, ...) ...>

@@ -53,3 +53,11 @@ def jose_tenant():
     token = request.cookies["id_token"]
     unverified = jose_jwt.get_unverified_claims(token)
     return jose_jwt.decode(token, KEYS[unverified["tid"]], algorithms=["RS256"])
+
+
+@app.post("/runner")
+def runner():
+    token = request.headers["X-Runner-Token"]
+    return jwt.decode(
+        token, KEYS["k1"], algorithms=["HS256"], options={"verify_signature": True}
+    )
