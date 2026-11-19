@@ -51,6 +51,25 @@ sinks:
             - pattern: runpy.run_module($TARGET, ...)
         - focus-metavariable: $TARGET
 
+  - id: module-from-file
+    reason: >
+      A module built from a file location runs that file's code when the
+      loader executes it: spec_from_file_location then exec_module, or
+      SourceFileLoader(...).load_module(). Plugin and hook loaders use this to
+      import a .py file by path, so whoever picks the path, or wrote the file
+      there, picks the code. As with compile(), building the spec runs nothing;
+      the path's taint reaches the module, and the flow is reported where the
+      module is executed.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $LOADER.exec_module($MOD)
+                - focus-metavariable: $MOD
+            - patterns:
+                - pattern: importlib.machinery.SourceFileLoader($NAME, $PATH, ...).load_module(...)
+                - focus-metavariable: $PATH
+
   - id: dynamic-import
     reason: >
       importlib.import_module and __import__ run the top-level code of the
@@ -202,6 +221,7 @@ fixtures:
     - code/http_remote_code_load.py
     - code/tool_package_install.py
     - code/llm_langchain_named_receivers.py
+    - code/http_plugin_exec_module.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py
@@ -209,3 +229,4 @@ fixtures:
     - code/safe_allowlisted_module_subscript.py
     - code/safe_unrelated_receivers.py
     - code/safe_remote_code.py
+    - code/safe_exec_module_fixed_path.py
