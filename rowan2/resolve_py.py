@@ -19,7 +19,10 @@ A call through a module-level dict of repo functions, `T[k](...)`, `T.get(k)(...
 `fn = T.get(k); fn(...)`, gets an edge to each function in it, how="dispatch": the key
 picks one at run time. OpenAI's function-calling guide dispatches a model's tool calls
 this way (`available_functions[name](**args)`), and so do command and handler tables.
-At most MAX_TABLE entries are followed.
+The dict's functions are the values of a `T = {...}` literal, and every function a
+registering decorator stores into T (`@handles("kind")`, whose body does
+`T[kind] = fn`), from any module: job queues and codec registries fill an empty dict
+this way. At most MAX_TABLE entries are followed.
 
 Results are cached outside the repo (see the Cache section): a rescan of an unchanged repo
 starts no server, and after an edit only the files that could see the change are asked again.
@@ -169,8 +172,14 @@ class _Source:
         self.classes: dict[str, tuple[list[list[str]], dict[str, int]]] = {}
         # module-level `NAME = {"k": f, ...}` -> each value named by a name, dotted
         self.tables: dict[str, list[list[str]]] = {}
+        # module-level function -> the module-level dict it stores into (`T[k] = fn`),
+        # anywhere in its body: a registering decorator such as `@handles("kind")`
+        self.registrars: dict[str, str] = {}
+        # module-level functions with decorators: (each decorator, dotted; its def entry)
+        self.decorated: list[tuple[list[list[str]], tuple]] = []
         if self.tree is not None:
             self._walk(self.tree.body, "")
+            self._registrations(self.tree.body)
             for node in ast.walk(self.tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     end = node.end_lineno or node.lineno
@@ -178,6 +187,47 @@ class _Source:
                     for a in node.names:
                         if a.asname:
                             self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
+
+    def _registrations(self, body: list[ast.stmt]) -> None:
+        """Fill registrars and decorated from the module's top level."""
+        names = set()
+        for node in body:
+            if isinstance(node, ast.Assign):
+                names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+        for node in body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            # the function handed to it is a parameter of it or of a function inside it;
+            # storing anything else (`CACHE[k] = fn(*a)`) does not register the function
+            params = {
+                a.arg
+                for f in ast.walk(node)
+                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for a in [*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs]
+            }
+            for n in ast.walk(node):
+                if not (
+                    isinstance(n, ast.Assign)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id in params
+                ):
+                    continue
+                for t in n.targets:
+                    if (
+                        isinstance(t, ast.Subscript)
+                        and isinstance(t.value, ast.Name)
+                        and t.value.id in names
+                    ):
+                        self.registrars.setdefault(node.name, t.value.id)
+            decorators = []
+            for d in node.decorator_list:
+                dotted = _dotted(d.func if isinstance(d, ast.Call) else d)
+                if dotted:
+                    decorators.append(dotted)
+            if decorators:
+                self.decorated.append((decorators, ("def", node.name, node.lineno)))
 
     def _token(self, line: int, col_bytes: int) -> tuple[int, int]:
         return line, _cols(self.lines, line, col_bytes)[1]
@@ -457,6 +507,21 @@ class _Repo:
                 src.tree = None
         self.external: dict[Path, _Source | None] = {}
         self.suffixes: dict[str, list[str]] | None = None  # built when a loose lookup asks
+        # (module, dict name) -> functions a registering decorator stores in that dict,
+        # from any module: `@handles("kind")` in one file fills HANDLERS in another
+        self.registered: dict[tuple[str, str], list[tuple[_Source, tuple]]] = {}
+        for src in self.files.values():
+            for decorators, entry in src.decorated:
+                for names in decorators:
+                    hit = self.name_match(src, names)
+                    if hit is None:
+                        continue
+                    owner, (_, qualname, _) = hit
+                    table = owner.registrars.get(qualname)
+                    if table is not None:
+                        found = self.registered.setdefault((owner.module, table), [])
+                        if (src, entry) not in found:
+                            found.append((src, entry))
 
     def rel(self, src: _Source) -> str:
         return src.path.relative_to(self.root).as_posix()
@@ -528,7 +593,7 @@ class _Repo:
         """The repo functions in the module-level dict `table` names from src, as name
         matching finds them: `T`, imported or the module's own, or `mod.T`."""
         owner, name = None, table[-1]
-        if len(table) == 1 and name in src.tables:
+        if len(table) == 1 and (name in src.tables or (src.module, name) in self.registered):
             owner = src
         elif len(table) == 1:
             for b in src.bindings.get(name, []):
@@ -546,6 +611,10 @@ class _Repo:
             hit = self.name_match(owner, v)
             if hit is not None and hit not in out:
                 out.append(hit)
+        if owner is not None:
+            for hit in self.registered.get((owner.module, name), []):
+                if hit not in out and len(out) < MAX_TABLE:
+                    out.append(hit)
         return out
 
     def known_as(self, src: _Source, token: str, names: list[str] | None) -> set[str]:
@@ -1373,7 +1442,7 @@ def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
 # dot-directory that a Pyright config names as an extra search path.
 # ---------------------------------------------------------------------------
 
-CACHE_FORMAT = 2  # 2: aliases followed in libraries, instances to __call__
+CACHE_FORMAT = 3  # 2: aliases followed in libraries, instances to __call__; 3: registered tables
 CONFIG_FILES = ("pyproject.toml", "pyrightconfig.json")  # where basedpyright reads settings
 LIBRARY_FILES = (".py", ".pyi", ".pth", "py.typed")
 HOWS = ("type-resolved", "name-match", "dispatch", "unresolved")
@@ -1601,6 +1670,11 @@ def _clean(root: Path, old: dict, tree: dict[str, str]) -> set[str]:
             as_module.setdefault(".".join(parts[i:]), set()).add(p)
             if i < len(parts) - 1:
                 as_child.setdefault(".".join(parts[i:-1]), set()).add(p)
+    # A changed file's registering decorator may fill a dispatch table in the module the
+    # decorator comes from, which does not import it: that module's calls change too.
+    for p in changed & tree.keys():
+        for module in _decorator_modules(root, p):
+            changed |= as_module.get(_graph_name(module), set())
     users: dict[str, set[str]] = {}  # file -> unchanged files that depend on it
     for p in tree.keys() - changed:
         imported = _imports(root, p)
@@ -1654,6 +1728,23 @@ def _imports(root: Path, rel: str) -> tuple[set[str], set[str]] | None:
                 names.add(full)
                 packages.add(full)
     return names, packages
+
+
+def _decorator_modules(root: Path, rel: str) -> set[str]:
+    """The modules the file's module-level decorators are imported from."""
+    path = Path(rel)
+    data = opengrep.read_source(root / path, root)
+    src = _Source(root / path, _module_name(path), path.stem == "__init__", data)
+    out = set()
+    for decorators, _ in src.decorated:
+        for names in decorators:
+            for b in src.bindings.get(names[0], []):
+                if b[0] == "module":  # `@worker.handles` after `import worker`
+                    out.add(b[1])
+                elif b[0] == "import":
+                    # `@handles`, or `@worker.handles` after `from pkg import worker`
+                    out.add(b[1] if len(names) == 1 else f"{b[1]}.{b[2]}")
+    return out
 
 
 def _prefixes(dotted: str) -> set[str]:

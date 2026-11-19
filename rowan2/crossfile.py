@@ -69,6 +69,7 @@ from rowan2.resolve_py import (
     _cache_dir,
     _dotted,
     _module_name,
+    _table_of,
     _unsubscript,
     run_target,
 )
@@ -365,6 +366,12 @@ _SYNTAX = {
             "$O.$N(..., $A, ...)",
             "$N(..., $K=$A, ...)",
             "$O.$N(..., $K=$A, ...)",
+            # through a dispatch table (rowan2.resolve_py): `T[k](...)`, `T.get(k)(...)`,
+            # `$N` the table's first name, as its call edge reads it
+            "$N[$I](..., $A, ...)",
+            "$N.get(...)(..., $A, ...)",
+            "$N.$T[$I](..., $A, ...)",
+            "$N.$T.get(...)(..., $A, ...)",
         ),
         calls=("$N(...)", "$O.$N(...)"),
         ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
@@ -730,6 +737,9 @@ def _index(root: Path, rel: str) -> _File:
             else:
                 key, receiver = (f.lineno, char_col(f.lineno, f.col_offset)), None
                 token = f.id if isinstance(f, ast.Name) else None
+                table = _table_of(f)
+                if table:  # `T[k](...)` or `T.get(k)(...)`: named by T's first part
+                    token = table[0]
             positional = node.args
             target = run_target(node)
             if target is not None:
@@ -3341,6 +3351,9 @@ def _second_order(
         if not options:
             continue
         guess, write = options[0]
+        # A row read whole (rowan2.stores' sql `Model(**row)`) carries every column it
+        # selected, so the code may use one the tainted write did not fill.
+        whole = read.shape == "name" and len(read.key.names or ()) > 1
         wsteps, wassumptions = tainted[(cls.id, write)]
         flow = [
             *wsteps[:-1],
@@ -3361,14 +3374,12 @@ def _second_order(
             for i, s in enumerate(flow)
         ]
         extra = []
-        if guess:
+        if guess or whole:
+            detail = f"{read.store}: read of {read.key} paired with the write of {write.key}"
+            if whole and not guess:
+                detail += ", though the row is read whole and may be used for another column"
             extra.append(
-                Assumption(
-                    kind="store-key-match",
-                    file=read.file,
-                    line=read.line,
-                    detail=f"{read.store}: read of {read.key} paired with the write of {write.key}",
-                )
+                Assumption(kind="store-key-match", file=read.file, line=read.line, detail=detail)
             )
         out.append(
             Finding(

@@ -90,6 +90,8 @@ def _files(finding) -> list[str]:
         "fields_attacks",
         "protocol_dispatch",
         "protocol_dispatch_safe",
+        "registry_dispatch",
+        "registry_dispatch_safe",
         "runners",
     ],
 )
