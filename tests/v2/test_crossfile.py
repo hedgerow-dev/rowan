@@ -93,6 +93,7 @@ def _files(finding) -> list[str]:
         "registry_dispatch",
         "registry_dispatch_safe",
         "runners",
+        "nested_return",
     ],
 )
 def test_case_finds_exactly_the_marked_sinks(case):

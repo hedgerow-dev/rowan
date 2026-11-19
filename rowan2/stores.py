@@ -1518,6 +1518,10 @@ class _SqlFunction:
                 self.ix.read(self.mod, node, key, self.store, "name", node.id)
 
 
+# Builtins that hand back the items of their first argument, in some order.
+_SAME_ITEMS = frozenset({"reversed", "sorted", "list", "tuple", "iter"})
+
+
 class _OrmFunction:
     """Model instances, field reads and field writes inside one function."""
 
@@ -1585,6 +1589,9 @@ class _OrmFunction:
             if ctor is not None:
                 return ctor
             f = expr.func
+            # reversed(rows), sorted(rows), list(qs): the same instances, reordered
+            if isinstance(f, ast.Name) and f.id in _SAME_ITEMS and expr.args:
+                return self.instance(expr.args[0])
             if not isinstance(f, ast.Attribute):
                 return None
             if f.attr in self.queries and expr.args:
@@ -1610,7 +1617,7 @@ class _OrmFunction:
                     m = self.annotated(node.annotation) or (
                         self.instance(node.value) if node.value else None
                     )
-                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
                     target, m = node.target, self.instance(node.iter)
                 elif isinstance(node, ast.withitem) and node.optional_vars is not None:
                     target, m = node.optional_vars, self.instance(node.context_expr)

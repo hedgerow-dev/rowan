@@ -99,10 +99,10 @@ from rowan2.schema import (
 MAX_ROUNDS = 6
 # How many calls deep the walk follows a return value into callees within one chain
 # (`r = a(x)` where a returns b(x), b returns c(x)...). Each level asks about every call
-# whose result reaches the return, so the work grows fast with depth, while helpers
-# that hand a value back through more than two levels are rare. Deeper ones count in
-# bounds_hit.
-MAX_NEST = 2
+# whose result reaches the return, so the work grows fast with depth. Three levels is
+# the usual shape of a model client: a service calls chat(), which hands the request to
+# a backend function, whose reply is the source. Deeper ones count in bounds_hit.
+MAX_NEST = 3
 # A call with more guessed targets than this (overrides, or a Go interface's
 # implementations) is a plugin point. The walk still goes back from a sink in any one
 # of them to the call, one edge each, but does not walk into all of their return

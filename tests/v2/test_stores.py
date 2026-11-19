@@ -147,6 +147,29 @@ def test_same_named_models_in_two_apps_are_different_stores(tmp_path):
     assert stores.match(w.key, r.key) is None
 
 
+def test_rows_read_in_a_comprehension_are_store_reads(tmp_path):
+    _, reads = _index(
+        tmp_path,
+        {
+            "app/models.py": MODEL,
+            "app/export.py": (
+                "from app.models import Invoice\n\n"
+                "def notes():\n"
+                "    rows = Invoice.objects.all()\n"
+                "    a = [r.notes for r in rows]\n"
+                "    b = [r.notes for r in reversed(rows)]\n"
+                "    c = {r.notes for r in sorted(rows, key=len)}\n"
+                "    return a, b, c\n"
+            ),
+        },
+    )
+    assert [(r.line, r.key.scope) for r in sorted(reads, key=lambda r: r.line)] == [
+        (5, "app.models.Invoice"),
+        (6, "app.models.Invoice"),
+        (7, "app.models.Invoice"),
+    ]
+
+
 def test_a_model_known_only_by_name_is_a_guess(tmp_path):
     writes, reads = _index(
         tmp_path,
