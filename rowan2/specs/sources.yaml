@@ -395,6 +395,29 @@ sources:
         - pattern: flask.request.stream
         - pattern: flask.request.get_data(...)
 
+  - id: py-quart-request
+    kind: http_input
+    language: python
+    reason: >
+      Quart is the asyncio twin of Flask with the same request proxy; the
+      form, files, body and JSON are awaited (`await request.form`,
+      `await request.get_json()`), while args, headers and cookies are read
+      directly. Matching the attribute also matches it under `await`.
+      Import-qualified like py-flask-request.
+    opengrep:
+      pattern-either:
+        - pattern: quart.request.args
+        - pattern: quart.request.form
+        - pattern: quart.request.values
+        - pattern: quart.request.files
+        - pattern: quart.request.json
+        - pattern: quart.request.get_json(...)
+        - pattern: quart.request.data
+        - pattern: quart.request.get_data(...)
+        - pattern: quart.request.body
+        - pattern: quart.request.headers
+        - pattern: quart.request.cookies
+
   - id: py-django-request-files
     kind: http_input
     language: python

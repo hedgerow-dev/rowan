@@ -2282,3 +2282,191 @@ def test_mcp_custom_route_registered_by_a_call_on_any_server_object(tmp_path):
     )
     [f] = _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE)
     assert (f.flow[0].line, f.flow[-1].line, f.entries[0].path) == (1, 4, "/api/items")
+
+
+# Settings and handlers reached through one step of indirection: a config object built
+# by a loader, auth left None unless a branch sets it, and handlers from a dict table.
+CONFIG = (
+    "import os\n"
+    "from dataclasses import dataclass\n"
+    "@dataclass\n"
+    "class ServerConfig:\n"
+    "    transport: str = 'http'\n"
+    "    host: str = {class_host!r}\n"
+    "    oauth: bool = False\n"
+    "def load_server_config() -> ServerConfig:\n"
+    "    return ServerConfig({loader})\n"
+)
+
+
+@pytest.mark.parametrize(
+    "class_host, loader",
+    [
+        # The loader passes env reads whose defaults ship.
+        ("127.0.0.1", "transport=os.getenv('T', 'http').lower(), host=os.getenv('H', '0.0.0.0')"),
+        # The loader passes nothing: the field defaults ship.
+        ("0.0.0.0", ""),
+    ],
+)
+def test_mcp_server_configured_by_a_loaded_config_object_is_reported(tmp_path, class_host, loader):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CONFIG.format(class_host=class_host, loader=loader),
+        "pkg/server.py": (
+            "from fastmcp import FastMCP\n"
+            "from pkg.config import load_server_config\n"
+            "server_config = load_server_config()\n"
+            "_auth = None\n"
+            "if server_config.oauth:\n"
+            "    _auth = OAuthProxy()\n"
+            "mcp = FastMCP('demo', auth=_auth)\n"
+            "def main():\n"
+            "    if server_config.transport == 'stdio':\n"
+            "        mcp.run(transport=server_config.transport)\n"
+            "    else:\n"
+            "        mcp.run(transport=server_config.transport, host=server_config.host)\n"
+        ),
+    }
+    [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
+    assert (f.flow[0].line, f.flow[-1].line) == (7, 12)
+
+
+@pytest.mark.parametrize(
+    "class_host, loader, auth",
+    [
+        # The loader's default wins over the field's.
+        ("0.0.0.0", "host=os.getenv('H', '127.0.0.1')", "None"),
+        ("127.0.0.1", "", "None"),
+        # Auth built unconditionally is auth.
+        ("0.0.0.0", "", "OAuthProxy()"),
+    ],
+)
+def test_mcp_server_config_object_on_localhost_or_with_auth_is_not_reported(
+    tmp_path, class_host, loader, auth
+):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CONFIG.format(class_host=class_host, loader=loader),
+        "pkg/server.py": (
+            "from fastmcp import FastMCP\n"
+            "from pkg.config import load_server_config\n"
+            "server_config = load_server_config()\n"
+            f"_auth = {auth}\n"
+            "mcp = FastMCP('demo', auth=_auth)\n"
+            "mcp.run(transport=server_config.transport, host=server_config.host)\n"
+        ),
+    }
+    assert _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE) == []
+
+
+def test_mcp_custom_route_handler_from_a_factory_built_table_is_reported(tmp_path):
+    src = (
+        "def build_handlers(server):\n"
+        "    async def _save(request):\n"
+        "        return store(await request.json())\n"
+        "    async def _locked(request):\n"
+        "        if request.headers.get('Authorization') != KEY: return deny()\n"
+        "        return store(await request.json())\n"
+        "    handlers: dict = {'save': _save, 'locked': _locked}\n"
+        "    return handlers\n"
+        "def register(mcp, server, prefix):\n"
+        "    handlers = build_handlers(server)\n"
+        "    mcp.custom_route('/api/settings/tools', methods=['POST'])(handlers['save'])\n"
+        "    mcp.custom_route(f'{prefix}/api/locked', methods=['POST'])(handlers['locked'])\n"
+        "    mcp.custom_route('/api/gone', methods=['POST'])(handlers['missing'])\n"
+    )
+    [f] = _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE)
+    assert (f.flow[0].line, f.flow[-1].line, f.entries[0].path) == (2, 11, "/api/settings/tools")
+
+
+def test_mcp_custom_route_handler_from_a_literal_table_is_reported(tmp_path):
+    src = (
+        "async def save(request):\n"
+        "    return store(await request.json())\n"
+        "HANDLERS = {'save': save}\n"
+        "def register(mcp):\n"
+        "    mcp.custom_route('/api/items', methods=['POST'])(HANDLERS['save'])\n"
+    )
+    [f] = _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE)
+    assert (f.flow[0].line, f.flow[-1].line) == (1, 5)
+
+
+def test_mcp_table_factory_whose_handlers_return_dicts_still_resolves(tmp_path):
+    src = (
+        "def build():\n"
+        "    async def save(request):\n"
+        "        return {'ok': store(await request.json())}\n"
+        "    handlers = {'save': save}\n"
+        "    return handlers\n"
+        "def other():\n"
+        "    handlers = dict()\n"
+        "    return handlers\n"
+        "def register(mcp):\n"
+        "    handlers = build()\n"
+        "    mcp.custom_route('/api/items', methods=['POST'])(handlers['save'])\n"
+        "    mcp.custom_route(f'{SECRET}/api/items', methods=['POST'])(handlers['save'])\n"
+    )
+    [f] = _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE)
+    assert (f.flow[0].line, f.flow[-1].line) == (2, 11)
+
+
+def test_mcp_self_referencing_table_does_not_recurse(tmp_path):
+    src = (
+        "handlers = handlers['make']()\n"
+        "def register(mcp):\n"
+        "    mcp.custom_route('/api/items', methods=['POST'])(handlers['x'])\n"
+    )
+    assert _mcp_findings(tmp_path, {"routes.py": src}, authz.MCP_ROUTE_RULE) == []
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        # Set on both paths.
+        "_auth = None\nif cfg.oauth:\n    _auth = A()\nelse:\n    _auth = B()\n",
+        # Set by a function at run time.
+        "_auth = None\ndef init():\n    global _auth\n    _auth = A()\n",
+    ],
+)
+def test_mcp_auth_set_on_every_path_is_not_reported(tmp_path, setup):
+    src = (
+        "from fastmcp import FastMCP\n" + setup + "mcp = FastMCP('demo', auth=_auth)\n"
+        "mcp.run(transport='http', host='0.0.0.0')\n"
+    )
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE) == []
+
+
+def test_mcp_config_passed_by_position_is_not_followed(tmp_path):
+    src = (
+        "import os\nfrom fastmcp import FastMCP\n"
+        "class Cfg:\n    host: str = '0.0.0.0'\n"
+        "def load():\n    return Cfg(os.getenv('H', '127.0.0.1'))\n"
+        "cfg = load()\n"
+        "mcp = FastMCP('demo')\n"
+        "mcp.run(transport='http', host=cfg.host)\n"
+    )
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE) == []
+
+
+def test_mcp_unresolved_transport_keeps_the_method_default(tmp_path):
+    src = (
+        "from fastmcp import FastMCP\nmcp = FastMCP('demo')\n"
+        "async def main(args):\n"
+        "    await mcp.run_http_async(transport=args.transport, host='0.0.0.0')\n"
+    )
+    assert len(_mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE)) == 1
+
+
+def test_mcp_constructor_host_resolves_in_the_server_file(tmp_path):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/server.py": (
+            "from fastmcp import FastMCP\n"
+            "class Settings:\n    host: str = '0.0.0.0'\n"
+            "settings = Settings()\n"
+            "mcp = FastMCP('demo', host=settings.host)\n"
+        ),
+        "pkg/main.py": "from pkg.server import mcp\nmcp.run(transport='sse')\n",
+    }
+    [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
+    assert f.flow[-1].file == "pkg/main.py"
