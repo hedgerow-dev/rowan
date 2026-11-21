@@ -1246,10 +1246,12 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     host with no auth argument (MCP_HTTP_RULE), and their custom write routes, which the
     server's auth never covers, whose handler shows no auth check (MCP_ROUTE_RULE). Both
     libraries bind 127.0.0.1 unless told otherwise; a host read from config is reported
-    only by its literal default (`os.getenv("HOST", "0.0.0.0")`). A custom route counts
-    on any receiver, as a decorator or a call (`x.custom_route(path, methods)(handler)`),
-    when its handler is a function found by name. An app with an auth middleware is
-    skipped, as for AUTHN_RULE."""
+    only by its literal default (`os.getenv("HOST", "0.0.0.0")`), also through a config
+    object's attribute (_py_config_value). Auth left None unless a branch sets it ships
+    off. A custom route counts on any receiver, as a decorator or a call
+    (`x.custom_route(path, methods)(handler)`), when its handler is a function found by
+    name or through a dict table. An app with an auth middleware is skipped, as for
+    AUTHN_RULE."""
     servers = {}  # (file, var) -> FastMCP(...) call
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):
@@ -1299,7 +1301,10 @@ def _py_custom_route(node) -> bool:
 
 
 def _py_handler_fn(repo: _PyRepo, rel: str, expr):
-    """(file, function) a handler name refers to: defined in this file, or imported."""
+    """(file, function) a handler name refers to: defined in this file, or imported. A
+    table entry `T["k"]` is followed through the dict T names (_py_table_handler)."""
+    if isinstance(expr, ast.Subscript):
+        return _py_table_handler(repo, rel, expr)
     if not isinstance(expr, ast.Name):
         return None
     for f_rel, fn in repo.funcs.get(expr.id, []):
@@ -1312,6 +1317,98 @@ def _py_handler_fn(repo: _PyRepo, rel: str, expr):
     return next(
         ((f, fn) for f, fn in repo.funcs.get(name, []) if _py_in_module(repo, f, module)), None
     )
+
+
+def _py_table_handler(repo: _PyRepo, rel: str, expr: ast.Subscript):
+    """(file, function) for `T["k"]`, where T is bound in this file to a dict literal, or
+    to a call of a repo function that returns one (`handlers = build_handlers()`), and the
+    dict maps "k" to a function. T is looked up in the innermost function holding the
+    expression, else at the top of the file. None unless every binding of T agrees."""
+    key = expr.slice
+    if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+        return None
+    if not isinstance(expr.value, ast.Name):
+        return None
+    tree = repo.trees[rel]
+    holders = [
+        f
+        for f in ast.walk(tree)
+        if isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef)
+        and any(n is expr for n in ast.walk(f))
+    ]
+    scope = max(holders, key=lambda f: f.lineno) if holders else None
+    values = _py_bindings(scope, expr.value.id) if scope else []
+    found = set()
+    for value in values or _py_top_bindings(tree, expr.value.id):
+        if isinstance(value, ast.Dict):
+            found.add(_py_dict_fn(repo, rel, None, value, key.value))
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            factory = _py_handler_fn(repo, rel, value.func)
+            if factory is None:
+                found.add(None)
+                continue
+            f_rel, fn = factory
+            returned = _py_returns(fn)
+            for r in returned:
+                tables = [r] if isinstance(r, ast.Dict) else []
+                if isinstance(r, ast.Name):
+                    tables = [v for v in _py_bindings(fn, r.id) if isinstance(v, ast.Dict)]
+                for t in tables:
+                    found.add(_py_dict_fn(repo, f_rel, fn, t, key.value))
+            if not returned:
+                found.add(None)
+        else:
+            found.add(None)
+    if len(found) != 1:
+        return None
+    return found.pop()
+
+
+def _py_bindings(scope, name: str) -> list:
+    """The values assigned to a plain name in a function's own body (`x = v`,
+    `x: T = v`), not in the functions nested in it."""
+    return [v for n in _py_own_nodes(scope) if (v := _py_bound(n, name)) is not None]
+
+
+def _py_returns(fn) -> list:
+    """The values a function itself returns, not those of functions nested in it."""
+    return [n.value for n in _py_own_nodes(fn) if isinstance(n, ast.Return) and n.value]
+
+
+def _py_own_nodes(fn):
+    """The nodes of a function's body, without descending into nested functions,
+    lambdas or classes."""
+    stack = list(fn.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _py_bound(node, name: str):
+    """The value a statement assigns to name, or None."""
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, ast.AnnAssign):
+        targets = [node.target]
+    else:
+        return None
+    hit = any(isinstance(t, ast.Name) and t.id == name for t in targets)
+    return node.value if hit else None
+
+
+def _py_dict_fn(repo: _PyRepo, rel: str, scope, table: ast.Dict, key: str):
+    """(file, function) the dict literal maps key to: a function nested in scope (the
+    factory that built the table), else one found by name. None when absent."""
+    for k, v in zip(table.keys, table.values, strict=True):
+        if isinstance(k, ast.Constant) and k.value == key and isinstance(v, ast.Name):
+            if scope is not None:
+                for n in ast.walk(scope):
+                    if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == v.id:
+                        return rel, n
+            return _py_handler_fn(repo, rel, v)
+    return None
 
 
 def _py_mcp_app(node) -> bool:
@@ -1341,6 +1438,7 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
     func = call.func
     if not isinstance(func, ast.Attribute):
         return None
+    host_rel = rel  # the file the host expression is written in
     if func.attr == "run" and isinstance(func.value, ast.Name) and func.value.id == "uvicorn":
         app = call.args[0] if call.args else None
         if isinstance(app, ast.Name):
@@ -1360,27 +1458,106 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
         key = _py_mcp_server(repo, servers, rel, func.value)
         if key is None:
             return None
-        transport = _py_kwarg_str(call, "transport") or (
-            _py_str(call.args[0]) if call.args else MCP_RUNS[func.attr]
-        )
+        given = _py_kwarg(call, "transport") or (call.args[0] if call.args else None)
+        resolved = None if given is None else _py_config_value(repo, rel, given)
+        transport = _py_shipped_str(resolved) or MCP_RUNS[func.attr]
         if transport not in MCP_HTTP_TRANSPORTS:
             return None
-        host = _py_kwarg(call, "host") or _py_kwarg(servers[key], "host")
+        host = _py_kwarg(call, "host")
+        if host is None:
+            host, host_rel = _py_kwarg(servers[key], "host"), key[0]
     else:
         return None
     if any(
-        k.arg in MCP_AUTH_ARGS and not (isinstance(k.value, ast.Constant) and k.value.value is None)
+        k.arg in MCP_AUTH_ARGS
+        and not (isinstance(k.value, ast.Constant) and k.value.value is None)
+        and not (
+            isinstance(k.value, ast.Name) and _py_none_by_default(repo.trees[key[0]], k.value.id)
+        )
         for k in servers[key].keywords
     ):
         return None
     if host is None:
         return None  # the libraries' and uvicorn's default, 127.0.0.1
-    if isinstance(host, ast.Call) and _py_name(host.func) in ("getenv", "get"):
-        # Read from the environment: what ships is its default.
-        host = host.args[1] if len(host.args) > 1 else _py_kwarg(host, "default")
-    if not (isinstance(host, ast.Constant) and isinstance(host.value, str)):
+    host = _py_shipped_str(_py_config_value(repo, host_rel, host))
+    if host is None:
         return None  # read from config with no literal default: not shown
-    return None if host.value in LOOPBACK else (key, host.value)
+    return None if host in LOOPBACK else (key, host)
+
+
+def _py_shipped_str(expr) -> str | None:
+    """A string setting's shipped value: a literal, or the literal default of an
+    environment read (`os.getenv("HOST", "0.0.0.0")`), either one through .lower() or
+    .strip(). None when it has none."""
+    while (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr in ("lower", "strip")
+        and not expr.args
+    ):
+        expr = expr.func.value
+    if isinstance(expr, ast.Call) and _py_name(expr.func) in ("getenv", "get"):
+        expr = expr.args[1] if len(expr.args) > 1 else _py_kwarg(expr, "default")
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return None
+
+
+def _py_none_by_default(tree, name: str) -> bool:
+    """Whether a module binds name to None at its top level and nowhere else at that
+    level, so any other value is set only inside a branch: auth that ships off
+    (`_auth = None` / `if cfg.oauth: _auth = OAuthProxy(...)`)."""
+    top = _py_top_bindings(tree, name)
+    if not top or not all(isinstance(v, ast.Constant) and v.value is None for v in top):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global) and name in node.names:
+            return False  # set by a function at run time: not shown
+        if isinstance(node, ast.If) and all(
+            any(_py_bound(n, name) is not None for s in branch for n in ast.walk(s))
+            for branch in (node.body, node.orelse)
+        ):
+            return False  # if/else sets it on both paths
+    return True
+
+
+def _py_top_bindings(tree, name: str) -> list:
+    """The values assigned to name by the statements directly in tree's body."""
+    return [v for n in tree.body if (v := _py_bound(n, name)) is not None]
+
+
+def _py_config_value(repo: _PyRepo, rel: str, expr):
+    """What a config attribute `cfg.host` ships with, where cfg is bound at the top of
+    this file to `Config(...)` or to a repo function that returns `Config(...)`: the
+    keyword that call passes, else the class field's default. Any other expression is
+    returned as it is; None when the attribute cannot be followed."""
+    if not (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)):
+        return expr
+    calls = [v for v in _py_top_bindings(repo.trees[rel], expr.value.id) if isinstance(v, ast.Call)]
+    if len(calls) != 1:
+        return None
+    call = calls[0]
+    loader = _py_handler_fn(repo, rel, call.func)
+    if loader is not None and loader[1].name != "__call__":
+        returned = _py_returns(loader[1])
+        if len(returned) != 1 or not isinstance(returned[0], ast.Call):
+            return None
+        call = returned[0]
+    given = _py_kwarg(call, expr.attr)
+    if given is not None:
+        return given
+    if call.args:
+        return None  # passed by position: which field gets which value is not followed
+    classes = [
+        n
+        for tree in repo.trees.values()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ClassDef) and n.name == _py_name(call.func)
+    ]
+    if len(classes) != 1:
+        return None
+    defaults = _py_top_bindings(classes[0], expr.attr)
+    return defaults[0] if len(defaults) == 1 else None
 
 
 def _py_kwarg(call, name: str):
@@ -1431,6 +1608,8 @@ def _py_mcp_route_finding(repo, rel, deco, h_rel, fn) -> Finding | None:
         if isinstance(e, ast.Constant) and isinstance(e.value, str)
     ]
     segments = [s for s in path.split("/") if s]
+    if path.startswith("{}"):
+        return None  # f-string prefix chosen at run time, often a secret path: not shown
     if not segments or not WRITE_METHODS & set(methods):
         return None
     if any(PUBLIC_SEGMENT.match(s) for s in segments) or _py_mentions_auth(fn):
