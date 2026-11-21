@@ -27,3 +27,11 @@ def hook():
 
 def check_csrf(form, session) -> bool:
     return form["csrf_token"] == session["csrf_token"]  # expect: check
+
+
+def bearer_ok(headers: dict) -> bool:
+    return headers.get("authorization") == f"Bearer {API_KEY}"  # expect: check
+
+
+def basic_ok(header: str, encoded: str) -> bool:
+    return header != "Basic " + encoded  # expect: check

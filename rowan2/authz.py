@@ -34,7 +34,8 @@ medium. A gate the handler delegates to a service it calls is not seen.
 
 The same pass reports IDOR (IDOR_RULE, CWE-639, docs/v2/idor.md): a route with a login
 whose request id (a path variable, or a parameter named for an id) keys an ORM read of
-a repo model, in the handler or in a repo function it passes the id to, where no value
+a repo model, or a raw SQL SELECT of an owned table, in the handler or in a repo
+function it passes the id to, where no value
 of the logged-in user is in the query or compared with the record in a test that ends
 the request. A role gate on the route suppresses it, as above.
 
@@ -63,9 +64,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rowan2 import opengrep
+from rowan2 import opengrep, stores
 from rowan2.resolve_go import _Offsets, _parser, _text
-from rowan2.resolve_py import CallEdge
+from rowan2.resolve_py import CallEdge, _dotted, _unsubscript
 from rowan2.schema import (
     Assumption,
     Entry,
@@ -652,6 +653,10 @@ class _PyRepo:
     instances: dict = field(default_factory=dict)  # `allow = RoleChecker(...)` -> classes
     models: set = field(default_factory=set)  # owned ORM model class names (_py_owned)
     model_info: dict = field(default_factory=dict)  # class -> (table, owner field, keys)
+    tables: set = field(default_factory=set)  # owned raw SQL tables (_sql_owned_tables)
+    class_defs: dict = field(default_factory=dict)  # class name -> [(file, ClassDef)]
+    method_class: dict = field(default_factory=dict)  # id(method def) -> its class's name
+    type_aliases: dict = field(default_factory=dict)  # `X = Annotated[T, ...]`: X -> that
     routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
@@ -860,6 +865,7 @@ def _py_repo(root: Path) -> _PyRepo:
         repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         _py_index(repo, rel, tree)
     repo.models = _py_owned(repo.model_info)
+    repo.tables = _sql_owned_tables(repo.trees)
     includes = []
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):
@@ -895,8 +901,10 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             repo.funcs.setdefault(node.name, []).append((rel, node))
         elif isinstance(node, ast.ClassDef):
+            repo.class_defs.setdefault(node.name, []).append((rel, node))
             for item in node.body:
                 if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    repo.method_class[id(item)] = node.name
                     if item.name == "__call__":
                         repo.funcs.setdefault(node.name, []).append((rel, item))
             info = _py_model(node)
@@ -923,6 +931,8 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
         var = node.targets[0].id
         if isinstance(node.value, ast.Call) and _py_name(node.value.func) not in ROUTERS:
             repo.instances.setdefault(var, []).append(_py_name(node.value.func))
+        if isinstance(node.value, ast.Subscript) and _py_name(node.value.value) == "Annotated":
+            repo.type_aliases[var] = node.value
         for d in ast.walk(node.value):
             target = _py_depends(d)
             if target is not None:
@@ -1467,9 +1477,17 @@ LOOKUPS = frozenset(
     [
         "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "scalar",
         "scalars", "filter", "filter_by", "where", "get_one", "execute", "exec",
-        "get_object_or_404",
+        "get_object_or_404", "fetchone", "fetchall", "fetchmany",
     ]
 )  # fmt: skip
+# A raw SQL read fixed to public rows (`AND state = 'released'`, `AND is_public = 1`):
+# like a model without an owner, a published record is not another user's.
+PUBLIC_ROWS = re.compile(
+    r"(?i)\b(is_)?(public|published|released|shared|visible)\s*=\s*((1|true)\b|'(1|true|yes)')"
+    r"|\b(state|status|visibility)\s*=\s*'(public|published|released|shared|live|approved)'"
+)
+# A raw SQL table's declaration, for its column list (stores._sql_write reads INSERTs).
+CREATE_TABLE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"`\[\]]+)\s*\(", re.I)
 # Flask's principals: the logged-in user, as flask_login and the usual patterns name it;
 # "g.*" is any attribute of flask.g named for a user (g.user, g.user_id, g.current_user).
 FLASK_PRINCIPALS = frozenset(["current_user", "request.user", "g.*"])
@@ -1727,7 +1745,7 @@ def _py_lookups(
             if id(node) not in nested and _uses(node, ids) and not _uses(node, principals):
                 open_.append(_Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip()))
         elif depth < MAX_HELPER_DEPTH:
-            inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models)
+            inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models, fn)
             if inner is not None:
                 open_ += inner[0]
                 for parent in ast.walk(fn):
@@ -1839,15 +1857,24 @@ def _py_ends(stmts: list) -> bool:
 
 
 def _py_callee_lookups(
-    repo: _PyRepo, rel: str, call, ids: set, principals: set, depth: int, models: frozenset
+    repo: _PyRepo,
+    rel: str,
+    call,
+    ids: set,
+    principals: set,
+    depth: int,
+    models: frozenset,
+    caller=None,
 ):
     """The lookups of a repo function called with a request id, by name: (open,
-    returned, shape) as _py_lookups gives them, or None when the call passes no id or names no repo function. The
-    arguments are matched to its parameters by position and keyword; a parameter given
-    a model class is that model inside (a generic `_by_id(Memo, memo_id)` helper)."""
+    returned, shape) as _py_lookups gives them, or None when the call passes no id or
+    names no repo function. The arguments are matched to its parameters by position and
+    keyword; a parameter given a model class is that model inside (a generic
+    `_by_id(Memo, memo_id)` helper). A method call is followed only into the methods of
+    its receiver's class (_py_method_candidates)."""
     if not _uses(call, ids):
         return None
-    found = repo.funcs.get(_py_name(call.func), [])
+    found = _py_method_candidates(repo, rel, call, caller, repo.funcs.get(_py_name(call.func), []))
     if not found:
         return None
     open_, returned, shape = [], [], {}
@@ -1879,13 +1906,158 @@ def _py_callee_lookups(
     return open_, returned, shape
 
 
+def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
+    """The functions a call by this name may run, narrowed so one file's helper or one
+    class's method does not stand for every other by the same name (`store.get(id)`
+    matched to every class's `get` reports other classes' lookups).
+
+    A bare-name call (`_found(...)`) runs the function of that name in the caller's
+    file; else, when the name is imported, the one in that module (none for a library);
+    else any. A method runs only in the receiver's class: one the caller annotates
+    (`vault: Vault`, or an Annotated alias of it) or builds (`Shelf(conn).get(i)`, or
+    `shelf = Shelf(conn)` first), with the classes it inherits from; for a
+    typing.Protocol, in any class defining all its methods. With none of these, only
+    when one class alone defines a method by that name."""
+    methods = [(r, f) for r, f in found if id(f) in repo.method_class]
+    plain = [(r, f) for r, f in found if id(f) not in repo.method_class]
+    if isinstance(call.func, ast.Name):
+        own = [(r, f) for r, f in plain if r == rel]
+        if own:
+            return own
+        target = repo.imports.get(rel, {}).get(call.func.id)
+        if target is None:
+            return plain
+        # imported: only from that module, so none for a library's function
+        module = target.rsplit(".", 1)[0]
+        return [(r, f) for r, f in plain if _same_module(repo.modules.get(r, ""), module)]
+    receiver = call.func.value
+    # A function outside a class runs from an attribute call only on a module the
+    # caller imports (`repo.fetch(db, i)`), and only from that module: `ledger.get(i)`
+    # on an object is never the module-level `get`.
+    dotted = _dotted(receiver)
+    root = repo.imports.get(rel, {}).get(dotted[0]) if dotted else None
+    module = ".".join([root, *dotted[1:]]) if root is not None else ""
+    plain = [(r, f) for r, f in plain if _same_module(repo.modules.get(r, ""), module)]
+    if not methods:
+        return plain
+    allowed = None
+    if isinstance(receiver, ast.Call) and _py_name(receiver.func) in repo.class_defs:
+        allowed = {_py_name(receiver.func)}
+    elif isinstance(receiver, ast.Name) and caller is not None:
+        for arg, _ in _py_params(caller):
+            if arg.arg == receiver.id and arg.annotation is not None:
+                allowed = _py_classes_for(repo, arg.annotation)
+        # `shelf = Shelf(conn)` in the caller, then `shelf.get(i)`
+        for n in ast.walk(caller):
+            if (
+                isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == receiver.id for t in n.targets)
+                and isinstance(n.value, ast.Call)
+                and _py_name(n.value.func) in repo.class_defs
+            ):
+                allowed = (allowed or set()) | {_py_name(n.value.func)}
+    if allowed is not None:
+        allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
+    if allowed is None:
+        owners = {repo.method_class[id(f)] for _, f in methods}
+        return plain + (methods if len(owners) == 1 else [])
+    return plain + [(r, f) for r, f in methods if repo.method_class[id(f)] in allowed]
+
+
+def _py_classes_for(repo: _PyRepo, annotation) -> set | None:
+    """The repo classes a value annotated so may be: the class, and for a Protocol each
+    class defining all of its methods. None when the annotation names no repo class."""
+    if isinstance(annotation, ast.Name) and annotation.id in repo.type_aliases:
+        annotation = repo.type_aliases[annotation.id]  # `VaultDep = Annotated[Vault, ...]`
+    if isinstance(annotation, ast.Subscript) and _py_name(annotation.value) == "Annotated":
+        first = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else None
+        annotation = first
+    name = _py_name(annotation) if annotation is not None else ""
+    defs = repo.class_defs.get(name, [])
+    if not defs:
+        return None
+    out = {name}
+    for _, cls in defs:
+        if not any(_py_name(b) == "Protocol" for b in cls.bases):
+            continue
+        wanted = {
+            i.name
+            for i in cls.body
+            if isinstance(i, ast.FunctionDef | ast.AsyncFunctionDef) and not i.name.startswith("_")
+        }
+        for other, other_defs in repo.class_defs.items():
+            for _, c in other_defs:
+                has = {
+                    i.name for i in c.body if isinstance(i, ast.FunctionDef | ast.AsyncFunctionDef)
+                }
+                if wanted and wanted <= has:
+                    out.add(other)
+    return out
+
+
+def _same_module(module: str, imported: str) -> bool:
+    """Whether a repo module is the one an import names (`app.repo`, also from
+    `src/app/repo.py`, or `repo` for `from .repo import x`)."""
+    if not module or not imported:
+        return False
+    return module == imported or module.endswith("." + imported) or imported.endswith("." + module)
+
+
+def _py_with_bases(repo: _PyRepo, names: set) -> set:
+    """These repo classes and every repo class they inherit from, by name."""
+    out, todo = set(names), list(names)
+    while todo:
+        for _, cls in repo.class_defs.get(todo.pop(), []):
+            for base in cls.bases:
+                name = _py_name(_unsubscript(base))
+                if name in repo.class_defs and name not in out:
+                    out.add(name)
+                    todo.append(name)
+    return out
+
+
 def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bool:
     """Whether a call is an ORM read on an owned repo model: a LOOKUPS call whose chain
     names one (`db.get(Note, i)`, `Note.query.get(i)`, `select(Note).where(...)`), or a
     parameter that holds one (`models`)."""
     if not (isinstance(node, ast.Call) and _py_name(node.func) in LOOKUPS):
         return False
-    return any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node))
+    if any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node)):
+        return True
+    # Raw SQL: `conn.execute("SELECT ... FROM invoices ...", (i,))`, or the fetch on it,
+    # on a table that names an owner column (_sql_owned_tables). SQL held in a variable
+    # is not read.
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and _py_name(n.func) == "execute" and n.args:
+            sql = _py_str(n.args[0])
+            selected = stores._sql_select(sql)
+            if selected is not None and selected[0] in repo.tables and not PUBLIC_ROWS.search(sql):
+                return True
+    return False
+
+
+def _sql_owned_tables(trees: dict) -> set:
+    """The raw SQL tables a user owns: those whose CREATE TABLE, or an INSERT or UPDATE
+    into them, names an owner column (OWNER_FIELD), as written in a string literal."""
+    owned = set()
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            text = node.value
+            for m in CREATE_TABLE.finditer(text):
+                end = stores._sql_group(text, m.end() - 1)
+                if end is None:
+                    continue
+                columns = [
+                    c.split()[0] for c in stores._sql_split(text[m.end() : end]) if c.split()
+                ]
+                if any(OWNER_FIELD.match(stores._sql_name(c)) for c in columns):
+                    owned.add(stores._sql_name(m.group(1)))
+            written = stores._sql_write(text)
+            if written is not None and any(OWNER_FIELD.match(c) for c in written[1].values()):
+                owned.add(written[0])
+    return owned
 
 
 def _uses(node, names: set) -> bool:

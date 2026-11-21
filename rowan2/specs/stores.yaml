@@ -186,3 +186,20 @@ stores:
       clients: [requests.Session, requests.session, httpx.Client, httpx.AsyncClient]
       methods: [get, post, put, patch, delete]
       bodies: [json, data]
+
+  - id: dbapi-sql
+    kind: sql
+    reason: >
+      A DB-API connection or cursor (sqlite3, psycopg, pymysql, mysqlclient)
+      writes a column with INSERT or UPDATE, and a later SELECT of the same
+      table hands it back to whoever reads that row. The key is the table and
+      the column, read from the SQL text, which must be a string literal or a
+      module constant: SQL built at run time has no key and is left out. A
+      parameter is matched to its column by placeholder position (?, %s) or
+      name (:name, %(name)s). A row is read by column (row["col"], row[0]) or
+      whole (dict(row), Model(**row), return row), from fetchone, fetchall,
+      fetchmany or the cursor itself, within one function.
+    shapes:
+      executes: [execute]
+      fetch_one: [fetchone]
+      fetch_many: [fetchall, fetchmany]

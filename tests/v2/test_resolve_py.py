@@ -715,6 +715,80 @@ def test_a_call_through_a_dispatch_table_reaches_every_function_in_it(tmp_path):
     }
 
 
+@needs_langserver
+def test_a_registering_decorator_in_another_module_fills_the_table(tmp_path):
+    """A job queue's handler table: HANDLERS starts empty
+    and `@handles(kind)` in other modules stores each handler into it."""
+    (tmp_path / "worker.py").write_text(
+        "HANDLERS = {}\n\n"
+        "def handles(kind):\n"
+        "    def register(fn):\n"
+        "        HANDLERS[kind] = fn\n"
+        "        return fn\n"
+        "    return register\n\n"
+        "def drain(kind, payload):\n"
+        "    handler = HANDLERS.get(kind)\n"
+        "    return handler(payload)\n\n"
+        "def plain(fn):\n"
+        "    return fn\n\n"
+        "MEMO = {}\n\n"
+        "def memo(fn):\n"
+        "    def wrapper(*args):\n"
+        "        MEMO[args] = result = fn(*args)\n"
+        "        return result\n"
+        "    return wrapper\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "jobs.py").write_text(
+        "import pickle\n"
+        "from worker import handles, plain\n\n"
+        '@handles("call")\n'
+        "def run_call(payload):\n"
+        "    return pickle.loads(payload)\n\n"
+        "@plain\n"
+        "def not_registered(payload):\n"
+        "    return payload\n\n"
+        "from worker import memo\n\n"
+        "@memo\n"
+        "def memoized(payload):\n"
+        "    return payload\n",
+        encoding="utf-8",
+    )
+    found = {
+        (e.file, e.line, e.callee)
+        for e in resolve_calls(tmp_path, cache=False)
+        if e.how == "dispatch"
+    }
+    assert found == {("worker.py", 11, "jobs.run_call")}
+
+
+@needs_langserver
+def test_a_new_registration_invalidates_the_table_module(tmp_path):
+    """worker.py does not import jobs.py, yet its edges change when jobs.py starts
+    registering a handler into worker.HANDLERS."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "worker.py").write_text(
+        "HANDLERS = {}\n\n"
+        "def handles(kind):\n"
+        "    def register(fn):\n"
+        "        HANDLERS[kind] = fn\n"
+        "        return fn\n"
+        "    return register\n\n"
+        "def drain(kind, payload):\n"
+        "    return HANDLERS[kind](payload)\n",
+        encoding="utf-8",
+    )
+    (repo / "jobs.py").write_text("def run_call(payload):\n    return payload\n", encoding="utf-8")
+    resolve_calls(repo)
+    (repo / "jobs.py").write_text(
+        'from worker import handles\n\n@handles("call")\ndef run_call(payload):\n    return payload\n',
+        encoding="utf-8",
+    )
+    got = [e for e in resolve_calls(repo) if e.how == "dispatch"]
+    assert [(e.file, e.callee) for e in got] == [("worker.py", "jobs.run_call")]
+
+
 # A library that exports module-level objects as its API, as pyjwt does (`decode =
 # _jwt_global_obj.decode`), nltk (`download = _downloader.download`) and pyasn1
 # (`decode = Decoder()`, a class with __call__, or a subclass inheriting it).

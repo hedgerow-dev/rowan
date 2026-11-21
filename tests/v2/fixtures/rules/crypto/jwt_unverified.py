@@ -53,3 +53,18 @@ def tenant_none():
     token = request.cookies["id_token"]
     tid = jwt.decode(token, options={"verify_signature": False})["tid"]
     return jwt.decode(token, KEYS[tid], algorithms=["RS256", "none"])  # expect: http_input
+
+
+RUNNER_KEY = ""
+
+
+@app.post("/runner")
+def runner():
+    token = request.headers["X-Runner-Token"]
+    # verified only once an operator sets a key: until then any token passes
+    return jwt.decode(
+        token,  # expect: http_input
+        RUNNER_KEY or None,
+        algorithms=["HS256"],
+        options={"verify_signature": bool(RUNNER_KEY)},
+    )

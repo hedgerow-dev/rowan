@@ -37,3 +37,11 @@ def lookups(session, Model, token_type: str, api_key: str, revoked_at: int) -> l
 
 def cache_hit(stored_digest: bytes, digest: bytes) -> bool:
     return stored_digest == digest
+
+
+def scheme_is_bearer(header: str) -> bool:
+    return header.split(" ", 1)[0] == "Bearer"
+
+
+def heading(title: str, name: str) -> bool:
+    return title == f"Report {name}"

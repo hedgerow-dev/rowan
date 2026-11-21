@@ -73,6 +73,11 @@ ROLES = {
         "methods",  # client functions and methods named for the HTTP method they send
         "bodies",  # keyword arguments holding the request body: json, data
     },
+    "sql": {
+        "executes",  # methods running one SQL statement with its parameters: execute
+        "fetch_one",  # cursor methods returning one row: fetchone
+        "fetch_many",  # cursor methods returning a list of rows: fetchall, fetchmany
+    },
 }
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "stores.yaml"
@@ -83,7 +88,7 @@ class Store(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
-    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache", "http_route"]
+    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache", "http_route", "sql"]
     reason: Annotated[str, Field(min_length=1)]
     shapes: dict[str, list[str]]
 
@@ -1041,6 +1046,61 @@ class _Indexer:
                     names = frozenset({f"{h}:{f}"}) if (h is not None and f is not None) else None
                     self.write(mod, v, Key("cache", scope, names), store, "dict")
 
+    # -- sql ------------------------------------------------------------------
+
+    def _sql(self, store: Store) -> None:
+        """INSERT and UPDATE statements write columns; a SELECT's rows read them back.
+        Writes first, so a `SELECT *` row read whole names the columns written."""
+        executes = set(store.shapes["executes"])
+
+        def statement(mod: _Module, node: ast.AST, local: dict[str, str]) -> str | None:
+            """The SQL an execute call runs: a literal, a module constant, or a name the
+            function binds once to a literal (`local`)."""
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in executes
+                and node.args
+            ):
+                sql = node.args[0]
+                if isinstance(sql, ast.Name) and sql.id in local:
+                    return local[sql.id]
+                return mod.string(sql)
+            return None
+
+        written: dict[str, set[str]] = {}
+        for mod in self.repo.mods.values():
+            local_of: dict[ast.AST, dict[str, str]] = {}
+            for func, _ in _functions(mod.tree):
+                local = _local_strings(func)
+                for node in _body_nodes(func):
+                    local_of[node] = local
+            for node in ast.walk(mod.tree):
+                sql = statement(mod, node, local_of.get(node, {}))
+                parsed = _sql_write(sql) if sql else None
+                if parsed is None or len(node.args) < 2:
+                    continue
+                table, columns = parsed  # placeholder (position or name) -> column
+                written.setdefault(table, set()).update(columns.values())
+                params = node.args[1]
+                if isinstance(params, (ast.Tuple, ast.List)):
+                    for i, value in enumerate(params.elts):
+                        if isinstance(value, ast.Starred):
+                            break
+                        if i in columns:
+                            key = Key("sql", table, frozenset({columns[i]}))
+                            self.write(mod, value, key, store, "list")
+                elif isinstance(params, ast.Dict):
+                    for k, value in zip(params.keys, params.values, strict=True):
+                        name = mod.string(k)
+                        if name in columns:
+                            key = Key("sql", table, frozenset({columns[name]}))
+                            self.write(mod, value, key, store, "dict")
+
+        for mod in self.repo.mods.values():
+            for func, _ in _functions(mod.tree):
+                _SqlFunction(self, mod, func, store, statement, written).run()
+
     # -- http_route -----------------------------------------------------------
 
     def _http_route(self, store: Store) -> None:
@@ -1224,6 +1284,244 @@ def ts_writes(tables: dict[str, dict], specs: list[Store]) -> list[Access]:
     return sorted(out)
 
 
+# SQL text is read for its table and columns only, and only when it is a string literal
+# or a module constant: a statement built at run time has no key. Identifiers are
+# compared lowercased, as unquoted SQL names are.
+_SQL_INSERT = re.compile(
+    r"\s*(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+([\w.\"`\[\]]+)\s*\(", re.I
+)
+_SQL_UPDATE = re.compile(r"\s*UPDATE\s+(?:OR\s+\w+\s+)?([\w.\"`\[\]]+)\s+SET\s", re.I)
+_SQL_SELECT = re.compile(r"\s*SELECT\s", re.I)
+_SQL_FROM = re.compile(r"\bFROM\s+([\w.\"`\[\]]+)(\s*,)?", re.I)
+_SQL_END_OF_SET = re.compile(r"\s(?:WHERE|RETURNING|FROM)\s", re.I)
+# A placeholder: positional (?, %s) or named (:name, %(name)s)
+_SQL_PARAM = re.compile(r"\?|%s|(?<![:\w]):(\w+)|%\((\w+)\)s")
+_SQL_QUOTED = re.compile(r"'(?:[^']|'')*'")  # a quoted literal, whose `?` is not a placeholder
+
+
+def _local_strings(func: ast.AST) -> dict[str, str]:
+    """The names a function binds exactly once, to a string literal: `sql = "..."`."""
+    seen: dict[str, int] = {}
+    out: dict[str, str] = {}
+    for node in _body_nodes(func):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            seen[node.id] = seen.get(node.id, 0) + 1
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and (text := _literal(node.value)) is not None
+        ):
+            out[node.targets[0].id] = text
+    return {name: text for name, text in out.items() if seen.get(name) == 1}
+
+
+def _sql_name(text: str) -> str:
+    """`"Jobs"`, `main.jobs` or `[jobs]` -> `jobs`."""
+    return text.strip().split(".")[-1].strip('"`[]').lower()
+
+
+def _sql_split(text: str) -> list[str]:
+    """Split at the commas outside parentheses."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _sql_depth(text: str, end: int) -> int:
+    """How many parentheses are open at index end."""
+    return text.count("(", 0, end) - text.count(")", 0, end)
+
+
+def _sql_group(text: str, open_at: int) -> int | None:
+    """The index of the parenthesis closing the one at open_at."""
+    depth = 0
+    for i in range(open_at, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        if depth == 0:
+            return i
+    return None
+
+
+def _sql_write(sql: str) -> tuple[str, dict[int | str, str]] | None:
+    """(table, placeholder -> column) for an INSERT ... VALUES or an UPDATE ... SET.
+    A placeholder is its position among the positional ones, or its name."""
+    pairs: list[tuple[str, str]] = []  # (column, its value's SQL)
+    if m := _SQL_INSERT.match(sql):
+        end = _sql_group(sql, m.end() - 1)
+        values = re.match(r"\s*VALUES\s*\(", sql[end + 1 :], re.I) if end else None
+        if end is None or values is None:  # INSERT ... SELECT copies, writes no parameter
+            return None
+        vstart = end + 1 + values.end() - 1
+        vend = _sql_group(sql, vstart)
+        if vend is None:
+            return None
+        columns = _sql_split(sql[m.end() : end])
+        pairs = list(zip(columns, _sql_split(sql[vstart + 1 : vend]), strict=False))
+    elif m := _SQL_UPDATE.match(sql):
+        rest = sql[m.end() :]
+        stop = _SQL_END_OF_SET.search(rest)
+        for assignment in _sql_split(rest[: stop.start()] if stop else rest):
+            column, eq, value = assignment.partition("=")
+            if eq:
+                pairs.append((column, value))
+    else:
+        return None
+    out: dict[int | str, str] = {}
+    position = 0
+    for column, value in pairs:
+        for p in _SQL_PARAM.finditer(_SQL_QUOTED.sub("''", value)):
+            name = p.group(1) or p.group(2)
+            if name is None:
+                out[position] = _sql_name(column)
+                position += 1
+            else:
+                out[name] = _sql_name(column)
+    return (_sql_name(m.group(1)), out) if out else None
+
+
+def _sql_select(sql: str) -> tuple[str | None, list[str | None] | None] | None:
+    """(table, each selected column's name or None) for a SELECT; the columns are None
+    for `*`, the table None for a join, whose columns may come from another table."""
+    if not _SQL_SELECT.match(sql):
+        return None
+    # the statement's own FROM, not one inside a subquery or EXTRACT(... FROM ...)
+    m = next((f for f in _SQL_FROM.finditer(sql) if _sql_depth(sql, f.start()) == 0), None)
+    if m is None:
+        return None
+    scope = None if m.group(2) or re.search(r"\bJOIN\b", sql, re.I) else _sql_name(m.group(1))
+    columns: list[str | None] = []
+    for item in _sql_split(sql[_SQL_SELECT.match(sql).end() : m.start()]):
+        item = item.strip()
+        if item == "*" or item.endswith(".*"):
+            return scope, None
+        alias = re.search(r"\s(?:AS\s+)?([\w\"`]+)$", item, re.I)
+        if alias:
+            columns.append(_sql_name(alias.group(1)))
+        elif re.fullmatch(r"[\w.\"`\[\]]+", item):
+            columns.append(_sql_name(item))
+        else:
+            columns.append(None)
+    return scope, columns
+
+
+class _SqlFunction:
+    """The cursors and rows of SELECT statements inside one function, and the reads of
+    their columns: `row["col"]`, `row[0]`, or the row whole (`dict(row)`,
+    `Model(**row)`, `return row`), from fetchone, fetchall or the cursor itself."""
+
+    def __init__(self, ix: _Indexer, mod: _Module, func, store: Store, statement, written):
+        self.ix, self.mod, self.func, self.store = ix, mod, func, store
+        self.statement, self.written = statement, written
+        self.local = _local_strings(func)
+        self.one_methods = set(store.shapes["fetch_one"])
+        self.many_methods = set(store.shapes["fetch_many"])
+        # name -> the SELECT it holds the cursor, rows or one row of (None: several)
+        self.cursors: dict[str, tuple | None] = {}
+        self.lists: dict[str, tuple | None] = {}
+        self.rows: dict[str, tuple | None] = {}
+
+    def select(self, node: ast.AST) -> tuple | None:
+        if isinstance(node, ast.Name):
+            return self.cursors.get(node.id)
+        sql = self.statement(self.mod, node, self.local)
+        return _sql_select(sql) if sql else None
+
+    def fetched(self, node: ast.AST, methods: set[str]) -> tuple | None:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in methods
+        ):
+            return self.select(node.func.value)
+        return None
+
+    def many(self, node: ast.AST) -> tuple | None:
+        """The SELECT whose rows iterating node yields."""
+        if isinstance(node, ast.Name) and node.id in self.lists:
+            return self.lists[node.id]
+        return self.fetched(node, self.many_methods) or self.select(node)
+
+    @staticmethod
+    def bind(names: dict[str, tuple | None], name: str, sel: tuple) -> None:
+        names[name] = sel if names.get(name, sel) == sel else None
+
+    def run(self) -> None:
+        nodes = list(_body_nodes(self.func))
+        parents = {c: n for n in [self.func, *nodes] for c in ast.iter_child_nodes(n)}
+        other: set[str] = set()  # names also bound to something that is not a row
+        for _ in range(3):  # a cursor bound before the line fetching from it, in any order
+            other = set()
+            for node in nodes:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                        continue
+                    name, value = targets[0].id, node.value
+                    if sel := self.fetched(value, self.one_methods):
+                        self.bind(self.rows, name, sel)
+                    elif sel := self.fetched(value, self.many_methods):
+                        self.bind(self.lists, name, sel)
+                    elif sel := self.select(value):
+                        self.bind(self.cursors, name, sel)
+                    else:
+                        other.add(name)
+                elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                    # `cur.execute("SELECT ...")` on a cursor, as psycopg and pymysql run it
+                    receiver = getattr(node.value.func, "value", None)
+                    if isinstance(receiver, ast.Name) and (sel := self.select(node.value)):
+                        self.bind(self.cursors, receiver.id, sel)
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    if isinstance(node.target, ast.Name) and (sel := self.many(node.iter)):
+                        self.bind(self.rows, node.target.id, sel)
+        # `row = clean(row)`: the name no longer holds only what the SELECT returned
+        for name in other:
+            for names in (self.rows, self.lists):
+                if name in names:
+                    names[name] = None
+        for node in nodes:
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                var = node.value.id if isinstance(node.value, ast.Name) else None
+                sel = self.rows.get(var) if var else None
+                if sel is None:
+                    continue
+                scope, columns = sel
+                column = self.mod.string(node.slice)
+                if column is None and isinstance(node.slice, ast.Constant) and columns:
+                    i = node.slice.value
+                    column = columns[i] if isinstance(i, int) and 0 <= i < len(columns) else None
+                if column is not None:
+                    key = Key("sql", scope, frozenset({column.lower()}))
+                    self.ix.read(self.mod, node, key, self.store, "item", var)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                sel = self.rows.get(node.id)
+                parent = parents.get(node)
+                whole = (isinstance(parent, ast.Call) and node in parent.args) or isinstance(
+                    parent, (ast.keyword, ast.Starred, ast.Return, ast.Yield)
+                )
+                if sel is None or not whole:
+                    continue
+                scope, columns = sel
+                if columns is None:
+                    names = self.written.get(scope) if scope else None
+                else:
+                    names = {c for c in columns if c} or None
+                key = Key("sql", scope, frozenset(names) if names else None)
+                self.ix.read(self.mod, node, key, self.store, "name", node.id)
+
+
+# Builtins that hand back the items of their first argument, in some order.
+_SAME_ITEMS = frozenset({"reversed", "sorted", "list", "tuple", "iter"})
+
+
 class _OrmFunction:
     """Model instances, field reads and field writes inside one function."""
 
@@ -1291,6 +1589,9 @@ class _OrmFunction:
             if ctor is not None:
                 return ctor
             f = expr.func
+            # reversed(rows), sorted(rows), list(qs): the same instances, reordered
+            if isinstance(f, ast.Name) and f.id in _SAME_ITEMS and expr.args:
+                return self.instance(expr.args[0])
             if not isinstance(f, ast.Attribute):
                 return None
             if f.attr in self.queries and expr.args:
@@ -1316,7 +1617,7 @@ class _OrmFunction:
                     m = self.annotated(node.annotation) or (
                         self.instance(node.value) if node.value else None
                     )
-                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
                     target, m = node.target, self.instance(node.iter)
                 elif isinstance(node, ast.withitem) and node.optional_vars is not None:
                     target, m = node.optional_vars, self.instance(node.context_expr)
@@ -1436,4 +1737,24 @@ def source_patterns(reads: list[Access]) -> list[dict]:
         for regex in _names_regexes(by_shape.get(shape, ())):
             regex_part = {"metavariable-regex": {"metavariable": var, "regex": regex}}
             out.append({"patterns": [{"pattern": pattern}, regex_part]})
+    # a name handed on whole (sql's `Model(**row)`): only where it is handed on, not
+    # every mention of it
+    whole = [
+        "$F(..., $N, ...)",
+        "$F(..., $K=$N, ...)",
+        "$F(..., *$N, ...)",
+        "$F(..., **$N, ...)",
+        "return $N",
+        "yield $N",
+    ]
+    for regex in _names_regexes(by_shape.get("name", ())):
+        out.append(
+            {
+                "patterns": [
+                    {"pattern-either": [{"pattern": p} for p in whole]},
+                    {"metavariable-regex": {"metavariable": "$N", "regex": regex}},
+                    {"focus-metavariable": "$N"},
+                ]
+            }
+        )
     return out

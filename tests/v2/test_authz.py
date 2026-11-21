@@ -939,6 +939,213 @@ def test_idor_finding_shape(tmp_path):
     assert "owner-check-not-found" in {a.kind for a in f.assumptions}
 
 
+# The same app on raw SQL (sqlite3, psycopg): a table is owned when its CREATE TABLE or an
+# INSERT into it names an owner column, and a SELECT from it is the record lookup.
+SQL_STORE = """import sqlite3
+from dataclasses import dataclass
+from typing import Protocol
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY, owner_id INTEGER, total INTEGER);
+CREATE TABLE IF NOT EXISTS articles (id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE IF NOT EXISTS archive (id INTEGER PRIMARY KEY, owner_id INTEGER);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, user_id INTEGER, line TEXT);
+CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, account_id INTEGER);
+CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY, owner_id INTEGER);
+'''
+
+
+@dataclass
+class Invoice:
+    id: int
+    owner_id: int
+    total: int
+
+
+def get_store():
+    yield InvoiceStore(sqlite3.connect("app.db"))
+
+
+class Invoices(Protocol):
+    def find(self, invoice_id: int): ...
+
+    def find_for(self, invoice_id: int, owner_id: int): ...
+
+    def article(self, article_id: int): ...
+
+
+class ArchiveStore:
+    # its own `find`, which no route reaches: a call to Invoices.find is not this one
+    def __init__(self, conn):
+        self.conn = conn
+
+    def find(self, entry_id: int):
+        return self.conn.execute("SELECT * FROM archive WHERE id = ?", (entry_id,)).fetchone()
+
+    def get(self, entry_id: int):
+        return self.conn.execute("SELECT * FROM archive WHERE id = ?", (entry_id,)).fetchone()
+
+
+class BaseStore:
+    table_name = "ledger"
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def get(self, entry_id: int):
+        return self.conn.execute("SELECT * FROM ledger WHERE id = ?", (entry_id,)).fetchone()  # expect
+
+
+class LedgerStore(BaseStore):
+    pass
+
+
+def get(conn, invoice_id: int):
+    # shares its name with requests.get, which a route calls: not this one
+    return conn.execute("SELECT * FROM invoices WHERE owner_id = 0 AND id = ?", (invoice_id,))
+
+
+class AuditLog:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def entry(self, entry_id: int):
+        return self.conn.execute("SELECT * FROM audit WHERE id = ?", (entry_id,)).fetchone()  # expect
+
+
+class InvoiceStore:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def find(self, invoice_id: int):
+        row = self.conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()  # expect
+        return Invoice(**dict(row)) if row else None
+
+    def find_for(self, invoice_id: int, owner_id: int):
+        sql = "SELECT * FROM invoices WHERE id = ? AND owner_id = ?"
+        return self.conn.execute(sql, (invoice_id, owner_id)).fetchone()
+
+    def article(self, article_id: int):
+        return self.conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+
+    def published(self, invoice_id: int):
+        return self.conn.execute(
+            "SELECT * FROM invoices WHERE id = ? AND status = 'published'", (invoice_id,)
+        ).fetchone()
+
+
+class ReceiptStore:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def find(self, receipt_id: int):
+        return self.conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()  # expect
+"""
+
+# Another router's helper by the same name, which only a name match would reach.
+SQL_OTHER_ROUTES = """from app.store import ArchiveStore
+
+
+def _found(store: ArchiveStore, invoice_id: int):
+    return store.find(invoice_id)
+"""
+
+SQL_ROUTES = """from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from requests import get
+
+from app.deps import User, get_current_user
+from app.store import AuditLog, Invoices, LedgerStore, ReceiptStore, get_store
+
+LogDep = Annotated[AuditLog, Depends(get_store)]
+
+router = APIRouter(prefix="/invoices")
+
+
+def _found(store: Invoices, invoice_id: int):
+    invoice = store.find(invoice_id)
+    if invoice is None:
+        raise HTTPException(404)
+    return invoice
+
+
+@router.get("/{invoice_id}")
+def read_invoice(
+    invoice_id: int, user: User = Depends(get_current_user), store=Depends(get_store)
+):
+    return _found(store, invoice_id)
+
+
+@router.get("/checked/{invoice_id}")
+def read_checked(
+    invoice_id: int, user: User = Depends(get_current_user), store=Depends(get_store)
+):
+    invoice = _found(store, invoice_id)
+    if invoice.owner_id != user.id:
+        raise HTTPException(404)
+    return invoice
+
+
+@router.get("/mine/{invoice_id}")
+def read_mine(invoice_id: int, user: User = Depends(get_current_user), store=Depends(get_store)):
+    return store.find_for(invoice_id, user.id)
+
+
+@router.get("/articles/{article_id}")
+def read_article(
+    article_id: int, user: User = Depends(get_current_user), store=Depends(get_store)
+):
+    return store.article(article_id)
+
+
+@router.get("/audit/{entry_id}")
+def read_audit(entry_id: int, log: LogDep, user=Depends(get_current_user)):
+    return log.entry(entry_id)
+
+
+@router.get("/published/{invoice_id}")
+def read_published(
+    invoice_id: int, user: User = Depends(get_current_user), store=Depends(get_store)
+):
+    return store.published(invoice_id)
+
+
+@router.get("/ledger/{entry_id}")
+def read_ledger(entry_id: int, ledger: LedgerStore = Depends(get_store), user=Depends(get_current_user)):
+    return ledger.get(entry_id)
+
+
+@router.get("/remote/{invoice_id}")
+def read_remote(invoice_id: int, user: User = Depends(get_current_user)):
+    return get(f"https://billing.example/{invoice_id}")
+
+
+@router.get("/receipts/local/{receipt_id}")
+def read_receipt_local(
+    receipt_id: int, user: User = Depends(get_current_user), conn=Depends(get_store)
+):
+    receipts = ReceiptStore(conn)
+    return receipts.find(receipt_id)
+
+
+@router.get("/receipts/{receipt_id}")
+def read_receipt(receipt_id: int, user: User = Depends(get_current_user), conn=Depends(get_store)):
+    return ReceiptStore(conn).find(receipt_id)
+"""
+
+
+def test_idor_raw_sql_lookups_of_owned_tables(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "deps.py").write_text(IDOR_DEPS)
+    (tmp_path / "app" / "models.py").write_text(IDOR_MODELS)
+    (tmp_path / "app" / "store.py").write_text(SQL_STORE)
+    (tmp_path / "app" / "routes.py").write_text(SQL_ROUTES)
+    (tmp_path / "app" / "other_routes.py").write_text(SQL_OTHER_ROUTES)
+    assert _idor_found(tmp_path) == _py_expected(tmp_path)
+
+
 FLASK_IDOR = """from flask import Blueprint, abort
 from flask_login import current_user, login_required
 

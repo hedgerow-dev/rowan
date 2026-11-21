@@ -57,7 +57,7 @@ def _expected(case: str) -> set[tuple[str, int, str]]:
 
 def test_every_store_kind_has_a_vulnerable_and_a_safe_case():
     kinds = {c.split("_")[0] for c in CASES}
-    assert kinds == {"orm", "vector", "graph", "queue", "mcp", "cache"}
+    assert kinds == {"orm", "vector", "graph", "queue", "mcp", "cache", "sql"}
     for case in CASES:
         assert _expected(case) or case.endswith("_safe"), case
 
@@ -94,6 +94,18 @@ def test_dynamic_key_is_an_assumption_and_lowers_severity():
     ]
     assert f.base_severity == Severity.critical
     assert f.severity == Severity.high
+
+
+@needs_engines
+def test_a_column_read_is_exact_and_a_row_read_whole_is_an_assumption():
+    by_line = {f.sink.line: f for f in _scan("sql_sqlite").findings}
+    column, whole = by_line[16], by_line[22]
+    assert column.assumptions == []
+    assert column.severity == Severity.critical
+    assert [(a.kind, a.file, a.line) for a in whole.assumptions] == [
+        ("store-key-match", "app/worker.py", 21)
+    ]
+    assert whole.severity == Severity.high
 
 
 # -- the index, without engines -----------------------------------------------
@@ -133,6 +145,29 @@ def test_same_named_models_in_two_apps_are_different_stores(tmp_path):
     assert w.key == stores.Key("orm", "billing.models.Invoice", frozenset({"notes"}))
     assert r.key == stores.Key("orm", "support.models.Invoice", frozenset({"notes"}))
     assert stores.match(w.key, r.key) is None
+
+
+def test_rows_read_in_a_comprehension_are_store_reads(tmp_path):
+    _, reads = _index(
+        tmp_path,
+        {
+            "app/models.py": MODEL,
+            "app/export.py": (
+                "from app.models import Invoice\n\n"
+                "def notes():\n"
+                "    rows = Invoice.objects.all()\n"
+                "    a = [r.notes for r in rows]\n"
+                "    b = [r.notes for r in reversed(rows)]\n"
+                "    c = {r.notes for r in sorted(rows, key=len)}\n"
+                "    return a, b, c\n"
+            ),
+        },
+    )
+    assert [(r.line, r.key.scope) for r in sorted(reads, key=lambda r: r.line)] == [
+        (5, "app.models.Invoice"),
+        (6, "app.models.Invoice"),
+        (7, "app.models.Invoice"),
+    ]
 
 
 def test_a_model_known_only_by_name_is_a_guess(tmp_path):
@@ -660,3 +695,103 @@ def test_python_requests_post_stitches_into_a_fastapi_handler(tmp_path):
 )
 def test_ts_request_to_another_method_or_path_does_not_stitch(tmp_path, call):
     assert _cross_language(tmp_path, call) == []
+
+
+# -- sql ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("INSERT INTO jobs (a, b) VALUES (?, ?)", ("jobs", {0: "a", 1: "b"})),
+        ('insert or replace into "Jobs" (a, b) values (1, %s)', ("jobs", {0: "b"})),
+        ("INSERT INTO t (a, b) VALUES (:x, lower(:y))", ("t", {"x": "a", "y": "b"})),
+        ("INSERT INTO t (a, b) VALUES (%(x)s, datetime('now'))", ("t", {"x": "a"})),
+        ("UPDATE t SET a = ?, b = b + 1 WHERE id = ?", ("t", {0: "a"})),
+        ("UPDATE main.t SET a = :a WHERE id = :id", ("t", {"a": "a"})),
+        ("INSERT INTO t (a) SELECT a FROM s", None),
+        ("INSERT INTO t (a) VALUES ('fixed')", None),
+        ("INSERT INTO faq (q, a) VALUES ('why?', ?)", ("faq", {0: "a"})),
+        ("DELETE FROM t WHERE id = ?", None),
+    ],
+)
+def test_sql_write_maps_each_placeholder_to_its_column(sql, expected):
+    assert stores._sql_write(sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT id, command FROM jobs WHERE id = ?", ("jobs", ["id", "command"])),
+        ("SELECT * FROM jobs", ("jobs", None)),
+        ("SELECT j.cmd AS c, count(*) FROM jobs j", ("jobs", ["c", None])),
+        ("SELECT a.x FROM a JOIN b ON a.id = b.id", (None, ["x"])),
+        ("SELECT x FROM a, b", (None, ["x"])),
+        (
+            "SELECT id, (SELECT name FROM owners o WHERE o.id = j.owner) AS owner, command "
+            "FROM jobs j",
+            ("jobs", ["id", "owner", "command"]),
+        ),
+        ("SELECT EXTRACT(year FROM made) AS y FROM cars", ("cars", ["y"])),
+        ("UPDATE t SET a = 1", None),
+    ],
+)
+def test_sql_select_names_the_table_and_columns(sql, expected):
+    assert stores._sql_select(sql) == expected
+
+
+def test_sql_writes_and_reads_are_keyed_by_table_and_column(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "api.py": (
+                "INSERT = 'INSERT INTO jobs (label, command) VALUES (?, ?)'\n\n"
+                "def submit(conn, label, cmd):\n"
+                "    conn.execute(INSERT, (label, cmd))\n"
+                "    conn.execute(f'INSERT INTO jobs (command) VALUES ({cmd})')\n"
+            ),
+            "worker.py": (
+                "def first(conn):\n"
+                "    cur = conn.cursor().execute('SELECT label, command FROM jobs')\n"
+                "    row = cur.fetchone()\n"
+                "    if row is None:\n"
+                "        return None\n"
+                "    return row[1], row['label']\n\n"
+                "def every(conn):\n"
+                "    return [dict(r) for r in conn.execute('SELECT * FROM jobs').fetchall()]\n"
+            ),
+        },
+    )
+    assert {(w.file, w.key, w.shape) for w in writes} == {
+        ("api.py", stores.Key("sql", "jobs", frozenset({"command"})), "list"),
+        ("api.py", stores.Key("sql", "jobs", frozenset({"label"})), "list"),
+    }
+    assert {(r.file, r.line, r.key, r.shape) for r in reads} == {
+        ("worker.py", 6, stores.Key("sql", "jobs", frozenset({"command"})), "item"),
+        ("worker.py", 6, stores.Key("sql", "jobs", frozenset({"label"})), "item"),
+        ("worker.py", 9, stores.Key("sql", "jobs", frozenset({"command", "label"})), "name"),
+    }
+
+
+def test_sql_in_a_local_name_and_a_cursor_statement_are_followed(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "notes.py": (
+                "def save(conn, body, note_id):\n"
+                "    sql = 'UPDATE notes SET body = %s WHERE id = %s'\n"
+                "    conn.cursor().execute(sql, (body, note_id))\n\n"
+                "def show(conn):\n"
+                "    cur = conn.cursor()\n"
+                "    cur.execute('SELECT body FROM notes')\n"
+                "    return [row[0] for row in cur.fetchall()]\n\n"
+                "def cleaned(conn):\n"
+                "    row = conn.execute('SELECT body FROM notes').fetchone()\n"
+                "    row = scrub(row)\n"
+                "    return row\n"
+            ),
+        },
+    )
+    body = stores.Key("sql", "notes", frozenset({"body"}))
+    assert [(w.line, w.key) for w in writes] == [(3, body)]
+    assert [(r.line, r.key, r.shape) for r in reads] == [(8, body, "item")]
