@@ -156,6 +156,58 @@ sinks:
             - pattern: openpyxl.open($PATH, ...)
         - focus-metavariable: $PATH
 
+  - id: upload-save
+    reason: >
+      An uploaded file's save(dst) (werkzeug's FileStorage in Flask, and
+      Quart's) writes the upload to the path it is given. The classic upload
+      bug joins the client's own filename into that path, so `../` or an
+      absolute name writes anywhere the process can. save() is a common
+      method name (PIL images, models, forms), so the receiver must come
+      from the request's files: indexed, .get(), a .getlist() loop, called
+      on directly, or through a local holding request.files (awaited in
+      Quart). Only the path is the sink.
+    opengrep:
+      patterns:
+        - pattern: $F.save($PATH, ...)
+        - pattern-either:
+            - pattern-inside: |
+                $F = $REQ.files[...]
+                ...
+            - pattern-inside: |
+                $F = $REQ.files.get(...)
+                ...
+            - pattern-inside: |
+                for $F in $REQ.files.getlist(...):
+                  ...
+            - pattern-inside: $REQ.files[...].save(...)
+            - pattern-inside: $REQ.files.get(...).save(...)
+            - pattern-inside: |
+                $FS = $REQ.files
+                ...
+                $F = $FS[...]
+                ...
+            - pattern-inside: |
+                $FS = await $REQ.files
+                ...
+                $F = $FS[...]
+                ...
+            - pattern-inside: |
+                $FS = await $REQ.files
+                ...
+                $F = $FS.get(...)
+                ...
+            - pattern-inside: |
+                $FS = await $REQ.files
+                ...
+                for $F in $FS.getlist(...):
+                  ...
+        - metavariable-pattern:
+            metavariable: $REQ
+            pattern-either:
+              - pattern: flask.request
+              - pattern: quart.request
+        - focus-metavariable: $PATH
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -173,6 +225,8 @@ fixtures:
     - path/http_server_simple_handler.py
     - path/http_flask_pathlib_ops.py
     - path/http_flask_request_helper.py
+    - path/http_flask_upload_save.py
+    - path/http_quart_upload.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_basename.py
@@ -186,3 +240,4 @@ fixtures:
     - path/safe_helper_guard.py
     - path/safe_unrelated_self_path.py
     - path/safe_pathlib_ops.py
+    - path/safe_upload_save.py
