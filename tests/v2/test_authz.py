@@ -310,11 +310,11 @@ func TestRoutes(h *Handler) {
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
-def test_scan_reports_the_rule_only_with_the_flag(tmp_path):
+def test_scan_reports_the_rule_by_default_and_not_when_off(tmp_path):
     root = _app(tmp_path, '        admin.POST("/runtime/:tenant_id", r.h.SetRuntime)')
     rules = load_rules()
-    assert authz.RULE not in {f.rule for f in scan(root, rules).findings}
-    found = [f for f in scan(root, rules, authz=True).findings if f.rule == authz.RULE]
+    assert authz.RULE not in {f.rule for f in scan(root, rules, authz=False).findings}
+    found = [f for f in scan(root, rules).findings if f.rule == authz.RULE]
     assert [(f.sink.file, f.sink.line) for f in found] == [("router.go", 16)]
 
 
@@ -615,11 +615,11 @@ def test_py_flask_login_required_admin_route(tmp_path):
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
-def test_scan_reports_the_py_rule_only_with_the_flag(tmp_path):
+def test_scan_reports_the_py_rule_by_default_and_not_when_off(tmp_path):
     root = _py_app(tmp_path, LOGIN_ROUTE)
     rules = load_rules()
-    assert authz.PY_RULE not in {f.rule for f in scan(root, rules).findings}
-    found = [f for f in scan(root, rules, authz=True).findings if f.rule == authz.PY_RULE]
+    assert authz.PY_RULE not in {f.rule for f in scan(root, rules, authz=False).findings}
+    found = [f for f in scan(root, rules).findings if f.rule == authz.PY_RULE]
     assert [(f.sink.file, f.sink.line) for f in found] == [("app/routers/admin.py", 7)]
 
 
@@ -1214,11 +1214,11 @@ def test_idor_check_inside_a_while_loop_is_not_always_run(tmp_path):
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
-def test_scan_reports_idor_only_with_the_flag(tmp_path):
+def test_scan_reports_idor_by_default_and_not_when_off(tmp_path):
     root = _idor_app(tmp_path)
     rules = load_rules()
-    assert authz.IDOR_RULE not in {f.rule for f in scan(root, rules).findings}
-    found = {f.rule for f in scan(root, rules, authz=True).findings}
+    assert authz.IDOR_RULE not in {f.rule for f in scan(root, rules, authz=False).findings}
+    found = {f.rule for f in scan(root, rules).findings}
     assert authz.IDOR_RULE in found
 
 

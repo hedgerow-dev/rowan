@@ -50,7 +50,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--sca` | Check dependency manifests and lockfiles for known CVEs on osv.dev. Off by default. |
 | `--exclude GLOB` | Leave out paths matching GLOB: the repo-relative path or a directory on it (`tests`, `*_pb2.py`, `src/gen/*`). Repeatable. Excluded files are not scanned and not counted. |
 | `--diff BASE` | Only report problems on lines changed since git ref BASE ([below](#in-a-pull-request)). |
-| `--authz` | Also check web routes for missing permission checks ([section 7](#7-what-rowan-covers-today)). Medium at most. |
+| `--no-authz` | Skip the web route permission check, which is on by default ([section 7](#7-what-rowan-covers-today)). Its findings are pattern matches, medium at most. |
 | `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs, CSRF protection turned off and user records sent whole. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
 
@@ -294,7 +294,7 @@ files and functions. Java and Kotlin, within one file.
 | Untrusted text reaching an AI agent that can call privileged tools | yes | yes | no | no |
 | Prototype pollution | no | yes | no | no |
 
-**With `--authz`:** web routes that are missing a permission check. Admin or
+**Web routes (on by default, `--no-authz` turns it off):** routes that are missing a permission check. Admin or
 internal routes any logged-in user can call (FastAPI, Flask, Go gin), and records
 read or changed by an id from the request without checking who owns them (FastAPI,
 Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route with

@@ -77,7 +77,7 @@ Rowan (`rowan2`) is a deterministic static application security testing (SAST) s
 | `guards.py` | AST dominating-guard post-filter across Python, TypeScript/JavaScript, and Go (equality/membership allowlists, path containment checks, URL host checks, type checks, and helper guards). |
 | `stores.py` | Second-order taint matching between store writes and store reads (`rowan2/specs/stores.yaml`). |
 | `agents.py` | Joins untrusted prompt flows (`py-agent-trust-boundary`) with privileged tool capabilities reachable from the agent call site. |
-| `authz.py` | Opt-in `--authz` route check (`CWE-862`) for Go Gin, Python FastAPI, and Python Flask admin/internal routes reachable behind login-only dependencies. |
+| `authz.py` | Route check, on by default (`--no-authz` turns it off), (`CWE-862`) for Go Gin, Python FastAPI, and Python Flask admin/internal routes reachable behind login-only dependencies. |
 | `deps.py` | Connects dependency advisories (`sca.py`) and vulnerable symbol metadata (`vulndata.py`) to call-graph and taint reachability; computes `unmodelled_packages` in Python coverage. |
 | `sca.py` | Lockfile and manifest parsers (`uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements.txt`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `go.mod`, `Cargo.lock`) and OSV.dev client. |
 | `versions.py` / `cvss4.py` | Ecosystem version range evaluators (PEP 440, SemVer, Go, Cargo, Maven) and CVSS v4.0 vector scoring. |

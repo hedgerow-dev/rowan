@@ -56,7 +56,7 @@ Ids do not contain line numbers, so they survive unrelated edits.
 --exclude tests             skip paths (repeatable glob)
 --python .venv/bin/python   follow calls into installed packages. Rowan RUNS this interpreter.
 --sca                       check dependencies for known CVEs. Sends package names and versions to osv.dev.
---authz                     check web routes for missing permission checks (pattern-only, medium at most)
+--no-authz                  skip the web route permission check (on by default; pattern-only, medium at most)
 --more-checks               also run setting checks still being measured: literal keys, == on secrets, tokens in URLs, CSRF off, whole user records in responses
 -f sarif                    SARIF for GitHub code scanning
 ```

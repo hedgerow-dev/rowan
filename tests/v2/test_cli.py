@@ -282,3 +282,16 @@ def test_scan_that_crashes_exits_2_not_1(tmp_path, monkeypatch):
     assert result.exit_code == 2
     assert "rowan: error: internal error" in result.stderr
     assert "AttributeError" in result.stderr
+
+
+def test_authz_is_on_by_default_and_no_authz_turns_it_off(tmp_path, monkeypatch):
+    # Issue #99: missing-auth CVEs went unreported because the check was opt-in.
+    from rowan2 import cli
+
+    _coverage_only(monkeypatch, parsed=1, failed=0)
+    stub = cli.run_scan
+    seen = []
+    monkeypatch.setattr(cli, "run_scan", lambda *a, **k: seen.append(k["authz"]) or stub())
+    for args in ([], ["--authz"], ["--no-authz"]):
+        assert _run("scan", str(tmp_path), *args).exit_code == 0
+    assert seen == [True, True, False]

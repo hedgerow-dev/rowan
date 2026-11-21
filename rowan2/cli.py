@@ -192,13 +192,13 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed.""
     "and versions to osv.dev; off by default, so nothing goes over the network.",
 )
 @click.option(
-    "--authz",
-    is_flag=True,
-    help="Also check web routes for missing permission checks: admin routes any "
-    "logged-in user can call, records fetched by id without checking who owns "
-    "them, routes with no login in an app that otherwise requires one, and MCP "
-    "servers served over HTTP with no auth (and their custom routes). Medium "
-    "severity at most.",
+    "--authz/--no-authz",
+    default=True,
+    help="Check web routes for missing permission checks (on by default): admin "
+    "routes any logged-in user can call, records fetched by id without checking who "
+    "owns them, routes with no login in an app that otherwise requires one, and MCP "
+    "servers served over HTTP with no auth (and their custom routes). Pattern "
+    "matches, medium severity at most. --no-authz turns it off.",
 )
 @click.option(
     "--more-checks",
