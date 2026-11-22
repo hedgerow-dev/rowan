@@ -65,6 +65,10 @@ def _text(result: ScanResult, note: str | None = None) -> str:
         lines.extend(
             textwrap.wrap(_one_line(f.message), 86, initial_indent="  ", subsequent_indent="  ")
         )
+        if f.in_unshipped_code:
+            lines.append(
+                "  Rated low at most: the flow is only test, example, script or docs code."
+            )
         if f.assumptions:
             n = len(f.assumptions)
             lines.append(

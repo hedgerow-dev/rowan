@@ -86,6 +86,16 @@ def test_text_lists_one_line_per_finding():
     assert result.stdout.rstrip().endswith("(2 critical). Each is a lead to check.")
 
 
+@needs_opengrep
+def test_text_says_why_example_code_is_rated_low(tmp_path):
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples" / "app.py").write_text(VULNERABLE.read_text(encoding="utf-8"))
+    result = _run("scan", str(tmp_path), "-f", "text", "--fail-on", "high")
+    assert result.exit_code == 0, result.stderr  # nothing above low, so no failure
+    assert "LOW       examples/app.py:" in result.stdout
+    assert "only test, example, script or docs code" in result.stdout
+
+
 def test_missing_path_exits_2(tmp_path):
     assert _run("scan", str(tmp_path / "nope")).exit_code == 2
 
