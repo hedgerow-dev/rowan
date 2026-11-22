@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **More checks recognized as guards** (fewer false positives, each with near-miss
+  cases that stay reported):
+  - Python: a check helper called as a statement on `cls`, on `self` or on the class
+    by name now counts when it is a `@classmethod` or `@staticmethod`, not only a
+    plain method on `self`.
+  - Python: "relative and no `..`" (`if os.path.isabs(p) or ".." in p: raise`, or
+    `Path(p).is_absolute()` and `".." in Path(p).parts`). Absolute must be ruled out
+    for `\` as well as `/`, as for the separator check, so `p.startswith("/")` alone
+    is still no guard.
+  - TypeScript: a prefix or base built from other constants when the module loads
+    (`const PREFIX = ROOT + path.sep`, `` `${ROOT}/` ``).
+  - TypeScript and Go: equality to a constant is a one-element allow-list, and an
+    "or" holds when each part does, so `!p.startsWith(PREFIX) && p !== ROOT` guards.
+  - TypeScript and Go: a check on one field (`req.ID`, `body.id`) guards a sink that
+    reads only that field. In Go a struct decoded with `json.Decode(&req)`,
+    `Unmarshal`, `Scan` or a gin, echo or fiber binder before the check is written
+    only during that call; any other `&req` may be written later, so it is not.
+  - Go: `filepath.Join(base, filepath.Clean("/" + x))` is a sanitizer
+    (`go-filepath-clean-rooted`). Cleaning a rooted path drops every `..`. Used on
+    its own, as the base, or with `path.Clean`, it is not.
+
 - **Auth skipped while its secret is unset** (route permission check, CWE-306, rule
   `py-auth-skipped-when-secret-unset`): an auth check that lets every request through
   when its key or secret is not configured, where that secret ships empty, so the app

@@ -256,3 +256,87 @@ def kept_caller_separators_callee_decodes(name: str, data: str):
     if "/" in name or "\\" in name or ".." in name:
         raise ValueError(name)
     save_decoded(name, data)
+
+
+# A check in a classmethod or staticmethod that raises unless the name has no
+# separator and no "..", called as a statement before the name is used: on cls, on
+# self, or on the class by name.
+
+
+CACHE_ROOT = "/srv/cache"
+
+
+class Cache:
+    @classmethod
+    def _check_name(cls, name):
+        if "/" in name or "\\" in name or ".." in name:
+            raise ValueError(name)
+
+    @staticmethod
+    def _check_static(name):
+        if "/" in name or "\\" in name or ".." in name:
+            raise ValueError(name)
+
+    @classmethod
+    def _logs_name(cls, name):
+        if "/" in name or "\\" in name or ".." in name:
+            print("bad name", name)
+
+    @classmethod
+    def read_cls(cls, name):
+        cls._check_name(name)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+    @classmethod
+    def read_cls_static(cls, name):
+        cls._check_static(name)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+    def read_self_static(self, name):
+        self._check_static(name)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+    @classmethod
+    def read_class_by_name(cls, name):
+        Cache._check_name(name)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+    @classmethod
+    def read_cls_logs_only(cls, name):
+        cls._logs_name(name)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+    @classmethod
+    def read_cls_other_name(cls, name, other):
+        cls._check_name(other)
+        return open(os.path.join(CACHE_ROOT, name)).read()
+
+
+@app.get("/m")
+def guarded_classmethod_on_cls(name: str):
+    return Cache.read_cls(name)
+
+
+@app.get("/n")
+def guarded_staticmethod_on_cls(name: str):
+    return Cache.read_cls_static(name)
+
+
+@app.get("/o")
+def guarded_staticmethod_on_self(name: str):
+    return Cache().read_self_static(name)
+
+
+@app.get("/p")
+def guarded_classmethod_on_class_name(name: str):
+    return Cache.read_class_by_name(name)
+
+
+@app.get("/q")
+def kept_classmethod_logs_only(name: str):
+    return Cache.read_cls_logs_only(name)
+
+
+@app.get("/r")
+def kept_classmethod_checks_other_argument(name: str):
+    return Cache.read_cls_other_name(name, "fixed")

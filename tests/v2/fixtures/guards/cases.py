@@ -780,6 +780,75 @@ def kept_path_separators_and(name):
     return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
 
 
+# A relative path with no "..": it may hold "/" and name a subfolder, but cannot
+# climb out of whatever it is joined onto. Absolute must be ruled out for "\\" as
+# well as "/" (os.path.isabs, Path.is_absolute, or both prefixes): on Windows "\\srv"
+# replaces the base in a join.
+
+
+def guarded_path_relative_isabs_no_dotdot(name):
+    if os.path.isabs(name) or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def guarded_path_relative_both_prefixes_no_dotdot(name):
+    if name.startswith(("/", "\\")) or ".." in name:
+        abort(400)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def guarded_path_relative_parts(name):
+    if Path(name).is_absolute() or ".." in Path(name).parts:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_relative_slash_prefix_only(name):
+    # "\\srv\\x" passes, and is rooted on Windows.
+    if name.startswith("/") or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_relative_without_dotdot_check(name):
+    if os.path.isabs(name):
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_dotdot_without_absolute_check(name):
+    # "/etc/passwd" has no "..", and replaces the base in the join.
+    if ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_relative_and(name):
+    if os.path.isabs(name) and ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_relative_dotdot_split_on_slash(name):
+    # "a\\..\\..\\x" has no ".." between slashes, and climbs on Windows.
+    if os.path.isabs(name) or ".." in name.split("/"):
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
+def kept_path_relative_decoded_at_sink(name):
+    if os.path.isabs(name) or ".." in name:
+        raise ValueError(name)
+    return open(os.path.join(BASE_DIR, unquote(name)))  # sink: os.path.join(BASE_DIR, unquote(name))
+
+
+def kept_path_relative_other_name(name, other):
+    if os.path.isabs(other) or ".." in other:
+        raise ValueError(other)
+    return open(os.path.join(BASE_DIR, name))  # sink: os.path.join(BASE_DIR, name)
+
+
 # A check after a `try` whose handlers all leave (langflow api/v1/flows_helpers.py
 # _get_safe_flow_path), and against a base resolved at run time.
 

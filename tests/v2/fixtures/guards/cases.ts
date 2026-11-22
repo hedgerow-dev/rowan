@@ -19,6 +19,11 @@ const LOOSE_RE = /[a-z]+/;
 let mutableBase = "/srv/data";
 export const EXPORTED_HOSTS = ["a.example", "b.example"];
 const shadowedHosts = ["a.example", "b.example"];
+// A base and prefix built at load time from constants: as fixed as a literal.
+const DERIVED_ROOT = path.resolve("/srv/data");
+const DERIVED_PREFIX = DERIVED_ROOT + path.sep;
+const DERIVED_TEMPLATE = `${DERIVED_ROOT}/`;
+const DERIVED_NO_SEP = DERIVED_ROOT;
 
 // Closed shapes with an exiting branch: suppressed.
 
@@ -151,6 +156,39 @@ const guarded_arrow = (host: string) => {
   return fetch(host); // sink: host
 };
 
+function guarded_path_prefix_derived_const(name: string) {
+  const full = path.resolve(DERIVED_ROOT, name);
+  if (!full.startsWith(DERIVED_PREFIX)) throw new Error("outside");
+  return fs.readFileSync(full); // sink: full
+}
+
+function guarded_path_prefix_derived_template_const(name: string) {
+  const full = path.resolve(DERIVED_ROOT, name);
+  if (!full.startsWith(DERIVED_TEMPLATE)) return null;
+  return fs.readFileSync(full); // sink: full
+}
+
+function guarded_path_prefix_or_base_itself(name: string) {
+  const full = path.resolve(DERIVED_ROOT, name);
+  if (!full.startsWith(DERIVED_PREFIX) && full !== DERIVED_ROOT) throw new Error("outside");
+  return fs.readFileSync(full); // sink: full
+}
+
+function guarded_url_host_equals_const(url: string) {
+  if (new URL(url).hostname !== "api.example.com") return null;
+  return fetch(url); // sink: url
+}
+
+function guarded_cmd_equals_either_const(mode: string) {
+  if (mode !== "fast" && mode !== "slow") throw new Error("mode");
+  return exec("run --" + mode); // sink: "run --" + mode
+}
+
+function guarded_path_regex_on_property(body: { id: string; name: string }) {
+  if (!NAME_RE.test(body.id)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, body.id)); // sink: path.join(BASE_DIR, body.id)
+}
+
 class Service {
   guarded_method(host: string) {
     if (!allowedModes.has(host)) {
@@ -161,6 +199,46 @@ class Service {
 }
 
 // Not guards: kept.
+
+function kept_path_prefix_derived_const_without_separator(name: string) {
+  // "/srv/data-private/x" starts with "/srv/data".
+  const full = path.resolve(DERIVED_ROOT, name);
+  if (!full.startsWith(DERIVED_NO_SEP)) throw new Error("outside");
+  return fs.readFileSync(full); // sink: full
+}
+
+function kept_path_prefix_or_other_value(name: string, other: string) {
+  const full = path.resolve(DERIVED_ROOT, name);
+  if (!full.startsWith(DERIVED_PREFIX) && full !== other) throw new Error("outside");
+  return fs.readFileSync(full); // sink: full
+}
+
+function kept_cmd_equals_parameter(mode: string, expected: string) {
+  if (mode !== expected) throw new Error("mode");
+  return exec("run --" + mode); // sink: "run --" + mode
+}
+
+function kept_cmd_either_const_or_anything(mode: string, flag: boolean) {
+  // Leaves mode "fast", or anything when flag is set.
+  if (mode !== "fast" && !flag) throw new Error("mode");
+  return exec("run --" + mode); // sink: "run --" + mode
+}
+
+function kept_path_regex_on_other_property(body: { id: string; name: string }) {
+  if (!NAME_RE.test(body.name)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, body.id)); // sink: path.join(BASE_DIR, body.id)
+}
+
+function kept_path_property_reassigned(body: { id: string; name: string }, other: string) {
+  if (!NAME_RE.test(body.id)) return null;
+  body.id = other;
+  return fs.readFileSync(path.join(BASE_DIR, body.id)); // sink: path.join(BASE_DIR, body.id)
+}
+
+function kept_path_property_and_spread(body: { id: string; parts: string[] }) {
+  if (!NAME_RE.test(body.id)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, body.id, ...body)); // sink: path.join(BASE_DIR, body.id, ...body)
+}
 
 function kept_path_prefix_without_separator(p: string) {
   // "/srv/data-evil/x" passes.
