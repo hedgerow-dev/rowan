@@ -36,7 +36,7 @@ def scan(
     timeout: int = 600,
     cache: bool = True,
     sca: bool = False,
-    authz: bool = False,
+    authz: bool = True,
     jobs: int | None = None,
     suppressed: list[Finding] | None = None,
     exclude: tuple[str, ...] = (),
@@ -44,9 +44,9 @@ def scan(
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
     into, so it gets the in-file scan only. `sca` checks dependencies against osv.dev
-    (rowan2.deps); without it nothing goes over the network. `authz` adds the Go gin and
-    Python FastAPI and Flask route check (rowan2.authz), on directories only, since it
-    needs the route table. `jobs` sets the parallel Opengrep runs when given. A
+    (rowan2.deps); without it nothing goes over the network. `authz` (on by default) adds
+    the Go gin and Python FastAPI and Flask route check (rowan2.authz), on directories
+    only, since it needs the route table. `jobs` sets the parallel Opengrep runs when given. A
     `suppressed` list gets the findings the guard check dropped (rowan2.mcp_server
     re-checks them when only a guard changed). `exclude` globs leave paths out of the
     scan (opengrep.is_excluded), as if they were not there."""

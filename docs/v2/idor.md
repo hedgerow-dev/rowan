@@ -1,7 +1,7 @@
 # IDOR: an object fetched by the caller's id with no owner check
 
-Status: built 2026-11-02 (rowan2.authz, rule `py-object-without-owner-check`), opt-in
-under `--authz`, Python FastAPI, Flask and Django.
+Status: built 2026-11-02 (rowan2.authz, rule `py-object-without-owner-check`), on by
+default (`--no-authz` turns it off), Python FastAPI, Flask and Django.
 
 ## The bug
 

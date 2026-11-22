@@ -65,7 +65,7 @@ rowan scan PATH -f json -o report.json   # save a report (also: sarif)
 rowan scan PATH --fail-on high           # CI: exit 1 on a high or critical finding
 rowan scan PATH --diff origin/main       # only findings touching changed lines
 rowan scan PATH --sca                    # also check dependencies for known vulnerabilities
-rowan scan PATH --authz                  # also check web routes for missing permission checks
+rowan scan PATH --no-authz               # skip the web route permission check (on by default)
 rowan scan PATH --more-checks            # also run setting checks still being measured
 rowan scan PATH --exclude tests          # leave paths out (repeatable glob)
 rowan scan PATH --python .venv/bin/python  # follow calls into installed packages (Rowan runs it)
@@ -80,8 +80,8 @@ Reports can contain source code: review them before sharing.
 |---|---|
 | Python | Command, SQL and NoSQL injection, path traversal, SSRF, code execution, unsafe deserialization, template injection, XSS, XXE, open redirect, and the agent trust boundary (untrusted text reaching a model that can call privileged tools) |
 | TypeScript and JavaScript | The same injection classes, plus prototype pollution |
-| Go | Command and SQL injection, path traversal, SSRF; with `--authz`, admin routes any logged-in user can call |
-| Web routes (with `--authz`) | FastAPI, Flask and Django: admin routes any logged-in user can call, and records read or changed by an id without checking who owns them; FastAPI and Flask: a route with no login in an app whose other routes require one; FastMCP: a server on HTTP with no auth, and custom write routes with no auth check |
+| Go | Command and SQL injection, path traversal, SSRF; admin routes any logged-in user can call |
+| Web routes (pattern matches, medium at most; `--no-authz` turns off) | FastAPI, Flask and Django: admin routes any logged-in user can call, and records read or changed by an id without checking who owns them; FastAPI and Flask: a route with no login in an app whose other routes require one; FastMCP: a server on HTTP with no auth, and custom write routes with no auth check |
 | Java and Kotlin | Injection, path traversal, SSRF, deserialization, template and code execution, within one file |
 | Model files | Pickle, PyTorch, GGUF, safetensors, Keras, ONNX, TensorFlow and more, via [Hayward](https://github.com/hedgerow-dev/hayward) |
 | Dependencies | With `--sca`: known CVEs from osv.dev, whether your code calls the vulnerable function, and whether untrusted input reaches it |

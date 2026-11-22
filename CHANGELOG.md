@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **The web route permission check now runs by default** (#99). Missing auth was the
+  most common bug class in the held-out CVE sets, and a default scan reported none of
+  it. The check (admin routes, owner checks, routes with no login, MCP servers with no
+  auth) is still pattern matching, medium severity at most. `--no-authz` turns it off;
+  `--authz` is still accepted. The MCP server's `scan` runs it too.
+
 - **Fix**: a cross-file run that hits the time limit is now reported (#121). It dropped
   the step it was for, which can be a whole round, and showed only as one more
   resource bound, so a scan on a slower machine found 3 of 13 flows and looked clean.
