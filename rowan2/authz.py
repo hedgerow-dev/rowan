@@ -55,6 +55,12 @@ and a custom write route whose handler checks no auth (MCP_ROUTE_RULE, CWE-306):
 libraries document that the server's auth never covers custom routes. A host is read
 only as a literal or an environment default; a server reached through a config object
 is not seen.
+
+In any Python function it reports an auth check skipped while its secret is not set,
+where the secret ships empty (UNSET_RULE, CWE-306): `if not key: return True` before
+the key is compared, or `if secret:` around a compare-and-reject with nothing that
+refuses otherwise. The default is read from an env lookup or the config classes'
+fields of that name; a secret whose default is not found is not reported.
 """
 
 from __future__ import annotations
@@ -697,7 +703,7 @@ def scan_py(root: Path) -> list[Finding]:
     opened = [route for found, route in states.values() if found and set(found) == {"open"}]
     if logins >= 2 and logins >= len(opened) and not _py_auth_middleware(repo):
         findings += [_py_open_finding(repo, *route, logins) for route in opened]
-    return findings + _py_mcp_findings(repo)
+    return findings + _py_mcp_findings(repo) + _py_unset_secret_findings(repo)
 
 
 def py_routes(root: Path) -> list[tuple[str, int, str, str, str]]:
@@ -1645,6 +1651,214 @@ def _py_mcp_route_finding(repo, rel, deco, h_rel, fn) -> Finding | None:
             "with its own auth."
         ),
     )
+
+
+UNSET_RULE = "py-auth-skipped-when-secret-unset"
+SECRET_NAME = re.compile(r"(?i)key|secret|token|password")
+DENY_EXC = re.compile(r"(?i)http|unauthori|forbidden|permission|denied|auth")
+ENV_GETS = frozenset(["getenv", "get"])
+STATUS_CALL = re.compile(r"(?i)^abort$|exception$|error$|response$")
+
+
+def _py_unset_secret_findings(repo: _PyRepo) -> list[Finding]:
+    """Auth checks that are skipped while their secret is not set, where the secret
+    ships empty: `if not key: return True` before the key is compared, or `if secret:
+    <compare and reject>` with nothing that rejects otherwise (UNSET_RULE, CWE-306).
+    The secret's default is read from an env lookup or from the config classes' fields
+    of that name; a secret whose default is not found is not reported."""
+    findings = []
+    for rel, tree in repo.trees.items():
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                for node in _py_own_nodes(fn):
+                    if isinstance(node, ast.If) and (f := _py_unset_gate(repo, rel, fn, node)):
+                        findings.append(f)
+    return findings
+
+
+def _py_unset_gate(repo: _PyRepo, rel: str, fn, node: ast.If) -> Finding | None:
+    test, unset_first = node.test, False
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        test, unset_first = test.operand, True
+    elif (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        unset_first = isinstance(test.ops[0], ast.Is)
+        test = test.left
+    if not (isinstance(test, ast.Name | ast.Attribute) and SECRET_NAME.search(_py_tail(test))):
+        return None
+    if unset_first:
+        # `if not key: return ...`: an early way out, then the check.
+        unset = node.body
+        if not isinstance(unset[-1], ast.Return) or _py_rejects(unset):
+            return None
+        checked = _py_after(fn, node)
+    else:
+        unset, checked = node.orelse, node.body
+        if _py_rejects(unset):
+            return None
+    if not (_py_auth_refuses(checked) and _py_compares_secret(fn, checked, test)):
+        return None
+    if not _py_ships_empty(repo, rel, fn, test):
+        return None
+    name = ast.unparse(test)
+    return Finding(
+        rule=UNSET_RULE,
+        cwe="CWE-306",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(
+                file=rel,
+                line=fn.lineno,
+                snippet=repo.lines[rel][fn.lineno - 1].strip(),
+                kind=StepKind.source,
+                note="auth check",
+            ),
+            FlowStep(
+                file=rel,
+                line=node.lineno,
+                snippet=repo.lines[rel][node.lineno - 1].strip(),
+                kind=StepKind.sink,
+                note=f"skipped while {name} is not set, and it ships empty",
+            ),
+        ],
+        message=(
+            f"{fn.name} checks the caller's credential only when {name} is set, and {name} "
+            "ships empty: unless the operator sets it, anyone who can reach the app passes. "
+            "Fail closed: reject requests, or refuse to start, when no secret is configured."
+        ),
+    )
+
+
+def _py_after(fn, node) -> list:
+    """The statements that follow node in the block that holds it."""
+    for block in (fn, *_py_own_nodes(fn)):
+        for name in ("body", "orelse", "finalbody"):
+            stmts = getattr(block, name, None)
+            if isinstance(stmts, list) and any(s is node for s in stmts):
+                return stmts[[id(s) for s in stmts].index(id(node)) + 1 :]
+    return []
+
+
+def _py_tail(expr) -> str:
+    return expr.attr if isinstance(expr, ast.Attribute) else expr.id
+
+
+def _py_rejects(stmts) -> bool:
+    """Anything that refuses the request: a raise, or a call given an error status
+    (abort(503), JSONResponse(..., status_code=403))."""
+    for n in (x for s in stmts for x in ast.walk(s)):
+        if isinstance(n, ast.Raise) or (isinstance(n, ast.Call) and _py_error_status(n, 400)):
+            return True
+    return False
+
+
+def _py_auth_refuses(stmts) -> bool:
+    """An auth refusal: a call given a 401 or 403 status, or a raise of an HTTP or
+    auth exception (HTTPException, Unauthorized, PermissionDenied)."""
+    for n in (x for s in stmts for x in ast.walk(s)):
+        if isinstance(n, ast.Call) and _py_error_status(n, 401, 403):
+            return True
+        if isinstance(n, ast.Raise) and n.exc is not None:
+            exc = n.exc.func if isinstance(n.exc, ast.Call) else n.exc
+            if DENY_EXC.search(_py_name(exc)):
+                return True
+    return False
+
+
+def _py_error_status(call: ast.Call, *codes: int) -> bool:
+    """The call is given one of codes as its status, or with a single code, any status
+    from it up: `status_code=` or `status=`, or the first argument of abort or an
+    exception or response class (HTTPException(401), abort(503))."""
+    given = [k.value for k in call.keywords if k.arg in ("status_code", "status")]
+    if call.args and STATUS_CALL.search(_py_name(call.func)):
+        given.append(call.args[0])
+    for v in given:
+        if (
+            isinstance(v, ast.Constant)
+            and isinstance(v.value, int)
+            and not isinstance(v.value, bool)
+        ):
+            if v.value in codes or (len(codes) == 1 and codes[0] <= v.value < 600):
+                return True
+    return False
+
+
+def _py_compares_secret(fn, stmts, secret) -> bool:
+    """The statements compare something to the secret, or to a value built from it
+    (`expected = f"Bearer {secret}"`), with ==, != or a compare_digest call."""
+    target = ast.dump(secret)
+    built = set()
+    for n in _py_own_nodes(fn):
+        if isinstance(n, ast.Assign) and any(ast.dump(x) == target for x in ast.walk(n.value)):
+            built |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+
+    def mentions(expr) -> bool:
+        return any(
+            ast.dump(x) == target or (isinstance(x, ast.Name) and x.id in built)
+            for x in ast.walk(expr)
+        )
+
+    for n in (x for s in stmts for x in ast.walk(s)):
+        if isinstance(n, ast.Compare) and any(isinstance(o, ast.Eq | ast.NotEq) for o in n.ops):
+            if any(mentions(e) for e in [n.left, *n.comparators]):
+                return True
+        if isinstance(n, ast.Call) and _py_name(n.func) == "compare_digest":
+            if any(mentions(a) for a in n.args):
+                return True
+    return False
+
+
+def _py_ships_empty(repo: _PyRepo, rel: str, fn, secret) -> bool:
+    """The secret's default is "" or None: an env lookup with no default or an empty
+    one, or config class fields of that name that all default to "" or None."""
+    value = secret
+    if isinstance(secret, ast.Name):
+        bound = _py_bindings(fn, secret.id) or _py_top_bindings(repo.trees[rel], secret.id)
+        if len(bound) != 1:
+            return False
+        value = bound[0]
+    if isinstance(value, ast.Call) and _py_name(value.func) in ENV_GETS:
+        if "environ" not in ast.unparse(value.func) and _py_name(value.func) != "getenv":
+            return False
+        default = value.args[1] if len(value.args) > 1 else None
+        return default is None or (
+            isinstance(default, ast.Constant) and default.value in ("", None)
+        )
+    if not isinstance(value, ast.Attribute):
+        return False
+    classes = [cls for found in repo.class_defs.values() for _, cls in found]
+    if any(_py_required_field(cls, value.attr) for cls in classes):
+        return False
+    defaults = [d for cls in classes for d in _py_top_bindings(cls, value.attr)]
+    defaults = [_py_field_default(d) for d in defaults]
+    return bool(defaults) and all(
+        isinstance(d, ast.Constant) and d.value in ("", None) for d in defaults
+    )
+
+
+def _py_required_field(cls: ast.ClassDef, name: str) -> bool:
+    """The class declares the field with no default (`api_key: str`)."""
+    return any(
+        isinstance(n, ast.AnnAssign)
+        and n.value is None
+        and isinstance(n.target, ast.Name)
+        and n.target.id == name
+        for n in cls.body
+    )
+
+
+def _py_field_default(value):
+    """A pydantic or dataclass field's default: `Field(default=x)`, `Field(x)` or
+    `field(default=x)` give x; any other value is its own default."""
+    if isinstance(value, ast.Call) and _py_name(value.func) in ("Field", "field"):
+        return _py_kwarg(value, "default") or (value.args[0] if value.args else None)
+    return value
 
 
 IDOR_RULE = "py-object-without-owner-check"

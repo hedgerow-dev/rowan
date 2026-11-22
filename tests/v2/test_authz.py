@@ -2470,3 +2470,179 @@ def test_mcp_constructor_host_resolves_in_the_server_file(tmp_path):
     }
     [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
     assert f.flow[-1].file == "pkg/main.py"
+
+
+# An auth check skipped when its secret is not configured, where the secret ships empty
+# (openviking's bot API key, nextcloud-mcp-server's webhook secret).
+UNSET_CONFIG = """from dataclasses import dataclass
+from pydantic import Field
+
+
+@dataclass
+class ChannelConfig:
+    api_key: str = ""
+
+
+class Settings:
+    webhook_secret: str | None = None
+
+
+class ProviderConfig:
+    api_key: str | None = Field(default=None, description="API key")
+"""
+
+UNSET_DEPENDENCY = """import secrets
+from fastapi import APIRouter, Depends, Header, HTTPException
+
+router = APIRouter()
+
+
+class Channel:
+    def __init__(self, config):
+        self.config = config
+
+    def make_router(self):
+        channel = self
+
+        async def verify_api_key(x_api_key: str | None = Header(None)) -> bool:
+            if not channel.config.api_key:
+                return True
+            if not x_api_key:
+                raise HTTPException(status_code=401, detail="key required")
+            if not secrets.compare_digest(x_api_key, channel.config.api_key):
+                raise HTTPException(status_code=403, detail="bad key")
+            return True
+
+        @router.get("/sessions")
+        async def sessions(ok: bool = Depends(verify_api_key)):
+            return []
+"""
+
+UNSET_HANDLER = """import hmac
+from starlette.responses import JSONResponse
+from app.config import get_settings
+
+
+async def handle_webhook(request):
+    secret = get_settings().webhook_secret
+    if secret:
+        provided = request.headers.get("authorization", "").encode()
+        expected = f"Bearer {secret}".encode()
+        if not hmac.compare_digest(provided, expected):
+            return JSONResponse({"status": "unauthorized"}, status_code=401)
+    else:
+        warn_once()
+    payload = await request.json()
+    return queue(payload)
+"""
+
+UNSET_ENV = """import os
+from flask import Flask, abort, request
+
+app = Flask(__name__)
+TOKEN = os.environ.get("ADMIN_TOKEN", "")
+
+
+@app.post("/admin/reset")
+def reset():
+    if TOKEN:
+        if request.headers.get("x-token") != TOKEN:
+            abort(401)
+    return wipe()
+"""
+
+
+def _unset_findings(tmp_path, files):
+    files = {"app/__init__.py": "", "app/config.py": UNSET_CONFIG, **files}
+    return _mcp_findings(tmp_path, files, authz.UNSET_RULE)
+
+
+@pytest.mark.parametrize(
+    ("src", "line", "secret"),
+    [
+        (UNSET_DEPENDENCY, 15, "channel.config.api_key"),
+        (UNSET_HANDLER, 8, "secret"),
+        (UNSET_ENV, 10, "TOKEN"),
+    ],
+)
+def test_auth_check_skipped_when_an_empty_by_default_secret_is_unset(tmp_path, src, line, secret):
+    [f] = _unset_findings(tmp_path, {"app/routes.py": src})
+    assert (f.cwe, f.severity.value, f.evidence_tier.value) == ("CWE-306", "medium", "pattern-only")
+    assert (f.sink.file, f.sink.line) == ("app/routes.py", line)
+    assert secret in f.message
+
+
+@pytest.mark.parametrize(
+    ("src", "old", "new"),
+    [
+        # Fails closed when the secret is missing.
+        (
+            UNSET_DEPENDENCY,
+            "                return True\n",
+            "                raise HTTPException(503)\n",
+        ),
+        (
+            UNSET_HANDLER,
+            "        warn_once()\n",
+            "        return JSONResponse({}, status_code=403)\n",
+        ),
+        (
+            UNSET_DEPENDENCY,
+            "                return True\n",
+            "                return JSONResponse({}, status_code=503)\n",
+        ),
+        # A config check that raises, not an HTTP auth check.
+        (UNSET_ENV, "            abort(401)\n", "            raise ValueError('bad token')\n"),
+        # The guarded block compares nothing to the secret, or rejects nothing.
+        (UNSET_HANDLER, "if not hmac.compare_digest(provided, expected):", "if not provided:"),
+        (UNSET_ENV, "            abort(401)\n", "            log()\n"),
+        # The secret ships with a value.
+        (UNSET_ENV, 'get("ADMIN_TOKEN", "")', 'get("ADMIN_TOKEN", "x")'),
+    ],
+)
+def test_auth_check_not_reported_when_it_fails_closed_or_checks_nothing(tmp_path, src, old, new):
+    assert old in src
+    assert _unset_findings(tmp_path, {"app/routes.py": src.replace(old, new)}) == []
+
+
+def test_early_return_after_the_check_is_not_reported(tmp_path):
+    early = "            if not channel.config.api_key:\n                return True\n"
+    last = '                raise HTTPException(status_code=403, detail="bad key")\n'
+    src = UNSET_DEPENDENCY.replace(early, "").replace(last, last + early)
+    assert _unset_findings(tmp_path, {"app/routes.py": src}) == []
+
+
+@pytest.mark.parametrize(
+    ("src", "old", "new"),
+    [
+        (UNSET_DEPENDENCY, 'api_key: str = ""', 'api_key: str = "changeme"'),
+        (UNSET_HANDLER, "webhook_secret: str | None = None", 'webhook_secret: str = "s3cret"'),
+        # A config class that requires the key (no default).
+        (
+            UNSET_DEPENDENCY,
+            'class ChannelConfig:\n    api_key: str = ""',
+            "class ChannelConfig:\n    api_key: str",
+        ),
+    ],
+)
+def test_auth_check_not_reported_when_the_config_ships_a_secret(tmp_path, src, old, new):
+    files = {
+        "app/__init__.py": "",
+        "app/config.py": UNSET_CONFIG.replace(old, new),
+        "app/routes.py": src,
+    }
+    assert _mcp_findings(tmp_path, files, authz.UNSET_RULE) == []
+
+
+def test_a_number_in_an_ordinary_call_is_not_a_refusal(tmp_path):
+    src = UNSET_DEPENDENCY.replace(
+        "                return True\n",
+        "                log.debug('open', 500)\n                return True\n",
+        1,
+    )
+    assert len(_unset_findings(tmp_path, {"app/routes.py": src})) == 1
+
+
+def test_secret_with_no_known_default_is_not_reported(tmp_path):
+    src = UNSET_HANDLER.replace("get_settings().webhook_secret", "load_secret()")
+    assert _unset_findings(tmp_path, {"app/routes.py": src}) == []
