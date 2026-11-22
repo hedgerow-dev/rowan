@@ -53,6 +53,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--no-authz` | Skip the web route permission check, which is on by default ([section 7](#7-what-rowan-covers-today)). Its findings are pattern matches, medium at most. |
 | `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs, CSRF protection turned off and user records sent whole. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
+| `--timeout SECONDS` | Time limit for each analysis pass (default 600). Raise it for a large repo on a slow machine. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, the engine failed, or no file could be analyzed; the report
 is still written).
