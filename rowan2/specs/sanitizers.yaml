@@ -409,7 +409,30 @@ sanitizers:
   # Go. A url.Parse followed by a host allowlist check is a guard, not a
   # sanitizer: Opengrep does not clear taint on a branch, and rowan2.guards is
   # Python-only, so those are still reported. filepath.Clean and filepath.Join
-  # are not sanitizers either: both keep a leading `..`.
+  # are not sanitizers either: both keep a leading `..`. Clean of a rooted path
+  # is, when it is joined onto a base (go-filepath-clean-rooted).
+
+  - id: go-filepath-clean-rooted
+    language: go
+    clears: [path]
+    reason: >
+      filepath.Clean of a path made rooted first ("/" + x, or the separator + x)
+      drops every `..` it holds, since nothing climbs above the root. Handed to
+      filepath.Join after a base, it is appended under that base, so the result
+      stays inside it on every platform. Only that argument is cleared: used on
+      its own the rooted path is absolute, and as the base it confines nothing.
+      path.Clean is not one: it does not treat a backslash as a separator, which
+      filepath.Join on Windows then does.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: filepath.Join($BASE, ..., filepath.Clean("/" + $X), ...)
+            - pattern-inside: filepath.Join($BASE, ..., filepath.Clean(string(filepath.Separator) + $X), ...)
+            - pattern-inside: filepath.Join($BASE, ..., filepath.Clean(string(os.PathSeparator) + $X), ...)
+        - pattern-either:
+            - pattern: filepath.Clean("/" + $X)
+            - pattern: filepath.Clean(string(filepath.Separator) + $X)
+            - pattern: filepath.Clean(string(os.PathSeparator) + $X)
 
   - id: go-filepath-base
     language: go
