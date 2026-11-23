@@ -800,7 +800,8 @@ def _index_ts(rel: str, data: dict | None) -> _File:
     out = _File(rel)
     if not data:
         return out
-    variadic = set(data.get("variadic", ()))
+    # Go lists qualnames; the TypeScript extractor lists [qualname, rest parameter] pairs.
+    variadic = {v if isinstance(v, str) else v[0] for v in data.get("variadic", ())}
     for qualname, name, line, cls, params in data["funcs"]:
         # static=True: a method's receiver is not a parameter, so nothing is shifted
         fn = _Func(qualname, name, line, cls, True, list(params), [], qualname in variadic)
