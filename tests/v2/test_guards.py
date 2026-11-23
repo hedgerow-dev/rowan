@@ -102,6 +102,43 @@ def test_case(name):
         assert kept == [CASE_FINDINGS[name]] and suppressed == []
 
 
+def _lookup_cases() -> dict[str, Finding]:
+    """lookup_cases.py findings, with every name the function assigns on the
+    flow between the source and the sink."""
+    cases = _cases("lookup_cases.py")
+    tree = ast.parse((FIXTURES / "lookup_cases.py").read_text(encoding="utf-8"))
+    for func in tree.body:
+        key = f"lookup_cases.py:{getattr(func, 'name', '')}"
+        if key not in cases:
+            continue
+        finding = cases[key]
+        steps = [
+            FlowStep(
+                file=finding.flow[0].file, line=n.lineno, snippet=n.id, kind=StepKind.propagate
+            )
+            for n in ast.walk(func)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        ]
+        cases[key] = finding.model_copy(
+            update={"flow": [finding.flow[0], *steps, finding.flow[-1]]}
+        )
+    return cases
+
+
+LOOKUP_FINDINGS = _lookup_cases()
+
+
+@pytest.mark.parametrize("name", sorted(LOOKUP_FINDINGS))
+def test_lookup_in_a_fixed_map(name):
+    """A value looked up in a constant map of constants is one the code chose."""
+    finding = LOOKUP_FINDINGS[name]
+    kept, suppressed = filter_guarded(FIXTURES, [finding])
+    if name.split(":")[-1].startswith("guarded_"):
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
 def test_a_helper_returning_a_checked_join_guards_its_result():
     # resolve_under_base returns realpath(join(BASE, p)) only after checking it, so
     # its callers get a checked value (guarded, asked by rowan2.crossfile).
