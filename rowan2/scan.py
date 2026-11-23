@@ -68,6 +68,7 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
                 target.parent, ruleset, kept, [target.name], [], set(), timeout
             )
         kept = with_near_misses(target.parent, kept)
+        kept = opengrep.with_source_assumptions(target.parent, ruleset, kept, timeout)
         # Rebuilt, not copied, so finding ids are renumbered if a duplicate drops out.
         coverage = _with_bounds(dict(result.coverage), bounds)
         dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
@@ -395,6 +396,7 @@ def _scan_dir(
     findings = with_near_misses(target, findings)
     if authz:
         findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
+    findings = opengrep.with_source_assumptions(target, ruleset, findings, timeout)
     # How an attacker reaches each web finding's source, for validators (rowan2.entries).
     findings = entries.attach(target, findings)
     skipped = 0

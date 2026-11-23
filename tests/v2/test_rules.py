@@ -853,3 +853,33 @@ def test_opt_in_checks_run_only_when_asked():
     default = load_rules().checks
     assert any(c.opt_in for c in every), "no opt-in check to test"
     assert [c.id for c in default] == [c.id for c in every if not c.opt_in]
+
+
+def test_a_source_spec_may_name_what_rowan_assumes_about_it():
+    rules = load_rules()
+    hub = next(s for s in rules.sources if s.id == "py-hf-hub-download")
+    assert hub.assumes
+    assert all(s.assumes is None or s.assumes.strip() for s in rules.sources)
+
+
+@needs_opengrep
+def test_a_flow_from_an_assumed_source_carries_the_assumption(fixture_scan):
+    """A downloaded model's repo id is usually the operator's own choice: rated one level
+    down, with the reason, at the source's line."""
+    _, result = fixture_scan
+    hub = _findings_in(result, "code/file_hub_runpy.py", "py-code-execution")
+    assert len(hub) == 2
+    for f in hub:
+        assumed = [a for a in f.assumptions if a.kind == "source-chooser"]
+        assert len(assumed) == 1
+        assert (assumed[0].file, assumed[0].line) == (f.flow[0].file, f.flow[0].line)
+        assert f.base_severity.value == "critical"
+        assert f.severity.value == "high"
+
+
+@needs_opengrep
+def test_a_flow_from_any_other_source_carries_no_such_assumption(fixture_scan):
+    _, result = fixture_scan
+    others = [f for f in result.findings if f.source_kind and f.source_kind.value != "file"]
+    assert others
+    assert not any(a.kind == "source-chooser" for f in others for a in f.assumptions)
