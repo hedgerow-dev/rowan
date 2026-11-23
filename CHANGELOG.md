@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fix**: a large repo no longer goes unanalyzed when one Opengrep run hits the time
+  limit. The in-file pass gave every file to one run (the list was split only at 100 KB
+  of paths), so a run that ran past 600 s lost every file and the scan exited 2 with
+  "no file was analyzed". In-file runs now hold 500 files at most, and a timed-out run loses
+  only its own. `rowan scan --timeout SECONDS` sets the time limit (default 600).
+
 - **Auth skipped while its secret is unset** (route permission check, CWE-306, rule
   `py-auth-skipped-when-secret-unset`): an auth check that lets every request through
   when its key or secret is not configured, where that secret ships empty, so the app

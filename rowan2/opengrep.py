@@ -85,6 +85,10 @@ ROOT_SKIP_DIRS = frozenset({"build", "dist"})
 # macOS and can be as low as 128 KiB on Linux. Runs are independent (no inter-file
 # analysis), so splitting the list does not change the results.
 ARGV_BYTES = 100_000
+# Files per in-file run, too: a run that hits the time limit loses all of its files, so a
+# whole repo in one run went unanalyzed for one slow stretch. Each run costs a few seconds
+# of startup from the same time limit, so the cap is not lower.
+MAX_BATCH_FILES = 500
 MAX_TARGET_BYTES = 1_000_000
 # A Python file whose syntax tree nests deeper is not analyzed (_too_deep).
 MAX_AST_DEPTH = 200
@@ -361,13 +365,13 @@ def _generated_java(root: Path, rel: str) -> bool:
     return False
 
 
-def _batches(files: list[str]) -> list[list[str]]:
-    """Consecutive runs of `files` whose paths fit in ARGV_BYTES."""
+def _batches(files: list[str], max_files: int | None = None) -> list[list[str]]:
+    """Consecutive runs of `files` whose paths fit in ARGV_BYTES, max_files at most."""
     batches: list[list[str]] = []
     size = 0
     for f in files:
         n = len(f.encode("utf-8")) + 1
-        if not batches or size + n > ARGV_BYTES:
+        if not batches or size + n > ARGV_BYTES or len(batches[-1]) == max_files:
             batches.append([])
             size = 0
         batches[-1].append(f)
@@ -858,7 +862,7 @@ def scan(
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches(misses):
+        for batch in _batches(misses, MAX_BATCH_FILES):
             left = deadline - time.monotonic()
             try:
                 out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
