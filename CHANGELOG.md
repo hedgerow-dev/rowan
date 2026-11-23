@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A lookup in a fixed map is no longer flagged** (Python guard check). A value read
+  from a module-level dict whose keys and values are constants and that nothing
+  changes (`MAP[k]`, `MAP.get(k)`, `MAP.get(k, "constant")`) is one the code chose,
+  whatever key the caller sent, so `__import__(f"pkg.{MODULES[name]}")` is safe. The map
+  may be picked through a local name (`m = A if x else B`), and a constant collection
+  copied into a local that is only read still counts as constant for the existing
+  allow-list checks. Still flagged: `.get(k, k)`, a map changed anywhere (including
+  through a local), values that are not constants, `**` spreads, the key used outside
+  the lookup, and the value reassigned after it.
+
 - **More checks recognized as guards** (fewer false positives, each with near-miss
   cases that stay reported):
   - Python: a check helper called as a statement on `cls`, on `self` or on the class

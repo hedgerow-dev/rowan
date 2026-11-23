@@ -900,6 +900,23 @@ class Repo:
             if self._only_read(name, node, immutable)
         )
 
+    def constant_maps(self, rel: str) -> frozenset[str]:
+        """The constant collections of `rel` (constant_colls) that are dicts whose
+        values are constants too: a lookup in one gives a value the code fixed."""
+        maps = set()
+        for stmt in (self.tree(rel) or ast.Module(body=[])).body:
+            target = (
+                stmt.targets[0] if isinstance(stmt, ast.Assign) else getattr(stmt, "target", None)
+            )
+            value = getattr(stmt, "value", None)
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Dict)
+                and all(isinstance(v, ast.Constant) for v in value.values)
+            ):
+                maps.add(target.id)
+        return frozenset(maps) & self.constant_colls(rel)
+
     def _only_read(self, name: str, definition: ast.Name, immutable: bool) -> bool:
         if self.scanned is None:
             self.scanned = opengrep.discover(self.root, {"python"})[1]
@@ -1079,10 +1096,10 @@ def _literal_coll(value: ast.expr) -> bool | None:
     return isinstance(value, ast.Tuple)
 
 
-def _is_read(node: ast.expr, parents: dict[int, ast.AST]) -> bool:
+def _is_read(node: ast.expr, parents: dict[int, ast.AST], depth: int = 0) -> bool:
     """`node` is only read where it stands: the right of `in`, iterated, handed
-    to len() or a builtin like it, a read method (`.get(k)`), indexed, joined or
-    formatted."""
+    to len() or a builtin like it, a read method (`.get(k)`), indexed, joined,
+    formatted, or copied into a local name that is only read (_alias_read)."""
     parent = parents.get(id(node))
     if isinstance(parent, ast.Compare):
         return any(
@@ -1102,7 +1119,36 @@ def _is_read(node: ast.expr, parents: dict[int, ast.AST]) -> bool:
         return isinstance(call, ast.Call) and call.func is parent
     if isinstance(parent, ast.Subscript):
         return parent.value is node and isinstance(parent.ctx, ast.Load)
+    if isinstance(parent, (ast.IfExp, ast.Assign)):
+        return _alias_read(node, parents, depth)
     return isinstance(parent, ast.FormattedValue)
+
+
+def _alias_read(node: ast.expr, parents: dict[int, ast.AST], depth: int) -> bool:
+    """`node` is copied into a local name (`m = node`, or a branch of
+    `m = node if c else OTHER`) that its function stores once and only reads."""
+    up = parents.get(id(node))
+    while isinstance(up, ast.IfExp) and up.test is not node:
+        node, up = up, parents.get(id(up))
+    if not (
+        depth < 3
+        and isinstance(up, ast.Assign)
+        and up.value is node
+        and len(up.targets) == 1
+        and isinstance(up.targets[0], ast.Name)
+    ):
+        return False
+    func = up
+    while func is not None and not isinstance(func, _FUNCS):
+        func = parents.get(id(func))
+    name = up.targets[0].id
+    if func is None or _stores(func, name) != 1:
+        return False
+    return all(
+        _is_read(n, parents, depth + 1)
+        for n in ast.walk(func)
+        if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+    )
 
 
 def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
@@ -1187,6 +1233,9 @@ def _check(
     if var is None:
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
+    line = _looked_up(func, var, flow[-1].snippet, sink_line, repo.constant_maps(flow[-1].file))
+    if line:
+        return "lookup", line
     joins = frozenset() if any_use else _sink_joins(flow[-1].snippet, var)
     direct = not any_use and _sink_direct(flow[-1].snippet, var)
     consts = _module_strings(tree)
@@ -1227,6 +1276,88 @@ def _check(
     if len(kinds) == 1 and _is_copy(func, var, sink_line):
         return kinds[0]
     return "built", kinds[-1][1]
+
+
+def _looked_up(func: ast.AST, var: str, snippet: str, sink_line: int, maps: frozenset[str]) -> int:
+    """The line where the value at the sink became one the code fixed: `var` is
+    assigned once, on the sink's path, from a lookup in a constant map of
+    constants (`module = MODULES[name]`), or the sink reads `var` only as the key
+    of such a lookup (`__import__(MODULES[name])`). 0 when neither holds."""
+    if not maps:
+        return 0
+    value = _assigned_once(func, var, sink_line)
+    if value is not None and _fixed_lookup(value, func, maps, sink_line) is not None:
+        return value.lineno
+    try:
+        expr = ast.parse(snippet.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return 0
+    keyed = set()
+    for node in ast.walk(expr):
+        key = _fixed_lookup(node, func, maps, sink_line)
+        if key is not None:
+            keyed |= {id(n) for n in ast.walk(key)}
+    uses = [n for n in ast.walk(expr) if isinstance(n, ast.Name) and n.id == var]
+    return sink_line if uses and all(id(n) in keyed for n in uses) else 0
+
+
+def _fixed_lookup(
+    expr: ast.AST, func: ast.AST, maps: frozenset[str], sink_line: int
+) -> ast.expr | None:
+    """The key of `expr` when it is a lookup in a constant map of constants:
+    MAP[key], MAP.get(key) or MAP.get(key, CONSTANT). A default that is not a
+    constant may hand the key straight back, so it is no lookup."""
+    if isinstance(expr, ast.Subscript) and isinstance(expr.ctx, ast.Load):
+        mapping, key = expr.value, expr.slice
+    elif (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "get"
+        and not expr.keywords
+        and len(expr.args) in (1, 2)
+        and all(isinstance(a, ast.Constant) for a in expr.args[1:])
+    ):
+        mapping, key = expr.func.value, expr.args[0]
+    else:
+        return None
+    return key if _fixed_map(mapping, func, maps, sink_line) else None
+
+
+def _fixed_map(
+    expr: ast.expr, func: ast.AST, maps: frozenset[str], sink_line: int, depth: int = 0
+) -> bool:
+    """`expr` is a constant map of constants: its module name, a local name
+    assigned once from one, or a conditional between two of them."""
+    if depth > 3:
+        return False
+    if isinstance(expr, ast.IfExp):
+        return all(
+            _fixed_map(e, func, maps, sink_line, depth + 1) for e in (expr.body, expr.orelse)
+        )
+    if not isinstance(expr, ast.Name):
+        return False
+    if expr.id not in _locals(func):
+        return expr.id in maps
+    value = _assigned_once(func, expr.id, sink_line)
+    return value is not None and _fixed_map(value, func, maps, sink_line, depth + 1)
+
+
+def _assigned_once(func: ast.AST, var: str, sink_line: int) -> ast.expr | None:
+    """The value `var` holds at the sink when the function stores it once, in a
+    plain assignment on the sink's path, and it is not a parameter."""
+    args = func.args
+    params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+    if var in {a.arg for a in params if a is not None} or _stores(func, var) != 1:
+        return None
+    for stmt in _dominating(func.body, sink_line)[1]:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == var
+        ):
+            return stmt.value
+    return None
 
 
 def _decoded(snippet: str, var: str) -> bool:
