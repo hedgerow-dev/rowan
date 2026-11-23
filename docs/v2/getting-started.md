@@ -53,6 +53,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--no-authz` | Skip the web route permission check, which is on by default ([section 7](#7-what-rowan-covers-today)). Its findings are pattern matches, medium at most. |
 | `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs, CSRF protection turned off and user records sent whole. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
+| `--timeout SECONDS` | Time limit for each analysis pass (default 600). Raise it for a large repo on a slow machine. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, the engine failed, or no file could be analyzed; the report
 is still written).
@@ -301,7 +302,9 @@ Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route 
 no login at all in a FastAPI or Flask app whose routes mostly require one; routes meant
 to be public (sign-in, health, docs) are left out. And a FastMCP server served over
 HTTP on a non-loopback host with no auth, or a custom write route on one whose handler
-checks no auth (custom routes are never behind the server's auth). These are pattern
+checks no auth (custom routes are never behind the server's auth). And an auth check that is skipped
+while its key or secret is not set, where that secret ships empty, so the app is open
+unless the operator sets it. These are pattern
 matches, so medium at most. The design is in [idor.md](idor.md).
 
 **Model files:** pickle, PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow and
