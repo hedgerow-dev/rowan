@@ -667,6 +667,7 @@ class Repo:
         depth: int = 0,
         direct: bool = True,
         method: int = 0,
+        receiver: str = "self",
     ) -> frozenset[int]:
         """The positional parameters that function `name`, as seen from `rel`,
         raises on unless they pass a closed-shape check, on every path through it:
@@ -680,23 +681,27 @@ class Repo:
         The check may also be a call to another such function, inside a `try`
         whose handlers all raise again (translating the error), up to three
         functions deep. `direct` as for predicate. A `method` line names the
-        call `self.name(...)` on that line instead (_find_method), whose
-        parameters are counted after self."""
-        key = ("raise", rel, name, cwe, direct, method)
+        call `receiver.name(...)` on that line instead (_find_method), whose
+        parameters are counted after the one the receiver binds to, if any."""
+        key = ("raise", rel, name, cwe, direct, method, receiver)
         if key not in self.predicates:
             self.predicates[key] = frozenset()  # a recursive function checks nothing
-            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct, method)
+            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct, method, receiver)
         return self.predicates[key]
 
     def _raiser(
-        self, rel: str, name: str, cwe: str, depth: int, direct: bool, method: int
+        self, rel: str, name: str, cwe: str, depth: int, direct: bool, method: int, receiver: str
     ) -> frozenset[int]:
-        found = self._find_method(rel, name, method) if method else self._find_def(rel, name)
+        if method:
+            found = self._find_method(rel, name, method, receiver)
+        else:
+            plain = self._find_def(rel, name)
+            found = None if plain is None else (*plain, 0)
         if found is None:
             return frozenset()
-        home, func = found
+        home, func, bound = found
         consts = _module_strings(self.tree(home))
-        params = [a.arg for a in func.args.posonlyargs + func.args.args][1 if method else 0 :]
+        params = [a.arg for a in func.args.posonlyargs + func.args.args][bound:]
         return frozenset(
             i
             for i, param in enumerate(params)
@@ -765,30 +770,37 @@ class Repo:
             return False
         func = call.func
         if isinstance(func, ast.Name):
-            name, method = func.id, False
-        elif (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "self"
-        ):
-            name, method = func.attr, True
+            name, receiver = func.id, None
+            found = self._find_def(rel, name)
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            name, receiver = func.attr, func.value.id
+            found = self._find_method(rel, name, stmt.lineno, receiver)
         else:
             return False
-        found = self._find_method(rel, name, stmt.lineno) if method else self._find_def(rel, name)
         # An async function's body runs only when its call is awaited.
         if found is None or (isinstance(found[1], ast.AsyncFunctionDef) and not awaited):
             return False
         for direct in (True, False):
-            checked = self.raiser(rel, name, ctx.cwe, depth, direct, stmt.lineno if method else 0)
+            if receiver is None:
+                checked = self.raiser(rel, name, ctx.cwe, depth, direct)
+            else:
+                checked = self.raiser(rel, name, ctx.cwe, depth, direct, stmt.lineno, receiver)
             if any(i < len(call.args) and _checked_arg(call.args[i], ctx, direct) for i in checked):
                 return True
         return False
 
-    def _find_method(self, rel: str, name: str, line: int) -> tuple[str, ast.FunctionDef] | None:
-        """For a call `self.name(...)` on `line` of `rel`, the undecorated `def name`
-        in the class whose method holds the call. One the class inherits is not
-        looked for, and a subclass may override it, so a check found there holds
-        for this class's own instances."""
+    def _find_method(
+        self, rel: str, name: str, line: int, receiver: str = "self"
+    ) -> tuple[str, ast.FunctionDef, int] | None:
+        """For a call `receiver.name(...)` on `line` of `rel`, the `def name` in the
+        class whose method holds the call, and how many of its parameters the call
+        binds before its own arguments. The receiver is self or cls, or the class by
+        name. `self.name()` reaches a plain method (self binds the first parameter);
+        any of them reaches a @classmethod (cls binds it) or a @staticmethod (nothing
+        does). Another decorator, or a plain method called on cls or the class, is not
+        followed: the arguments would not land where the body expects them. One the
+        class inherits is not looked for, and a subclass may override it, so a check
+        found there holds for this class's own instances."""
         tree = self.tree(rel)
         classes = [
             n
@@ -797,14 +809,21 @@ class Repo:
         ]
         if not classes:
             return None
-        found = [
-            s
-            for s in max(classes, key=lambda c: c.lineno).body
-            if isinstance(s, _FUNCS) and s.name == name
-        ]
-        if len(found) != 1 or found[0].decorator_list:
+        owner = max(classes, key=lambda c: c.lineno)
+        if receiver not in ("self", "cls", owner.name):
             return None
-        return rel, found[0]
+        found = [s for s in owner.body if isinstance(s, _FUNCS) and s.name == name]
+        if len(found) != 1:
+            return None
+        decorators = found[0].decorator_list
+        if not decorators:
+            return (rel, found[0], 1) if receiver == "self" else None
+        kind = (
+            decorators[0].id if len(decorators) == 1 and isinstance(decorators[0], ast.Name) else ""
+        )
+        if kind not in ("classmethod", "staticmethod") or _top_bindings(tree, kind):
+            return None  # another decorator, or a module that rebinds the builtin
+        return rel, found[0], 1 if kind == "classmethod" else 0
 
     def _find_def(self, rel: str, name: str) -> tuple[str, ast.FunctionDef] | None:
         """The module-level `def name` that `name` means in `rel`: one there, or
@@ -1862,8 +1881,8 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
     names = ctx.names
     if ctx.cwe == "CWE-601" and _relative_path(test, ctx):
         return "relative"
-    if ctx.cwe == "CWE-22" and _no_separators(test, ctx):
-        return "separator"
+    if ctx.cwe == "CWE-22" and (_no_separators(test, ctx) or _no_climb(test, ctx)):
+        return "separator"  # either way a value that cannot climb, wherever it is joined
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
         # `if p != base and not p.startswith(base + os.sep): exit`: afterwards p is
         # the base itself, or passed the check against it.
@@ -2293,6 +2312,94 @@ def _no_separators(test: ast.expr, ctx: _Ctx) -> bool:
         ):
             seen.setdefault(fact.func.value.id, set()).add("..")
     return any(found == {"/", "\\", ".."} for found in seen.values())
+
+
+# Path classes whose is_absolute() and parts follow the platform's own rules, so they
+# see "\\" as a separator on Windows. PurePosixPath does not.
+_NATIVE_PATHS = frozenset({"Path", "PurePath", "pathlib.Path", "pathlib.PurePath"})
+
+
+def _no_climb(test: ast.expr, ctx: _Ctx) -> bool:
+    """Exiting on `test` leaves ".." out of x and x relative: a path that may name a
+    subfolder but cannot climb out of what it is joined onto (`if os.path.isabs(p) or
+    ".." in p: raise`). ".." must be out of the text, or out of Path(x).parts, which
+    splits on both separators. Relative must hold for "\\" as well as "/":
+    os.path.isabs(x), Path(x).is_absolute(), or x.startswith of both. One missing half
+    lets "../x", "/etc/passwd" or, on Windows, "\\srv\\x" through."""
+    no_dots: set[str] = set()
+    not_rooted: dict[str, set[str]] = {}
+    for fact, value in _facts(test, False):
+        if value:
+            continue
+        name = _dotdot_subject(fact, ctx)
+        if name:
+            no_dots.add(name)
+            continue
+        name, prefixes = _rooted_subject(fact, ctx)
+        if name:
+            not_rooted.setdefault(name, set()).update(prefixes)
+    return any(not_rooted.get(name, set()) >= {"/", "\\"} for name in no_dots)
+
+
+def _native_path_of(expr: ast.expr, ctx: _Ctx) -> str | None:
+    """x, for `Path(x)` or another native path class called on a name of ctx's."""
+    if (
+        isinstance(expr, ast.Call)
+        and _dotted(expr.func) in _NATIVE_PATHS
+        and len(expr.args) == 1
+        and not expr.keywords
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id in ctx.names
+    ):
+        return expr.args[0].id
+    return None
+
+
+def _dotdot_subject(fact: ast.expr, ctx: _Ctx) -> str | None:
+    """x, for `".." in x` or `".." in Path(x).parts`."""
+    if not (
+        isinstance(fact, ast.Compare)
+        and len(fact.ops) == 1
+        and isinstance(fact.ops[0], ast.In)
+        and isinstance(fact.left, ast.Constant)
+        and fact.left.value == ".."
+    ):
+        return None
+    where = fact.comparators[0]
+    if isinstance(where, ast.Name) and where.id in ctx.names:
+        return where.id
+    if isinstance(where, ast.Attribute) and where.attr == "parts":
+        return _native_path_of(where.value, ctx)
+    return None
+
+
+def _rooted_subject(fact: ast.expr, ctx: _Ctx) -> tuple[str | None, set[str]]:
+    """(x, the roots it rules out) for os.path.isabs(x) and Path(x).is_absolute(),
+    which rule out both, or x.startswith of "/", "\\" or a tuple of them."""
+    both = {"/", "\\"}
+    if not isinstance(fact, ast.Call) or fact.keywords:
+        return None, set()
+    func = fact.func
+    if _dotted(func) == "os.path.isabs" and len(fact.args) == 1:
+        arg = fact.args[0]
+        return (
+            (arg.id, both) if isinstance(arg, ast.Name) and arg.id in ctx.names else (None, set())
+        )
+    if isinstance(func, ast.Attribute) and func.attr == "is_absolute" and not fact.args:
+        name = _native_path_of(func.value, ctx)
+        return (name, both) if name else (None, set())
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "startswith"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in ctx.names
+        and len(fact.args) == 1
+    ):
+        arg = fact.args[0]
+        choices = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+        prefixes = {_str_value(c, ctx.consts) for c in choices}
+        return func.value.id, prefixes & both
+    return None, set()
 
 
 def _imports(tree: ast.Module, packages: tuple[str, ...]) -> bool:
@@ -2833,7 +2940,9 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
             if (
                 kind
                 and len(stmt["blocks"]) == 1
-                and not any(n == var and line <= at <= stmt["end"] for n, at, _ in func["stores"])
+                and not any(
+                    n == _ir_root(var) and line <= at <= stmt["end"] for n, at, _ in func["stores"]
+                )
                 and not _ir_may_leave(stmt["blocks"][0])
             ):
                 out.append(
@@ -2993,7 +3102,30 @@ def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
         return None
     var = in_sink.pop()
     on_flow = any(step.file == sink.file and step.snippet == var for step in flow[:-1])
-    return var if on_flow or text.strip() == var else None
+    if not (on_flow or text.strip() == var):
+        return None
+    # A struct or object read only as one field (`req.ID`) is that field: a check on
+    # req.ID then covers the sink, and one on another field does not.
+    fields = set()
+    for m in _IDENT.finditer(text):
+        i = m.start()
+        if m.group() != var or (text[i - 1 : i] == "." and text[max(0, i - 3) : i] != "..."):
+            continue
+        field = _IR_FIELD.match(text, m.end())
+        fields.add(field.group(1) if field else None)
+    if len(fields) == 1 and None not in fields:
+        return f"{var}.{fields.pop()}"
+    return var
+
+
+# `.name` after a variable, not a method call (`req.Validate()` uses all of req).
+_IR_FIELD = re.compile(r"\s*\.\s*([A-Za-z_$][\w$]*)(?![\w$]*\s*\()")
+
+
+def _ir_root(name: str) -> str:
+    """The variable a name (_ir_sink_var's `req.ID`) is stored through: a store to
+    req changes req.ID."""
+    return name.split(".", 1)[0]
 
 
 def _ir_dominating(block: list[dict], sink_line: int) -> tuple[bool, list[dict]]:
@@ -3039,7 +3171,7 @@ def _ir_reassigned(func: dict, name: str, after: int, until: int) -> bool:
         func["by_name"] = {}
         for n, line, nested in func["stores"]:
             func["by_name"].setdefault(n, []).append((line, nested))
-    stores = func["by_name"].get(name)
+    stores = func["by_name"].get(_ir_root(name))
     if not stores:
         return False
     end = until
@@ -3094,20 +3226,18 @@ class _IrCtx:
 def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None:
     """The kind of closed check that `test` being true (false when negated)
     proves the tainted value passed, or None. A conjunction proves what any of
-    its parts proves; a disjunction proves nothing."""
+    its parts proves; a disjunction proves a check only when each of its parts does
+    (`!p.startsWith(BASE + sep) && p !== BASE` failing leaves p under BASE or BASE)."""
     if not test:
         return None
     if "not" in test:
         return _passes(test["not"], ctx, not negated)
     for op, conjunction in (("and", True), ("or", False)):
         if op in test:
-            if conjunction == negated:
-                return None
-            for part in test[op]:
-                kind = _passes(part, ctx, negated)
-                if kind:
-                    return kind
-            return None
+            kinds = [_passes(part, ctx, negated) for part in test[op]]
+            if conjunction != negated:
+                return next((k for k in kinds if k), None)
+            return kinds[0] if kinds and all(kinds) else None
     return None if negated else _ir_leaf(test, ctx)
 
 
@@ -3294,6 +3424,27 @@ def _go_qual(call) -> tuple[str | None, str] | None:
 
 def _go_args(call) -> list:
     return _named(call.child_by_field_name("arguments"))
+
+
+# Calls that fill what their pointer argument points to before they return and keep
+# no copy of the pointer: encoding/json, xml, yaml and gob Decode and Unmarshal,
+# database/sql Scan, and the request binders of gin, echo and fiber.
+_GO_DECODES_INTO = frozenset(
+    {"Decode", "Unmarshal", "Scan", "Bind", "BindJSON", "BindQuery", "BindUri", "BindHeader"}
+    | {"ShouldBind", "ShouldBindJSON", "ShouldBindQuery", "ShouldBindUri", "ShouldBindHeader"}
+    | {"BindWith", "ShouldBindWith", "BodyParser", "QueryParser", "ParamsParser"}
+)
+
+
+def _go_decodes_into(amp) -> bool:
+    """`&x` is an argument, as it is, of a call in _GO_DECODES_INTO."""
+    args = amp.parent
+    call = args.parent if args is not None and args.type == "argument_list" else None
+    if call is None or call.type != "call_expression":
+        return False
+    fn = call.child_by_field_name("function")
+    name = fn.child_by_field_name("field") if fn.type == "selector_expression" else fn
+    return name is not None and _gtext(name) in _GO_DECODES_INTO
 
 
 def _go_root(node) -> str | None:
@@ -3519,10 +3670,11 @@ class _GoFile:
                 alias = node.child_by_field_name("alias")
                 stores += [[_gtext(n), line, nested] for n in _named(alias)]
             elif kind == "unary_expression" and _gtext(node.child_by_field_name("operator")) == "&":
-                # A pointer to x lets any later write through it change x.
+                # A pointer to x lets any later write through it change x, unless it
+                # is handed to a decoder, which fills x before it returns.
                 root = _go_root(node.child_by_field_name("operand"))
                 if root:
-                    stores.append([root, line, True])
+                    stores.append([root, line, nested or not _go_decodes_into(node)])
             elif kind == "for_statement":
                 loops.append([line, node.end_point[0] + 1])
             elif kind == "goto_statement":
@@ -3777,9 +3929,12 @@ class _GoFile:
             return _GoFile._subject(_named(node)[0])
         if node.type == "selector_expression":
             operand = node.child_by_field_name("operand")
-            if operand.type == "identifier" and _gtext(node.child_by_field_name("field")) == "Host":
+            if operand.type != "identifier":
+                return None
+            field = _gtext(node.child_by_field_name("field"))
+            if field == "Host":
                 return {"name": _gtext(operand), "host": "prop"}
-            return None
+            return {"name": f"{_gtext(operand)}.{field}"}  # one field (_ir_sink_var)
         if node.type != "call_expression":
             return None
         args = _go_args(node)

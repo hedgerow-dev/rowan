@@ -795,6 +795,10 @@ sources:
       modeled (smolagents, skops, kserve). A repo id that is a string literal,
       or a constant Opengrep can resolve to one, is pinned by the author and
       is not matched; an f-string that interpolates a name is.
+    assumes: >
+      the Hub repo id is chosen by someone other than whoever runs the program. It is
+      often the operator's own command-line flag or config value; a name taken from a
+      request or tool call is its own finding from that source.
     opengrep:
       patterns:
         - pattern-either:

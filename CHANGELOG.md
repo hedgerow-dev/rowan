@@ -12,6 +12,48 @@
   through a local), values that are not constants, `**` spreads, the key used outside
   the lookup, and the value reassigned after it.
 
+- **More checks recognized as guards** (fewer false positives, each with near-miss
+  cases that stay reported):
+  - Python: a check helper called as a statement on `cls`, on `self` or on the class
+    by name now counts when it is a `@classmethod` or `@staticmethod`, not only a
+    plain method on `self`.
+  - Python: "relative and no `..`" (`if os.path.isabs(p) or ".." in p: raise`, or
+    `Path(p).is_absolute()` and `".." in Path(p).parts`). Absolute must be ruled out
+    for `\` as well as `/`, as for the separator check, so `p.startswith("/")` alone
+    is still no guard.
+  - TypeScript: a prefix or base built from other constants when the module loads
+    (`const PREFIX = ROOT + path.sep`, `` `${ROOT}/` ``).
+  - TypeScript and Go: equality to a constant is a one-element allow-list, and an
+    "or" holds when each part does, so `!p.startsWith(PREFIX) && p !== ROOT` guards.
+  - TypeScript and Go: a check on one field (`req.ID`, `body.id`) guards a sink that
+    reads only that field. In Go a struct decoded with `json.Decode(&req)`,
+    `Unmarshal`, `Scan` or a gin, echo or fiber binder before the check is written
+    only during that call; any other `&req` may be written later, so it is not.
+  - Go: `filepath.Join(base, filepath.Clean("/" + x))` is a sanitizer
+    (`go-filepath-clean-rooted`). Cleaning a rooted path drops every `..`. Used on
+    its own, as the base, or with `path.Clean`, it is not.
+
+- **Test, example, script and docs code is rated Low at most.** A flow whose every file
+  is in such a folder (`tests`, `examples`, `samples`, `demos`, `docs`, `scripts`,
+  `benchmarks` and kin, at any depth) or in a file named as a test (`test_x.py`,
+  `x_test.go`, `x.test.ts`) keeps its base severity but is capped at Low, and the text
+  report says why. One shipped file on the flow keeps the full rating, and
+  `--fail-on high` no longer fails on the rest.
+
+- **Flows from a downloaded Hub model are one level down** (`source-chooser`
+  assumption). A source spec may now say what Rowan assumes about who chooses its
+  value (`assumes:`), and every flow from it carries that as an assumption at its
+  source line. The Hugging Face Hub download source has one: a repo id that is not a
+  literal is usually the operator's own flag or config value, so loading that model is
+  High, not Critical. A repo id from a request or tool call is still its own Critical
+  finding from that source.
+
+- **Fix**: a large repo no longer goes unanalyzed when one Opengrep run hits the time
+  limit. The in-file pass gave every file to one run (the list was split only at 100 KB
+  of paths), so a run that ran past 600 s lost every file and the scan exited 2 with
+  "no file was analyzed". In-file runs now hold 500 files at most, and a timed-out run loses
+  only its own. `rowan scan --timeout SECONDS` sets the time limit (default 600).
+
 - **Auth skipped while its secret is unset** (route permission check, CWE-306, rule
   `py-auth-skipped-when-secret-unset`): an auth check that lets every request through
   when its key or secret is not configured, where that secret ships empty, so the app

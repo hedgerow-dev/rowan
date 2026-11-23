@@ -77,6 +77,10 @@ class Source(_Spec):
     language: Text
     reason: Text
     opengrep: Pattern
+    # What a flow from this source takes on trust about who chooses its value, when that
+    # depends on how the program is run (a model name that is usually the operator's own
+    # flag). Each flow from it then carries it as an assumption, one level down.
+    assumes: Text | None = None
 
 
 class Sanitizer(_Spec):

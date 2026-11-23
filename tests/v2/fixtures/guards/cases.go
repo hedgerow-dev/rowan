@@ -6,6 +6,7 @@
 package cases
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,12 @@ var shadowedHosts = map[string]bool{"a.example": true}
 var ExportedHosts = map[string]bool{"a.example": true}
 var nameRE = regexp.MustCompile(`^[a-z]{1,20}$`)
 var looseRE = regexp.MustCompile(`[a-z]+`)
+var idRE = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+type createReq struct {
+	ID   string
+	Name string
+}
 var rootDir = "/srv/data"
 
 func init() {
@@ -204,6 +211,34 @@ func (s *Server) guarded_method(host string) {
 }
 
 // Not guards: kept.
+
+// A check on one field of a request struct guards a sink that reads only that
+// field, also after the body was decoded into the struct.
+
+func guarded_path_regex_on_field(req createReq) {
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID+".yaml")) // sink: filepath.Join(baseDir, req.ID+".yaml")
+}
+
+func guarded_path_field_after_decode(req createReq, r *http.Request) {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return
+	}
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func guarded_cmd_field_after_unmarshal(req createReq, data []byte) {
+	_ = json.Unmarshal(data, &req)
+	if !nameRE.MatchString(req.Name) {
+		return
+	}
+	exec.Command("ls", req.Name) // sink: req.Name
+}
 
 func kept_path_prefix_without_separator(name string) {
 	// filepath.Join(baseDir, "../data-evil/x") is "/srv/data-evil/x", which passes.
@@ -529,4 +564,61 @@ func kept_url_scheme_only(raw string) {
 		return
 	}
 	http.Get(raw) // sink: raw
+}
+
+
+func kept_path_regex_on_other_field(req createReq) {
+	if !idRE.MatchString(req.Name) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func kept_path_field_sink_reads_two_fields(req createReq) {
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID, req.Name)) // sink: filepath.Join(baseDir, req.ID, req.Name)
+}
+
+func kept_path_field_reassigned(req createReq, other string) {
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	req.ID = other
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func kept_path_field_pointer_escapes(req createReq) {
+	// fill may keep the pointer and write the field later.
+	fill(&req)
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func kept_path_field_decoded_after_check(req createReq, r *http.Request) {
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func kept_path_field_decoded_in_closure(req createReq, r *http.Request) {
+	// The closure may run, and decode again, after the check.
+	refill := func() { _ = json.NewDecoder(r.Body).Decode(&req) }
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	refill()
+	os.Remove(filepath.Join(baseDir, req.ID)) // sink: filepath.Join(baseDir, req.ID)
+}
+
+func kept_path_field_and_method_call(req createReq) {
+	if !idRE.MatchString(req.ID) {
+		return
+	}
+	os.Remove(filepath.Join(baseDir, req.ID, req.Path())) // sink: filepath.Join(baseDir, req.ID, req.Path())
 }

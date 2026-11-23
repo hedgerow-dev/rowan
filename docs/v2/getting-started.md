@@ -53,6 +53,7 @@ The scan reads your files. It does not run your project's code, unless you pass 
 | `--no-authz` | Skip the web route permission check, which is on by default ([section 7](#7-what-rowan-covers-today)). Its findings are pattern matches, medium at most. |
 | `--more-checks` | Also run the setting checks still being measured on real code: literal signing keys, secrets compared with `==`, tokens in URLs, CSRF protection turned off and user records sent whole. Medium at most. |
 | `--jobs N` | CPU cores to use (default 6, about 1 GB each on a large repo). Lower it on small machines. |
+| `--timeout SECONDS` | Time limit for each analysis pass (default 600). Raise it for a large repo on a slow machine. |
 
 Exit codes: 0 scan finished, 1 `--fail-on` matched, 2 error (bad arguments, the engine failed, or no file could be analyzed; the report
 is still written).
@@ -156,6 +157,14 @@ lists them. Where input comes from (`source` in JSON): `http_input` (web request
 assumption lowers it by one level. Pattern-only evidence is capped at Medium.
 So a High or Critical always rests on computed evidence. An exploit-confirmed
 finding keeps its full base severity: the live run showed the path exists.
+A flow whose every file is test, example, script or docs code is capped at Low,
+whatever its evidence: a folder on its path is `tests`, `test`, `testing`,
+`__tests__`, `e2e`, `examples`, `samples`, `demos`, `docs`, `scripts` or `benchmarks`
+(singular, or with a suffix such as `sample-app`), or the file is named as a test
+(`test_x.py`, `x_test.py`, `x_test.go`, `conftest.py`, `x.test.ts`, `x.spec.js`). That
+code runs in development, CI or a reader's copy, not in what the project ships. The
+text report says so under the finding. One shipped file on the flow keeps the full
+rating.
 
 **Assumptions** are things the analysis took on trust. From
 `rowan scan tests/v2/fixtures/crossfile_ts/name_match -f json`, trimmed:
@@ -177,8 +186,12 @@ finding keeps its full base severity: the live run showed the path exists.
 
 The compiler could not prove which function `impl.runIt` is, so Rowan matched
 it by name. That guess lowers the finding from Critical to High. The other
-kind is `store-key-match`: a read from a store was paired with an earlier
-write by its key.
+kinds are `store-key-match`, a read from a store paired with an earlier write by
+its key, and `source-chooser`, a flow from a source whose spec says who chooses its
+value depends on how the program is run. A Hugging Face Hub download whose repo id
+is not a literal is one: the id is often the operator's own flag, so a flow from it
+is one level down. A repo id taken from a request or a tool call is also its own
+finding from that source, at full severity.
 
 **The flow** lists each step (`source`, `propagate`, `sanitizer`, `sink`) with file, line
 and snippet; read it top to bottom to check the finding. The `id` leaves out line numbers,

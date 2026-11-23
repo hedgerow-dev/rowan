@@ -47,6 +47,7 @@ import yaml
 from rowan2 import __version__
 from rowan2.rules import OPENGREP_LANGUAGES, BugClass, Check, RuleSet, _NoAliasDumper, generate
 from rowan2.schema import (
+    Assumption,
     EvidenceTier,
     Finding,
     FlowStep,
@@ -85,6 +86,10 @@ ROOT_SKIP_DIRS = frozenset({"build", "dist"})
 # macOS and can be as low as 128 KiB on Linux. Runs are independent (no inter-file
 # analysis), so splitting the list does not change the results.
 ARGV_BYTES = 100_000
+# Files per in-file run, too: a run that hits the time limit loses all of its files, so a
+# whole repo in one run went unanalyzed for one slow stretch. Each run costs a few seconds
+# of startup from the same time limit, so the cap is not lower.
+MAX_BATCH_FILES = 500
 MAX_TARGET_BYTES = 1_000_000
 # A Python file whose syntax tree nests deeper is not analyzed (_too_deep).
 MAX_AST_DEPTH = 200
@@ -361,13 +366,13 @@ def _generated_java(root: Path, rel: str) -> bool:
     return False
 
 
-def _batches(files: list[str]) -> list[list[str]]:
-    """Consecutive runs of `files` whose paths fit in ARGV_BYTES."""
+def _batches(files: list[str], max_files: int | None = None) -> list[list[str]]:
+    """Consecutive runs of `files` whose paths fit in ARGV_BYTES, max_files at most."""
     batches: list[list[str]] = []
     size = 0
     for f in files:
         n = len(f.encode("utf-8")) + 1
-        if not batches or size + n > ARGV_BYTES:
+        if not batches or size + n > ARGV_BYTES or len(batches[-1]) == max_files:
             batches.append([])
             size = 0
         batches[-1].append(f)
@@ -858,7 +863,7 @@ def scan(
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
         rules_file = Path(tmp) / "rules.yaml"
         rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches(misses):
+        for batch in _batches(misses, MAX_BATCH_FILES):
             left = deadline - time.monotonic()
             try:
                 out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
@@ -938,3 +943,96 @@ def scan(
         coverage=coverage,
         findings=findings,
     )
+
+
+def with_source_assumptions(
+    root: Path, ruleset: RuleSet, findings: list[Finding], timeout: int
+) -> list[Finding]:
+    """Each flow that starts at a source whose spec `assumes` something (rules.Source)
+    gets that as a "source-chooser" assumption at its source line, which lowers its
+    severity one level. Opengrep's rules join the sources of a kind into one, so which
+    spec matched is found again here, with the specs' own patterns, in the files the
+    flows start in. A flow that already has the assumption is left as it is."""
+    specs = [s for s in ruleset.sources if s.assumes]
+    starts: dict[str, set[str]] = {}  # spec id -> files flows of its kind and language start in
+    for f in findings:
+        first = f.flow[0]
+        for spec in specs:
+            if (
+                f.source_kind == spec.kind
+                and first.kind == StepKind.source
+                and first.file.endswith(EXTENSIONS[spec.language])
+            ):
+                starts.setdefault(spec.id, set()).add(first.file)
+    binary = find_opengrep()
+    if not starts or binary is None:
+        return findings
+    rules = [
+        {
+            "id": f"assume.{spec.id}",
+            "languages": list(OPENGREP_LANGUAGES[spec.language]),
+            "severity": "INFO",
+            "message": spec.id,
+            "metadata": {"rowan_source": spec.id},
+            # A search rule takes no taint options (crossfile._kind_rules does the same).
+            "pattern-either": [
+                {k: v for k, v in spec.opengrep.items() if k not in ("by-side-effect", "exact")}
+            ],
+        }
+        for spec in specs
+        if spec.id in starts
+    ]
+    files = sorted(set().union(*starts.values()))
+    matches: list[tuple[str, str, tuple[int, int], tuple[int, int]]] = []
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix="rowan2_assume_") as tmp:
+        rules_file = Path(tmp) / "rules.yaml"
+        rules_file.write_text(
+            yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True), encoding="utf-8"
+        )
+        for batch in _batches(files):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return findings  # unknown which spec matched: nothing is assumed
+            try:
+                out = _run(binary, rules_file, root, batch, left, 1)
+            except subprocess.TimeoutExpired:
+                return findings
+            for r in out.get("results", []):
+                start, end = r["start"], r["end"]
+                matches.append(
+                    (
+                        r["extra"]["metadata"]["rowan_source"],
+                        r["path"],
+                        (start["line"], start.get("col", 0)),
+                        (end["line"], end.get("col", 0)),
+                    )
+                )
+    by_id = {spec.id: spec for spec in specs}
+    out_findings = []
+    for f in findings:
+        first = f.flow[0]
+        at = (first.line, first.column if first.column is not None else 0)
+        spec = next(
+            (
+                by_id[sid]
+                for sid, path, start, end in matches
+                if path == first.file
+                and f.source_kind == by_id[sid].kind
+                and (
+                    start <= at <= end if first.column is not None else start[0] <= at[0] <= end[0]
+                )
+            ),
+            None,
+        )
+        if spec is None or any(a.kind == "source-chooser" for a in f.assumptions):
+            out_findings.append(f)
+            continue
+        detail = " ".join(spec.assumes.split())
+        assumption = Assumption(
+            kind="source-chooser", file=first.file, line=first.line, detail=detail
+        )
+        out_findings.append(
+            Finding(**{**f.model_dump(), "assumptions": [*f.assumptions, assumption]})
+        )
+    return out_findings

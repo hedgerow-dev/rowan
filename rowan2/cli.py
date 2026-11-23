@@ -65,6 +65,10 @@ def _text(result: ScanResult, note: str | None = None) -> str:
         lines.extend(
             textwrap.wrap(_one_line(f.message), 86, initial_indent="  ", subsequent_indent="  ")
         )
+        if f.in_unshipped_code:
+            lines.append(
+                "  Rated low at most: the flow is only test, example, script or docs code."
+            )
         if f.assumptions:
             n = len(f.assumptions)
             lines.append(
@@ -222,6 +226,14 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed.""
     show_default=True,
     help="CPU cores to use. Lower it on small machines (about 1 GB each on a large repo).",
 )
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    metavar="SECONDS",
+    default=600,
+    show_default=True,
+    help="Time limit for each analysis pass. Raise it for a large repo on a slow machine.",
+)
 @click.option("--no-cache", is_flag=True, help="Ignore saved results and redo everything.")
 def scan(
     path: Path,
@@ -231,6 +243,7 @@ def scan(
     python: Path | None,
     no_cache: bool,
     jobs: int,
+    timeout: int,
     base: str | None,
     sca: bool,
     authz: bool,
@@ -250,6 +263,7 @@ def scan(
             path,
             load_rules(opt_in=more_checks),
             python,
+            timeout=timeout,
             cache=not no_cache,
             sca=sca,
             authz=authz,

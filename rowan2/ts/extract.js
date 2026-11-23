@@ -116,6 +116,9 @@ function guardFile(sf) {
   const consts = new Map(); // module-level const -> string value, or null
   const colls = new Set(); // module-level consts holding an array or Set of literals
   const regexes = new Map(); // module-level consts holding a regex literal -> [pattern, flags]
+  // Each module-level const's initializer, so a base built from constants when the module
+  // loads (`const PREFIX = ROOT + path.sep`) is read through like a literal.
+  const constInits = new Map();
   for (const st of sf.statements) {
     if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
     // An exported array, Set or regex can be changed by any importer.
@@ -124,6 +127,7 @@ function guardFile(sf) {
       if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue;
       const init = unwrap(d.initializer);
       consts.set(d.name.text, literalString(init));
+      constInits.set(d.name.text, init);
       if (exported) continue;
       if (literalCollection(init)) colls.add(d.name.text);
       if (ts.isRegularExpressionLiteral(init)) regexes.set(d.name.text, splitRegex(init.text));
@@ -228,6 +232,10 @@ function guardFile(sf) {
       if (ts.isIdentifier(of)) return { name: of.text, host: "prop" };
       if (urlOf(of) !== null && urlOf(of) !== "") return { name: urlOf(of), host: "direct" };
     }
+    // One property of a name (`body.id`): guards a sink that reads only it (_ir_sink_var).
+    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+      return { name: `${unwrap(e.expression).text}.${e.name.text}` };
+    }
     return null;
   }
 
@@ -238,20 +246,28 @@ function guardFile(sf) {
     return args.length === 1 && ts.isIdentifier(unwrap(args[0])) ? unwrap(args[0]).text : "";
   }
 
-  function stringValue(e, scope) {
+  // How many consts deep a value is read through; a cycle stops here too.
+  const CONST_DEPTH = 8;
+  const MODULE_SCOPE = new Set();
+
+  function stringValue(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
     if (isSep(e)) return "/"; // as a value only to tell a bare separator from a base
-    if (ts.isIdentifier(e)) return constName(e.text, scope) ? consts.get(e.text) : null;
+    if (ts.isIdentifier(e)) {
+      if (!constName(e.text, scope)) return null;
+      if (consts.get(e.text) !== null || depth >= CONST_DEPTH) return consts.get(e.text);
+      return stringValue(constInits.get(e.text), MODULE_SCOPE, depth + 1);
+    }
     if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-      const left = stringValue(e.left, scope);
-      const right = stringValue(e.right, scope);
+      const left = stringValue(e.left, scope, depth);
+      const right = stringValue(e.right, scope, depth);
       return left !== null && right !== null ? left + right : null;
     }
     if (ts.isTemplateExpression(e)) {
       let s = e.head.text;
       for (const span of e.templateSpans) {
-        const v = stringValue(span.expression, scope);
+        const v = stringValue(span.expression, scope, depth);
         if (v === null) return null;
         s += v + span.literal.text;
       }
@@ -278,17 +294,20 @@ function guardFile(sf) {
     return isSep(e);
   }
 
-  function endsWithSep(e, scope) {
+  function endsWithSep(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-      return isConst(e.left, scope) && endsWithSep(e.right, scope);
+      return isConst(e.left, scope) && endsWithSep(e.right, scope, depth);
     }
     if (isSep(e)) return true;
     if (ts.isTemplateExpression(e)) {
       if (!isConst(e, scope)) return false;
       const last = e.templateSpans[e.templateSpans.length - 1];
       if (/[/\\]$/.test(last.literal.text)) return true;
-      return last.literal.text === "" && endsWithSep(last.expression, scope);
+      return last.literal.text === "" && endsWithSep(last.expression, scope, depth);
+    }
+    if (ts.isIdentifier(e) && constName(e.text, scope) && consts.get(e.text) === null) {
+      return depth < CONST_DEPTH && endsWithSep(constInits.get(e.text), MODULE_SCOPE, depth + 1);
     }
     return /[/\\]$/.test(stringValue(e, scope) ?? "");
   }
@@ -324,6 +343,12 @@ function guardFile(sf) {
           else if (urlOf(url)) s = { name: urlOf(url), host: "direct" };
           if (s === null) return null;
           const leaf = { scheme: s };
+          return equal ? leaf : { not: leaf };
+        }
+        // Equal to a constant: a one-element allow-list.
+        const s = ts.isIdentifier(of) || ts.isPropertyAccessExpression(of) ? subject(of) : null;
+        if (s !== null && isConst(kind, scope)) {
+          const leaf = { member: true, s };
           return equal ? leaf : { not: leaf };
         }
       }
