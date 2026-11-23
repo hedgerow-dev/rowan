@@ -86,6 +86,16 @@ def test_text_lists_one_line_per_finding():
     assert result.stdout.rstrip().endswith("(2 critical). Each is a lead to check.")
 
 
+@needs_opengrep
+def test_text_says_why_example_code_is_rated_low(tmp_path):
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples" / "app.py").write_text(VULNERABLE.read_text(encoding="utf-8"))
+    result = _run("scan", str(tmp_path), "-f", "text", "--fail-on", "high")
+    assert result.exit_code == 0, result.stderr  # nothing above low, so no failure
+    assert "LOW       examples/app.py:" in result.stdout
+    assert "only test, example, script or docs code" in result.stdout
+
+
 def test_missing_path_exits_2(tmp_path):
     assert _run("scan", str(tmp_path / "nope")).exit_code == 2
 
@@ -295,3 +305,17 @@ def test_authz_is_on_by_default_and_no_authz_turns_it_off(tmp_path, monkeypatch)
     for args in ([], ["--authz"], ["--no-authz"]):
         assert _run("scan", str(tmp_path), *args).exit_code == 0
     assert seen == [True, True, False]
+
+
+def test_timeout_option_reaches_the_scan(tmp_path, monkeypatch):
+    # The 600 s default is too short for a large repo on a small machine.
+    from rowan2 import cli
+
+    _coverage_only(monkeypatch, parsed=1, failed=0)
+    stub = cli.run_scan
+    seen = []
+    monkeypatch.setattr(cli, "run_scan", lambda *a, **k: seen.append(k["timeout"]) or stub())
+    for args in ([], ["--timeout", "2400"]):
+        assert _run("scan", str(tmp_path), *args).exit_code == 0
+    assert seen == [600, 2400]
+    assert _run("scan", str(tmp_path), "--timeout", "0").exit_code == 2

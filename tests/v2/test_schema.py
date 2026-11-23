@@ -154,6 +154,91 @@ def test_severity_invariants_hold_for_every_combination():
                     assert tier != PATTERN
 
 
+def _flow_in(*files, base=S.critical, tier=TAINT):
+    """A finding whose flow runs through `files`, the last one holding the sink."""
+    steps = [
+        FlowStep(file=f, line=i + 1, snippet="x", kind=StepKind.propagate)
+        for i, f in enumerate(files[:-1])
+    ]
+    steps.append(FlowStep(file=files[-1], line=9, snippet="run(x)", kind=StepKind.sink))
+    return Finding(
+        rule="py.cmd-injection",
+        cwe="CWE-78",
+        base_severity=base,
+        evidence_tier=tier,
+        source_kind=SourceKind.tool_param,
+        flow=steps,
+        message="m",
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/test_app.py",
+        "pkg/tests/helpers.py",
+        "test/browser/proxy.mjs",
+        "src/__tests__/api.ts",
+        "e2e/login.ts",
+        "examples/server.py",
+        "packages/sample-app/sample_app/chat.py",
+        "demo_server/main.go",
+        "docs/content/server.py",
+        "scripts/release.js",
+        "benchmarks/load.py",
+        "app/test_views.py",
+        "app/views_test.py",
+        "pkg/handler_test.go",
+        "web/api.test.ts",
+        "web/api.spec.tsx",
+        "conftest.py",
+    ],
+)
+def test_a_flow_wholly_in_test_example_script_or_docs_code_is_capped_at_low(path):
+    f = _flow_in(path)
+    assert f.in_unshipped_code
+    assert f.severity == S.low
+    assert f.base_severity == S.critical  # the rule's own rating is kept
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/server.py",
+        "src/testing_utils_prod.py",  # a file, not a folder, named like one
+        "latest/handler.go",
+        "contest/app.py",
+        "docsgpt/api/upload.py",
+        "src/specs/routes.ts",
+        "pkg/attest.go",
+        "app/test.py",
+    ],
+)
+def test_shipped_paths_keep_their_severity(path):
+    f = _flow_in(path)
+    assert not f.in_unshipped_code
+    assert f.severity == S.critical
+
+
+def test_one_shipped_file_on_the_flow_keeps_the_severity():
+    """Test code that reaches a sink in the shipped package is still the package's bug."""
+    assert _flow_in("tests/test_app.py", "app/server.py").severity == S.critical
+    assert _flow_in("app/server.py", "tests/conftest.py").severity == S.critical
+    assert _flow_in("tests/test_app.py", "examples/demo.py").severity == S.low
+
+
+def test_the_cap_only_lowers():
+    assert _flow_in("tests/a.py", base=S.info).severity == S.info
+    assert _flow_in("tests/a.py", base=S.medium, tier=PATTERN).severity == S.low
+
+
+def test_the_cap_holds_for_a_confirmed_exploit():
+    """A live run proves the path exists, not that anything ships it."""
+    data = _flow_in("examples/app.py").model_dump()
+    data.update(evidence_tier=CONFIRMED, validation=confirmed_by())
+    assert Finding(**data).severity == S.low
+
+
 def test_severity_rejects_negative_assumptions():
     with pytest.raises(ValueError):
         derive_severity(S.high, TAINT, -1)

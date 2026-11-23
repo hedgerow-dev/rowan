@@ -23,6 +23,27 @@
     (`go-filepath-clean-rooted`). Cleaning a rooted path drops every `..`. Used on
     its own, as the base, or with `path.Clean`, it is not.
 
+- **Test, example, script and docs code is rated Low at most.** A flow whose every file
+  is in such a folder (`tests`, `examples`, `samples`, `demos`, `docs`, `scripts`,
+  `benchmarks` and kin, at any depth) or in a file named as a test (`test_x.py`,
+  `x_test.go`, `x.test.ts`) keeps its base severity but is capped at Low, and the text
+  report says why. One shipped file on the flow keeps the full rating, and
+  `--fail-on high` no longer fails on the rest.
+
+- **Flows from a downloaded Hub model are one level down** (`source-chooser`
+  assumption). A source spec may now say what Rowan assumes about who chooses its
+  value (`assumes:`), and every flow from it carries that as an assumption at its
+  source line. The Hugging Face Hub download source has one: a repo id that is not a
+  literal is usually the operator's own flag or config value, so loading that model is
+  High, not Critical. A repo id from a request or tool call is still its own Critical
+  finding from that source.
+
+- **Fix**: a large repo no longer goes unanalyzed when one Opengrep run hits the time
+  limit. The in-file pass gave every file to one run (the list was split only at 100 KB
+  of paths), so a run that ran past 600 s lost every file and the scan exited 2 with
+  "no file was analyzed". In-file runs now hold 500 files at most, and a timed-out run loses
+  only its own. `rowan scan --timeout SECONDS` sets the time limit (default 600).
+
 - **Auth skipped while its secret is unset** (route permission check, CWE-306, rule
   `py-auth-skipped-when-secret-unset`): an auth check that lets every request through
   when its key or secret is not configured, where that secret ships empty, so the app

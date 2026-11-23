@@ -17,6 +17,7 @@ only accepted with a ``confirmed`` validation record attached.
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -146,6 +147,26 @@ def derive_severity(base: Severity, tier: EvidenceTier, n_assumptions: int) -> S
     return _SEVERITY_ORDER[rank]
 
 
+# Folders whose code a project runs in development, CI or a reader's copy, not in what
+# it ships: tests, examples and samples, demos, docs, scripts and benchmarks, named
+# alone or with a suffix (sample-app, examples_v2). A folder named for one word inside
+# another (latest, contest, docsgpt) is not one.
+_UNSHIPPED_DIR = re.compile(
+    r"(tests?|testing|__tests?__|e2e|examples?|samples?|demos?|docs?|scripts?|benchmarks?)"
+    r"([-_.].*)?",
+    re.IGNORECASE,
+)
+# Files named as tests by their language's own convention, wherever they sit.
+_TEST_FILE = re.compile(r"test_.+\.py|.+_test\.(py|go)|conftest\.py|.+\.(test|spec)\.[cm]?[jt]sx?")
+
+
+def unshipped(path: str) -> bool:
+    """Whether a repo path is test, example, script or docs code: a folder on it is
+    one of those, or the file is named as a test."""
+    *dirs, name = path.split("/")
+    return any(_UNSHIPPED_DIR.fullmatch(d) for d in dirs) or bool(_TEST_FILE.fullmatch(name))
+
+
 def fingerprint(
     rule: str, sink_file: str, sink_snippet: str, source_kind: SourceKind | None
 ) -> str:
@@ -224,6 +245,13 @@ class Finding(_Frozen):
     def sink(self) -> FlowStep:
         return self.flow[-1]
 
+    @property
+    def in_unshipped_code(self) -> bool:
+        """Every file on the flow is test, example, script or docs code (unshipped), so
+        severity is capped at low: the flow runs in development, CI or a reader's copy,
+        not in what the project ships. One shipped file on it keeps the full rating."""
+        return all(unshipped(step.file) for step in self.flow)
+
     @model_validator(mode="after")
     def _derive(self):
         if self.sink.kind != StepKind.sink:
@@ -236,8 +264,9 @@ class Finding(_Frozen):
             raise ValueError("exploit-confirmed findings need a confirmed validation record")
         derived = {
             "id": fingerprint(self.rule, self.sink.file, self.sink.snippet, self.source_kind),
-            "severity": derive_severity(
-                self.base_severity, self.evidence_tier, len(self.assumptions)
+            "severity": min(
+                derive_severity(self.base_severity, self.evidence_tier, len(self.assumptions)),
+                Severity.low if self.in_unshipped_code else Severity.critical,
             ),
             "assumptions": sorted(
                 self.assumptions, key=lambda a: (a.file, a.line, a.kind, a.detail)
