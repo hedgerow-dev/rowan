@@ -302,7 +302,9 @@ Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route 
 no login at all in a FastAPI or Flask app whose routes mostly require one; routes meant
 to be public (sign-in, health, docs) are left out. And a FastMCP server served over
 HTTP on a non-loopback host with no auth, or a custom write route on one whose handler
-checks no auth (custom routes are never behind the server's auth). These are pattern
+checks no auth (custom routes are never behind the server's auth). And an auth check that is skipped
+while its key or secret is not set, where that secret ships empty, so the app is open
+unless the operator sets it. These are pattern
 matches, so medium at most. The design is in [idor.md](idor.md).
 
 **Model files:** pickle, PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow and
