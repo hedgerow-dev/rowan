@@ -95,7 +95,7 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
 
 
 def _with_timeouts(result: ScanResult, timed: dict[str, int]) -> ScanResult:
-    """Each language's cross-file runs that hit the time limit (crossfile.counting_timeouts).
+    """Each language's cross-file runs that timed out or failed (crossfile.counting_timeouts).
     One walk covers TypeScript and JavaScript; its count goes to the first of them the
     scan has files in, so the counts add up to the runs that timed out."""
     coverage = dict(result.coverage)

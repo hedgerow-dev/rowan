@@ -959,3 +959,21 @@ def test_trace_span_gives_back_only_a_missing_parenthesis(tmp_path):
     assert span("m.py", 'f("""don\'t""", x)') == 'f("""don\'t""", x)'
     assert span("m.py", "x))") == "x))"  # no expression either way: left as given
     assert span("m.ts", "x || '').trim()") == "x || '').trim()"  # Python only
+
+
+def test_a_failed_opengrep_run_is_a_lost_run_not_a_failed_scan(tmp_path, monkeypatch):
+    # On a busy 8 GB host, opengrep exited 0 with no usable output partway through a
+    # cross-file walk, and the whole scan was thrown away. Like a timeout, it drops
+    # only that run.
+    def failed(*args):
+        raise opengrep.OpengrepRunError("opengrep exited 0: no result")
+
+    monkeypatch.setattr(opengrep, "_run", failed)
+    assert crossfile._run("opengrep", tmp_path, ["a.py"], [], 60) is None
+
+    def rejected(*args):
+        raise opengrep.OpengrepError("opengrep rejected the rules: bad rule")
+
+    monkeypatch.setattr(opengrep, "_run", rejected)
+    with pytest.raises(opengrep.OpengrepError):
+        crossfile._run("opengrep", tmp_path, ["a.py"], [], 60)

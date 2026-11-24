@@ -386,7 +386,7 @@ def check_flow(file: str, line: int) -> str:
             )
         if timed_out:  # issue #121: a timed-out run can drop a whole round of the walk
             answer += (
-                f" {timed_out} cross-file runs hit the time limit, so flows through calls"
+                f" {timed_out} cross-file runs hit the time limit or failed, so flows through calls"
                 " may be missing."
             )
     return _json(

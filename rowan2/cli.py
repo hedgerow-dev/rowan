@@ -80,7 +80,9 @@ def _text(result: ScanResult, note: str | None = None) -> str:
         if not (cov.files_parsed or cov.files_failed or cov.failed_files):
             continue  # nothing of this language in the scan
         timed_out = (
-            f", {cov.runs_timed_out} cross-file runs timed out" if cov.runs_timed_out else ""
+            f", {cov.runs_timed_out} cross-file runs timed out or failed"
+            if cov.runs_timed_out
+            else ""
         )
         lines.append(
             f"  {lang}: {cov.files_parsed} parsed, {cov.files_failed} failed or skipped, "
@@ -313,7 +315,7 @@ def scan(
     timed_out = sum(cov.runs_timed_out for cov in source)
     if timed_out:
         click.echo(
-            f"rowan: warning: {timed_out} cross-file runs hit the time limit, so findings "
+            f"rowan: warning: {timed_out} cross-file runs hit the time limit or failed, so findings "
             "through calls may be missing; a faster or less busy machine may finish them",
             err=True,
         )

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A cross-file run that fails no longer throws the whole scan away.** On a busy
+  host, Opengrep sometimes exited 0 with no usable output partway through a cross-file
+  walk, and the scan stopped with `opengrep exited 0` and no report, after hours of
+  work. Such a run (no result object, or an exit code that is never a result) is now
+  dropped like one that timed out: the scan finishes and counts it in
+  `runs_timed_out`, whose description and warning now say "timed out or failed".
+  Rules Opengrep rejects still stop the scan.
+
 - **A lookup in a fixed map is no longer flagged** (Python guard check). A value read
   from a module-level dict whose keys and values are constants and that nothing
   changes (`MAP[k]`, `MAP.get(k)`, `MAP.get(k, "constant")`) is one the code chose,

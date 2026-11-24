@@ -214,8 +214,8 @@ Coverage:
   cross-file trace stopped at its depth limit.
 - **calls_unresolved** (JSON and SARIF): calls the resolver could not follow.
   Flows through them are not seen.
-- **cross-file runs timed out** (`runs_timed_out` in JSON and SARIF, shown only when not
-  0): Opengrep runs of the cross-file layer that hit the time limit. Each drops a step
+- **cross-file runs timed out or failed** (`runs_timed_out` in JSON and SARIF, shown only when not
+  0): Opengrep runs of the cross-file layer that hit the time limit or failed. Each drops a step
   of the trace, which can be a whole round, so findings through calls may be missing.
   The scan also warns on stderr. It still exits 0; a faster or less busy machine may
   finish the runs.

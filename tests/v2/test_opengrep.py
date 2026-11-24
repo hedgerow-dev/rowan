@@ -78,3 +78,37 @@ def test_a_timed_out_batch_loses_only_its_own_files(tmp_path, monkeypatch):
     monkeypatch.setattr(opengrep, "_run", second_times_out)
     cov = opengrep.scan(tmp_path, load_rules()).coverage["python"]
     assert (cov.files_parsed, cov.files_failed, cov.bounds_hit) == (4, 3, 3)
+
+
+def _fake_opengrep(tmp_path, stdout: str, code: int) -> str:
+    out = tmp_path / "out.txt"
+    out.write_text(stdout, encoding="utf-8")
+    binary = tmp_path / "opengrep"
+    binary.write_text(f"#!/bin/sh\ncat '{out}'\nexit {code}\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return str(binary)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake binary is a shell script")
+@pytest.mark.parametrize(
+    ("stdout", "code"),
+    [
+        ("", 0),  # exit 0 with no output: the run was cut short
+        ('{"results": [', 0),  # truncated JSON
+        ("[]", 0),  # JSON, but not a result object
+        ("{}", 9),  # an exit code that is never a result
+    ],
+)
+def test_a_run_without_a_usable_result_is_a_failed_run(tmp_path, stdout, code):
+    binary = _fake_opengrep(tmp_path, stdout, code)
+    with pytest.raises(opengrep.OpengrepRunError):
+        opengrep._run(binary, tmp_path / "rules.yaml", tmp_path, ["a.py"], 60, 1)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake binary is a shell script")
+def test_rejected_rules_are_not_a_failed_run(tmp_path):
+    # A bad rule is our bug, not a lost run: it must still stop the scan.
+    binary = _fake_opengrep(tmp_path, '{"results": [], "errors": [{"message": "bad rule"}]}', 2)
+    with pytest.raises(opengrep.OpengrepError) as err:
+        opengrep._run(binary, tmp_path / "rules.yaml", tmp_path, ["a.py"], 60, 1)
+    assert not isinstance(err.value, opengrep.OpengrepRunError)

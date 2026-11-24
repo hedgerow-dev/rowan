@@ -304,7 +304,7 @@ class LanguageCoverage(_Frozen):
     )
     runs_timed_out: Count = Field(
         default=0,
-        description="Cross-file Opengrep runs that hit the time limit. Each "
+        description="Cross-file Opengrep runs that hit the time limit or failed. Each "
         "drops the step it was for, which can be a whole round of the walk, so findings "
         "through calls may be missing. The steps they drop are in bounds_hit too.",
     )
