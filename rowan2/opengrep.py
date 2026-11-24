@@ -105,6 +105,13 @@ class OpengrepError(RuntimeError):
     """Opengrep is missing, failed, or produced output that cannot be trusted."""
 
 
+class OpengrepRunError(OpengrepError):
+    """One run gave no usable result: an exit code that is never a result, or output
+    that is not a result object (seen as exit 0 with nothing usable on a busy host).
+    Unlike rejected rules, this says nothing about the rules, so a cross-file walk
+    drops the run as it drops one that timed out."""
+
+
 def find_opengrep() -> str | None:
     """The managed install first, then `rowan install-engine`'s default, then PATH."""
     home = Path.home()
@@ -488,7 +495,7 @@ def _run_once(
         out = None
     # 0 is clean, 1 means findings, 2 can still carry a usable partial result.
     if proc.returncode not in (0, 1, 2) or not isinstance(out, dict):
-        raise OpengrepError(f"opengrep exited {proc.returncode}: {stderr.strip()[-500:]}")
+        raise OpengrepRunError(f"opengrep exited {proc.returncode}: {stderr.strip()[-500:]}")
     rule_errors = [e for e in out.get("errors", []) if not e.get("path")]
     if rule_errors:
         raise OpengrepError(f"opengrep rejected the rules: {rule_errors[0].get('message')}")

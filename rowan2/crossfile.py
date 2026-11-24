@@ -915,7 +915,8 @@ class _Hit:
 
 
 def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
-    """(taint hits, real source spans -> kinds) for these rules, or None on a timeout.
+    """(taint hits, real source spans -> kinds) for these rules, or None when a run timed
+    out or failed (opengrep.OpengrepRunError).
     The files go in batches that fit on a command line (opengrep._batches), all within
     the one timeout. Each file's answer saved by an earlier scan (Answers) is taken
     instead, so after an edit only the edited files run: Opengrep's taint is in-file,
@@ -970,7 +971,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
                 # One core each: PARALLEL_RUNS of these go at once, so --jobs bounds
                 # the cores as well as the runs.
                 out = opengrep._run(binary, rules_file, root, batch, left, 1) if left > 0 else None
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, opengrep.OpengrepRunError):
                 out = None
             if out is None:
                 return None
@@ -2764,7 +2765,8 @@ class _Walk:
         return hits
 
     def ask_one(self, files: list[str], rules: list[dict]):
-        """_run, once a slot is free. A run that times out is counted (counting_timeouts)."""
+        """_run, once a slot is free. A run that times out or fails is counted
+        (counting_timeouts)."""
         with _SLOTS:
             got = _run(self.binary, self.root, files, rules, self.timeout)
         if got is None:
