@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **The answer of a request to a fixed host is no longer the user's** (Python). Input
+  sent only in the body, params or headers of an HTTP request does not choose what the
+  host answers, so a URL in the answer (`requests.post(CONTROLLER, json={"model":
+  m}).json()["address"]`) no longer makes the next request an SSRF. Covers requests and
+  httpx functions and clients built from requests.Session, httpx.Client / AsyncClient
+  and aiohttp.ClientSession, through wrappers that return the answer. Still flagged:
+  the answer of a request whose URL, proxy or base_url is tainted, and a value only
+  named like a request (`d.get(k, tainted)`). A model's reply is still its own
+  llm_output source.
+
 - **Opengrep runs no longer leave temp files behind.** Opengrep removes its `semgrep-*`
   folders only on a clean exit, so every run killed at the time limit left them in
   `/tmp`. On a host whose `/tmp` is a small RAM disk, thousands of them filled it and
