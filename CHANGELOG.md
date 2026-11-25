@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Opengrep runs no longer leave temp files behind.** Opengrep removes its `semgrep-*`
+  folders only on a clean exit, so every run killed at the time limit left them in
+  `/tmp`. On a host whose `/tmp` is a small RAM disk, thousands of them filled it and
+  later scans failed with `Disk quota exceeded`. Each run now gets its own temp folder,
+  removed when the run ends, including after a timeout.
+
 - **A cross-file run that fails no longer throws the whole scan away.** On a busy
   host, Opengrep sometimes exited 0 with no usable output partway through a cross-file
   walk, and the scan stopped with `opengrep exited 0` and no report, after hours of
