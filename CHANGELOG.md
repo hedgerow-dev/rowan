@@ -19,6 +19,14 @@
   not reported. A repo's own class named `AuthenticationMiddleware` still counts by
   its name.
 
+- **A tainted key no longer taints what it looks up.** `d[k]` is tainted when `d` is,
+  not when only `k` is: a key picks which stored value comes back, so a user choosing an
+  entry of the operator's config (`CONF[name]["url"]`) does not choose the URL. Set as
+  Opengrep's `taint_assume_safe_indexes` on every taint rule, all languages. Still
+  flagged: a tainted container (`request.json["url"]`, `parts[0]`), a value stored
+  under a key and read back, and a sink on the key itself. A `.get(k)` call is not
+  covered yet.
+
 - **Opengrep runs no longer leave temp files behind.** Opengrep removes its `semgrep-*`
   folders only on a clean exit, so every run killed at the time limit left them in
   `/tmp`. On a host whose `/tmp` is a small RAM disk, thousands of them filled it and

@@ -76,6 +76,7 @@ from rowan2.resolve_py import (
 from rowan2.rules import (
     OPENGREP_LANGUAGES,
     PROPAGATORS,
+    TAINT_OPTIONS,
     BugClass,
     RuleSet,
     Sink,
@@ -557,6 +558,7 @@ def _rule(
         "metadata": {"rowan_xf": cls.id},
         "pattern-sources": sources,
         "pattern-sinks": sinks,
+        "options": dict(TAINT_OPTIONS),
     }
     patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, cls.language)]
     patterns += _opaque_arg_sanitizers(opaque_args, syntax, asked, in_args)
