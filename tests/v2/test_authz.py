@@ -2472,6 +2472,48 @@ def test_mcp_constructor_host_resolves_in_the_server_file(tmp_path):
     assert f.flow[-1].file == "pkg/main.py"
 
 
+# Settings read as attributes of a config class itself, not of an instance: Flask's
+# documented config pattern (`class Config: HOST = os.environ.get(...)`).
+CLASS_CONFIG = "import os\nclass Config:\n    HOST = {host}\n    PORT = 8000\n"
+
+
+@pytest.mark.parametrize(
+    "host, reported",
+    [
+        ("os.environ.get('HOST', '0.0.0.0')", True),
+        ("'0.0.0.0'", True),
+        ("os.environ.get('HOST', '127.0.0.1')", False),
+        ("os.environ['HOST']", False),  # no shipped value
+    ],
+    ids=["env-default-public", "literal-public", "env-default-loopback", "env-no-default"],
+)
+def test_mcp_host_read_from_a_config_class_attribute(tmp_path, host, reported):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CLASS_CONFIG.format(host=host),
+        "pkg/server.py": (
+            "from fastmcp import FastMCP\n"
+            "from pkg.config import Config\n"
+            "mcp = FastMCP('demo')\n"
+            "mcp.run(transport='http', host=Config.HOST)\n"
+        ),
+    }
+    assert len(_mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)) == int(reported)
+
+
+def test_lowlevel_mcp_host_from_a_config_class_imported_inside_the_function(tmp_path):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CLASS_CONFIG.format(host="os.getenv('HOST', '0.0.0.0')"),
+        "pkg/server.py": _lowlevel_sse(
+            "    from .config import Config\n"
+            "    uvicorn.run(app, host=Config.HOST, port=Config.PORT)\n"
+        ),
+    }
+    [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
+    assert f.flow[-1].file == "pkg/server.py" and "0.0.0.0" in f.message
+
+
 # A low-level MCP server (mcp.server.Server) wired into a Starlette app by hand, as the
 # SDK's low-level examples do: SseServerTransport or StreamableHTTPSessionManager, served
 # by uvicorn.

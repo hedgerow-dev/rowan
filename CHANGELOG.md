@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **MCP host and transport read from a config class.** A setting read on a config
+  class itself (`Config.HOST`, with `class Config: HOST = os.environ.get("HOST",
+  "0.0.0.0")`), Flask's documented config pattern, now resolves to the class's own
+  value, also when the class is imported inside the serving function. Before, only an
+  instance (`cfg = Config()`) was followed, so an MCP server bound this way to
+  0.0.0.0 was not reported.
+
 - **Low-level MCP servers with no auth** (route permission check, CWE-306, rule
   `py-mcp-http-without-auth`): an MCP server wired into a Starlette app by hand
   through the SDK's `SseServerTransport` or `StreamableHTTPSessionManager` and served
