@@ -1,0 +1,61 @@
+# TypeScript or JavaScript Origin or Referer header checked by prefix or substring.
+# Same flaw as py-origin-prefix-check: "http://localhost.attacker.example" passes
+# origin.startsWith("http://localhost"), so any web page can send the server requests
+# (CSRF, DNS rebinding). Opt in (--more-checks) until measured.
+#
+# Matched: .startsWith, .includes or .indexOf on a value named origin or referer (or
+# read by that header name). Not matched: a value whose name only contains the word
+# (allowedOrigins.includes(origin) is an exact membership test), and a startsWith on
+# a bare scheme ("http://", "https://"), the page's own location.origin, and test
+# files. Known noise: a format test such as origin.includes("://").
+
+id: ts-origin-prefix-check
+language: typescript
+cwe: CWE-346
+base_severity: medium
+opt_in: true
+reason: >
+  A prefix or substring test on an Origin or Referer accepts any longer value that
+  starts with or contains an allowed one, such as http://localhost.attacker.example.
+message: >
+  This Origin or Referer check matches by prefix or substring, so
+  http://localhost.attacker.example passes a check for http://localhost. Compare the
+  whole Origin with an allowed set (ALLOWED.has(origin)), or parse it and compare the
+  host: new URL(origin).hostname.
+opengrep:
+  patterns:
+    - pattern-either:
+        - pattern: $O.startsWith(...)
+        - pattern: $O.includes(...)
+        - pattern: $O.indexOf(...)
+    - metavariable-regex:
+        metavariable: $O
+        # The value itself: a name ending in the word, or a header read by that name.
+        # Not an attribute partway through (repo.remotes.origin.url).
+        regex: (?i)(.*?(origin|referr?er)$|.*["'](origin|referr?er)["'])
+    # The page's own origin, not a request header.
+    - metavariable-regex:
+        metavariable: $O
+        regex: ^(?!.*\blocation\.origin$)
+    # ... also when first copied into a local (const origin = window.location.origin).
+    - pattern-not-inside: |
+        const $O = $W.location.origin;
+        ...
+    - pattern-not-inside: |
+        const $O = location.origin;
+        ...
+    - pattern-not: $O.startsWith("http://")
+    - pattern-not: $O.startsWith("https://")
+  paths:
+    exclude:
+      - "*.test.*"
+      - "*.spec.*"
+      - tests
+      - test
+      - __tests__
+
+fixtures:
+  vulnerable:
+    - checks/origin_prefix.ts
+  safe:
+    - checks/safe_origin.ts

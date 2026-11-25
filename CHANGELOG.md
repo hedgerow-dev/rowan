@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Three Origin checks, opt in (`--more-checks`) until measured** (CWE-346). A local
+  server that means to refuse web pages often checks the Origin badly, and then any page
+  the user opens can send it requests, including MCP tool calls on 127.0.0.1.
+  `py-origin-prefix-check` and `ts-origin-prefix-check` report an Origin or Referer
+  checked by prefix or substring (`origin.startswith("http://localhost")` lets
+  `http://localhost.attacker.example` through). `ts-mcp-http-no-origin-check` reports a
+  Node `createServer` handler that answers MCP on `/mcp` and never mentions the Origin
+  or a credential. Not covered yet: a handler passed by name, Express and the MCP SDK
+  transports, and a handler whose credential check is present but off by default.
+
 - **Low-level MCP servers with no auth** (route permission check, CWE-306, rule
   `py-mcp-http-without-auth`): an MCP server wired into a Starlette app by hand
   through the SDK's `SseServerTransport` or `StreamableHTTPSessionManager` and served
