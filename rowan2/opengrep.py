@@ -461,34 +461,39 @@ def _run_once(
     ]
     env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOW}
     env.update(LC_ALL="C.UTF-8", LANG="C.UTF-8")
-    # List-form argv, no shell; the binary comes from find_opengrep.
-    # The child gets its own process group (POSIX), so a timeout kills the
-    # whole group: subprocess.run would kill only the direct child, and
-    # Opengrep's workers would outlive the scan. On Windows there is no
-    # equivalent here, so only the direct child is killed there; the
-    # timeout is still honoured, but workers may survive (documented limit).
-    proc = subprocess.Popen(  # noqa: S603
-        args,
-        cwd=root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=os.name != "nt",
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name != "nt":
-            # Already gone, or not our group: fall through to the wait below.
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-        proc.communicate()
-        raise
+    # A private TMPDIR, removed when the run ends however it ends: Opengrep removes its
+    # semgrep-* folders only on a clean exit, so runs killed at the time limit left them,
+    # and on a host with a small RAM /tmp thousands of them filled it.
+    with tempfile.TemporaryDirectory(prefix="rowan2_og_", ignore_cleanup_errors=True) as tmp:
+        env.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+        # List-form argv, no shell; the binary comes from find_opengrep.
+        # The child gets its own process group (POSIX), so a timeout kills the
+        # whole group: subprocess.run would kill only the direct child, and
+        # Opengrep's workers would outlive the scan. On Windows there is no
+        # equivalent here, so only the direct child is killed there; the
+        # timeout is still honoured, but workers may survive (documented limit).
+        proc = subprocess.Popen(  # noqa: S603
+            args,
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name != "nt",
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                # Already gone, or not our group: fall through to the wait below.
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.communicate()
+            raise
     try:
         out = json.loads(stdout)
     except json.JSONDecodeError:

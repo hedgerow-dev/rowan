@@ -8,7 +8,9 @@ directly.
 import hashlib
 import os
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -112,3 +114,35 @@ def test_rejected_rules_are_not_a_failed_run(tmp_path):
     with pytest.raises(opengrep.OpengrepError) as err:
         opengrep._run(binary, tmp_path / "rules.yaml", tmp_path, ["a.py"], 60, 1)
     assert not isinstance(err.value, opengrep.OpengrepRunError)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake binary is a shell script")
+@pytest.mark.parametrize("hangs", [False, True])
+def test_a_run_leaves_no_temp_files_behind(tmp_path, monkeypatch, hangs):
+    # Opengrep writes semgrep-* folders to TMPDIR and removes them only on a clean
+    # exit. Killed at the time limit, it left them, and on a host with a small RAM
+    # /tmp thousands of them filled it ("Disk quota exceeded").
+    system_tmp = tmp_path / "system-tmp"
+    system_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(system_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(system_tmp))  # gettempdir() caches
+    seen = tmp_path / "seen.txt"
+    binary = tmp_path / "opengrep"
+    binary.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$TMPDIR\" > '{seen}'\n"
+        'mkdir -p "$TMPDIR/semgrep-left" && touch "$TMPDIR/semgrep-left/f"\n'
+        + ("sleep 30\n" if hangs else "")
+        + "echo '{\"results\": []}'\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    if hangs:
+        with pytest.raises(subprocess.TimeoutExpired):
+            opengrep._run(str(binary), tmp_path / "rules.yaml", tmp_path, ["a.py"], 1, 1)
+    else:
+        opengrep._run(str(binary), tmp_path / "rules.yaml", tmp_path, ["a.py"], 60, 1)
+    used = Path(seen.read_text(encoding="utf-8").strip())
+    assert used.parent == system_tmp  # a private folder inside the usual temp dir
+    assert not used.exists()
+    assert list(system_tmp.iterdir()) == []
