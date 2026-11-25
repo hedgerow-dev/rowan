@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **MCP host and transport read from a config class.** A setting read on a config
+  class itself (`Config.HOST`, with `class Config: HOST = os.environ.get("HOST",
+  "0.0.0.0")`), Flask's documented config pattern, now resolves to the class's own
+  value, also when the class is imported inside the serving function. Before, only an
+  instance (`cfg = Config()`) was followed, so an MCP server bound this way to
+  0.0.0.0 was not reported.
+
 - **Three Origin checks, opt in (`--more-checks`) until measured** (CWE-346). A local
   server that means to refuse web pages often checks the Origin badly, and then any page
   the user opens can send it requests, including MCP tool calls on 127.0.0.1.

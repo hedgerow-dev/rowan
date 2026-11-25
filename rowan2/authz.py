@@ -1721,11 +1721,17 @@ def _py_top_bindings(tree, name: str) -> list:
 def _py_config_value(repo: _PyRepo, rel: str, expr):
     """What a config attribute `cfg.host` ships with, where cfg is bound at the top of
     this file to `Config(...)` or to a repo function that returns `Config(...)`: the
-    keyword that call passes, else the class field's default. Any other expression is
-    returned as it is; None when the attribute cannot be followed."""
+    keyword that call passes, else the class field's default. An attribute read on a
+    config class itself (`Config.HOST`, Flask's config-class pattern) is that class's
+    own binding (_py_class_named). Any other expression is returned as it is; None when
+    the attribute cannot be followed."""
     if not (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)):
         return expr
     calls = [v for v in _py_top_bindings(repo.trees[rel], expr.value.id) if isinstance(v, ast.Call)]
+    if not calls:
+        cls = _py_class_named(repo, rel, expr.value.id)
+        values = _py_top_bindings(cls, expr.attr) if cls is not None else []
+        return values[0] if len(values) == 1 else None
     if len(calls) != 1:
         return None
     call = calls[0]
@@ -1750,6 +1756,20 @@ def _py_config_value(repo: _PyRepo, rel: str, expr):
         return None
     defaults = _py_top_bindings(classes[0], expr.attr)
     return defaults[0] if len(defaults) == 1 else None
+
+
+def _py_class_named(repo: _PyRepo, rel: str, name: str):
+    """The class a name refers to in this file: defined at its top, or imported by
+    name from a repo module (anywhere in the file). None unless exactly one."""
+    local = [n for n in repo.trees[rel].body if isinstance(n, ast.ClassDef) and n.name == name]
+    if local:
+        return local[0] if len(local) == 1 else None
+    imported = _py_imported(repo, rel, name)
+    if imported is None:
+        return None
+    module, original = imported
+    found = [c for f, c in repo.class_defs.get(original, []) if _py_in_module(repo, f, module)]
+    return found[0] if len(found) == 1 else None
 
 
 def _py_kwarg(call, name: str):
