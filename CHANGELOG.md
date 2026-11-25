@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Three Origin checks, opt in (`--more-checks`) until measured** (CWE-346). A local
+  server that means to refuse web pages often checks the Origin badly, and then any page
+  the user opens can send it requests, including MCP tool calls on 127.0.0.1.
+  `py-origin-prefix-check` and `ts-origin-prefix-check` report an Origin or Referer
+  checked by prefix or substring (`origin.startswith("http://localhost")` lets
+  `http://localhost.attacker.example` through). `ts-mcp-http-no-origin-check` reports a
+  Node `createServer` handler that answers MCP on `/mcp` and never mentions the Origin
+  or a credential. Not covered yet: a handler passed by name, Express and the MCP SDK
+  transports, and a handler whose credential check is present but off by default.
+
 - **Opengrep runs no longer leave temp files behind.** Opengrep removes its `semgrep-*`
   folders only on a clean exit, so every run killed at the time limit left them in
   `/tmp`. On a host whose `/tmp` is a small RAM disk, thousands of them filled it and

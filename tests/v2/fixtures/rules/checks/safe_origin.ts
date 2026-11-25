@@ -1,0 +1,23 @@
+// Origin checks that compare the whole value or the parsed host (ts-origin-prefix-check).
+const ALLOWED = new Set(["http://localhost:3000", "http://127.0.0.1:3000"]);
+
+export function validOrigin(origin: string | undefined): boolean {
+  return origin === undefined || ALLOWED.has(origin);
+}
+
+export function validHost(origin: string): boolean {
+  return ["localhost", "127.0.0.1"].includes(new URL(origin).hostname);
+}
+
+export function isWebOrigin(origin: string): boolean {
+  return origin.startsWith("https://") || origin.startsWith("http://");
+}
+
+export function onLocalPage(): boolean {
+  return window.location.origin.startsWith("http://localhost");
+}
+
+export function callbackHost(): string {
+  const origin = window.location.origin;
+  return origin.includes("://localhost") ? origin.replace("://localhost", "://127.0.0.1") : origin;
+}
