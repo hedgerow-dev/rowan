@@ -1183,16 +1183,23 @@ def _py_mentions_auth(fn) -> bool:
     return False
 
 
-def _py_auth_middleware(repo: _PyRepo) -> bool:
+def _py_auth_middleware(repo: _PyRepo, refusing: bool = False) -> bool:
     """Whether an app adds an auth-named middleware, or an @app.middleware function that
-    mentions auth: its routes are then guarded outside their chains."""
+    mentions auth: its routes are then guarded outside their chains. With refusing, only
+    a middleware that refuses requests counts (_py_refusing_middleware)."""
     for tree in repo.trees.values():
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _py_name(node.func) in (
                 "add_middleware",
                 "Middleware",
             ):
-                if node.args and AUTH_WORD.search(_py_name(node.args[0])):
+                if not node.args:
+                    continue
+                if (
+                    _py_refusing_middleware(repo, node.args[0])
+                    if refusing
+                    else (AUTH_WORD.search(_py_name(node.args[0])))
+                ):
                     return True
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 marked = any(
@@ -1243,8 +1250,20 @@ MCP_AUTH_ARGS = frozenset(["auth", "token_verifier", "auth_server_provider"])
 MCP_HTTP_TRANSPORTS = frozenset(["http", "streamable-http", "streamable_http", "sse"])
 MCP_RUNS = {"run": "stdio", "run_async": "stdio", "run_http_async": "http"}  # default transport
 MCP_HTTP_APPS = frozenset(["http_app", "streamable_http_app", "sse_app"])
+# The MCP SDK's transports for a low-level `mcp.server.Server` wired into an app by hand.
+MCP_TRANSPORTS = frozenset(["SseServerTransport", "StreamableHTTPSessionManager"])
 LOOPBACK = frozenset(["127.0.0.1", "localhost", "::1"])
 WRITE_METHODS = frozenset(["POST", "PUT", "PATCH", "DELETE"])
+# Starlette's AuthenticationMiddleware sets request.user and lets every request through;
+# routes refuse a caller only through @requires or a check of their own.
+IDENTIFY_ONLY = frozenset(["AuthenticationMiddleware"])
+DENY_NAME = re.compile(r"(?i)unauthori[sz]ed|forbidden")
+# Names a handler's own check reads: AUTH_WORD without session, access and role, which
+# MCP transport handlers name for other reasons (`session_id`, `session_manager`).
+CHECK_WORD = re.compile(
+    r"(?i)auth|jwt|token|login|api_?key|credential|password|secret|signature|bearer"
+    r"|permission|verify|current_?user"
+)
 
 
 def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
@@ -1256,8 +1275,9 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     object's attribute (_py_config_value). Auth left None unless a branch sets it ships
     off. A custom route counts on any receiver, as a decorator or a call
     (`x.custom_route(path, methods)(handler)`), when its handler is a function found by
-    name or through a dict table. An app with an auth middleware is skipped, as for
-    AUTHN_RULE."""
+    name or through a dict table. Low-level servers wired by hand are in
+    _py_mcp_lowlevel_findings. An app with a middleware that refuses requests is skipped
+    (_py_refusing_middleware)."""
     servers = {}  # (file, var) -> FastMCP(...) call
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):
@@ -1269,9 +1289,9 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
                 and _py_name(node.value.func) == "FastMCP"
             ):
                 servers[(rel, node.targets[0].id)] = node.value
-    if _py_auth_middleware(repo):
+    if _py_auth_middleware(repo, refusing=True):
         return []
-    findings = []
+    findings = _py_mcp_lowlevel_findings(repo)
     for rel, tree in sorted(repo.trees.items()):
         apps = {}  # `app = mcp.http_app(...)` -> the http_app call
         for node in ast.walk(tree):
@@ -1303,6 +1323,172 @@ def _py_custom_route(node) -> bool:
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "custom_route"
+    )
+
+
+def _py_mcp_lowlevel_findings(repo: _PyRepo) -> list[Finding]:
+    """A low-level MCP server wired into a Starlette app by hand (MCP_TRANSPORTS) and
+    served by `uvicorn.run(app, host=...)` or `uvicorn.Config(app, host=...)` on a
+    non-loopback host, with no auth: no route wrapped in an auth-named call such as the
+    SDK's RequireAuthMiddleware, and no route handler that checks auth. The app and the
+    host may be local names bound once in the serving function or at the top of the
+    file; the host ships with its literal default, as in _py_mcp_served."""
+    findings = []
+    for rel, tree in sorted(repo.trees.items()):
+        transports = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and _py_name(n.func) in MCP_TRANSPORTS
+        ]
+        if not transports:
+            continue
+        for call in ast.walk(tree):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in ("run", "Config")
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "uvicorn"
+                and call.args
+            ):
+                continue
+            scope = _py_scope(tree, call)
+            # The transport built in the serving function, else at the top of the file.
+            near = [t for t in transports if _py_scope(tree, t) in (scope, None)]
+            if not near:
+                continue
+            transport = min(near, key=lambda n: (_py_scope(tree, n) is None, n.lineno))
+            app = _py_local_value(tree, scope, call.args[0])
+            if not (isinstance(app, ast.Call) and _py_name(app.func) == "Starlette"):
+                continue
+            host = _py_local_value(tree, scope, _py_kwarg(call, "host"))
+            host = _py_shipped_str(_py_config_value(repo, rel, host))
+            if host is None or host in LOOPBACK:
+                continue
+            routes = _py_local_value(tree, scope, _py_kwarg(app, "routes"))
+            if _py_routes_check_auth(repo, rel, routes):
+                continue
+            findings.append(_py_mcp_lowlevel_finding(repo, rel, transport, call, host))
+    return findings
+
+
+def _py_scope(tree, node):
+    """The innermost function holding node, or None at the top of the file."""
+    holders = [
+        f
+        for f in ast.walk(tree)
+        if isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef)
+        and any(n is node for n in ast.walk(f))
+    ]
+    return max(holders, key=lambda f: f.lineno) if holders else None
+
+
+def _py_local_value(tree, scope, expr):
+    """What a plain name is bound to: once in scope's own body, else once at the top of
+    the file. Any other expression is returned as it is; None when the name is bound
+    more than once or not at all, or is a parameter of scope (the caller chooses it)."""
+    if not isinstance(expr, ast.Name):
+        return expr
+    if scope is not None and any(
+        a.arg == expr.id
+        for a in [*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs]
+    ):
+        return None
+    values = (_py_bindings(scope, expr.id) if scope else []) or _py_top_bindings(tree, expr.id)
+    return values[0] if len(values) == 1 else None
+
+
+def _py_routes_check_auth(repo: _PyRepo, rel: str, routes) -> bool:
+    """Whether a Starlette routes list wraps a route in a refusing call
+    (`RequireAuthMiddleware(handler, ...)`), or a route's handler, a function in this
+    file, checks auth (_py_checks_auth)."""
+    for node in ast.walk(routes) if routes is not None else ():
+        if not isinstance(node, ast.Call):
+            continue
+        if _py_refusing_middleware(repo, node.func):
+            return True
+        target = _py_kwarg(node, "endpoint") or _py_kwarg(node, "app")
+        if target is None and len(node.args) > 1:
+            target = node.args[1]
+        if isinstance(target, ast.Name) and any(
+            f_rel == rel and _py_checks_auth(fn) for f_rel, fn in repo.funcs.get(target.id, [])
+        ):
+            return True
+    return False
+
+
+def _py_checks_auth(fn) -> bool:
+    """Whether a handler tests something auth-named
+    (`if request.headers.get("Authorization") != ...`), calls an auth-named function
+    (`verify_token(request)`), or answers 401 or 403, by CHECK_WORD. Narrower than
+    _py_mentions_auth: a name merely used (`session_manager.handle_request(...)`), or a
+    session test (`if session_id is None`), is not a check."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If | ast.IfExp | ast.Assert):
+            for n in ast.walk(node.test):
+                text = n.value if isinstance(n, ast.Constant) else _py_name(n)
+                if isinstance(text, str) and CHECK_WORD.search(text):
+                    return True
+        if isinstance(node, ast.Call) and CHECK_WORD.search(_py_name(node.func)):
+            return True
+    return _py_refuses(fn)
+
+
+def _py_refusing_middleware(repo: _PyRepo, expr) -> bool:
+    """Whether the middleware expr names refuses requests: a class in the repo, however
+    named, whose code answers 401 or 403, or an auth-named one other than Starlette's
+    AuthenticationMiddleware (IDENTIFY_ONLY, when the repo defines no class of that
+    name)."""
+    name = _py_name(expr)
+    classes = repo.class_defs.get(name, [])
+    if any(_py_refuses(cls) for _, cls in classes):
+        return True
+    if name in IDENTIFY_ONLY and not classes:
+        return False
+    return bool(AUTH_WORD.search(name))
+
+
+def _py_refuses(node) -> bool:
+    """Whether code under node answers 401 or 403: the number, or a name such as
+    HTTP_403_FORBIDDEN or HTTPUnauthorized."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and type(n.value) is int and n.value in (401, 403):
+            return True
+        if isinstance(n, ast.Name | ast.Attribute) and DENY_NAME.search(_py_name(n)):
+            return True
+    return False
+
+
+def _py_mcp_lowlevel_finding(repo, rel, transport, call, host: str) -> Finding:
+    kind = _py_name(transport.func)
+    return Finding(
+        rule=MCP_HTTP_RULE,
+        cwe="CWE-306",
+        base_severity=Severity.medium,
+        evidence_tier=EvidenceTier.pattern_only,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(
+                file=rel,
+                line=transport.lineno,
+                snippet=repo.lines[rel][transport.lineno - 1].strip(),
+                kind=StepKind.source,
+                note=f"MCP server wired by hand through {kind}, with no auth",
+            ),
+            FlowStep(
+                file=rel,
+                line=call.lineno,
+                snippet=repo.lines[rel][call.lineno - 1].strip(),
+                kind=StepKind.sink,
+                note=f"served over HTTP on {host}",
+            ),
+        ],
+        message=(
+            f"An MCP server is served over HTTP on {host} through {kind} with no auth: "
+            "anyone who can reach that address can list and call every tool. Wrap the MCP "
+            "routes in RequireAuthMiddleware or check a token in their handlers, or bind "
+            "to 127.0.0.1 if it is meant to be local."
+        ),
     )
 
 

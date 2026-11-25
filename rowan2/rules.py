@@ -53,6 +53,12 @@ PROPAGATORS: dict[str, tuple[dict[str, str], ...]] = {
     ),
 }
 
+# Options on every taint rule. Safe indexes: `d[k]` is tainted when `d` is, not when only
+# `k` is. A key picks which stored value comes back, so a user choosing an entry of the
+# operator's config (`CONF[name]["url"]`) does not choose the URL. A tainted container
+# (`request.json["url"]`, `parts[0]`) and a sink on the key itself are unaffected.
+TAINT_OPTIONS: dict[str, bool] = {"taint_assume_safe_indexes": True}
+
 Text = Annotated[str, Field(min_length=1)]
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
 # One entry of an Opengrep pattern list, such as {"pattern": "..."} or
@@ -230,6 +236,7 @@ def generate(ruleset: RuleSet) -> str:
             },
             "pattern-sources": [s.opengrep for s in sources],
             "pattern-sinks": [s.opengrep for s in sorted(cls.sinks, key=lambda s: s.id)],
+            "options": dict(TAINT_OPTIONS),
         }
         if sanitizers:
             rule["pattern-sanitizers"] = [s.opengrep for s in sanitizers]

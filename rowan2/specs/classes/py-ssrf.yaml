@@ -140,6 +140,7 @@ fixtures:
     - ssrf/llm_pydantic_ai_fetch.py
     - ssrf/llm_claude_agent_sdk_fetch.py
     - ssrf/http_variable_base.py
+    - ssrf/http_tainted_container_index.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_tool_schema_fixed_url.py
@@ -149,3 +150,4 @@ fixtures:
     - ssrf/safe_body_to_fixed_url.py
     - ssrf/safe_unrelated_sessions.py
     - ssrf/safe_variable_base_path.py
+    - ssrf/safe_key_picks_config_entry.py
