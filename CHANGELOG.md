@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Low-level MCP servers with no auth** (route permission check, CWE-306, rule
+  `py-mcp-http-without-auth`): an MCP server wired into a Starlette app by hand
+  through the SDK's `SseServerTransport` or `StreamableHTTPSessionManager` and served
+  by `uvicorn.run` or `uvicorn.Config` on a non-loopback host. Not reported when a
+  route is wrapped in an auth-named call such as `RequireAuthMiddleware`, a route
+  handler checks a token, or the app has a middleware that refuses requests. The app
+  and the host may be local names (`host = os.getenv("HOST", "0.0.0.0")`). Seen in
+  mysql-mcp-server 0.4.1 (held-out set 5). Pattern match, medium at most.
+
+- **Starlette's `AuthenticationMiddleware` no longer hides MCP custom routes.** It
+  sets `request.user` and lets every request through, so a FastMCP custom write route
+  with no auth check is now reported even when the app adds it (jupyter-mcp-server
+  1.0.2, held-out set 5). A middleware class in the repo whose code answers 401 or 403
+  now counts as auth for the MCP rules, whatever it is named, so the fixed 1.0.3 is
+  not reported. A repo's own class named `AuthenticationMiddleware` still counts by
+  its name.
+
 - **A tainted key no longer taints what it looks up.** `d[k]` is tainted when `d` is,
   not when only `k` is: a key picks which stored value comes back, so a user choosing an
   entry of the operator's config (`CONF[name]["url"]`) does not choose the URL. Set as
