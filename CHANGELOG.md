@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Model files: Hayward 1.2.5 to 1.18.3** (lockfile; `pyproject.toml` already allowed
+  it). Fewer false alarms on real Hugging Face models (numpy scalars, tokenizer
+  regexes, spaCy vocabularies, joblib arrays, PNG metadata, large uncompressed torch
+  members). Scanner-evasion gadgets (`logging.config`, `torch.hub`, `code`,
+  `importlib.import_module` of a denied module and others) are now critical, not
+  high. New: a chat template that writes a shell command into the conversation
+  (`MFV-HF-005`, `MFV-GGUF-006`), reported at pattern tier like any Hayward rule
+  Rowan has no entry for.
+
 - **The answer of a request to a fixed host is no longer the user's** (Python). Input
   sent only in the body, params or headers of an HTTP request does not choose what the
   host answers, so a URL in the answer (`requests.post(CONTROLLER, json={"model":
