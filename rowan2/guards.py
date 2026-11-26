@@ -45,6 +45,7 @@ form of each function (see the section at the end of this file).
 import ast
 import contextlib
 import functools
+import itertools
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -118,12 +119,200 @@ def filter_guarded(
                 kind = None  # a malformed or too deeply nested form keeps the finding
             (suppressed if kind else kept).append(finding)
             continue
+        if _through_http_body(repo, finding.flow):
+            suppressed.append(finding)
+            continue
         tree = repo.tree(finding.sink.file)
         kind, line = _check(repo, tree, finding.flow, finding.cwe) if tree else (None, 0)
         if kind == "candidate" and candidates is not None:
             candidates.append((finding, line))
         (suppressed if kind and kind != "candidate" else kept).append(finding)
     return kept, suppressed
+
+
+# HTTP clients: module functions, and names bound to a client object in the same
+# function or module. A client with a base_url not written in the code is left out.
+_HTTP_MODULES = frozenset({"requests", "httpx"})
+_HTTP_CLIENTS = frozenset(
+    {
+        "requests.Session",
+        "requests.session",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "aiohttp.ClientSession",
+    }
+)
+_HTTP_METHODS = frozenset(
+    {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream"}
+)
+# Arguments that decide who answers, like the URL itself.
+_HTTP_ROUTING = frozenset({"url", "proxies", "proxy", "base_url", "transport", "mounts"})
+
+
+def _through_http_body(repo: "Repo", flow: list[FlowStep]) -> bool:
+    """True when a Python flow passes through the answer of an HTTP request that it
+    reached only through the body, params or headers, never the URL:
+
+        addr = requests.post(CONTROLLER, json={"model": model}).json()["address"]
+
+    The host the code chose answers, so what comes back is not the user's. The
+    user's input in that request is no SSRF either: the URL is the sink, and it
+    is not tainted. A reply that is a model's answer is its own llm_output
+    source, so a prompt sent to a model and run as code is still reported."""
+    for prev, step in itertools.pairwise(flow):
+        if not step.file.endswith(".py") or step.kind != StepKind.propagate:
+            continue
+        tree = repo.tree(step.file)
+        seeds = _snippet_names(prev.snippet)
+        if tree is None or not seeds:
+            continue
+        for call in _http_calls(tree, step.line):
+            if _is_result(tree, call, prev):
+                continue  # the flow starts at the answer (a model's reply), not in the body
+            # The trace may skip a local step (`body = {"input": prompt}`), so what the
+            # flow reached here is everything bound from it in the function. More
+            # names only make the URL count as tainted, which keeps the finding.
+            names = _reach(_enclosing_function(tree, step.line) or tree, seeds)
+            routing = [_url_arg(call), *(k.value for k in call.keywords if k.arg in _HTTP_ROUTING)]
+            if any(names & _expr_names(a) for a in routing if a is not None):
+                continue
+            if _url_arg(call) is None or not any(names & _expr_names(a) for a in _call_args(call)):
+                continue
+            if _is_result(tree, call, step):
+                return True
+    return False
+
+
+def _reach(scope: ast.AST, seeds: frozenset[str]) -> frozenset[str]:
+    """`seeds` and every name the scope binds from them, in any order: assignments,
+    augmented assignments, stores into a subscript or attribute of a name, and
+    for and with targets."""
+    names = set(seeds)
+    pairs = []
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assign):
+            pairs += [(t, node.value) for t in node.targets]
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and node.value is not None:
+            pairs.append((node.target, node.value))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            pairs.append((node.target, node.iter))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            pairs += [(i.optional_vars, i.context_expr) for i in node.items if i.optional_vars]
+    changed = True
+    while changed:
+        changed = False
+        for target, value in pairs:
+            if not names & _expr_names(value):
+                continue
+            while isinstance(target, (ast.Subscript, ast.Attribute)):
+                target = target.value
+            for n in _expr_names(target) - names:
+                names.add(n)
+                changed = True
+    return frozenset(names)
+
+
+def _snippet_names(snippet: str) -> frozenset[str]:
+    try:
+        return _expr_names(ast.parse(snippet.strip(), mode="eval").body)
+    except SyntaxError:
+        return frozenset()
+
+
+def _expr_names(node: ast.AST) -> frozenset[str]:
+    return frozenset(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+
+
+def _call_args(call: ast.Call) -> list[ast.expr]:
+    return [*call.args, *(k.value for k in call.keywords)]
+
+
+def _url_arg(call: ast.Call) -> ast.expr | None:
+    for k in call.keywords:
+        if k.arg == "url":
+            return k.value
+    at = 1 if call.func.attr in ("request", "stream") else 0
+    return call.args[at] if len(call.args) > at else None
+
+
+def _http_calls(tree: ast.Module, line: int) -> list[ast.Call]:
+    func = _enclosing_function(tree, line)
+    clients = _client_names(tree) | (_client_names(func) if func else frozenset())
+    return [
+        n
+        for n in ast.walk(func or tree)
+        if isinstance(n, ast.Call)
+        and n.lineno <= line <= (n.end_lineno or n.lineno)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr in _HTTP_METHODS
+        and isinstance(n.func.value, ast.Name)
+        and (n.func.value.id in _HTTP_MODULES or n.func.value.id in clients)
+    ]
+
+
+def _client_names(scope: ast.AST) -> frozenset[str]:
+    """Names bound to an HTTP client object: `s = requests.Session()` or
+    `with httpx.Client() as c`. Not one built with a base_url that is not a literal."""
+    names = set()
+    for node in ast.walk(scope):
+        pairs = []
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            pairs.append((node.targets[0], node.value))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            pairs += [(i.optional_vars, i.context_expr) for i in node.items if i.optional_vars]
+        for target, value in pairs:
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Call)
+                and ast.unparse(value.func) in _HTTP_CLIENTS
+                and not value.args
+                and all(
+                    k.arg not in _HTTP_ROUTING or isinstance(k.value, ast.Constant)
+                    for k in value.keywords
+                )
+            ):
+                names.add(target.id)
+    return frozenset(names)
+
+
+def _is_result(tree: ast.Module, call: ast.Call, step: FlowStep) -> bool:
+    """The step is the call's answer: the call itself or an expression around it, or
+    a name the line binds from one (`x = call(...)`, `with call(...) as x`)."""
+    try:
+        expr = ast.parse(step.snippet.strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    called = ast.unparse(call.func)
+    if not isinstance(expr, ast.Name):
+        return any(
+            isinstance(n, ast.Call) and ast.unparse(n.func) == called and not _in_args(expr, n)
+            for n in ast.walk(expr)
+        )
+    for node in ast.walk(tree):
+        if getattr(node, "lineno", None) != step.line:
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == expr.id for t in targets):
+                return _within(call, node.value)
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                v = item.optional_vars
+                if isinstance(v, ast.Name) and v.id == expr.id and _within(call, item.context_expr):
+                    return True
+    return False
+
+
+def _within(call: ast.Call, expr: ast.expr) -> bool:
+    return any(n is call for n in ast.walk(expr))
+
+
+def _in_args(outer: ast.expr, call: ast.Call) -> bool:
+    """The call sits inside another call's arguments in this expression."""
+    return any(
+        isinstance(n, ast.Call) and n is not call and any(_within(call, a) for a in _call_args(n))
+        for n in ast.walk(outer)
+    )
 
 
 _NEAR_MISS = "near-miss guard"
