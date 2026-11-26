@@ -312,7 +312,8 @@ internal routes any logged-in user can call (FastAPI, Flask, Go gin), and record
 read or changed by an id from the request without checking who owns them (FastAPI,
 Flask, Flask-RESTful and RESTX, Django and Django REST framework). Also a route with
 no login at all in a FastAPI or Flask app whose routes mostly require one; routes meant
-to be public (sign-in, health, docs) are left out. And a FastMCP server served over
+to be public (sign-in, health, docs) are left out. And an MCP server (FastMCP, or a
+low-level server wired into a Starlette app by hand) served over
 HTTP on a non-loopback host with no auth, or a custom write route on one whose handler
 checks no auth (custom routes are never behind the server's auth). And an auth check that is skipped
 while its key or secret is not set, where that secret ships empty, so the app is open

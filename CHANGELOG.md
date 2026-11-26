@@ -12,6 +12,48 @@
   named like a request (`d.get(k, tainted)`). A model's reply is still its own
   llm_output source.
 
+- **MCP host and transport read from a config class.** A setting read on a config
+  class itself (`Config.HOST`, with `class Config: HOST = os.environ.get("HOST",
+  "0.0.0.0")`), Flask's documented config pattern, now resolves to the class's own
+  value, also when the class is imported inside the serving function. Before, only an
+  instance (`cfg = Config()`) was followed, so an MCP server bound this way to
+  0.0.0.0 was not reported.
+
+- **Three Origin checks, opt in (`--more-checks`) until measured** (CWE-346). A local
+  server that means to refuse web pages often checks the Origin badly, and then any page
+  the user opens can send it requests, including MCP tool calls on 127.0.0.1.
+  `py-origin-prefix-check` and `ts-origin-prefix-check` report an Origin or Referer
+  checked by prefix or substring (`origin.startswith("http://localhost")` lets
+  `http://localhost.attacker.example` through). `ts-mcp-http-no-origin-check` reports a
+  Node `createServer` handler that answers MCP on `/mcp` and never mentions the Origin
+  or a credential. Not covered yet: a handler passed by name, Express and the MCP SDK
+  transports, and a handler whose credential check is present but off by default.
+
+- **Low-level MCP servers with no auth** (route permission check, CWE-306, rule
+  `py-mcp-http-without-auth`): an MCP server wired into a Starlette app by hand
+  through the SDK's `SseServerTransport` or `StreamableHTTPSessionManager` and served
+  by `uvicorn.run` or `uvicorn.Config` on a non-loopback host. Not reported when a
+  route is wrapped in an auth-named call such as `RequireAuthMiddleware`, a route
+  handler checks a token, or the app has a middleware that refuses requests. The app
+  and the host may be local names (`host = os.getenv("HOST", "0.0.0.0")`). Seen in
+  mysql-mcp-server 0.4.1 (held-out set 5). Pattern match, medium at most.
+
+- **Starlette's `AuthenticationMiddleware` no longer hides MCP custom routes.** It
+  sets `request.user` and lets every request through, so a FastMCP custom write route
+  with no auth check is now reported even when the app adds it (jupyter-mcp-server
+  1.0.2, held-out set 5). A middleware class in the repo whose code answers 401 or 403
+  now counts as auth for the MCP rules, whatever it is named, so the fixed 1.0.3 is
+  not reported. A repo's own class named `AuthenticationMiddleware` still counts by
+  its name.
+
+- **A tainted key no longer taints what it looks up.** `d[k]` is tainted when `d` is,
+  not when only `k` is: a key picks which stored value comes back, so a user choosing an
+  entry of the operator's config (`CONF[name]["url"]`) does not choose the URL. Set as
+  Opengrep's `taint_assume_safe_indexes` on every taint rule, all languages. Still
+  flagged: a tainted container (`request.json["url"]`, `parts[0]`), a value stored
+  under a key and read back, and a sink on the key itself. A `.get(k)` call is not
+  covered yet.
+
 - **Opengrep runs no longer leave temp files behind.** Opengrep removes its `semgrep-*`
   folders only on a clean exit, so every run killed at the time limit left them in
   `/tmp`. On a host whose `/tmp` is a small RAM disk, thousands of them filled it and

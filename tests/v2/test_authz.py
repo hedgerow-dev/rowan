@@ -2472,6 +2472,269 @@ def test_mcp_constructor_host_resolves_in_the_server_file(tmp_path):
     assert f.flow[-1].file == "pkg/main.py"
 
 
+# Settings read as attributes of a config class itself, not of an instance: Flask's
+# documented config pattern (`class Config: HOST = os.environ.get(...)`).
+CLASS_CONFIG = "import os\nclass Config:\n    HOST = {host}\n    PORT = 8000\n"
+
+
+@pytest.mark.parametrize(
+    "host, reported",
+    [
+        ("os.environ.get('HOST', '0.0.0.0')", True),
+        ("'0.0.0.0'", True),
+        ("os.environ.get('HOST', '127.0.0.1')", False),
+        ("os.environ['HOST']", False),  # no shipped value
+    ],
+    ids=["env-default-public", "literal-public", "env-default-loopback", "env-no-default"],
+)
+def test_mcp_host_read_from_a_config_class_attribute(tmp_path, host, reported):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CLASS_CONFIG.format(host=host),
+        "pkg/server.py": (
+            "from fastmcp import FastMCP\n"
+            "from pkg.config import Config\n"
+            "mcp = FastMCP('demo')\n"
+            "mcp.run(transport='http', host=Config.HOST)\n"
+        ),
+    }
+    assert len(_mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)) == int(reported)
+
+
+def test_lowlevel_mcp_host_from_a_config_class_imported_inside_the_function(tmp_path):
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/config.py": CLASS_CONFIG.format(host="os.getenv('HOST', '0.0.0.0')"),
+        "pkg/server.py": _lowlevel_sse(
+            "    from .config import Config\n"
+            "    uvicorn.run(app, host=Config.HOST, port=Config.PORT)\n"
+        ),
+    }
+    [f] = _mcp_findings(tmp_path, files, authz.MCP_HTTP_RULE)
+    assert f.flow[-1].file == "pkg/server.py" and "0.0.0.0" in f.message
+
+
+# A low-level MCP server (mcp.server.Server) wired into a Starlette app by hand, as the
+# SDK's low-level examples do: SseServerTransport or StreamableHTTPSessionManager, served
+# by uvicorn.
+
+
+def _lowlevel_sse(
+    serve="    uvicorn.run(app, host='0.0.0.0', port=8000)\n",
+    check="",
+    post="sse.handle_post_message",
+    middleware="[]",
+):
+    return (
+        "import os\n"
+        "import uvicorn\n"
+        "from mcp.server import Server\n"
+        "from mcp.server.sse import SseServerTransport\n"
+        "from starlette.applications import Starlette\n"
+        "from starlette.middleware import Middleware\n"
+        "from starlette.routing import Mount, Route\n"
+        "server = Server('demo')\n"
+        "def main():\n"
+        "    sse = SseServerTransport('/messages/')\n"
+        "    async def handle_sse(request):\n"
+        f"{check}"
+        "        async with sse.connect_sse(request.scope, request.receive, request._send) as s:\n"
+        "            await server.run(s[0], s[1], server.create_initialization_options())\n"
+        "    app = Starlette(\n"
+        f"        routes=[Route('/sse', endpoint=handle_sse), Mount('/messages/', app={post})],\n"
+        f"        middleware={middleware},\n"
+        "    )\n"
+        f"{serve}"
+    )
+
+
+LOWLEVEL_HTTP = """import contextlib
+import uvicorn
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.applications import Starlette
+from starlette.routing import Mount
+
+server = Server("demo")
+session_manager = StreamableHTTPSessionManager(app=server, stateless=True)
+
+
+async def handle_mcp(scope, receive, send):
+    await session_manager.handle_request(scope, receive, send)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    async with session_manager.run():
+        yield
+
+
+app = Starlette(routes=[Mount("/mcp", app=handle_mcp)], lifespan=lifespan)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=3000)
+"""
+
+
+def _line(src: str, text: str) -> int:
+    return next(i for i, line in enumerate(src.splitlines(), 1) if text in line)
+
+
+@pytest.mark.parametrize(
+    "src, served",
+    [
+        (_lowlevel_sse(), "uvicorn.run"),
+        # The host from the environment through a local name, served by uvicorn.Server.
+        (
+            _lowlevel_sse(
+                "    host = os.getenv('MCP_HOST', '0.0.0.0')\n"
+                "    config = uvicorn.Config(app, host=host, port=8000)\n"
+                "    uvicorn.Server(config).run()\n"
+            ),
+            "uvicorn.Config",
+        ),
+        # Starlette's AuthenticationMiddleware sets request.user and refuses nothing.
+        (
+            _lowlevel_sse(middleware="[Middleware(AuthenticationMiddleware, backend=B())]"),
+            "uvicorn.run",
+        ),
+        # A handler that names a session is not an auth check.
+        (LOWLEVEL_HTTP, "uvicorn.run"),
+        (
+            _lowlevel_sse(
+                check="        if request.query_params.get('session_id') is None:\n"
+                "            return Response(status_code=400)\n"
+            ),
+            "uvicorn.run",
+        ),
+    ],
+    ids=["sse", "sse-env-host", "identify-only-middleware", "streamable-http", "session-test"],
+)
+def test_lowlevel_mcp_server_over_http_without_auth_is_reported(tmp_path, src, served):
+    [f] = _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE)
+    assert (f.cwe, f.evidence_tier, f.base_severity) == (
+        "CWE-306",
+        EvidenceTier.pattern_only,
+        Severity.medium,
+    )
+    transport = "SseServerTransport(" if "SseServerTransport(" in src else "SessionManager("
+    assert (f.flow[0].line, f.flow[-1].line) == (_line(src, transport), _line(src, served))
+    assert "0.0.0.0" in f.message
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        _lowlevel_sse("    uvicorn.run(app, host='127.0.0.1')\n"),
+        _lowlevel_sse("    uvicorn.run(app)\n"),  # uvicorn's default 127.0.0.1
+        _lowlevel_sse("    uvicorn.run(app, host=os.environ['HOST'])\n"),
+        _lowlevel_sse("    run_stdio(server)\n"),
+        # The handler checks a token.
+        _lowlevel_sse(
+            check="        if request.headers.get('Authorization') != EXPECTED:\n"
+            "            return Response(status_code=401)\n"
+        ),
+        # The message route is wrapped in the SDK's RequireAuthMiddleware.
+        _lowlevel_sse(post="RequireAuthMiddleware(sse.handle_post_message, [], None)"),
+        # An auth middleware on the app.
+        _lowlevel_sse(middleware="[Middleware(BearerTokenMiddleware)]"),
+        # The host is the caller's choice.
+        _lowlevel_sse(
+            "    serve(app, '127.0.0.1')\nhost = '0.0.0.0'\n"
+            "def serve(app, host):\n    uvicorn.run(app, host=host)\n"
+        ),
+        # A public app served from another function than the MCP transport.
+        _lowlevel_sse(
+            "    uvicorn.run(app, host='127.0.0.1')\n"
+            "def metrics():\n    uvicorn.run(Starlette(routes=[]), host='0.0.0.0')\n"
+        ),
+    ],
+    ids=[
+        "localhost",
+        "default-host",
+        "env-host-no-default",
+        "stdio",
+        "handler-checks",
+        "route-wrapped",
+        "auth-middleware",
+        "host-parameter",
+        "other-app",
+    ],
+)
+def test_lowlevel_mcp_server_with_auth_or_on_localhost_is_not_reported(tmp_path, src):
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_HTTP_RULE) == []
+
+
+CUSTOM_STOP = (
+    "@mcp.custom_route('/api/stop', ['DELETE'])\nasync def stop(request):\n    return drop_all()\n"
+)
+
+
+def test_mcp_custom_route_is_reported_when_the_auth_middleware_only_identifies(tmp_path):
+    """Starlette's AuthenticationMiddleware, added to a FastMCP subclass's app, sets
+    request.user and lets every request through: it does not cover a custom route."""
+    src = (
+        "from fastmcp import FastMCP\n"
+        "from starlette.middleware.authentication import AuthenticationMiddleware\n"
+        "class Server(FastMCP):\n"
+        "    def http_app(self):\n"
+        "        app = super().http_app()\n"
+        "        app.add_middleware(AuthenticationMiddleware, backend=BearerAuthBackend(v))\n"
+        "        return app\n"
+        "mcp = Server('demo')\n" + CUSTOM_STOP
+    )
+    [f] = _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_ROUTE_RULE)
+    assert f.flow[-1].line == _line(src, "custom_route")
+
+
+def test_mcp_custom_route_behind_a_repo_class_named_authentication_middleware(tmp_path):
+    """An app's own class of that name is not Starlette's: it counts by its name."""
+    src = (
+        "from fastmcp import FastMCP\n"
+        "class AuthenticationMiddleware:\n"
+        "    async def __call__(self, scope, receive, send):\n"
+        "        await check(scope)\n"
+        "mcp = FastMCP('demo')\n"
+        "app = mcp.http_app()\n"
+        "app.add_middleware(AuthenticationMiddleware)\n" + CUSTOM_STOP
+    )
+    assert _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_ROUTE_RULE) == []
+
+
+@pytest.mark.parametrize(
+    "dispatch, reported",
+    [
+        (
+            "        if request.headers.get('x-key') != KEY:\n"
+            "            return JSONResponse({}, status_code=401)\n",
+            False,
+        ),
+        (
+            "        if request.url.hostname not in LOCAL:\n"
+            "            return JSONResponse({}, status_code=status.HTTP_403_FORBIDDEN)\n",
+            False,
+        ),
+        ("        log(request.url.path)\n", True),  # refuses nothing
+    ],
+    ids=["answers-401", "answers-403", "logs-only"],
+)
+def test_mcp_custom_route_behind_a_repo_middleware_that_refuses(tmp_path, dispatch, reported):
+    """A middleware class in the repo counts as auth when its code answers 401 or 403,
+    whatever it is named."""
+    src = (
+        "from fastmcp import FastMCP\n"
+        "class RouteCheck(BaseHTTPMiddleware):\n"
+        "    async def dispatch(self, request, call_next):\n"
+        f"{dispatch}"
+        "        return await call_next(request)\n"
+        "mcp = FastMCP('demo')\n"
+        "app = mcp.http_app()\n"
+        "app.add_middleware(RouteCheck)\n" + CUSTOM_STOP
+    )
+    found = _mcp_findings(tmp_path, {"server.py": src}, authz.MCP_ROUTE_RULE)
+    assert len(found) == int(reported)
+
+
 # An auth check skipped when its secret is not configured, where the secret ships empty
 # (openviking's bot API key, nextcloud-mcp-server's webhook secret).
 UNSET_CONFIG = """from dataclasses import dataclass
