@@ -410,14 +410,14 @@ wheels = [
 
 [[package]]
 name = "hayward"
-version = "1.2.5"
+version = "1.13.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "defusedxml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9b/f3/965bae9c21fcf2a03115922acc0fdec3a4305cfb4fabe663581f3f6ff695/hayward-1.2.5.tar.gz", hash = "sha256:44b061c8bc020494b853db9a89d80b8217a7c61bd55c69201ee71723b0e8331c", size = 299433, upload-time = "2026-10-03T14:35:57.671Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/1f/5cb7dfaf379c6b3b736914d2acd6bac0ae4ba4ad42139d8a3868bc9a1c5d/hayward-1.13.0.tar.gz", hash = "sha256:d8b439b3cdb93ffc0e02c9d8444cb3d2066b51b9815d75a09be3610e018f803e", size = 809901, upload-time = "2026-10-31T13:47:01.445Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/f3/fa34d5c5f63e9f1736499eeb6308e9b073cad67bcc04c638c8247f761d28/hayward-1.2.5-py3-none-any.whl", hash = "sha256:e0ecbec0c112e65160ac5d1e29a64b3d3e99bc1411b92e86bf121f7009768bcf", size = 157831, upload-time = "2026-10-03T14:35:55.706Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/b9/97053a06fa6d00ffd3549b386a043a9beb57ff7ce18490ba71b8685db3f9/hayward-1.13.0-py3-none-any.whl", hash = "sha256:6760ad7a4c9f1945059a950dd183d4053b896357aa8262deabed316b5757d2e0", size = 212508, upload-time = "2026-10-31T13:47:00.011Z" },
 ]
 
 [[package]]
