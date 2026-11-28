@@ -119,7 +119,7 @@ def filter_guarded(
                 kind = None  # a malformed or too deeply nested form keeps the finding
             (suppressed if kind else kept).append(finding)
             continue
-        if _through_http_body(repo, finding.flow):
+        if _through_http_body(repo, finding.flow) or _shadowed_module(repo, finding):
             suppressed.append(finding)
             continue
         tree = repo.tree(finding.sink.file)
@@ -181,6 +181,135 @@ def _through_http_body(repo: "Repo", flow: list[FlowStep]) -> bool:
             if _is_result(tree, call, step):
                 return True
     return False
+
+
+# The containers and queues a name spelled like an HTTP module may be built as and still
+# be proven not to be one (_shadowed_module), by callee: `Queue()`, `collections.deque()`.
+_CONTAINERS = frozenset(
+    {"list", "dict", "set", "deque", "defaultdict", "OrderedDict", "Counter"}
+    | {"Queue", "LifoQueue", "PriorityQueue", "SimpleQueue", "JoinableQueue"}
+)
+_CONTAINER_MODULES = frozenset({"", "queue", "asyncio", "collections", "multiprocessing"})
+_DISPLAYS = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
+# Names that can bind a module-level name without a visible assignment.
+_REBINDERS = frozenset({"globals", "vars", "exec", "eval", "__import__", "import_module"})
+
+
+def _shadowed_module(repo: "Repo", finding: Finding) -> bool:
+    """True when every HTTP call on a Python SSRF sink's line goes through a name
+    spelled like the requests or httpx module that is provably a container or queue
+    there, as in LMCache's test server, which never imports requests:
+
+        requests: Queue[tuple[str, str]] = Queue()
+        ...
+        requests.put((self.command, self.path))  # Queue.put, no request is sent
+
+    Opengrep matches `requests.$METHOD(...)` by the name as written. The name is looked
+    up as Python does (enclosing functions innermost first, class bodies skipped). It
+    must be a function's local: a module-level name can be rebound from another module.
+    Every binding in that function must build a container or queue (_CONTAINERS, or a
+    list, dict or set display). Anything else keeps the finding:
+    a parameter, None or another value, any import of the name in the file, a `global`
+    or `nonlocal` of it, a star import, setattr, sys.modules or a _REBINDERS name."""
+    step = finding.flow[-1]
+    if finding.cwe != "CWE-918" or not step.file.endswith(".py"):
+        return False
+    tree = repo.tree(step.file)
+    calls = _http_calls(tree, step.line) if tree else []
+    if not calls or _may_rebind(tree):
+        return False
+    for call in calls:
+        name = call.func.value.id
+        if name not in _HTTP_MODULES or _declared(tree, name):
+            return False
+        scopes = sorted(
+            (
+                f
+                for f in ast.walk(tree)
+                if isinstance(f, _FUNCS) and f.lineno <= call.lineno <= f.end_lineno
+            ),
+            key=lambda f: (f.lineno, f.col_offset),
+            reverse=True,
+        )
+        # Functions only: another module can rebind a module-level name
+        # (`mod.requests = real_requests`), but not a function's local.
+        kinds = (_container_binding(f, name) for f in scopes)
+        if next((k for k in kinds if k is not None), False) is not True:
+            return False
+    return True
+
+
+def _may_rebind(tree: ast.Module) -> bool:
+    """The file may bind a name out of sight: a star import, setattr, sys.modules, or a
+    use of globals, vars, exec, eval, __import__ or import_module."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return True
+        if isinstance(node, ast.Name) and node.id in _REBINDERS | {"setattr"}:
+            return True
+        if isinstance(node, ast.Attribute) and (
+            node.attr in _REBINDERS | {"setattr", "__setattr__"}
+            or (node.attr == "modules" and isinstance(node.value, ast.Name))
+        ):
+            return True
+    return False
+
+
+def _declared(tree: ast.Module, name: str) -> bool:
+    """The file imports `name`, or says `global name` or `nonlocal name`, anywhere."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+            (a.asname or a.name.split(".")[0]) == name for a in node.names
+        ):
+            return True
+    return False
+
+
+def _container_binding(scope: ast.AST, name: str) -> bool | None:
+    """None when `scope` does not bind `name` itself; True when every binding of it there
+    is an assignment of a container or queue; False for any other binding."""
+    if not isinstance(scope, ast.Module):
+        a = scope.args
+        if any(
+            p is not None and p.arg == name
+            for p in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+        ):
+            return False
+    proven: set[int] = set()
+    bound = False
+    for node in _own_nodes(scope):
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        targets = [node.target] if isinstance(node, ast.AnnAssign) else targets
+        for t in targets:
+            if isinstance(t, ast.Name) and t.id == name and _container(node.value):
+                proven.add(id(t))
+        captured = None
+        if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler)):
+            captured = node.name
+        elif isinstance(node, ast.MatchMapping):
+            captured = node.rest
+        elif isinstance(node, (*_FUNCS, ast.ClassDef)):
+            captured = node.name
+        if captured == name:
+            return False
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            bound = True
+            if id(node) not in proven:
+                return False
+    return True if bound else None
+
+
+def _container(value: ast.expr | None) -> bool:
+    """A list, dict or set display, or a call of one of _CONTAINERS: `Queue()`,
+    `queue.Queue(maxsize=8)`, `collections.deque()`."""
+    if isinstance(value, _DISPLAYS):
+        return True
+    if not isinstance(value, ast.Call):
+        return False
+    module, _, tail = (_dotted(value.func) or "").rpartition(".")
+    return tail in _CONTAINERS and module in _CONTAINER_MODULES
 
 
 def _reach(scope: ast.AST, seeds: frozenset[str]) -> frozenset[str]:

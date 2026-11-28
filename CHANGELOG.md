@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A Queue named `requests` is not the requests module** (Python SSRF). A call such
+  as `requests.put(item)` through a name spelled `requests` or `httpx` is no longer an
+  SSRF sink when the name is a local of the enclosing function and every binding of it
+  there builds a container or standard queue (`requests: Queue[...] = Queue()`, a list,
+  dict or set display). Anything else still reports: a module-level name (another module
+  can rebind it), a parameter, None or another value, any import
+  of the name in the file, `global` or `nonlocal` of it, a star import, setattr,
+  sys.modules, globals(), vars(), exec, eval or import_module.
+
 - **Model files: Hayward 1.2.5 to 1.18.3** (lockfile; `pyproject.toml` already allowed
   it). Fewer false alarms on real Hugging Face models (numpy scalars, tokenizer
   regexes, spaCy vocabularies, joblib arrays, PNG metadata, large uncompressed torch

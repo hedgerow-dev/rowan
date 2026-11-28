@@ -142,6 +142,13 @@ fixtures:
     - ssrf/http_variable_base.py
     - ssrf/http_response_from_tainted_url.py
     - ssrf/http_tainted_container_index.py
+    - ssrf/http_module_beside_local_shadow.py
+    - ssrf/http_class_attribute_template.py
+    - ssrf/tool_host_check_not_exact.py
+    - ssrf/http_host_check_not_fixed.py
+    - ssrf/http_module_lazy_global.py
+    - ssrf/http_module_name_scraper.py
+    - ssrf/http_module_match_capture.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_tool_schema_fixed_url.py
@@ -153,3 +160,4 @@ fixtures:
     - ssrf/safe_variable_base_path.py
     - ssrf/safe_response_from_fixed_host.py
     - ssrf/safe_key_picks_config_entry.py
+    - ssrf/safe_local_named_like_module.py
