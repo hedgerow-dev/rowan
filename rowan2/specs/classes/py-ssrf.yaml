@@ -55,7 +55,10 @@ sinks:
       requests.Session, httpx.Client, httpx.AsyncClient and
       aiohttp.ClientSession objects send requests to the URL passed to their
       verb methods. The receiver must be bound to one of those constructors
-      in the same scope, or be named like an HTTP client (http, http_client),
+      in the same scope, be a self attribute that its class (or a base class
+      in the same file, when the class does not bind it again) binds to one,
+      as API client classes do in __init__ or the class body, or be named like
+      an HTTP client (http, http_client),
       because SQLAlchemy sessions and cache clients also have get and delete
       methods.
     opengrep:
@@ -72,6 +75,44 @@ sinks:
                     - pattern-inside: |
                         async with $CTOR(...) as $CLIENT:
                           ...
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    self.$ATTR = $CTOR(...)
+                            - pattern-inside: |
+                                class $CLS(...):
+                                  ...
+                                  $ATTR = $CTOR(...)
+                            - patterns:
+                                - pattern-inside: |
+                                    class $CLS(...):
+                                      ...
+                                      def $INIT(...):
+                                        ...
+                                        self.$ATTR = $CTOR(...)
+                                    ...
+                                    class $SUB(..., $CLS, ...):
+                                      ...
+                                - pattern-inside: |
+                                    class $SUB(..., $CLS, ...):
+                                      ...
+                                # A subclass that binds the attribute itself
+                                # (self.client = Queue()) does not use the base's.
+                                - pattern-not-inside: |
+                                    class $SUB(..., $CLS, ...):
+                                      ...
+                                      def $F(...):
+                                        ...
+                                        self.$ATTR = $OTHER
+                                - pattern-not-inside: |
+                                    class $SUB(..., $CLS, ...):
+                                      ...
+                                      $ATTR = $OTHER
+                        - pattern: self.$ATTR.$METHOD(...)
                 - metavariable-pattern:
                     metavariable: $CTOR
                     pattern-either:
@@ -149,6 +190,10 @@ fixtures:
     - ssrf/http_module_lazy_global.py
     - ssrf/http_module_name_scraper.py
     - ssrf/http_module_match_capture.py
+    - ssrf/http_client_on_self.py
+    - ssrf/http_client_on_self_rebound.py
+    - ssrf/http_client_on_self_answer.py
+    - ssrf/client_on_self_probes
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_tool_schema_fixed_url.py
@@ -161,3 +206,4 @@ fixtures:
     - ssrf/safe_response_from_fixed_host.py
     - ssrf/safe_key_picks_config_entry.py
     - ssrf/safe_local_named_like_module.py
+    - ssrf/safe_client_on_self.py

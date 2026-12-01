@@ -11,6 +11,12 @@
   of the name in the file, `global` or `nonlocal` of it, a star import, setattr,
   sys.modules, globals(), vars(), exec, eval or import_module.
 
+- **SSRF through an API client class** (Python). `self.client.get(url)` now reports
+  when the class binds `self.client` to `requests.Session`, `httpx.Client`,
+  `httpx.AsyncClient` or `aiohttp.ClientSession` in a method such as `__init__` or in
+  its class body, or a base class in the same file does and the subclass does not bind
+  the attribute again. Before, the client had to be built in the same function.
+
 - **Model files: Hayward 1.2.5 to 1.18.3** (lockfile; `pyproject.toml` already allowed
   it). Fewer false alarms on real Hugging Face models (numpy scalars, tokenizer
   regexes, spaCy vocabularies, joblib arrays, PNG metadata, large uncompressed torch
