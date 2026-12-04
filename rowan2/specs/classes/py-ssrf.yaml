@@ -164,6 +164,27 @@ sinks:
             - pattern: urllib.request.Request(..., url=$URL, ...)
         - focus-metavariable: $URL
 
+  - id: mcp-client-transport
+    reason: >
+      The MCP SDK's client transports (streamablehttp_client and its newer
+      name streamable_http_client, sse_client, websocket_client) connect to
+      their URL argument, the first positional one or `url=`. A gateway that
+      takes the server URL from a user or a stored record connects wherever
+      that URL points.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: mcp.client.streamable_http.$FN($URL, ...)
+            - pattern: mcp.client.streamable_http.$FN(..., url=$URL, ...)
+            - pattern: mcp.client.sse.$FN($URL, ...)
+            - pattern: mcp.client.sse.$FN(..., url=$URL, ...)
+            - pattern: mcp.client.websocket.$FN($URL, ...)
+            - pattern: mcp.client.websocket.$FN(..., url=$URL, ...)
+        - metavariable-regex:
+            metavariable: $FN
+            regex: ^(streamablehttp_client|streamable_http_client|sse_client|websocket_client)$
+        - focus-metavariable: $URL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -194,6 +215,7 @@ fixtures:
     - ssrf/http_client_on_self_rebound.py
     - ssrf/http_client_on_self_answer.py
     - ssrf/client_on_self_probes
+    - ssrf/http_mcp_transports.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_tool_schema_fixed_url.py
@@ -207,3 +229,4 @@ fixtures:
     - ssrf/safe_key_picks_config_entry.py
     - ssrf/safe_local_named_like_module.py
     - ssrf/safe_client_on_self.py
+    - ssrf/safe_mcp_transports.py
