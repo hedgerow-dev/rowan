@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **SSRF through a client's base_url or proxy** (Python). `httpx.Client` and
+  `httpx.AsyncClient` with a tainted `base_url=`, `proxy=` or `proxies=`, and requests
+  calls with a tainted `proxies=`, now report: either one picks where the request goes
+  even when each call's URL is fixed.
 - **A Queue named `requests` is not the requests module** (Python SSRF). A call such
   as `requests.put(item)` through a name spelled `requests` or `httpx` is no longer an
   SSRF sink when the name is a local of the enclosing function and every binding of it

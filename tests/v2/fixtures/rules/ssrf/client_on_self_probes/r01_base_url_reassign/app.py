@@ -9,7 +9,7 @@ class Gateway:
         self.http = httpx.Client(base_url="http://controller.internal:21001")
 
     def configure(self, url):
-        self.http = httpx.Client(base_url=url)
+        self.http = httpx.Client(base_url=url)  # expect: http_input
 
     def proxy(self, model):
         addr = self.http.post("/addr", json={"model": model}).json()["address"]

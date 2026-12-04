@@ -164,6 +164,25 @@ sinks:
             - pattern: urllib.request.Request(..., url=$URL, ...)
         - focus-metavariable: $URL
 
+  - id: client-base-url-proxy
+    reason: >
+      An httpx Client or AsyncClient sends every relative request to its
+      base_url, and any client sends its requests through the proxy it is
+      given (httpx proxy= or the older proxies=, requests proxies=). Input
+      that picks either one picks where the request goes, even when each
+      call's own URL is fixed.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: httpx.$CTOR(..., base_url=$URL, ...)
+            - pattern: httpx.$CTOR(..., proxy=$URL, ...)
+            - pattern: httpx.$CTOR(..., proxies=$URL, ...)
+            - pattern: requests.$CTOR(..., proxies=$URL, ...)
+        - metavariable-regex:
+            metavariable: $CTOR
+            regex: ^(Client|AsyncClient|get|post|put|patch|delete|head|options|request|stream)$
+        - focus-metavariable: $URL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -194,6 +213,7 @@ fixtures:
     - ssrf/http_client_on_self_rebound.py
     - ssrf/http_client_on_self_answer.py
     - ssrf/client_on_self_probes
+    - ssrf/http_base_url_proxy.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_tool_schema_fixed_url.py
@@ -207,3 +227,4 @@ fixtures:
     - ssrf/safe_key_picks_config_entry.py
     - ssrf/safe_local_named_like_module.py
     - ssrf/safe_client_on_self.py
+    - ssrf/safe_base_url_proxy.py
