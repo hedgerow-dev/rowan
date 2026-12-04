@@ -706,11 +706,16 @@ def scan_py(root: Path) -> list[Finding]:
     return findings + _py_mcp_findings(repo) + _py_unset_secret_findings(repo)
 
 
-def py_routes(root: Path) -> list[tuple[str, int, str, str, str]]:
+def py_routes(
+    root: Path, trees: dict[str, ast.Module] | None = None
+) -> list[tuple[str, int, str, str, str]]:
     """(file, def line, "fastapi" or "flask", method, full path) for each route handler
     under root, once for each place its router is mounted. The method is as _py_route
-    gives it: "GET/POST" for more than one, "ANY" when not known (rowan2.stores)."""
-    repo = _py_repo(root)
+    gives it: "GET/POST" for more than one, "ANY" when not known (rowan2.stores).
+    `trees`: files the caller has already parsed, by path, used instead of a second
+    parse (rowan2.stores holds every file's tree, and two copies of a large repo's
+    trees do not fit in memory)."""
+    repo = _py_repo(root, trees)
     out = []
     for rel, fn, _, _, key, method, path, _ in _py_handlers(repo):
         for prefix, _ in _py_contexts(repo, key, 0):
@@ -849,8 +854,9 @@ def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
     return out
 
 
-def _py_repo(root: Path) -> _PyRepo:
-    """The FastAPI and Flask apps under root: their routers and where each is mounted."""
+def _py_repo(root: Path, parsed: dict[str, ast.Module] | None = None) -> _PyRepo:
+    """The FastAPI and Flask apps under root: their routers and where each is mounted.
+    A file in `parsed` keeps that tree, read as here (opengrep.parse_python)."""
     root = Path(root).resolve()
     repo = _PyRepo()
     for rel in opengrep.sources(root, {"python"}):
@@ -863,7 +869,7 @@ def _py_repo(root: Path) -> _PyRepo:
         data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
         if data is None:
             continue
-        tree = opengrep.parse_python(data)
+        tree = parsed[rel] if parsed and rel in parsed else opengrep.parse_python(data)
         if tree is None:
             continue
         repo.trees[rel] = tree
