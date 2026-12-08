@@ -49,7 +49,28 @@ def _cmp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
     return (a > b) - (a < b)
 
 
-_OP_RE = re.compile(r"^\s*(>=|<=|==|!=|~=|\^|~|>|<)\s*(\d[\w.\-+]*)")
+_OP_RE = re.compile(r"^\s*(>=|<=|==|!=|~=|\^|~|>|<)\s*(\d[\w.\-+*]*)")
+_WILDCARD_RE = re.compile(r"^(?:0!)?v?\d+(?:\.\d+)*\.[xX*](?:\.[xX*])*$")
+
+
+def _numeric_parts(bound: tuple[int, ...]) -> tuple[int, ...]:
+    """Drop the trailing -1 pre-release sentinel if present."""
+    return bound[:-1] if bound and bound[-1] == -1 else bound
+
+
+def _matches_prefix(version: tuple[int, ...], prefix: tuple[int, ...]) -> bool:
+    """True when `version` matches the leading numeric components in `prefix`."""
+    n = len(prefix)
+    v_num = _numeric_parts(version)
+    v_pad = v_num + (0,) * max(0, n - len(v_num))
+    return v_pad[:n] == prefix
+
+
+def _is_partial_or_wildcard(raw: str, bound: tuple[int, ...]) -> bool:
+    """True when `raw` has a wildcard suffix (.x, .*) or fewer than 3 numeric parts."""
+    if _WILDCARD_RE.match(raw):
+        return True
+    return bool(bound) and bound[-1] != -1 and len(bound) < 3
 
 
 def is_exact_version(spec: str) -> bool:
@@ -66,13 +87,19 @@ def is_exact_version(spec: str) -> bool:
     return bool(m and m.group(1) == "==" and bool(re.fullmatch(r"\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?", m.group(2))))
 
 
-def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple[int, ...]) -> bool:
+def _single_constraint_satisfied(
+    op: str, bound: tuple[int, ...], version: tuple[int, ...], bound_str: str = ""
+) -> bool:
     c = _cmp(version, bound)
     if op in (">=",):
         return c >= 0
     if op == "<=":
+        if _is_partial_or_wildcard(bound_str, bound):
+            return _cmp(version, _next_tuple(bound)) < 0
         return c <= 0
     if op in ("==",):
+        if bound_str and _WILDCARD_RE.match(bound_str):
+            return _matches_prefix(version, bound)
         return c == 0
     if op == "!=":
         return c != 0
@@ -82,7 +109,9 @@ def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple
         return c < 0
     if op == "~=":
         # PEP 440 compatible release: ~=1.4.2 means >=1.4.2, ==1.4.*
-        return c >= 0 and version[: len(bound) - 1] == bound[: len(bound) - 1]
+        numeric = _numeric_parts(bound)
+        prefix = numeric[:-1] if len(numeric) > 1 else numeric
+        return c >= 0 and _matches_prefix(version, prefix)
     if op == "^":
         # npm caret: ^1.2.3 means >=1.2.3, <2.0.0 (or <0.x+1.0 for 0.x.y)
         if c < 0:
@@ -107,7 +136,7 @@ def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple
 _NEG_INF = (-1,)
 _POS_INF = (10**9,)
 
-_HYPHEN_RANGE_RE = re.compile(r"^\s*(\d[\w.\-+]*)\s+-\s+(\d[\w.\-+]*)\s*$")
+_HYPHEN_RANGE_RE = re.compile(r"^\s*(\d[\w.\-+*]*)\s+-\s+(\d[\w.\-+*]*)\s*$")
 _OP_SPACE_RE = re.compile(r"(>=|<=|==|!=|~=|\^|~|>|<)\s+")
 
 
@@ -172,7 +201,8 @@ def parse_spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]] | No
             lo, hi = bound, _next_tuple(bound)
         elif op == "~=":
             lo = max(lo, bound)
-            hi = min(hi, _next_tuple(bound[:-1]) if len(bound) > 1 else _next_tuple(bound))
+            numeric = _numeric_parts(bound)
+            hi = min(hi, _next_tuple(numeric[:-1]) if len(numeric) > 1 else _next_tuple(numeric))
         elif op == "^":
             lo = max(lo, bound)
             major = bound[0] if bound else 0
@@ -300,6 +330,32 @@ def nearest_fixed_version(current: str, affected: list[dict]) -> str | None:
     return fixed_versions[0][1]
 
 
+def _clause_could_include(clause: str, version_t: tuple[int, ...]) -> bool | None:
+    constraints = _split_constraints(clause)
+    if not constraints:
+        return None
+
+    for constraint in constraints:
+        m = _OP_RE.match(constraint)
+        if not m:
+            bound = parse_version_tuple(constraint)
+            if bound is None:
+                return None
+            if _is_partial_or_wildcard(constraint, bound):
+                if not _matches_prefix(version_t, bound):
+                    return False
+            elif _cmp(version_t, bound) != 0:
+                return False
+            continue
+        op, bound_str = m.group(1), m.group(2)
+        bound = parse_version_tuple(bound_str)
+        if bound is None:
+            return None
+        if not _single_constraint_satisfied(op, bound, version_t, bound_str=bound_str):
+            return False
+    return True
+
+
 def range_could_include(spec: str, version: str) -> bool | None:
     """Does the range `spec` (pip or npm syntax) plausibly include `version`?
 
@@ -311,24 +367,11 @@ def range_could_include(spec: str, version: str) -> bool | None:
     if version_t is None:
         return None
 
-    constraints = _split_constraints(spec)
-    if not constraints:
-        return None
-
-    for constraint in constraints:
-        m = _OP_RE.match(constraint)
-        if not m:
-            # Bare version with no operator ("1.2.3") means exact-equals.
-            bound = parse_version_tuple(constraint)
-            if bound is None:
-                return None
-            if _cmp(version_t, bound) != 0:
-                return False
-            continue
-        op, bound_str = m.group(1), m.group(2)
-        bound = parse_version_tuple(bound_str)
-        if bound is None:
-            return None
-        if not _single_constraint_satisfied(op, bound, version_t):
-            return False
-    return True
+    has_indeterminate = False
+    for clause in spec.split("||"):
+        result = _clause_could_include(clause, version_t)
+        if result is True:
+            return True
+        if result is None:
+            has_indeterminate = True
+    return None if has_indeterminate else False
