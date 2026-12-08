@@ -82,6 +82,20 @@ class TestRangeCouldInclude:
         assert range_could_include("^1.2.0", "1.9.9") is True
         assert range_could_include("^1.2.0", "2.0.0") is False
 
+    def test_caret_zero_major_ranges(self):
+        # ^0.2.3 := >=0.2.3, <0.3.0
+        assert range_could_include("^0.2.3", "0.2.9") is True
+        assert range_could_include("^0.2.3", "0.3.0") is False
+        # ^0.0.3 := >=0.0.3, <0.0.4 (the patch component is pinned too)
+        assert range_could_include("^0.0.3", "0.0.3") is True
+        assert range_could_include("^0.0.3", "0.0.4") is False
+        assert range_could_include("^0.0.3", "0.0.2") is False
+        # Partial versions: ^0.0 := >=0.0.0, <0.1.0 and ^0 := >=0.0.0, <1.0.0
+        assert range_could_include("^0.0", "0.0.9") is True
+        assert range_could_include("^0.0", "0.1.0") is False
+        assert range_could_include("^0", "0.9.9") is True
+        assert range_could_include("^0", "1.0.0") is False
+
     def test_tilde_range(self):
         assert range_could_include("~1.2.0", "1.2.9") is True
         assert range_could_include("~1.2.0", "1.3.0") is False
@@ -131,6 +145,18 @@ class TestSpecOverlapsVulnerableIntervals:
             {"introduced": "0"}, {"fixed": "1.3.0"},
         ]}]}]
         assert spec_overlaps_vulnerable_intervals("<=1.2", affected) is True
+
+    def test_caret_zero_zero_patch_does_not_overlap_next_patch(self):
+        # ^0.0.3 stops before 0.0.4, so a vulnerability window starting at
+        # 0.0.4 cannot be selected by it.
+        affected = [{"ranges": [{"type": "ECOSYSTEM", "events": [
+            {"introduced": "0.0.4"}, {"fixed": "0.0.5"},
+        ]}]}]
+        assert spec_overlaps_vulnerable_intervals("^0.0.3", affected) is False
+        affected_self = [{"ranges": [{"type": "ECOSYSTEM", "events": [
+            {"introduced": "0.0.3"}, {"fixed": "0.0.4"},
+        ]}]}]
+        assert spec_overlaps_vulnerable_intervals("^0.0.3", affected_self) is True
 
     def test_inclusive_partial_upper_bound_excludes_next_series(self):
         affected = [{"ranges": [{"type": "ECOSYSTEM", "events": [
@@ -207,3 +233,46 @@ def test_epoch_prerelease_and_neq():
 
     # npm ~1 means >=1.0.0 <2.0.0.
     assert parse_spec_bounds("~1") == ((1,), (2,))
+
+
+class TestCaretZeroMajorRanges:
+    def test_parse_spec_bounds_caret_values(self):
+        # npm semver caret bounds for 0.x, partial, x-range, and >=1.0 specs.
+        assert parse_spec_bounds("^0") == ((0,), (1,))
+        assert parse_spec_bounds("^0.x") == ((0,), (1,))
+        assert parse_spec_bounds("^0.0") == ((0, 0), (0, 1))
+        assert parse_spec_bounds("^0.0.x") == ((0, 0), (0, 1))
+        assert parse_spec_bounds("^0.0.3") == ((0, 0, 3), (0, 0, 4))
+        assert parse_spec_bounds("^0.0.0") == ((0, 0, 0), (0, 0, 1))
+        assert parse_spec_bounds("^0.2.3") == ((0, 2, 3), (0, 3))
+        assert parse_spec_bounds("^0.2.x") == ((0, 2), (0, 3))
+        assert parse_spec_bounds("^1.2.3") == ((1, 2, 3), (2,))
+
+    def test_spec_overlaps_caret_zero_and_x_ranges(self):
+        # ^0 and ^0.x span [0.0.0, 1.0.0), so a 0.5.0 to 0.6.0 window overlaps.
+        affected_mid = [{"ranges": [{"type": "ECOSYSTEM", "events": [
+            {"introduced": "0.5.0"}, {"fixed": "0.6.0"},
+        ]}]}]
+        assert spec_overlaps_vulnerable_intervals("^0", affected_mid) is True
+        assert spec_overlaps_vulnerable_intervals("^0.x", affected_mid) is True
+
+        # ^0.0 and ^0.0.x stop before 0.1.0, so a window introduced at 0.1.0 does not overlap.
+        affected_minor = [{"ranges": [{"type": "ECOSYSTEM", "events": [
+            {"introduced": "0.1.0"},
+        ]}]}]
+        assert spec_overlaps_vulnerable_intervals("^0.0.x", affected_minor) is False
+        assert spec_overlaps_vulnerable_intervals("^0.0", affected_minor) is False
+
+    def test_range_could_include_caret_prerelease_edges(self):
+        # Prerelease sorts below its release.
+        assert range_could_include("^0.0.3", "0.0.3-beta.1") is False
+        assert range_could_include("^0.0.3", "0.0.4-beta.1") is False
+        assert range_could_include("^0.0.3-beta.1", "0.0.3") is True
+        assert range_could_include("^1.2.3", "2.0.0-rc.1") is False
+
+    def test_range_could_include_caret_x_ranges(self):
+        assert range_could_include("^0.x", "0.9.9") is True
+        assert range_could_include("^0.x", "1.0.0") is False
+        assert range_could_include("^0.0.x", "0.0.9") is True
+        assert range_could_include("^0.0.x", "0.1.0") is False
+

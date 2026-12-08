@@ -84,16 +84,23 @@ def _single_constraint_satisfied(op: str, bound: tuple[int, ...], version: tuple
         # PEP 440 compatible release: ~=1.4.2 means >=1.4.2, ==1.4.*
         return c >= 0 and version[: len(bound) - 1] == bound[: len(bound) - 1]
     if op == "^":
-        # npm caret: ^1.2.3 means >=1.2.3, <2.0.0 (or <0.x+1.0 for 0.x.y)
+        # npm caret: ^1.2.3 means >=1.2.3, <2.0.0; ^0.2.3 means <0.3.0;
+        # ^0.0.3 means exactly 0.0.3 (<0.0.4). Partial versions stop at the
+        # components given: ^0 means <1.0.0 and ^0.0 means <0.1.0.
         if c < 0:
             return False
         major = bound[0] if bound else 0
         if major > 0:
             return version[0] == major
-        minor = bound[1] if len(bound) > 1 else 0
+        if len(bound) < 2:
+            return version[0] == 0
+        minor = bound[1]
         if minor > 0:
             return version[0] == 0 and (len(version) < 2 or version[1] == minor)
-        return version[0] == 0 and (len(version) < 2 or version[1] == 0)
+        if len(bound) < 3:
+            return version[0] == 0 and (len(version) < 2 or version[1] == 0)
+        padded = version + (0,) * (3 - len(version))
+        return padded[:3] == bound[:3]
     if op == "~":
         # npm tilde: ~1.2.3 means >=1.2.3, <1.3.0
         if c < 0:
@@ -178,9 +185,12 @@ def parse_spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]] | No
             major = bound[0] if bound else 0
             if major > 0:
                 hi = min(hi, (major + 1,))
+            elif len(bound) < 2:
+                hi = min(hi, (1,))
+            elif len(bound) < 3 or bound[1] > 0:
+                hi = min(hi, (0, bound[1] + 1))
             else:
-                minor = bound[1] if len(bound) > 1 else 0
-                hi = min(hi, (0, minor + 1)) if minor > 0 else min(hi, (0, 1))
+                hi = min(hi, (0, 0, bound[2] + 1))
         elif op == "~":
             lo = max(lo, bound)
             # ~1.2.3 is <1.3.0; ~1 is <2.0.0.
