@@ -2444,7 +2444,7 @@ class _Walk:
         self.classes = {c.id: c for c in classes}
         self.binary = opengrep.find_opengrep()
         if self.binary is None:
-            raise opengrep.OpengrepError("opengrep not found; run `rowan install-engine`")
+            raise opengrep.OpengrepError(opengrep.missing_opengrep_message())
         self.by_site: dict[tuple[str, int, int], list[CallEdge]] = {}
         self.callers: dict[tuple[str, int], list[CallEdge]] = {}
         for e in edges:

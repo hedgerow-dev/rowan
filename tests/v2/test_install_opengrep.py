@@ -461,6 +461,47 @@ class TestPinnedVersionNeedsNoCosign:
         assert set(PINNED_SHA256) == assets
         assert all(len(h) == 64 and int(h, 16) >= 0 for h in PINNED_SHA256.values())
 
+    def test_default_prefix_installs_into_rowan_private_versioned_dir(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import hashlib
+        from pathlib import Path
+
+        from rowan2.install_opengrep import default_prefix
+
+        body = b"genuine-engine"
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setitem(PINNED_SHA256, "opengrep_linux_x86", hashlib.sha256(body).hexdigest())
+        existing_local = tmp_path / ".local" / "bin" / "opengrep"
+        existing_local.parent.mkdir(parents=True)
+        existing_local.write_bytes(b"existing-1.31")
+        s, m = self._linux()
+        with (
+            patch("rowan2.install_opengrep._fetch_release_info", return_value=_PINNED_RELEASE),
+            patch(
+                "rowan2.install_opengrep._download", side_effect=lambda _u, d: d.write_bytes(body)
+            ),
+            patch("shutil.which", return_value=None),
+            s,
+            m,
+        ):
+            installed = install(None)
+        expected = default_prefix(PINNED_VERSION) / "bin" / "opengrep"
+        assert installed == expected
+        assert installed.read_bytes() == body
+        assert existing_local.read_bytes() == b"existing-1.31"
+        assert "add " not in capsys.readouterr().out
+
+    def test_default_prefix_rejects_unsafe_tag(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        from rowan2.install_opengrep import default_prefix
+
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        for bad in ("../escape", "v2.1.0/../../x", "latest", ""):
+            with pytest.raises(RuntimeError, match="Refusing"):
+                default_prefix(bad)
+
 
 class TestReleaseApiToken:
     """CI shares GitHub's unauthenticated rate limit (60 requests an hour),
