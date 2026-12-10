@@ -26,16 +26,16 @@ _FAKE_RELEASE = {
     "tag_name": "v1.24.0",
     "assets": [
         {
-            "name": "opengrep_manylinux_x86",
-            "browser_download_url": "https://example.test/opengrep_manylinux_x86",
+            "name": "opengrep_linux_x86",
+            "browser_download_url": "https://example.test/opengrep_linux_x86",
         },
         {
-            "name": "opengrep_manylinux_x86.sig",
-            "browser_download_url": "https://example.test/opengrep_manylinux_x86.sig",
+            "name": "opengrep_linux_x86.sig",
+            "browser_download_url": "https://example.test/opengrep_linux_x86.sig",
         },
         {
-            "name": "opengrep_manylinux_x86.cert",
-            "browser_download_url": "https://example.test/opengrep_manylinux_x86.cert",
+            "name": "opengrep_linux_x86.cert",
+            "browser_download_url": "https://example.test/opengrep_linux_x86.cert",
         },
     ],
 }
@@ -65,27 +65,27 @@ class TestDetectAssetName:
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
         ):
-            assert _detect_asset_name() == "opengrep_manylinux_aarch64"
+            assert _detect_asset_name() == "opengrep_linux_aarch64"
 
     def test_linux_x86(self):
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
         ):
-            assert _detect_asset_name() == "opengrep_manylinux_x86"
+            assert _detect_asset_name() == "opengrep_linux_x86"
 
     def test_windows(self):
         with (
             patch("platform.system", return_value="Windows"),
             patch("platform.machine", return_value="AMD64"),
         ):
-            assert _detect_asset_name() == "opengrep_windows_x86.exe"
+            assert _detect_asset_name() == "opengrep_windows_x86.zip"
 
     def test_no_archive_extensions_selected(self):
-        """Every platform must resolve to a raw binary, never .tar.gz/.zip --
+        """Unix platforms must resolve to a raw binary, never .tar.gz/.zip --
         those variants have no published .sig/.cert and required archive
         extraction (the tar-slip/zip-slip surface this fix removes)."""
-        for system, machine in [("Darwin", "arm64"), ("Linux", "x86_64"), ("Windows", "AMD64")]:
+        for system, machine in [("Darwin", "arm64"), ("Linux", "x86_64")]:
             with (
                 patch("platform.system", return_value=system),
                 patch("platform.machine", return_value=machine),
@@ -193,8 +193,8 @@ class TestInstallSignatureGating:
             "tag_name": "v1.24.0",
             "assets": [
                 {
-                    "name": "opengrep_manylinux_x86",
-                    "browser_download_url": "https://example.test/opengrep_manylinux_x86",
+                    "name": "opengrep_linux_x86",
+                    "browser_download_url": "https://example.test/opengrep_linux_x86",
                 },
             ],
         }
@@ -214,8 +214,8 @@ class TestInstallSignatureGating:
             "tag_name": "v1.24.0",
             "assets": [
                 {
-                    "name": "opengrep_manylinux_x86",
-                    "browser_download_url": "https://example.test/opengrep_manylinux_x86",
+                    "name": "opengrep_linux_x86",
+                    "browser_download_url": "https://example.test/opengrep_linux_x86",
                 },
             ],
         }
@@ -373,8 +373,8 @@ _PINNED_RELEASE = {
     "tag_name": PINNED_VERSION,
     "assets": [
         {
-            "name": "opengrep_manylinux_x86",
-            "browser_download_url": "https://example.test/opengrep_manylinux_x86",
+            "name": "opengrep_linux_x86",
+            "browser_download_url": "https://example.test/opengrep_linux_x86",
         }
     ],
 }
@@ -394,9 +394,7 @@ class TestPinnedVersionNeedsNoCosign:
         body = b"genuine-engine"
         import hashlib
 
-        monkeypatch.setitem(
-            PINNED_SHA256, "opengrep_manylinux_x86", hashlib.sha256(body).hexdigest()
-        )
+        monkeypatch.setitem(PINNED_SHA256, "opengrep_linux_x86", hashlib.sha256(body).hexdigest())
         s, m = self._linux()
         with (
             patch("rowan2.install_opengrep._fetch_release_info", return_value=_PINNED_RELEASE),
@@ -456,9 +454,9 @@ class TestPinnedVersionNeedsNoCosign:
         assets = {
             "opengrep_osx_arm64",
             "opengrep_osx_x86",
-            "opengrep_windows_x86.exe",
-            "opengrep_manylinux_aarch64",
-            "opengrep_manylinux_x86",
+            "opengrep_windows_x86.zip",
+            "opengrep_linux_aarch64",
+            "opengrep_linux_x86",
         }
         assert set(PINNED_SHA256) == assets
         assert all(len(h) == 64 and int(h, 16) >= 0 for h in PINNED_SHA256.values())

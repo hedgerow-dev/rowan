@@ -2,7 +2,7 @@
 rowan2.schema findings.
 
 Engine quirks this module works around, learned in v1 (rowan/taint/
-opengrep_adapter.py) and re-checked against Opengrep 1.31:
+opengrep_adapter.py) and re-checked against Opengrep 2.1:
 
 * Without --dataflow-traces the JSON has no source or propagation steps.
 * `paths.scanned` also lists files Opengrep then skipped (too large, or a
@@ -453,9 +453,6 @@ def _run_once(
         # scans side by side would each take the whole machine.
         "-j",
         str(jobs),
-        # Opengrep 1.31 does not know .mts and .cts; this runs every listed file through
-        # the rules' own languages. Files with known extensions are unaffected.
-        "--scan-unknown-extensions",
         "--",
         *files,
     ]
@@ -525,26 +522,25 @@ def _step(loc: dict, content: str, kind: StepKind) -> FlowStep:
     )
 
 
-def _source_steps(node: list) -> list[FlowStep]:
-    """A trace source is ["CliLoc", [loc, text]] or, when it comes out of a
-    called function, ["CliCall", [[call_loc, text], vars, inner]]."""
-    tag, data = node
-    if tag == "CliLoc":
-        return [_step(*data, StepKind.source)]
-    call, inner_vars, inner = data
-    steps = _source_steps(inner)
-    steps += [_step(v["location"], v["content"], StepKind.propagate) for v in inner_vars]
-    return [*steps, _step(*call, StepKind.propagate)]
-
-
-def _sink_steps(node: list) -> list[FlowStep]:
-    tag, data = node
-    if tag == "CliLoc":
-        return [_step(*data, StepKind.sink)]
-    call, inner_vars, inner = data
-    steps = [_step(*call, StepKind.propagate)]
-    steps += [_step(v["location"], v["content"], StepKind.propagate) for v in inner_vars]
-    return steps + _sink_steps(inner)
+def _trace_steps(nodes: list[dict[str, Any]]) -> list[FlowStep]:
+    """Flatten Opengrep 2.x's tree-shaped `dataflow_trace` into FlowSteps."""
+    steps: list[FlowStep] = []
+    for node in nodes:
+        kind = node["kind"]
+        children = node.get("children") or ()
+        if kind == "source_in_call":
+            steps.extend(_trace_steps(children))
+            steps.append(_step(node["location"], node["content"], StepKind.propagate))
+        elif kind == "source":
+            steps.append(_step(node["location"], node["content"], StepKind.source))
+            steps.extend(_trace_steps(children))
+        elif kind == "sink":
+            steps.extend(_trace_steps(children))
+            steps.append(_step(node["location"], node["content"], StepKind.sink))
+        else:
+            steps.append(_step(node["location"], node["content"], StepKind.propagate))
+            steps.extend(_trace_steps(children))
+    return steps
 
 
 def _check_finding(result: dict[str, Any], check: Check) -> Finding:
@@ -571,18 +567,13 @@ def _check_finding(result: dict[str, Any], check: Check) -> Finding:
 def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind]]) -> Finding:
     rule_id = result["extra"]["metadata"]["rowan_rule"]
     cls, kind = rules[rule_id]
-    trace = result["extra"]["dataflow_trace"]
-    middle = [
-        _step(v["location"], v["content"], StepKind.propagate)
-        for v in trace.get("intermediate_vars", [])
-    ]
     return Finding(
         rule=rule_id,
         cwe=cls.cwe,
         base_severity=cls.base_severity,
         evidence_tier=EvidenceTier.taint_flow,
         source_kind=kind,
-        flow=[*_source_steps(trace["taint_source"]), *middle, *_sink_steps(trace["taint_sink"])],
+        flow=_trace_steps(result["extra"]["dataflow_trace"]),
         message=" ".join(cls.message.split()),
     )
 
@@ -738,7 +729,7 @@ def _reduce(out: dict) -> dict:
     results = []
     for r in out.get("results", []):
         extra = {}
-        if "dataflow_trace" in r["extra"]:
+        if r["extra"].get("dataflow_trace"):
             extra = {
                 "metadata": {"rowan_rule": r["extra"]["metadata"]["rowan_rule"]},
                 "dataflow_trace": r["extra"]["dataflow_trace"],
@@ -779,7 +770,7 @@ def _parse(part: dict, rules: dict) -> tuple:
     for r in part["results"]:
         if not isinstance(r["path"], str):
             raise TypeError("path")
-        if "dataflow_trace" in r["extra"]:
+        if r["extra"].get("dataflow_trace"):
             findings.append(_finding(r, rules))
         elif "lines" in r["extra"]:
             check = rules[r["extra"]["metadata"]["rowan_rule"]][0]
