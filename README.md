@@ -4,11 +4,12 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Find security issues in your code and AI/ML projects, with evidence you can review.**
+**Open-source static security analysis (SAST) for AI and LLM application code.**
 
-Rowan reads your project's source code and model files and reports likely
+Rowan reads your project's source code, dependencies and model files and reports likely
 vulnerabilities: injection, unsafe deserialization, SSRF, leaked secrets,
 risky agent tools, unsafe model loading and more. It never runs your code.
+Install it from PyPI as `rowan-sast`.
 
 > **Alpha.** Treat every finding as a lead to check, not a confirmed bug.
 > A clean report does not prove a project is secure.

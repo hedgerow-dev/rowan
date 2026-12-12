@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rowan-sast"
 version = "0.4.2"
-description = "Open-source SAST scanner using Opengrep's taint analysis engine"
+description = "Open-source SAST for AI and LLM application code: taint analysis, agent tools, MCP config and model files."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Security",
     "Topic :: Software Development :: Quality Assurance",
 ]
-keywords = ["security", "sast", "static-analysis", "taint-analysis", "opengrep"]
+keywords = ["security", "sast", "static-analysis", "taint-analysis", "opengrep", "ai-security", "llm-security", "ai-application-security", "mcp", "supply-chain"]
 dependencies = [
     "click>=8.0,<9.0",
     "defusedxml>=0.7,<1.0",
@@ -42,6 +42,11 @@ dependencies = [
     "tree-sitter-typescript>=0.21,<1.0",
     "tree-sitter-go>=0.21,<1.0",
 ]
+
+[project.urls]
+Homepage = "https://hedgerow.dev/rowan"
+Source = "https://github.com/hedgerow-dev/rowan"
+Issues = "https://github.com/hedgerow-dev/rowan/issues"
 
 [project.optional-dependencies]
 dev = [
