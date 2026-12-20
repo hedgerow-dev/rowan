@@ -1129,7 +1129,8 @@ class _Indexer:
                 return None
             return f"{_dotted(attr)}()" if call else _dotted(attr)
 
-        for rel, line, kind, methods, path in authz.py_routes(self.repo.root):
+        trees = {mod.rel: mod.tree for mod in self.repo.mods.values()}
+        for rel, line, kind, methods, path in authz.py_routes(self.repo.root, trees):
             if (rel, line) not in funcs:
                 continue
             mod, func, cls = funcs[(rel, line)]
