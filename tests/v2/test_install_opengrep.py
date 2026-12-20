@@ -561,3 +561,87 @@ class TestReleaseApiToken:
         )
         assert same.get_header("Authorization") == "Bearer test-token-not-real"
         assert other.get_header("Authorization") is None
+
+
+class TestWindowsZipExtraction:
+    def _make_zip(self, path, entries):
+        import stat
+        import zipfile
+
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, data, is_symlink in entries:
+                info = zipfile.ZipInfo(name)
+                if is_symlink:
+                    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                else:
+                    info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(info, data)
+
+    def test_valid_flat_archive_extracts_binary_and_dlls(self, tmp_path):
+        from rowan2 import install_opengrep
+
+        archive = tmp_path / "opengrep_windows_x86.zip"
+        dest = tmp_path / "bin"
+        self._make_zip(
+            archive,
+            [("opengrep.exe", b"MZ-exe", False), ("runtime.dll", b"MZ-dll", False)],
+        )
+        install_opengrep._extract_zip(archive, dest, dest / "opengrep.exe")
+        assert (dest / "opengrep.exe").read_bytes() == b"MZ-exe"
+        assert (dest / "runtime.dll").read_bytes() == b"MZ-dll"
+
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [("opengrep.exe", b"target", True)],
+            [("../evil.exe", b"bad", False), ("opengrep.exe", b"MZ", False)],
+            [("sub/file.dll", b"bad", False), ("opengrep.exe", b"MZ", False)],
+            [("runtime.dll", b"MZ-dll", False)],
+        ],
+    )
+    def test_rejects_unsafe_or_incomplete_archive_without_writing(self, tmp_path, entries):
+        from rowan2 import install_opengrep
+
+        archive = tmp_path / "bad.zip"
+        dest = tmp_path / "bin"
+        self._make_zip(archive, entries)
+        with pytest.raises(RuntimeError):
+            install_opengrep._extract_zip(archive, dest, dest / "opengrep.exe")
+        assert not dest.exists()
+
+
+def test_install_does_not_create_dest_on_verification_failure(tmp_path, monkeypatch):
+    monkeypatch.setitem(PINNED_SHA256, "opengrep_linux_x86", "0" * 64)
+    prefix = tmp_path / "prefix"
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch("platform.machine", return_value="x86_64"),
+        patch("rowan2.install_opengrep._fetch_release_info", return_value=_PINNED_RELEASE),
+        patch("rowan2.install_opengrep._download", side_effect=lambda _u, d: d.write_bytes(b"bad")),
+        patch("shutil.which", return_value=None),
+        pytest.raises(RuntimeError, match="SHA-256"),
+    ):
+        install(prefix)
+    assert not (prefix / "bin").exists()
+
+
+def test_install_with_custom_prefix_tolerates_unset_home(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    body = b"genuine-engine"
+    monkeypatch.setitem(PINNED_SHA256, "opengrep_linux_x86", hashlib.sha256(body).hexdigest())
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch("platform.machine", return_value="x86_64"),
+        patch("rowan2.install_opengrep._fetch_release_info", return_value=_PINNED_RELEASE),
+        patch("rowan2.install_opengrep._download", side_effect=lambda _u, d: d.write_bytes(body)),
+        patch("shutil.which", return_value=None),
+    ):
+        installed = install(tmp_path / "custom")
+    assert installed.read_bytes() == body

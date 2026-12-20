@@ -325,3 +325,48 @@ def test_version_probe_is_cached_and_invalidates_when_binary_changes(tmp_path, m
 
     assert opengrep.find_opengrep() is None
     assert len(counter.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_dir_version_key_sorts_final_ahead_of_prerelease():
+    names = ["v2.2.0-rc.1", "v2.2.0", "v2.1.0", "v2.2.0-alpha.2"]
+    ordered = sorted(names, key=opengrep._dir_version_key, reverse=True)
+    assert ordered[0] == "v2.2.0"
+    assert ordered[-1] == "v2.1.0"
+
+
+def test_candidate_paths_joins_path_entry_without_path_kwarg(tmp_path, monkeypatch):
+    seen: list[tuple[str, dict]] = []
+    rel_dir = Path("rel_bin")
+    fake_bin = tmp_path / "rel_bin" / opengrep.BINARY_NAME
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty_home")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f'"{rel_dir}"')
+
+    def fake_which(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        return cmd
+
+    monkeypatch.setattr(opengrep.shutil, "which", fake_which)
+    candidates = opengrep._candidate_paths()
+
+    assert seen == [(os.path.join(str(rel_dir), opengrep.BINARY_NAME), {})]
+    assert candidates == [os.path.abspath(str(fake_bin))]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binary is a shell script")
+def test_probe_version_sanitizes_env_and_closes_stdin(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECRET_TOKEN", "should-not-leak")
+    opengrep._probe_version_cached.cache_clear()
+    out_env = tmp_path / "env.txt"
+    out_stdin = tmp_path / "stdin.txt"
+    binary = _fake_version_binary(
+        tmp_path / "opengrep",
+        f"env > '{out_env}'\ncat > '{out_stdin}'\necho 2.1.0",
+    )
+    probe = opengrep._probe_binary(str(binary))
+    assert probe.version == "2.1.0"
+    assert "SECRET_TOKEN" not in out_env.read_text(encoding="utf-8")
+    assert out_stdin.read_text(encoding="utf-8") == ""

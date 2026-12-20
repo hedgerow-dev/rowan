@@ -134,12 +134,13 @@ def _parse_version(output: str) -> tuple[int, str] | None:
     return int(match.group(2)), match.group(1)
 
 
-def _dir_version_key(name: str) -> tuple[int, tuple[int, ...], str]:
+def _dir_version_key(name: str) -> tuple[int, tuple[int, ...], int, str]:
     parsed = _parse_version(name)
     if parsed is None:
-        return (0, (), name)
+        return (0, (), 0, name)
     version = parsed[1].split("-", 1)[0].split("+", 1)[0]
-    return (1, tuple(int(part) for part in version.split(".")), name)
+    is_final = 0 if "-" in parsed[1] else 1
+    return (1, tuple(int(part) for part in version.split(".")), is_final, name)
 
 
 @functools.cache
@@ -149,9 +150,13 @@ def _probe_version_cached(
     del dev, ino, mtime_ns, size, mode
     if os.name != "nt" and not os.access(binary, os.X_OK):
         return _Probe(None, None, "not executable")
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOW}
+    env.update(LC_ALL="C.UTF-8", LANG="C.UTF-8")
     try:
         proc = subprocess.run(  # noqa: S603
             [binary, "--version"],
+            env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -240,11 +245,12 @@ def _candidate_paths() -> list[str]:
 
     path_env = os.environ.get("PATH", "")
     for entry in path_env.split(os.pathsep):
-        if not entry:
+        cleaned = entry.strip('"')
+        if not cleaned:
             continue
-        found = shutil.which(BINARY_NAME, path=entry)
+        found = shutil.which(os.path.join(cleaned, BINARY_NAME))
         if found:
-            add(found)
+            add(os.path.abspath(found))
 
     return out
 

@@ -5,7 +5,7 @@
 Usage (via the CLI):
     rowan install-engine                      # the pinned version, hash-verified
     rowan install-engine --prefix /usr/local
-    rowan install-engine --version v1.14.0    # any other tag needs cosign
+    rowan install-engine --version v2.1.0    # any other tag needs cosign
     rowan install-engine --version latest
     rowan install-engine --allow-unverified   # NOT recommended
 
@@ -287,10 +287,15 @@ def _extract_zip(archive_path: Path, dest: Path, binary_path: Path) -> None:
             members.append(info)
         if binary_path.name not in {info.filename for info in members}:
             raise RuntimeError(f"Archive did not contain expected binary {binary_path.name!r}")
-        for info in members:
-            target = dest_resolved / info.filename
-            with zf.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+        with tempfile.TemporaryDirectory() as stage_str:
+            stage = Path(stage_str)
+            for info in members:
+                target = stage / info.filename
+                with zf.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            dest.mkdir(parents=True, exist_ok=True)
+            for info in members:
+                shutil.move(str(stage / info.filename), str(dest_resolved / info.filename))
 
 
 def install(
@@ -338,7 +343,6 @@ def install(
 
     install_prefix = prefix if prefix is not None else default_prefix(tag)
     dest = install_prefix / "bin"
-    dest.mkdir(parents=True, exist_ok=True)
     windows = platform.system().lower() == "windows"
     # Windows only finds executables with an extension on PATH (PL-17).
     binary_path = dest / (f"{BINARY_NAME}.exe" if windows else BINARY_NAME)
@@ -352,6 +356,7 @@ def install(
         else:
             _verify_with_cosign(release, asset_name, tag, dl_path, Path(tmp), require_signature)
 
+        dest.mkdir(parents=True, exist_ok=True)
         if asset_name.endswith(".zip"):
             _extract_zip(dl_path, dest, binary_path)
         else:
@@ -367,8 +372,16 @@ def install(
     # Rowan finds its own private install and ~/.local/bin itself (opengrep.find_opengrep);
     # any other custom prefix has to be on PATH.
     if custom_prefix:
-        managed = dest.resolve().is_relative_to(engines_dir().resolve())
-        legacy = dest == Path.home() / ".local" / "bin"
+        dest_resolved = dest.resolve()
+        try:
+            managed = (
+                dest_resolved.parent.parent == engines_dir().resolve()
+                and dest_resolved.name == "bin"
+            )
+            legacy = dest_resolved == (Path.home() / ".local" / "bin").resolve()
+        except RuntimeError:
+            managed = False
+            legacy = False
         on_path = str(dest) in os.environ.get("PATH", "").split(os.pathsep)
         if not managed and not legacy and not on_path:
             print(

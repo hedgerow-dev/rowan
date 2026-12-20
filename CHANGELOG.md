@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Opengrep engine bumped from v1.31.0 to v2.1.0**. `rowan install-engine` now
+  defaults to Rowan's private versioned directory
+  (`~/.local/share/rowan/engines/opengrep/<version>`) so it never overwrites
+  existing `~/.local/bin` or `~/.opengrep` installs. Discovery checks `--version`
+  and rejects non-2.x binaries with a clear error message.
+
+- **Code execution sinks for Hugging Face `kernels` and native libraries** (Python).
+  Added `hf-kernels` (local kernel loaders, lockfile paths, `trust_remote_code`,
+  `allow_all_kernels`, and tainted Hub `revision=`) and `native-library-load`
+  (`ctypes` loaders, `torch.ops.load_library`, `torch.classes.load_library`,
+  `tvm_ffi.load_module`).
+
 - **SSRF through MCP client transports** (Python). The URL passed to the MCP SDK's
   `streamablehttp_client`, `streamable_http_client`, `sse_client` or
   `websocket_client` (first positional or `url=`) is now an SSRF sink. Gateways and
