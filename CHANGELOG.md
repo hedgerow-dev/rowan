@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **SSRF through MCP client transports** (Python). The URL passed to the MCP SDK's
+  `streamablehttp_client`, `streamable_http_client`, `sse_client` or
+  `websocket_client` (first positional or `url=`) is now an SSRF sink. Gateways and
+  agent hosts that connect to a user-supplied or stored MCP server URL were silent
+  before.
+
 - **A Queue named `requests` is not the requests module** (Python SSRF). A call such
   as `requests.put(item)` through a name spelled `requests` or `httpx` is no longer an
   SSRF sink when the name is a local of the enclosing function and every binding of it
