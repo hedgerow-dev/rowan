@@ -170,6 +170,86 @@ sinks:
         - pattern: torch.hub.load($REPO, ...)
         - focus-metavariable: $REPO
 
+  - id: hf-kernels
+    reason: >
+      Hugging Face's `kernels` package downloads or reads a compute kernel
+      variant and executes its `__init__.py` and compiled shared libraries in
+      process. Local loaders (`get_local_kernel`, `LocalLayerRepository`,
+      `LocalFuncRepository`) and lockfile paths (`load_kernel`,
+      `get_locked_kernel`) run whatever directory or lockfile they are given
+      without checking publisher trust; Hub loaders with `trust_remote_code`
+      (or `transformers` `allow_all_kernels`) run any Hub repo; and a tainted
+      `revision=` on a Hub kernel loader can point at an unmerged pull-request
+      commit inside a trusted publisher repository, where Sigstore signature
+      checks only warn.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: kernels.get_local_kernel($TARGET, ...)
+                    - pattern: kernels.get_local_kernel(..., repo_path=$TARGET, ...)
+                    - pattern: kernels.LocalLayerRepository($TARGET, ...)
+                    - pattern: kernels.LocalLayerRepository(..., repo_path=$TARGET, ...)
+                    - pattern: kernels.LocalFuncRepository($TARGET, ...)
+                    - pattern: kernels.LocalFuncRepository(..., repo_path=$TARGET, ...)
+                    - pattern: kernels.load_kernel(..., lockfile=$TARGET, ...)
+                    - pattern: kernels.get_locked_kernel(..., lockfile=$TARGET, ...)
+                    - pattern: kernels.LockedLayerRepository(..., lockfile=$TARGET, ...)
+                    - pattern: kernels.LockedFuncRepository(..., lockfile=$TARGET, ...)
+                    - pattern: kernels.get_kernel(..., revision=$TARGET, ...)
+                    - pattern: kernels.LayerRepository(..., revision=$TARGET, ...)
+                    - pattern: kernels.FuncRepository(..., revision=$TARGET, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: kernels.get_kernel($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.get_kernel(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.get_kernel(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: kernels.get_locked_kernel($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.get_locked_kernel(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.get_locked_kernel(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: kernels.LayerRepository($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LayerRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LayerRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: kernels.FuncRepository($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.FuncRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.FuncRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: kernels.LockedLayerRepository($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LockedLayerRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LockedLayerRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: kernels.LockedFuncRepository($TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LockedFuncRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                    - pattern: kernels.LockedFuncRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - pattern: $CLS.from_pretrained(..., attn_implementation=$TARGET, ..., allow_all_kernels=$T, ...)
+                    - pattern: $CLS.from_pretrained(..., allow_all_kernels=$T, ..., attn_implementation=$TARGET, ...)
+                - metavariable-regex:
+                    metavariable: $T
+                    regex: ^(?!(False|None|0)$)
+        - focus-metavariable: $TARGET
+
+  - id: native-library-load
+    reason: >
+      Loading a shared object with `ctypes`, PyTorch's `torch.ops.load_library`
+      or `torch.classes.load_library`, or `tvm_ffi.load_module` calls `dlopen`
+      (`LoadLibrary` on Windows), which runs the binary's `.init_array` / C++
+      static constructors in the current process immediately on load. Whoever
+      picks the library path, or the downloaded file at it, runs native code.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: ctypes.CDLL($PATH, ...)
+            - pattern: ctypes.PyDLL($PATH, ...)
+            - pattern: ctypes.WinDLL($PATH, ...)
+            - pattern: ctypes.OleDLL($PATH, ...)
+            - pattern: ctypes.cdll.LoadLibrary($PATH)
+            - pattern: ctypes.pydll.LoadLibrary($PATH)
+            - pattern: ctypes.windll.LoadLibrary($PATH)
+            - pattern: ctypes.oledll.LoadLibrary($PATH)
+            - pattern: torch.ops.load_library($PATH)
+            - pattern: torch.classes.load_library($PATH)
+            - pattern: tvm_ffi.load_module($PATH, ...)
+        - focus-metavariable: $PATH
+
   - id: package-install
     reason: >
       Installing a package runs its build code (setup.py, a build backend),
@@ -222,6 +302,8 @@ fixtures:
     - code/tool_package_install.py
     - code/llm_langchain_named_receivers.py
     - code/http_plugin_exec_module.py
+    - code/http_kernels_load.py
+    - code/file_hub_native_lib.py
   safe:
     - code/safe_literal_eval.py
     - code/safe_constant_code.py
@@ -230,3 +312,4 @@ fixtures:
     - code/safe_unrelated_receivers.py
     - code/safe_remote_code.py
     - code/safe_exec_module_fixed_path.py
+    - code/safe_kernels_and_native.py

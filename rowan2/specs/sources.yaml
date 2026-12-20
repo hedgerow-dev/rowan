@@ -806,6 +806,10 @@ sources:
             - pattern: huggingface_hub.hf_hub_download($REPO, ...)
             - pattern: huggingface_hub.snapshot_download(..., repo_id=$REPO, ...)
             - pattern: huggingface_hub.snapshot_download($REPO, ...)
+            - pattern: $API.hf_hub_download(..., repo_id=$REPO, ...)
+            - pattern: $API.hf_hub_download($REPO, ...)
+            - pattern: $API.snapshot_download(..., repo_id=$REPO, ...)
+            - pattern: $API.snapshot_download($REPO, ...)
         - metavariable-pattern:
             metavariable: $REPO
             patterns:
