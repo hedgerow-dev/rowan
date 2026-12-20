@@ -146,3 +146,182 @@ def test_a_run_leaves_no_temp_files_behind(tmp_path, monkeypatch, hangs):
     assert used.parent == system_tmp  # a private folder inside the usual temp dir
     assert not used.exists()
     assert list(system_tmp.iterdir()) == []
+
+
+def _fake_version_binary(path: Path, body: str, mode: int = 0o755) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2.1.0", (2, "2.1.0")),
+        ("2.1.0\n", (2, "2.1.0")),
+        ("v2.1.0", (2, "2.1.0")),
+        ("2.1.0-rc.1+abc", (2, "2.1.0-rc.1+abc")),
+        ("opengrep 2.1.0", (2, "2.1.0")),
+        ("1.31.0", (1, "1.31.0")),
+        ("3.0.0", (3, "3.0.0")),
+        ("", None),
+        ("not a version", None),
+        ("2.1.0\nextra line", None),
+    ],
+)
+def test_parse_version(raw, expected):
+    assert opengrep._parse_version(raw) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
+def test_find_opengrep_skips_1x_in_home_and_uses_2x(tmp_path, monkeypatch):
+    from rowan2.install_opengrep import PINNED_VERSION, default_prefix
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", "")
+
+    _fake_version_binary(tmp_path / ".opengrep" / "cli" / "latest" / "opengrep", "echo 1.31.0")
+    _fake_version_binary(tmp_path / ".local" / "bin" / "opengrep", "echo 1.31.0")
+    pinned = _fake_version_binary(default_prefix(PINNED_VERSION) / "bin" / "opengrep", "echo 2.1.0")
+
+    assert opengrep.find_opengrep() == str(pinned)
+    assert opengrep._version(str(pinned)) == "2.1.0"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
+def test_find_opengrep_lookup_priority_order(tmp_path, monkeypatch):
+    from rowan2.install_opengrep import PINNED_VERSION, default_prefix
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path_old = tmp_path / "path_old"
+    path_new = tmp_path / "path_new"
+    monkeypatch.setenv("PATH", f"{path_old}{os.pathsep}{path_new}")
+
+    on_path_old = _fake_version_binary(path_old / "opengrep", "echo 1.31.0")
+    on_path_new = _fake_version_binary(path_new / "opengrep", "echo 2.1.0")
+    og_cli = _fake_version_binary(
+        tmp_path / ".opengrep" / "cli" / "latest" / "opengrep", "echo 2.0.0"
+    )
+    local_bin = _fake_version_binary(tmp_path / ".local" / "bin" / "opengrep", "echo 2.0.1")
+    other_managed = _fake_version_binary(
+        default_prefix("v2.2.0") / "bin" / "opengrep", "echo 2.2.0"
+    )
+    older_managed = _fake_version_binary(
+        default_prefix("v2.0.5") / "bin" / "opengrep", "echo 2.0.5"
+    )
+    pinned = _fake_version_binary(default_prefix(PINNED_VERSION) / "bin" / "opengrep", "echo 2.1.0")
+
+    # 1. Pinned Rowan private install comes first.
+    assert opengrep.find_opengrep() == str(pinned)
+
+    # 2. Other Rowan-managed installs come next, newest version first.
+    pinned.unlink()
+    assert opengrep.find_opengrep() == str(other_managed)
+
+    other_managed.unlink()
+    assert opengrep.find_opengrep() == str(older_managed)
+
+    # 3. ~/.local/bin/opengrep comes before ~/.opengrep/cli/latest/opengrep.
+    older_managed.unlink()
+    assert opengrep.find_opengrep() == str(local_bin)
+
+    # 4. ~/.opengrep/cli/latest/opengrep comes before PATH.
+    local_bin.unlink()
+    assert opengrep.find_opengrep() == str(og_cli)
+
+    # 5. PATH skips an earlier 1.31.0 entry and finds a later 2.1.0 entry.
+    og_cli.unlink()
+    assert on_path_old.is_file()
+    assert opengrep.find_opengrep() == str(on_path_new)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
+def test_find_opengrep_skips_unusable_and_non_2x_candidates(tmp_path, monkeypatch):
+    from rowan2.install_opengrep import PINNED_VERSION, default_prefix
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path_dir = tmp_path / "path_bin"
+    monkeypatch.setenv("PATH", str(path_dir))
+
+    _fake_version_binary(default_prefix(PINNED_VERSION) / "bin" / "opengrep", "echo 3.0.0")
+    _fake_version_binary(default_prefix("v2.0.0") / "bin" / "opengrep", "echo 2.0.0", mode=0o644)
+    _fake_version_binary(tmp_path / ".local" / "bin" / "opengrep", "exit 1")
+    _fake_version_binary(tmp_path / ".opengrep" / "cli" / "latest" / "opengrep", "echo nonsense")
+    good = _fake_version_binary(path_dir / "opengrep", "echo 2.1.0")
+
+    assert opengrep.find_opengrep() == str(good)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
+def test_no_compatible_opengrep_raises_clear_error_with_found_versions(tmp_path, monkeypatch):
+    from rowan2 import crossfile
+    from rowan2.rules import load_rules
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / ".local" / "bin"))
+
+    og_cli = _fake_version_binary(
+        tmp_path / ".opengrep" / "cli" / "latest" / "opengrep", "echo 1.31.0"
+    )
+    local_bin = tmp_path / ".local" / "bin" / "opengrep"
+    local_bin.parent.mkdir(parents=True, exist_ok=True)
+    local_bin.symlink_to(og_cli)  # same realpath: should only be reported once
+
+    assert opengrep.find_opengrep() is None
+    with pytest.raises(opengrep.OpengrepError) as err:
+        opengrep.scan(tmp_path, load_rules())
+    msg = str(err.value)
+    assert "2.x" in msg
+    assert str(local_bin) in msg
+    assert "1.31.0" in msg
+    assert "rowan install-engine" in msg
+    assert msg.count("1.31.0") == 1  # symlink + PATH entry deduplicated
+    assert "\n" not in msg
+
+    with pytest.raises(opengrep.OpengrepError) as cf_err:
+        crossfile._Walk(tmp_path, load_rules(), [], set(), 60)
+    assert str(cf_err.value) == msg
+
+
+def test_no_opengrep_anywhere_raises_clear_error(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", "")
+
+    assert opengrep.find_opengrep() is None
+    with pytest.raises(opengrep.OpengrepError) as err:
+        opengrep.scan(tmp_path, load_rules())
+    msg = str(err.value)
+    assert "2.x" in msg
+    assert "rowan install-engine" in msg
+    assert "found " not in msg
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
+def test_version_probe_is_cached_and_invalidates_when_binary_changes(tmp_path, monkeypatch):
+    from rowan2.install_opengrep import PINNED_VERSION, default_prefix
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", "")
+    opengrep._probe_version_cached.cache_clear()
+
+    counter = tmp_path / "calls.txt"
+    pinned = _fake_version_binary(
+        default_prefix(PINNED_VERSION) / "bin" / "opengrep",
+        f"echo x >> '{counter}'\necho 2.1.0",
+    )
+
+    assert opengrep.find_opengrep() == str(pinned)
+    assert opengrep.find_opengrep() == str(pinned)
+    assert opengrep._version(str(pinned)) == "2.1.0"
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Replacing the binary at the same path invalidates the cache.
+    replacement = tmp_path / "replacement"
+    _fake_version_binary(replacement, f"echo x >> '{counter}'\necho 1.31.0")
+    os.replace(replacement, pinned)
+
+    assert opengrep.find_opengrep() is None
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 2

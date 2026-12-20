@@ -358,7 +358,8 @@ def check_model(file: Path, fmt: str, output: Path | None, fail_on: str | None):
     "--prefix",
     type=click.Path(path_type=Path),
     default=None,
-    help="Install prefix (binary placed in <prefix>/bin). Defaults to ~/.local",
+    help="Install prefix (binary placed in <prefix>/bin). Defaults to Rowan's private engine "
+    "directory (~/.local/share/rowan/engines/opengrep/<version>)",
 )
 @click.option(
     "--version",
@@ -381,7 +382,7 @@ def install_engine(prefix: Path | None, version: str | None, allow_unverified: b
 
     try:
         install(
-            prefix or Path.home() / ".local",
+            prefix,
             require_signature=not allow_unverified,
             version=version,
         )
@@ -407,7 +408,11 @@ def self_test():
         report(False, "rules load", _one_line(exc))
 
     binary = opengrep.find_opengrep()
-    report(binary is not None, "opengrep found", "not found; run `rowan install-engine`")
+    report(
+        binary is not None,
+        "opengrep found",
+        opengrep.missing_opengrep_message() if binary is None else "",
+    )
 
     if ruleset is None or binary is None:
         report(False, "known bug found", "skipped, needs the rules and Opengrep")

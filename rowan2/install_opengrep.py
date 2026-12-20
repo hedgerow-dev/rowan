@@ -13,11 +13,13 @@ The default is PINNED_VERSION, checked against SHA-256 hashes shipped in this
 file, so a first install needs no extra tool. Each hash was verified against
 Opengrep's Sigstore signature when it was pinned. A mismatch always fails.
 
-For any other version, Opengrep's release pipeline signs every platform binary with Sigstore
+For any other version, Opengrep's release pipeline signs every platform asset with Sigstore
 (cosign keyless signing, verifiable against the public Rekor transparency
 log) -- each `<asset>` ships alongside a `<asset>.sig` and `<asset>.cert`.
-We download the raw signed binary directly (no archive extraction, so
-there is no tar/zip-slip surface) and verify it with `cosign verify-blob`
+On Unix we download the raw signed binary directly (no archive extraction, so
+there is no tar/zip-slip surface); on Windows the signed release ships as a
+`.zip` archive containing `opengrep.exe` and its runtime DLLs, which is
+verified before safe extraction. We verify it with `cosign verify-blob`
 whenever cosign is available on PATH, which is required by default: if
 cosign is missing, or the release has no `.sig`/`.cert` assets, install()
 refuses to proceed unless the caller explicitly passes
@@ -31,17 +33,20 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
 GITHUB_API = "https://api.github.com/repos/opengrep/opengrep/releases"
 BINARY_NAME = "opengrep"
+_SAFE_TAG_RE = re.compile(r"v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?")
 
 # The only hosts a release asset URL may resolve to. GitHub's release API
 # always returns assets on one of these; anything else means the API
@@ -64,18 +69,18 @@ _COSIGN_IDENTITY_REGEXP = (
 )
 
 
-# The engine version installed by default, and the SHA-256 of each raw binary
-# Rowan selects. Verified 2026-10-19: every hash equals GitHub's recorded
-# asset digest, and every binary passed `sigstore verify identity` against
-# Opengrep's rolling-release workflow identity (logged in Rekor). Bump the
-# version and all five hashes together, re-verifying each signature.
-PINNED_VERSION = "v1.31.0"
+# The engine version installed by default, and the SHA-256 of each release
+# asset Rowan selects. Verified 2026-12-10: every hash equals GitHub's recorded
+# asset digest, and every asset passed `cosign verify-blob` against Opengrep's
+# release workflow identity (logged in Rekor). Bump the version and all five
+# hashes together, re-verifying each signature.
+PINNED_VERSION = "v2.1.0"
 PINNED_SHA256: dict[str, str] = {
-    "opengrep_osx_arm64": "035dd8fd2410fe68513916df0c2895257fffafcd5314b4a118484ce8db62bedb",
-    "opengrep_osx_x86": "2f0d0c7a41a3e48dc02c30dabc4851bc37c18f021b46c9ae54b15177ece088ee",
-    "opengrep_windows_x86.exe": "fdd2e22549e7000ceb66976a01366db6910760b2aa4e457b6bda62545070d26a",
-    "opengrep_manylinux_aarch64": "2b713a29a00237f85408b83002fc111db5b94c7fa8d263f0a93184a960655d9d",
-    "opengrep_manylinux_x86": "dbbe3c2058dbe600c449a8ba22ea79a1643a6660658400090d0323a8d0d31147",
+    "opengrep_osx_arm64": "0beb60121c3f1702c0aee34c0a7ca02599902f16676f54e4a95f317838f19bdd",
+    "opengrep_osx_x86": "4009b6fa5c45e027835b54837eedf7aa5ea7d778c77a9f98f27cfbc463b2a0da",
+    "opengrep_windows_x86.zip": "de250811f7209619e4fdafff55e5f13cb24a70c9cb0ea86435c2c92393ea04ab",
+    "opengrep_linux_aarch64": "3abfc87d66f208efd143a1b408d489af934cea7d9968ab1f37dca001f9886092",
+    "opengrep_linux_x86": "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974",
 }
 
 
@@ -83,8 +88,24 @@ class SignatureVerificationError(RuntimeError):
     """Raised when a downloaded binary fails cosign signature verification."""
 
 
+def engines_dir() -> Path:
+    """Directory holding Rowan's own versioned Opengrep installs."""
+    return Path.home() / ".local" / "share" / "rowan" / "engines" / "opengrep"
+
+
+def default_prefix(version: str = PINNED_VERSION) -> Path:
+    """Default install prefix for an Opengrep release tag."""
+    if not _SAFE_TAG_RE.fullmatch(version):
+        raise RuntimeError(f"Refusing unexpected release tag {version!r}.")
+    root = engines_dir().resolve()
+    target = (root / version).resolve()
+    if not target.is_relative_to(root) or target == root:
+        raise RuntimeError(f"Refusing unsafe install tag {version!r}.")
+    return engines_dir() / version
+
+
 def _detect_asset_name() -> str:
-    """Return the platform's raw signed-binary asset name (no archive)."""
+    """Return the platform's signed release asset name."""
     machine = platform.machine().lower()
     system = platform.system().lower()
     is_arm = machine in ("arm64", "aarch64")
@@ -92,9 +113,8 @@ def _detect_asset_name() -> str:
     if system == "darwin":
         return f"opengrep_osx_{'arm64' if is_arm else 'x86'}"
     if system == "windows":
-        return "opengrep_windows_x86.exe"
-    # Linux: prefer manylinux for broadest glibc compatibility.
-    return f"opengrep_manylinux_{'aarch64' if is_arm else 'x86'}"
+        return "opengrep_windows_x86.zip"
+    return f"opengrep_linux_{'aarch64' if is_arm else 'x86'}"
 
 
 def _fetch_release_info(version: str | None = None) -> dict:
@@ -243,8 +263,44 @@ def _verify_with_cosign(
         verify_signature(dl_path, sig_path, cert_path)
 
 
-def install(prefix: Path, require_signature: bool = True, version: str | None = None) -> Path:
+def _extract_zip(archive_path: Path, dest: Path, binary_path: Path) -> None:
+    """Extract a verified Windows zip archive into `dest`, rejecting unsafe paths."""
+    dest_resolved = dest.resolve()
+    with zipfile.ZipFile(archive_path) as zf:
+        members: list[zipfile.ZipInfo] = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"Refusing symlink entry in archive: {info.filename!r}")
+            if (
+                not info.filename
+                or info.filename in (".", "..")
+                or "/" in info.filename
+                or "\\" in info.filename
+                or ":" in info.filename
+            ):
+                raise RuntimeError(f"Refusing unsafe archive entry: {info.filename!r}")
+            target = (dest_resolved / info.filename).resolve()
+            if not target.is_relative_to(dest_resolved) or target == dest_resolved:
+                raise RuntimeError(f"Refusing archive entry outside destination: {info.filename!r}")
+            members.append(info)
+        if binary_path.name not in {info.filename for info in members}:
+            raise RuntimeError(f"Archive did not contain expected binary {binary_path.name!r}")
+        for info in members:
+            target = dest_resolved / info.filename
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def install(
+    prefix: Path | None = None, require_signature: bool = True, version: str | None = None
+) -> Path:
     """Download, verify, and install the Opengrep binary.
+
+    When `prefix` is None, the binary is placed in Rowan's private versioned
+    directory (`~/.local/share/rowan/engines/opengrep/<tag>/bin`) so it never
+    overwrites an existing `~/.local/bin/opengrep` or `~/.opengrep` install.
 
     `version` defaults to PINNED_VERSION, which is verified against the
     built-in SHA-256 for this platform and needs no cosign; "latest" asks
@@ -254,6 +310,7 @@ def install(prefix: Path, require_signature: bool = True, version: str | None = 
     cosign is missing or the release has no signature assets. Pass
     `require_signature=False` only when you understand and accept that risk.
     """
+    custom_prefix = prefix is not None
     version = version or PINNED_VERSION
     asset_name = _detect_asset_name()
     pinned_sha256 = PINNED_SHA256.get(asset_name) if version == PINNED_VERSION else None
@@ -279,7 +336,8 @@ def install(prefix: Path, require_signature: bool = True, version: str | None = 
         )
     print(f"Downloading {asset_name} ({tag}) from {url} ...")
 
-    dest = prefix / "bin"
+    install_prefix = prefix if prefix is not None else default_prefix(tag)
+    dest = install_prefix / "bin"
     dest.mkdir(parents=True, exist_ok=True)
     windows = platform.system().lower() == "windows"
     # Windows only finds executables with an extension on PATH (PL-17).
@@ -294,22 +352,28 @@ def install(prefix: Path, require_signature: bool = True, version: str | None = 
         else:
             _verify_with_cosign(release, asset_name, tag, dl_path, Path(tmp), require_signature)
 
-        shutil.copy2(dl_path, binary_path)
-        # Owner-only execute: this binary is trusted and run on every scan,
-        # so other local users on a shared machine should not be able to
-        # execute (or, on some filesystem configurations, race-replace) it.
-        if not windows:
-            binary_path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        if asset_name.endswith(".zip"):
+            _extract_zip(dl_path, dest, binary_path)
+        else:
+            shutil.copy2(dl_path, binary_path)
+            # Owner-only execute: this binary is trusted and run on every scan,
+            # so other local users on a shared machine should not be able to
+            # execute (or, on some filesystem configurations, race-replace) it.
+            if not windows:
+                binary_path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
 
     print(f"Installed: {binary_path}")
     print(f"Version: {tag}")
-    # Rowan finds the default install itself (opengrep.find_opengrep); a custom prefix
-    # has to be on PATH.
-    default = Path.home() / ".local" / "bin"
-    if dest != default and str(dest) not in os.environ.get("PATH", ""):
-        print(
-            f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
-        )
+    # Rowan finds its own private install and ~/.local/bin itself (opengrep.find_opengrep);
+    # any other custom prefix has to be on PATH.
+    if custom_prefix:
+        managed = dest.resolve().is_relative_to(engines_dir().resolve())
+        legacy = dest == Path.home() / ".local" / "bin"
+        on_path = str(dest) in os.environ.get("PATH", "").split(os.pathsep)
+        if not managed and not legacy and not on_path:
+            print(
+                f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
+            )
     return binary_path
 
 
@@ -320,8 +384,9 @@ def main() -> None:
     parser.add_argument(
         "--prefix",
         type=Path,
-        default=Path.home() / ".local",
-        help="Install prefix (binary goes to <prefix>/bin)",
+        default=None,
+        help="Install prefix (binary goes to <prefix>/bin). "
+        f"Defaults to ~/.local/share/rowan/engines/opengrep/{PINNED_VERSION}",
     )
     parser.add_argument(
         "--version",

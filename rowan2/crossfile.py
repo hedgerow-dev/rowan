@@ -835,10 +835,14 @@ def _index_ts(rel: str, data: dict | None) -> _File:
 # ---------------------------------------------------------------------------
 
 
-def _innermost(node: list) -> dict:
-    """The location a trace source or sink comes down to (inside same-file calls)."""
-    tag, data = node
-    return data[0] if tag == "CliLoc" else _innermost(data[2])
+def _find_trace_loc(nodes: list[dict], kind: str) -> dict | None:
+    """Return the first node location matching `kind` inside an Opengrep 2.x trace tree."""
+    for node in nodes:
+        if node["kind"] == kind:
+            return node["location"]
+        if loc := _find_trace_loc(node.get("children") or (), kind):
+            return loc
+    return None
 
 
 def _is_expression(text: bytes) -> bool:
@@ -987,22 +991,18 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
             at = (r["path"], r["start"]["offset"], r["end"]["offset"])
             kinds.setdefault(at, set()).add(SourceKind(meta["rowan_kind"]))
             continue
-        trace = r["extra"]["dataflow_trace"]
-        origin = _trace_span(root, _innermost(trace["taint_source"]), texts, spans)
-        sink = _trace_span(root, _innermost(trace["taint_sink"]), texts, spans)
+        trace = r["extra"].get("dataflow_trace")
+        origin_loc = _find_trace_loc(trace, "source") if trace else None
+        sink_loc = _find_trace_loc(trace, "sink") if trace else None
+        if origin_loc is None or sink_loc is None:
+            continue
+        origin = _trace_span(root, origin_loc, texts, spans)
+        sink = _trace_span(root, sink_loc, texts, spans)
         if origin[0] == sink[0] and origin[1:] != sink[1:]:
             # a call source also matches the very call whose argument is the sink
             if origin[1] <= sink[1] and sink[2] <= origin[2]:
                 continue
-        middle = [
-            opengrep._step(v["location"], v["content"], StepKind.propagate)
-            for v in trace.get("intermediate_vars", [])
-        ]
-        steps = [
-            *opengrep._source_steps(trace["taint_source"]),
-            *middle,
-            *opengrep._sink_steps(trace["taint_sink"]),
-        ]
+        steps = opengrep._trace_steps(trace)
         hits.append(_Hit(meta["rowan_xf"], origin, sink, tuple(steps)))
     return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
 
@@ -2444,7 +2444,7 @@ class _Walk:
         self.classes = {c.id: c for c in classes}
         self.binary = opengrep.find_opengrep()
         if self.binary is None:
-            raise opengrep.OpengrepError("opengrep not found; run `rowan install-engine`")
+            raise opengrep.OpengrepError(opengrep.missing_opengrep_message())
         self.by_site: dict[tuple[str, int, int], list[CallEdge]] = {}
         self.callers: dict[tuple[str, int], list[CallEdge]] = {}
         for e in edges:
