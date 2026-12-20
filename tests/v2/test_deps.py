@@ -1720,3 +1720,14 @@ def test_the_nearest_workspace_lockfile_decides(tmp_path):
     )
     kept = deps._prefer_lockfiles(v1_sca.SCAPass(scan_root=tmp_path), tmp_path, files)
     assert "tools/core/Cargo.toml" in kept
+
+
+def test_spec_packages_includes_metavariable_method_patterns():
+    rules = load_rules()
+    assert "kernels" in deps._spec_packages(rules)
+    assert (
+        deps.unmodelled_packages(
+            Path("tests/v2/fixtures/rules/code"), ["http_kernels_load.py"], rules
+        )
+        == {}
+    )

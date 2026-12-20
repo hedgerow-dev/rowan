@@ -671,6 +671,8 @@ class _PyRepo:
 def scan_py(root: Path) -> list[Finding]:
     """The rule's findings for the FastAPI and Flask apps under root."""
     repo = _py_repo(root)
+    repo.models = _py_owned(repo.model_info)
+    repo.tables = _sql_owned_tables(repo.trees)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
     states: dict[tuple[str, int], list] = {}  # handler -> [state per mount, route]
@@ -715,7 +717,7 @@ def py_routes(
     `trees`: files the caller has already parsed, by path, used instead of a second
     parse (rowan2.stores holds every file's tree, and two copies of a large repo's
     trees do not fit in memory)."""
-    repo = _py_repo(root, trees)
+    repo = _py_repo(root, trees, with_lines=False)
     out = []
     for rel, fn, _, _, key, method, path, _ in _py_handlers(repo):
         for prefix, _ in _py_contexts(repo, key, 0):
@@ -854,9 +856,12 @@ def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
     return out
 
 
-def _py_repo(root: Path, parsed: dict[str, ast.Module] | None = None) -> _PyRepo:
+def _py_repo(
+    root: Path, parsed: dict[str, ast.Module] | None = None, *, with_lines: bool = True
+) -> _PyRepo:
     """The FastAPI and Flask apps under root: their routers and where each is mounted.
-    A file in `parsed` keeps that tree, read as here (opengrep.parse_python)."""
+    When `with_lines` is false, files already in `parsed` reuse that tree without
+    reading from disk, and `repo.lines` is left empty."""
     root = Path(root).resolve()
     repo = _PyRepo()
     for rel in opengrep.sources(root, {"python"}):
@@ -866,18 +871,20 @@ def _py_repo(root: Path, parsed: dict[str, ast.Module] | None = None) -> _PyRepo
             continue
         if {"tests", "test"} & set(rel.split("/")[:-1]):
             continue
-        data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
-        if data is None:
-            continue
-        tree = parsed[rel] if parsed and rel in parsed else opengrep.parse_python(data)
-        if tree is None:
-            continue
+        if not with_lines and parsed and rel in parsed:
+            tree = parsed[rel]
+        else:
+            data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
+            if data is None:
+                continue
+            tree = opengrep.parse_python(data)
+            if tree is None:
+                continue
+            if with_lines:
+                repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
         repo.trees[rel] = tree
-        repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
         repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         _py_index(repo, rel, tree)
-    repo.models = _py_owned(repo.model_info)
-    repo.tables = _sql_owned_tables(repo.trees)
     includes = []
     for rel, tree in repo.trees.items():
         for node in ast.walk(tree):

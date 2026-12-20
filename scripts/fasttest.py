@@ -59,7 +59,7 @@ MAP: list[tuple[str, list[str]]] = [
     ("rowan2/diff.py", [f"{T}test_diff.py"]),
     ("rowan2/models.py", [f"{T}test_models.py"]),
     ("rowan2/mcp_server.py", [f"{T}test_mcp_server.py"]),
-    ("rowan2/install_opengrep.py", [f"{T}test_install_opengrep.py"]),
+    ("rowan2/install_opengrep.py", [f"{T}test_install_opengrep.py", f"{T}test_opengrep.py"]),
     ("rowan2/export_schema.py", [f"{T}test_schema.py"]),
     ("scripts/v2_score.py", [f"{T}test_v2_score.py"]),
     # Docs, CI config and benchmark output change no test result.

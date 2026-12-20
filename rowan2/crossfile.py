@@ -835,16 +835,6 @@ def _index_ts(rel: str, data: dict | None) -> _File:
 # ---------------------------------------------------------------------------
 
 
-def _find_trace_loc(nodes: list[dict], kind: str) -> dict | None:
-    """Return the first node location matching `kind` inside an Opengrep 2.x trace tree."""
-    for node in nodes:
-        if node["kind"] == kind:
-            return node["location"]
-        if loc := _find_trace_loc(node.get("children") or (), kind):
-            return loc
-    return None
-
-
 def _is_expression(text: bytes) -> bool:
     try:
         ast.parse(text.strip(), mode="eval")
@@ -992,8 +982,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
             kinds.setdefault(at, set()).add(SourceKind(meta["rowan_kind"]))
             continue
         trace = r["extra"].get("dataflow_trace")
-        origin_loc = _find_trace_loc(trace, "source") if trace else None
-        sink_loc = _find_trace_loc(trace, "sink") if trace else None
+        origin_loc, sink_loc, steps = opengrep.parse_trace(trace) if trace else (None, None, [])
         if origin_loc is None or sink_loc is None:
             continue
         origin = _trace_span(root, origin_loc, texts, spans)
@@ -1002,7 +991,6 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
             # a call source also matches the very call whose argument is the sink
             if origin[1] <= sink[1] and sink[2] <= origin[2]:
                 continue
-        steps = opengrep._trace_steps(trace)
         hits.append(_Hit(meta["rowan_xf"], origin, sink, tuple(steps)))
     return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
 
@@ -2442,9 +2430,7 @@ class _Walk:
         if classes is None:
             classes = [c for c in ruleset.classes if c.language == language]
         self.classes = {c.id: c for c in classes}
-        self.binary = opengrep.find_opengrep()
-        if self.binary is None:
-            raise opengrep.OpengrepError(opengrep.missing_opengrep_message())
+        self.binary = opengrep.require_opengrep()
         self.by_site: dict[tuple[str, int, int], list[CallEdge]] = {}
         self.callers: dict[tuple[str, int], list[CallEdge]] = {}
         for e in edges:

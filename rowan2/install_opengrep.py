@@ -29,6 +29,7 @@ refuses to proceed unless the caller explicitly passes
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -42,10 +43,15 @@ import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 GITHUB_API = "https://api.github.com/repos/opengrep/opengrep/releases"
 BINARY_NAME = "opengrep"
+REQUIRED_OPENGREP_MAJOR = 2
+_VERSION_RE = re.compile(r"^(?:opengrep\s+)?v?((\d+)\.\d+(?:\.\d+)?(?:[-+][^\s]*)?)$")
+_VERSION_PROBE_TIMEOUT = 15
+_ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"})
 _SAFE_TAG_RE = re.compile(r"v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?")
 
 # The only hosts a release asset URL may resolve to. GitHub's release API
@@ -91,6 +97,198 @@ class SignatureVerificationError(RuntimeError):
 def engines_dir() -> Path:
     """Directory holding Rowan's own versioned Opengrep installs."""
     return Path.home() / ".local" / "share" / "rowan" / "engines" / "opengrep"
+
+
+def _is_windows() -> bool:
+    return platform.system().lower() == "windows"
+
+
+def binary_name() -> str:
+    """Platform executable filename for Opengrep."""
+    # Windows only finds executables with an extension on PATH (PL-17).
+    return f"{BINARY_NAME}.exe" if _is_windows() else BINARY_NAME
+
+
+def clean_env() -> dict[str, str]:
+    """Allowlisted child-process environment with a deterministic C.UTF-8 locale."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOW}
+    env.update(LC_ALL="C.UTF-8", LANG="C.UTF-8")
+    return env
+
+
+def is_auto_discovered(bin_dir: Path) -> bool:
+    """Whether `bin_dir` is a directory Rowan discovers without PATH."""
+    dest_resolved = bin_dir.resolve()
+    try:
+        managed = (
+            dest_resolved.parent.parent == engines_dir().resolve() and dest_resolved.name == "bin"
+        )
+        legacy = dest_resolved == (Path.home() / ".local" / "bin").resolve()
+    except RuntimeError:
+        return False
+    return managed or legacy
+
+
+class _Probe(NamedTuple):
+    version: str | None
+    major: int | None
+    error: str | None
+
+
+def _parse_version(output: str) -> tuple[int, str] | None:
+    text = output.strip()
+    if not text:
+        return None
+    match = _VERSION_RE.fullmatch(text)
+    if match is None:
+        return None
+    return int(match.group(2)), match.group(1)
+
+
+def _dir_version_key(name: str) -> tuple[int, tuple[int, ...], int, str]:
+    parsed = _parse_version(name)
+    if parsed is None:
+        return (0, (), 0, name)
+    version = parsed[1].split("-", 1)[0].split("+", 1)[0]
+    is_final = 0 if "-" in parsed[1] else 1
+    return (1, tuple(int(part) for part in version.split(".")), is_final, name)
+
+
+@functools.lru_cache(maxsize=64)
+def _probe_version_cached(binary: str, stat_key: tuple[int, int, int, int, int]) -> _Probe:
+    if os.name != "nt" and not os.access(binary, os.X_OK):
+        return _Probe(None, None, "not executable")
+    env = clean_env()
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [binary, "--version"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_VERSION_PROBE_TIMEOUT,
+        )
+    except PermissionError:
+        return _Probe(None, None, "not executable")
+    except subprocess.TimeoutExpired:
+        return _Probe(None, None, "timed out")
+    except OSError as exc:
+        return _Probe(None, None, exc.strerror or type(exc).__name__)
+    if proc.returncode != 0:
+        return _Probe(None, None, f"exited {proc.returncode}")
+    raw = proc.stdout.strip()
+    if not raw:
+        return _Probe(None, None, "empty --version output")
+    parsed = _parse_version(raw)
+    if parsed is None:
+        snippet = " ".join(raw.split())[:40]
+        return _Probe(None, None, f"unrecognized version {snippet!r}")
+    major, version = parsed
+    return _Probe(version, major, None)
+
+
+def _probe_binary(binary: str) -> _Probe:
+    try:
+        resolved = os.path.realpath(binary)
+        st = os.stat(resolved)
+    except OSError as exc:
+        return _Probe(None, None, exc.strerror or type(exc).__name__)
+    if not stat.S_ISREG(st.st_mode):
+        return _Probe(None, None, "not a regular file")
+    return _probe_version_cached(
+        resolved, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
+    )
+
+
+def _candidate_paths() -> list[str]:
+    """Candidate Opengrep binary paths in lookup priority order, deduplicated by realpath."""
+    name = binary_name()
+    raw: list[Path] = []
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+    if home is not None:
+        managed = engines_dir()
+        raw.append(managed / PINNED_VERSION / "bin" / name)
+        try:
+            if managed.is_dir():
+                others = sorted(
+                    (
+                        child
+                        for child in managed.iterdir()
+                        if child.name != PINNED_VERSION and child.is_dir()
+                    ),
+                    key=lambda p: _dir_version_key(p.name),
+                    reverse=True,
+                )
+                for child in others:
+                    raw.append(child / "bin" / name)
+        except OSError:
+            pass
+        raw.append(home / ".local" / "bin" / name)
+        raw.append(home / ".opengrep" / "cli" / "latest" / name)
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(path_str: str) -> None:
+        try:
+            key = os.path.realpath(path_str)
+        except OSError:
+            key = path_str
+        if key not in seen:
+            seen.add(key)
+            out.append(path_str)
+
+    for path in raw:
+        try:
+            if path.is_file():
+                add(str(path))
+        except OSError:
+            continue
+
+    path_env = os.environ.get("PATH", "")
+    for entry in path_env.split(os.pathsep):
+        cleaned = entry.strip('"')
+        if not cleaned:
+            continue
+        found = shutil.which(os.path.join(cleaned, BINARY_NAME))
+        if found:
+            add(os.path.abspath(found))
+
+    return out
+
+
+def locate_opengrep() -> tuple[str | None, str]:
+    """Return `(binary, error_message)` from one walk over candidate Opengrep installs.
+
+    Lookup order:
+    1. Rowan's pinned private install:
+       ~/.local/share/rowan/engines/opengrep/<PINNED_VERSION>/bin/opengrep
+    2. Other Rowan-managed installs under
+       ~/.local/share/rowan/engines/opengrep/*/bin/opengrep (newest version first)
+    3. ~/.local/bin/opengrep
+    4. ~/.opengrep/cli/latest/opengrep
+    5. Every `opengrep` executable on PATH, in PATH order
+
+    Candidates that cannot be executed, fail `--version`, or report a major version
+    other than 2 are skipped. Version probes are cached by file identity and metadata.
+    """
+    rejected: list[tuple[str, str]] = []
+    for candidate in _candidate_paths():
+        probe = _probe_binary(candidate)
+        if probe.major == REQUIRED_OPENGREP_MAJOR:
+            return candidate, ""
+        detail = probe.version or probe.error or "unknown"
+        rejected.append((candidate, detail))
+    base = f"no compatible Opengrep {REQUIRED_OPENGREP_MAJOR}.x binary found"
+    if rejected:
+        found = ", ".join(f"{path} ({detail})" for path, detail in rejected)
+        return None, f"{base}; found {found}; run `rowan install-engine`"
+    return None, f"{base}; run `rowan install-engine`"
 
 
 def default_prefix(version: str = PINNED_VERSION) -> Path:
@@ -315,7 +513,6 @@ def install(
     cosign is missing or the release has no signature assets. Pass
     `require_signature=False` only when you understand and accept that risk.
     """
-    custom_prefix = prefix is not None
     version = version or PINNED_VERSION
     asset_name = _detect_asset_name()
     pinned_sha256 = PINNED_SHA256.get(asset_name) if version == PINNED_VERSION else None
@@ -343,9 +540,8 @@ def install(
 
     install_prefix = prefix if prefix is not None else default_prefix(tag)
     dest = install_prefix / "bin"
-    windows = platform.system().lower() == "windows"
-    # Windows only finds executables with an extension on PATH (PL-17).
-    binary_path = dest / (f"{BINARY_NAME}.exe" if windows else BINARY_NAME)
+    windows = _is_windows()
+    binary_path = dest / binary_name()
 
     with tempfile.TemporaryDirectory() as tmp:
         dl_path = Path(tmp) / asset_name
@@ -369,24 +565,13 @@ def install(
 
     print(f"Installed: {binary_path}")
     print(f"Version: {tag}")
-    # Rowan finds its own private install and ~/.local/bin itself (opengrep.find_opengrep);
+    # Rowan finds its own private install and ~/.local/bin itself (locate_opengrep);
     # any other custom prefix has to be on PATH.
-    if custom_prefix:
-        dest_resolved = dest.resolve()
-        try:
-            managed = (
-                dest_resolved.parent.parent == engines_dir().resolve()
-                and dest_resolved.name == "bin"
-            )
-            legacy = dest_resolved == (Path.home() / ".local" / "bin").resolve()
-        except RuntimeError:
-            managed = False
-            legacy = False
-        on_path = str(dest) in os.environ.get("PATH", "").split(os.pathsep)
-        if not managed and not legacy and not on_path:
-            print(
-                f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
-            )
+    on_path = str(dest) in os.environ.get("PATH", "").split(os.pathsep)
+    if not is_auto_discovered(dest) and not on_path:
+        print(
+            f'\nNote: add {dest} to your PATH if it isn\'t already:\n  export PATH="{dest}:$PATH"'
+        )
     return binary_path
 
 

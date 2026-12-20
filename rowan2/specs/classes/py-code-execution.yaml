@@ -187,39 +187,31 @@ sinks:
         - pattern-either:
             - patterns:
                 - pattern-either:
-                    - pattern: kernels.get_local_kernel($TARGET, ...)
-                    - pattern: kernels.get_local_kernel(..., repo_path=$TARGET, ...)
-                    - pattern: kernels.LocalLayerRepository($TARGET, ...)
-                    - pattern: kernels.LocalLayerRepository(..., repo_path=$TARGET, ...)
-                    - pattern: kernels.LocalFuncRepository($TARGET, ...)
-                    - pattern: kernels.LocalFuncRepository(..., repo_path=$TARGET, ...)
-                    - pattern: kernels.load_kernel(..., lockfile=$TARGET, ...)
-                    - pattern: kernels.get_locked_kernel(..., lockfile=$TARGET, ...)
-                    - pattern: kernels.LockedLayerRepository(..., lockfile=$TARGET, ...)
-                    - pattern: kernels.LockedFuncRepository(..., lockfile=$TARGET, ...)
-                    - pattern: kernels.get_kernel(..., revision=$TARGET, ...)
-                    - pattern: kernels.LayerRepository(..., revision=$TARGET, ...)
-                    - pattern: kernels.FuncRepository(..., revision=$TARGET, ...)
+                    - pattern: kernels.$FN($TARGET, ...)
+                    - pattern: kernels.$FN(..., repo_path=$TARGET, ...)
+                - metavariable-regex:
+                    metavariable: $FN
+                    regex: ^(get_local_kernel|LocalLayerRepository|LocalFuncRepository)$
+            - patterns:
+                - pattern: kernels.$FN(..., lockfile=$TARGET, ...)
+                - metavariable-regex:
+                    metavariable: $FN
+                    regex: ^(load_kernel|get_locked_kernel|LockedLayerRepository|LockedFuncRepository)$
+            - patterns:
+                - pattern: kernels.$FN(..., revision=$TARGET, ...)
+                - metavariable-regex:
+                    metavariable: $FN
+                    regex: ^(get_kernel|LayerRepository|FuncRepository)$
             - patterns:
                 - pattern-either:
-                    - pattern: kernels.get_kernel($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.get_kernel(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.get_kernel(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
-                    - pattern: kernels.get_locked_kernel($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.get_locked_kernel(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.get_locked_kernel(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
-                    - pattern: kernels.LayerRepository($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LayerRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LayerRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
-                    - pattern: kernels.FuncRepository($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.FuncRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.FuncRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
-                    - pattern: kernels.LockedLayerRepository($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LockedLayerRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LockedLayerRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
-                    - pattern: kernels.LockedFuncRepository($TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LockedFuncRepository(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
-                    - pattern: kernels.LockedFuncRepository(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern: kernels.$FN($TARGET, ..., trust_remote_code=$T, ...)
+                            - pattern: kernels.$FN(..., repo_id=$TARGET, ..., trust_remote_code=$T, ...)
+                            - pattern: kernels.$FN(..., trust_remote_code=$T, ..., repo_id=$TARGET, ...)
+                        - metavariable-regex:
+                            metavariable: $FN
+                            regex: ^(get_kernel|get_locked_kernel|LayerRepository|FuncRepository|LockedLayerRepository|LockedFuncRepository)$
                     - pattern: $CLS.from_pretrained(..., attn_implementation=$TARGET, ..., allow_all_kernels=$T, ...)
                     - pattern: $CLS.from_pretrained(..., allow_all_kernels=$T, ..., attn_implementation=$TARGET, ...)
                 - metavariable-regex:

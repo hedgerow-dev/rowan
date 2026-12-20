@@ -142,7 +142,11 @@ def test_jobs_option_reaches_crossfile_and_opengrep(monkeypatch):
 
 
 def test_engine_failure_exits_2_with_one_line_error(monkeypatch):
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    monkeypatch.setattr(
+        opengrep,
+        "locate_opengrep",
+        lambda: (None, "no compatible Opengrep 2.x binary found; run `rowan install-engine`"),
+    )
     result = _run("scan", str(SAFE))
     assert result.exit_code == 2
     assert result.stdout == ""
@@ -150,7 +154,11 @@ def test_engine_failure_exits_2_with_one_line_error(monkeypatch):
 
 
 def test_self_test_fails_without_opengrep(monkeypatch):
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    monkeypatch.setattr(
+        opengrep,
+        "locate_opengrep",
+        lambda: (None, "no compatible Opengrep 2.x binary found; run `rowan install-engine`"),
+    )
     result = _run("self-test")
     assert result.exit_code == 1
     assert "[OK] rules load" in result.stdout

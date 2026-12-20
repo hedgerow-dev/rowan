@@ -750,7 +750,7 @@ def _spec_packages(ruleset: RuleSet) -> set[str]:
         elif isinstance(item, list):
             todo.extend(item)
         elif isinstance(item, str):
-            out.update(re.findall(r"(?<![\w$.\\])([A-Za-z_]\w*)\\?\.\w", item))
+            out.update(re.findall(r"(?<![\w$.\\])([A-Za-z_]\w*)\\?\.[\w$]", item))
             plain = re.fullmatch(r"\^\(([\w|]+)\)\$", item)
             if plain:
                 out.update(plain.group(1).split("|"))

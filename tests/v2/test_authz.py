@@ -1947,6 +1947,25 @@ def test_restx_namespace_paths_and_add_namespace_mounts(tmp_path):
     }
 
 
+def test_py_routes_skips_reading_files_already_parsed(tmp_path, monkeypatch):
+    import ast
+
+    src = "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/ping')\ndef ping():\n    return {}\n"
+    (tmp_path / "app.py").write_text(src, encoding="utf-8")
+    trees = {"app.py": ast.parse(src)}
+    read_calls: list[Path] = []
+    real_read = opengrep.read_source
+
+    def tracking_read(path, root):
+        read_calls.append(Path(path))
+        return real_read(path, root)
+
+    monkeypatch.setattr(opengrep, "read_source", tracking_read)
+    got = {(m, p) for _, _, _, m, p in authz.py_routes(tmp_path, trees)}
+    assert got == {("GET", "/ping")}
+    assert read_calls == []
+
+
 # ---------------------------------------------------------------------------
 # Python: a route with no login in an app whose routes otherwise require one (CWE-306)
 # ---------------------------------------------------------------------------

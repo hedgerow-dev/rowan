@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from rowan2 import __version__, opengrep
+from rowan2 import __version__, install_opengrep, opengrep
 
 
 def test_source_hash_matches_the_old_layout(tmp_path):
@@ -171,7 +171,7 @@ def _fake_version_binary(path: Path, body: str, mode: int = 0o755) -> Path:
     ],
 )
 def test_parse_version(raw, expected):
-    assert opengrep._parse_version(raw) == expected
+    assert install_opengrep._parse_version(raw) == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="fake binaries are shell scripts")
@@ -305,7 +305,7 @@ def test_version_probe_is_cached_and_invalidates_when_binary_changes(tmp_path, m
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", "")
-    opengrep._probe_version_cached.cache_clear()
+    install_opengrep._probe_version_cached.cache_clear()
 
     counter = tmp_path / "calls.txt"
     pinned = _fake_version_binary(
@@ -329,7 +329,7 @@ def test_version_probe_is_cached_and_invalidates_when_binary_changes(tmp_path, m
 
 def test_dir_version_key_sorts_final_ahead_of_prerelease():
     names = ["v2.2.0-rc.1", "v2.2.0", "v2.1.0", "v2.2.0-alpha.2"]
-    ordered = sorted(names, key=opengrep._dir_version_key, reverse=True)
+    ordered = sorted(names, key=install_opengrep._dir_version_key, reverse=True)
     assert ordered[0] == "v2.2.0"
     assert ordered[-1] == "v2.1.0"
 
@@ -337,7 +337,7 @@ def test_dir_version_key_sorts_final_ahead_of_prerelease():
 def test_candidate_paths_joins_path_entry_without_path_kwarg(tmp_path, monkeypatch):
     seen: list[tuple[str, dict]] = []
     rel_dir = Path("rel_bin")
-    fake_bin = tmp_path / "rel_bin" / opengrep.BINARY_NAME
+    fake_bin = tmp_path / "rel_bin" / install_opengrep.BINARY_NAME
     fake_bin.parent.mkdir(parents=True)
     fake_bin.write_text("", encoding="utf-8")
 
@@ -349,24 +349,56 @@ def test_candidate_paths_joins_path_entry_without_path_kwarg(tmp_path, monkeypat
         seen.append((cmd, kwargs))
         return cmd
 
-    monkeypatch.setattr(opengrep.shutil, "which", fake_which)
-    candidates = opengrep._candidate_paths()
+    monkeypatch.setattr(install_opengrep.shutil, "which", fake_which)
+    candidates = install_opengrep._candidate_paths()
 
-    assert seen == [(os.path.join(str(rel_dir), opengrep.BINARY_NAME), {})]
+    assert seen == [(os.path.join(str(rel_dir), install_opengrep.BINARY_NAME), {})]
     assert candidates == [os.path.abspath(str(fake_bin))]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="fake binary is a shell script")
 def test_probe_version_sanitizes_env_and_closes_stdin(tmp_path, monkeypatch):
     monkeypatch.setenv("SECRET_TOKEN", "should-not-leak")
-    opengrep._probe_version_cached.cache_clear()
+    install_opengrep._probe_version_cached.cache_clear()
     out_env = tmp_path / "env.txt"
     out_stdin = tmp_path / "stdin.txt"
     binary = _fake_version_binary(
         tmp_path / "opengrep",
         f"env > '{out_env}'\ncat > '{out_stdin}'\necho 2.1.0",
     )
-    probe = opengrep._probe_binary(str(binary))
+    probe = install_opengrep._probe_binary(str(binary))
     assert probe.version == "2.1.0"
     assert "SECRET_TOKEN" not in out_env.read_text(encoding="utf-8")
     assert out_stdin.read_text(encoding="utf-8") == ""
+
+
+def test_is_auto_discovered_matches_candidate_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    engines = install_opengrep.engines_dir()
+    assert install_opengrep.is_auto_discovered(engines / "v2.1.0" / "bin")
+    assert install_opengrep.is_auto_discovered(tmp_path / ".local" / "bin")
+    assert not install_opengrep.is_auto_discovered(engines / "nested" / "v2.1.0" / "bin")
+    assert not install_opengrep.is_auto_discovered(tmp_path / "custom" / "bin")
+
+
+def test_require_opengrep_and_self_test_locate_once(monkeypatch):
+    from click.testing import CliRunner
+
+    from rowan2.cli import main
+
+    calls = 0
+
+    def fake_locate():
+        nonlocal calls
+        calls += 1
+        return None, "no compatible Opengrep 2.x binary found; run `rowan install-engine`"
+
+    monkeypatch.setattr(opengrep, "locate_opengrep", fake_locate)
+    with pytest.raises(opengrep.OpengrepError, match=r"2\.x"):
+        opengrep.require_opengrep()
+    assert calls == 1
+
+    calls = 0
+    result = CliRunner().invoke(main, ["self-test"])
+    assert result.exit_code == 1
+    assert calls == 1

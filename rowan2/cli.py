@@ -407,12 +407,8 @@ def self_test():
         ruleset = None
         report(False, "rules load", _one_line(exc))
 
-    binary = opengrep.find_opengrep()
-    report(
-        binary is not None,
-        "opengrep found",
-        opengrep.missing_opengrep_message() if binary is None else "",
-    )
+    binary, error = opengrep.locate_opengrep()
+    report(binary is not None, "opengrep found", error)
 
     if ruleset is None or binary is None:
         report(False, "known bug found", "skipped, needs the rules and Opengrep")

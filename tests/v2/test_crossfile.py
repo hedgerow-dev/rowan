@@ -340,7 +340,7 @@ def test_missing_resolver_is_a_coverage_gap(monkeypatch):
 
 
 def _bare_walk(monkeypatch, root: Path, language: str = "python") -> crossfile._Walk:
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    monkeypatch.setattr(opengrep, "locate_opengrep", lambda: ("opengrep", ""))
     return crossfile._Walk(root, load_rules(), [], set(), 60, language=language)
 
 

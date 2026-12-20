@@ -737,7 +737,7 @@ def test_result_without_a_trace_is_a_coverage_gap(monkeypatch, tmp_path):
         "errors": [],
         "paths": {"scanned": ["a.py", "b.py"]},
     }
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    monkeypatch.setattr(opengrep, "locate_opengrep", lambda: ("opengrep", ""))
     monkeypatch.setattr(opengrep, "_version", lambda binary: "test")
     monkeypatch.setattr(opengrep, "_run", lambda *args: out)
     result = opengrep.scan(tmp_path, rules)
@@ -747,7 +747,11 @@ def test_result_without_a_trace_is_a_coverage_gap(monkeypatch, tmp_path):
 
 
 def test_scan_without_opengrep_raises(monkeypatch):
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: None)
+    monkeypatch.setattr(
+        opengrep,
+        "locate_opengrep",
+        lambda: (None, "no compatible Opengrep 2.x binary found; run `rowan install-engine`"),
+    )
     with pytest.raises(opengrep.OpengrepError):
         opengrep.scan(FIXTURES_DIR, load_rules())
 
@@ -823,7 +827,7 @@ def test_deeply_nested_file_is_a_bound_not_a_crash(monkeypatch, tmp_path):
     _write(tmp_path, "deep.py", DEEP_SUM)
     _write(tmp_path, "nested.py", "x = " + " + ".join(["1"] * 300) + "\n")  # parses
     out = {"results": [], "errors": [], "paths": {"scanned": ["a.py", "deep.py", "nested.py"]}}
-    monkeypatch.setattr(opengrep, "find_opengrep", lambda: "opengrep")
+    monkeypatch.setattr(opengrep, "locate_opengrep", lambda: ("opengrep", ""))
     monkeypatch.setattr(opengrep, "_version", lambda binary: "test")
     monkeypatch.setattr(opengrep, "_run", lambda *args: out)
     cov = opengrep.scan(tmp_path, load_rules()).coverage["python"]
