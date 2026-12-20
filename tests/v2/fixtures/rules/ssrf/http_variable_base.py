@@ -7,6 +7,7 @@ from flask import Flask, request
 
 app = Flask(__name__)
 BASE = os.environ["API_BASE"]
+PORT = os.environ.get("PORT", "3001")
 SCHEME = "https:"
 
 
@@ -26,4 +27,7 @@ def fetch():
     requests.get("%s/%s" % ("https:", x))  # expect: http_input
     requests.get("{}/{}".format("https:", x))  # expect: http_input
     requests.get("{}/{}".format(SCHEME, x))  # expect: http_input
+    requests.get(f"http://localhost:{x}/api/tasks")  # expect: http_input
+    requests.get(f"http://localhost:{PORT}{x}")  # expect: http_input
+    requests.get(f"http://localhost:{PORT}//{x}")  # expect: http_input
     return requests.get("{}{}".format(BASE, x)).text  # expect: http_input

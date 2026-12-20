@@ -926,6 +926,7 @@ class Repo:
         self.predicates: dict[tuple, int | None] = {}
         self._files: list[str] | None = None
         self.colls: dict[str, frozenset[str]] = {}
+        self._colls_active: set[str] = set()
         self.parents: dict[str, dict[int, ast.AST]] = {}
         self.texts: dict[str, str | None] = {}
         self.scanned: list[str] | None = scanned
@@ -1035,30 +1036,38 @@ class Repo:
         consts,
         depth: int,
         direct: bool,
+        collapsed: set[str] | None = None,
     ) -> bool:
         """A statement in `body`, reached on every path, raises unless one of
         `names` passes a check. Names assigned from a normalizing call on one of
         them (`resolved = path.resolve()`) count too."""
         names = set(names)
-        collapsed = set() if cwe == "CWE-22" else None
+        collapsed = (
+            set(collapsed) if collapsed is not None else (set() if cwe == "CWE-22" else None)
+        )
+        colls = self.constant_colls(home)
         for stmt in body:
             if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
                 return False  # a path that returns before the check
+            target = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            elif isinstance(stmt, ast.AnnAssign):
+                target = stmt.target
             if (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
+                isinstance(target, ast.Name)
                 and isinstance(stmt.value, ast.Call)
                 and _call_name(stmt.value) in _NORMALIZERS
                 and _is_subject(stmt.value, names)
             ):
-                names.add(stmt.targets[0].id)
+                names.add(target.id)
                 if collapsed is not None and _call_name(stmt.value) in _COLLAPSERS:
-                    collapsed.add(stmt.targets[0].id)
+                    collapsed.add(target.id)
                 continue
-            colls = self.constant_colls(home)
             ctx = _Ctx(names, collapsed, cwe, consts, self, home, colls, direct=direct)
             if isinstance(stmt, ast.If) and _raises(stmt.body) and _classify(stmt.test, ctx):
+                return True
+            if _is_relative_to_raise(stmt, ctx):
                 return True
             if self.checking_call(stmt, home, ctx, depth + 1):
                 return True
@@ -1066,7 +1075,7 @@ class Repo:
                 isinstance(stmt, ast.Try)
                 and stmt.handlers
                 and all(_raises(h.body) for h in stmt.handlers)
-                and self._checks(home, stmt.body, names, cwe, consts, depth, direct)
+                and self._checks(home, stmt.body, names, cwe, consts, depth, direct, collapsed)
             ):
                 return True
         return False
@@ -1200,23 +1209,51 @@ class Repo:
         return self.colls[rel]
 
     def _constant_colls(self, rel: str) -> frozenset[str]:
-        tree = self.tree(rel)
-        found: dict[str, tuple[ast.Name, bool]] = {}
-        for stmt in tree.body if tree else []:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target, value = stmt.targets[0], stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                target, value = stmt.target, stmt.value
-            else:
-                continue
-            immutable = _literal_coll(value)
-            if isinstance(target, ast.Name) and immutable is not None:
-                found[target.id] = (target, immutable)
-        return frozenset(
-            name
-            for name, (node, immutable) in found.items()
-            if self._only_read(name, node, immutable)
-        )
+        if rel in self._colls_active:
+            return frozenset()
+        self._colls_active.add(rel)
+        try:
+            tree = self.tree(rel)
+            found: dict[str, tuple[ast.Name, bool]] = {}
+            imported: set[str] = set()
+            for stmt in tree.body if tree else []:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    target, value = stmt.targets[0], stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    target, value = stmt.target, stmt.value
+                elif isinstance(stmt, ast.ImportFrom) and (stmt.module or stmt.level):
+                    home = self._module_file(rel, stmt.module or "", stmt.level)
+                    if (
+                        home
+                        and home != rel
+                        and home not in self._colls_active
+                        and (self.scanned is None or home in self.scanned)
+                    ):
+                        home_colls = self.constant_colls(home)
+                        for alias in stmt.names:
+                            if alias.name == "*":
+                                continue
+                            local = alias.asname or alias.name
+                            if (
+                                alias.name in home_colls
+                                and len(_top_bindings(tree, local)) == 1
+                                and (local == alias.name or self._only_read(local, None, False))
+                            ):
+                                imported.add(local)
+                    continue
+                else:
+                    continue
+                immutable = _literal_coll(value)
+                if isinstance(target, ast.Name) and immutable is not None:
+                    found[target.id] = (target, immutable)
+            own = {
+                name
+                for name, (node, immutable) in found.items()
+                if self._only_read(name, node, immutable)
+            }
+            return frozenset(own | imported)
+        finally:
+            self._colls_active.discard(rel)
 
     def constant_maps(self, rel: str) -> frozenset[str]:
         """The constant collections of `rel` (constant_colls) that are dicts whose
@@ -1235,7 +1272,7 @@ class Repo:
                 maps.add(target.id)
         return frozenset(maps) & self.constant_colls(rel)
 
-    def _only_read(self, name: str, definition: ast.Name, immutable: bool) -> bool:
+    def _only_read(self, name: str, definition: ast.Name | None, immutable: bool) -> bool:
         if self.scanned is None:
             self.scanned = opengrep.discover(self.root, {"python"})[1]
         for rel in self.scanned:
@@ -1261,6 +1298,12 @@ class Repo:
             for node in ast.walk(tree):
                 if node is definition:
                     continue
+                if (
+                    not immutable
+                    and isinstance(node, ast.ImportFrom)
+                    and any(a.name == name and a.asname and a.asname != name for a in node.names)
+                ):
+                    return False
                 named = (isinstance(node, ast.Name) and node.id == name) or (
                     isinstance(node, ast.Attribute) and node.attr == name
                 )
@@ -1469,7 +1512,7 @@ def _alias_read(node: ast.expr, parents: dict[int, ast.AST], depth: int) -> bool
     )
 
 
-def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
+def guarded(repo: Repo, flow: list[FlowStep], cwe: str, foreign: "_Foreign | None" = None) -> bool:
     """True when a closed-shape guard on the tainted variable dominates the flow's
     last step. rowan2.crossfile asks this of a flow that ends at a function's return
     value: a helper that exits unless the value passed a check, such as
@@ -1487,13 +1530,24 @@ def guarded(repo: Repo, flow: list[FlowStep], cwe: str) -> bool:
     and p is "../../etc/passwd". So for a path it counts only when the helper
     returns an absolute path (realpath, abspath, resolve()), which a join keeps,
     or when the guard also holds wherever the value is used (a shape check)."""
-    tree = repo.tree(flow[-1].file)
+    sink = flow[-1]
+    if sink.file.endswith(_TS_EXTS):
+        if foreign is None:
+            return False
+        facts = foreign.facts(sink.file)
+        if not facts:
+            return False
+        try:
+            return _ir_guarded(facts, flow, cwe, foreign)
+        except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+            return False
+    tree = repo.tree(sink.file)
     kind = _check(repo, tree, flow, cwe)[0] if tree else None
     # The receiver may decode a name with no "/" or ".." in it into one that has
     # them; a path built from such names ("built") it cannot.
     if kind is None or kind in ("candidate", "separator"):
         return False
-    if cwe != "CWE-22" or _returns_absolute(tree, flow[-1]):
+    if cwe != "CWE-22" or _returns_absolute(tree, sink):
         return True
     kind = _check(repo, tree, flow, cwe, any_use=True)[0]
     return kind not in (None, "candidate", "separator")
@@ -1551,6 +1605,10 @@ def _check(
     if var is None:
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
+    if cwe == "CWE-15":
+        line = _allowlisted_keys(func, var, flow[-1].snippet, sink_line, colls)
+        if line:
+            return "allowlist", line
     line = _looked_up(func, var, flow[-1].snippet, sink_line, repo.constant_maps(flow[-1].file))
     if line:
         return "lookup", line
@@ -1594,6 +1652,258 @@ def _check(
     if len(kinds) == 1 and _is_copy(func, var, sink_line):
         return kinds[0]
     return "built", kinds[-1][1]
+
+
+def _is_bare_root_py(expr: ast.expr, consts: dict[str, str]) -> bool:
+    if _only_seps(expr, consts):
+        return True
+    if isinstance(expr, ast.Call):
+        if _call_name(expr) == "resolve" and isinstance(expr.func, ast.Attribute):
+            return not expr.args and not expr.keywords and _is_bare_root_py(expr.func.value, consts)
+        if _call_name(expr) in ("Path", "PurePath", "PurePosixPath") and len(expr.args) == 1:
+            return not expr.keywords and _is_bare_root_py(expr.args[0], consts)
+    return False
+
+
+def _is_relative_to_raise(stmt: ast.stmt, ctx: "_Ctx") -> bool:
+    """`p.relative_to(base)` as a statement or assignment to an unrelated name:
+    Path.relative_to raises ValueError when `p` leaves `base`."""
+    if ctx.cwe != "CWE-22" or not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)):
+        return False
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else []
+    targets = [stmt.target] if isinstance(stmt, ast.AnnAssign) else targets
+    if any(isinstance(n, ast.Name) and n.id in ctx.names for t in targets for n in ast.walk(t)):
+        return False
+    call = stmt.value
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "relative_to"
+        and len(call.args) >= 1
+        and not call.keywords
+    ):
+        return False
+    subject = call.func.value
+    if not (_is_collapsed(subject, ctx) and _same_value(subject, ctx)):
+        return False
+    if all(_is_bare_root_py(arg, ctx.consts) for arg in call.args):
+        return False
+    return not any(
+        isinstance(n, ast.Name) and n.id in ctx.names for arg in call.args for n in ast.walk(arg)
+    )
+
+
+_DICT_READ_METHODS = frozenset({"items", "keys", "values", "get", "copy"})
+_KEY_STR_METHODS = frozenset({"upper", "lower", "strip", "lstrip", "rstrip"})
+
+
+def _allowlisted_keys(
+    func: ast.AST, var: str, snippet: str, sink_line: int, colls: frozenset[str]
+) -> int:
+    """Line of a dominating dict comprehension `{k: v for ... if k in ALLOWED}`
+    that fixes every key of `var` for CWE-15, or 0."""
+    local = _locals(func)
+    found, dominating = _dominating(func.body, sink_line)
+    if not found:
+        return 0
+    allowed_dicts: dict[str, int] = {}
+    for stmt in dominating:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, val = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, val = stmt.target, stmt.value
+        else:
+            continue
+        if isinstance(target, ast.Name) and isinstance(val, ast.DictComp):
+            name = target.id
+            if (
+                _stores(func, name) == 1
+                and _dictcomp_allowlisted(val, colls, local)
+                and _dict_not_mutated(func, name, target)
+            ):
+                allowed_dicts[name] = stmt.lineno
+    if not allowed_dicts:
+        return 0
+    if var in allowed_dicts and snippet.strip() == var:
+        return allowed_dicts[var]
+    for loop in _enclosing(func.body, sink_line, ast.For):
+        key, dict_name = _for_dict_key(loop, allowed_dicts)
+        if not key or _reassigned(func, key, loop.lineno, sink_line):
+            continue
+        try:
+            snk_expr = ast.parse(snippet.strip(), mode="eval").body
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        if var == key and _key_derived_expr(snk_expr, key):
+            return allowed_dicts[dict_name]
+        value = _assigned_once(func, var, sink_line)
+        if (
+            value is not None
+            and value.lineno > loop.lineno
+            and _key_derived_expr(value, key)
+            and _key_derived_expr(snk_expr, var)
+        ):
+            return allowed_dicts[dict_name]
+    return 0
+
+
+def _dictcomp_allowlisted(comp: ast.DictComp, colls: frozenset[str], local: set[str]) -> bool:
+    if not isinstance(comp.key, ast.Name):
+        return False
+    dk = comp.key.id
+    if any(
+        isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id == dk
+        for n in ast.walk(comp)
+    ):
+        return False
+    checked_at = -1
+    for idx, gen in enumerate(comp.generators):
+        target_names = {n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name)}
+        if dk in target_names and checked_at >= 0:
+            return False  # later generator rebinds dk
+        if checked_at >= 0:
+            continue
+        if dk not in target_names:
+            continue
+        for test in gen.ifs:
+            conjuncts = (
+                test.values
+                if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
+                else [test]
+            )
+            for cond in conjuncts:
+                if not (
+                    isinstance(cond, ast.Compare)
+                    and len(cond.ops) == 1
+                    and isinstance(cond.ops[0], ast.In)
+                    and isinstance(cond.left, ast.Name)
+                    and cond.left.id == dk
+                ):
+                    continue
+                coll = cond.comparators[0]
+                if (
+                    isinstance(coll, (ast.List, ast.Tuple, ast.Set))
+                    and all(isinstance(e, ast.Constant) for e in coll.elts)
+                ) or (isinstance(coll, ast.Name) and coll.id in colls and coll.id not in local):
+                    checked_at = idx
+    return checked_at >= 0
+
+
+def _dict_not_mutated(func: ast.AST, name: str, definition: ast.Name) -> bool:
+    parents = {id(child): node for node in ast.walk(func) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(func):
+        if node is definition or not (isinstance(node, ast.Name) and node.id == name):
+            continue
+        if not isinstance(node.ctx, ast.Load):
+            return False
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            call = parents.get(id(parent))
+            if (
+                parent.attr in _DICT_READ_METHODS
+                and isinstance(call, ast.Call)
+                and call.func is parent
+            ):
+                continue
+            return False
+        if isinstance(parent, ast.For) and parent.iter is node:
+            continue
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            if isinstance(parent.ctx, ast.Load):
+                continue
+            return False
+        if isinstance(parent, (ast.If, ast.Compare, ast.UnaryOp)):
+            continue
+        if isinstance(parent, ast.Call) and node in parent.args:
+            fn = parent.func
+            if isinstance(fn, ast.Name) and fn.id in _READ_CALLS:
+                continue
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in ("update", "from_mapping")
+                and isinstance(fn.value, ast.Attribute)
+                and fn.value.attr in ("environ", "config")
+            ):
+                continue
+            return False
+        return False
+    return True
+
+
+def _enclosing(block: list[ast.stmt], sink_line: int, kind: type) -> list:
+    """The enclosing `kind` statements whose body holds `sink_line`, outermost
+    first, on the sink's own path (the way _dominating walks)."""
+    for stmt in block:
+        if not stmt.lineno <= sink_line <= stmt.end_lineno:
+            continue
+        subs: list[list[ast.stmt]] = []
+        if isinstance(stmt, ast.If):
+            subs = [stmt.body, stmt.orelse]
+        elif isinstance(stmt, (*_LOOPS, ast.With, ast.AsyncWith)):
+            subs = [stmt.body, getattr(stmt, "orelse", [])]
+        elif isinstance(stmt, ast.Try):
+            subs = [stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody]
+        if isinstance(stmt, kind):
+            if stmt.body and stmt.body[0].lineno <= sink_line <= stmt.body[-1].end_lineno:
+                return [stmt, *_enclosing(stmt.body, sink_line, kind)]
+            return _enclosing(getattr(stmt, "orelse", []), sink_line, kind)
+        for sub in subs:
+            if sub and sub[0].lineno <= sink_line <= sub[-1].end_lineno:
+                return _enclosing(sub, sink_line, kind)
+        return []
+    return []
+
+
+def _for_dict_key(loop: ast.For, allowed_dicts: dict[str, int]) -> tuple[str | None, str]:
+    it = loop.iter
+    if isinstance(it, ast.Name) and it.id in allowed_dicts and isinstance(loop.target, ast.Name):
+        return loop.target.id, it.id
+    if (
+        isinstance(it, ast.Call)
+        and isinstance(it.func, ast.Attribute)
+        and isinstance(it.func.value, ast.Name)
+        and it.func.value.id in allowed_dicts
+        and not it.args
+        and not it.keywords
+    ):
+        dname = it.func.value.id
+        if it.func.attr == "keys" and isinstance(loop.target, ast.Name):
+            return loop.target.id, dname
+        if (
+            it.func.attr == "items"
+            and isinstance(loop.target, (ast.Tuple, ast.List))
+            and len(loop.target.elts) == 2
+            and isinstance(loop.target.elts[0], ast.Name)
+        ):
+            return loop.target.elts[0].id, dname
+    return None, ""
+
+
+def _key_derived_expr(expr: ast.expr, key: str) -> bool:
+    """True when `expr` is built purely from `key`, constants, f-strings, +/%,
+    and pure case/trim/replace string methods, with no other local name."""
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, (str, int, float))
+    if isinstance(expr, ast.Name):
+        return expr.id == key
+    if isinstance(expr, ast.JoinedStr):
+        return all(_key_derived_expr(v, key) for v in expr.values)
+    if isinstance(expr, ast.FormattedValue):
+        return _key_derived_expr(expr.value, key)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        return _key_derived_expr(expr.left, key) and _key_derived_expr(expr.right, key)
+    if isinstance(expr, ast.Tuple):
+        return all(_key_derived_expr(e, key) for e in expr.elts)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and not expr.keywords:
+        if expr.func.attr in _KEY_STR_METHODS and not expr.args:
+            return _key_derived_expr(expr.func.value, key)
+        if (
+            expr.func.attr == "replace"
+            and len(expr.args) in (2, 3)
+            and all(isinstance(a, ast.Constant) for a in expr.args)
+        ):
+            return _key_derived_expr(expr.func.value, key)
+    return False
 
 
 def _looked_up(func: ast.AST, var: str, snippet: str, sink_line: int, maps: frozenset[str]) -> int:
@@ -1879,23 +2189,7 @@ def _guard(
 def _enclosing_ifs(block: list[ast.stmt], sink_line: int) -> list[ast.If]:
     """The `if` statements whose true branch holds the sink, outermost first,
     on the sink's own path (the way _dominating walks)."""
-    for stmt in block:
-        if not stmt.lineno <= sink_line <= stmt.end_lineno:
-            continue
-        if isinstance(stmt, ast.If):
-            if stmt.body[0].lineno <= sink_line <= stmt.body[-1].end_lineno:
-                return [stmt, *_enclosing_ifs(stmt.body, sink_line)]
-            return _enclosing_ifs(stmt.orelse, sink_line)
-        subs: list[list[ast.stmt]] = []
-        if isinstance(stmt, (*_LOOPS, ast.With, ast.AsyncWith)):
-            subs = [stmt.body, getattr(stmt, "orelse", [])]
-        elif isinstance(stmt, ast.Try):
-            subs = [stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody]
-        for sub in subs:
-            if sub and sub[0].lineno <= sink_line <= sub[-1].end_lineno:
-                return _enclosing_ifs(sub, sink_line)
-        return []
-    return []
+    return _enclosing(block, sink_line, ast.If)
 
 
 def _enclosing_function(tree: ast.AST, line: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -2926,7 +3220,8 @@ def _call_name(call: ast.Call) -> str | None:
 #
 # A file's form is {"lang", "funcs"}; each function is
 #   {"start", "end", "locals", "stores": [[name, line, nested]], "loops":
-#    [[start, end]], "body": [stmt], "params", "returns", "wrapped"?}
+#    [[start, end]], "body": [stmt], "params", "returns", "wrapped"?,
+#    "http_calls"?: [[line, {"var"} | {"obj", "text"}]], "obj_escapes"?: [name]}
 # where a store is any write or declaration of a name (an element or property
 # write counts against its root name), `nested` marks one inside a closure, which
 # may run at any time, and a statement is
@@ -2934,7 +3229,8 @@ def _call_name(call: ast.Call) -> str | None:
 #   "kind": "if", "test", "exits" (the then-branch's last statement leaves),
 #   "init" (Go's `if init; cond`), with blocks [then, else], and for a return,
 #   "kind": "return", "ret" ("false" for a value never true, "nil", "error" for
-#   one never nil, else "other") and "test" (the check the value is, or None).
+#   one never nil, else "other"), "test" (the check the value is, or None), and
+#   optional TS/JS metadata "ret_text", "ret_var", "ret_abs", or "ret_obj_vars".
 # "params" are the positional parameters (None for one that is not a plain name),
 # "returns" counts the function's own return statements, and "wrapped" marks a
 # function whose call may return something else than its body does: an async
@@ -2942,32 +3238,38 @@ def _call_name(call: ast.Call) -> str | None:
 # assigned (either may be replaced), or a Go function with named results or a
 # defer (a deferred call may change the results, or recover from the panic a
 # check exits with).
-# An assign is {"line", "targets", "value"}, the value one of {"copy": name},
-# {"collapse": true} (realpath, path.resolve, filepath.Clean and the like),
-# {"url": name} (new URL(name), url.Parse(name)), or {"slot", "nil", "test"}: the
-# target at `slot` is true (nil when "nil") exactly when "test" holds, as for
-# `ok := ALLOWED.includes(x)` or Go's `_, err := strconv.Atoi(x)`. A collapse
-# names in "of" the one value it is handed that is not a constant. Go's
-# `err := check(x)` is {"slot": 0, "call"}: the test of err says whether the
-# call returned nil.
+# An assign is {"line", "targets", "value", "reads"?}, the value one of
+# {"copy": name}, {"collapse": true, "abs"?, "reads"?} (realpath, path.resolve,
+# filepath.Clean and the like), {"rel": {"target", "base_reads", "base_root", "flavor"}}
+# (path.relative), {"base_sep": {"base", "abs", "reads", "expr"?}}, {"bare_root": true},
+# {"obj": {"dynamic", "routing"}}, {"url": name} (new URL(name), url.Parse(name)),
+# or {"slot", "nil", "test"}: the target at `slot` is true (nil when "nil")
+# exactly when "test" holds, as for `ok := ALLOWED.includes(x)` or Go's
+# `_, err := strconv.Atoi(x)`. A collapse names in "of" the one value it is handed
+# that is not a constant. Go's `err := check(x)` is {"slot": 0, "call"}: the test
+# of err says whether the call returned nil.
 #
 # A test is {"not": t}, {"and": [t]}, {"or": [t]}, {"var": name, "nil": bool}
-# (a boolean name, or Go's `err == nil`), or a closed shape that holds when the
-# value passed, on a subject "s" = {"name", "collapsed"?, "host"?}:
-#   {"member": true}  equal to an element of a constant collection: an array,
+# (a boolean name, or Go's `err == nil`), {"is_abs": name, "flavor"} (path.isAbsolute),
+# {"eq_vars": [a, b]}, {"eq_base": {"abs", "reads", "expr"}, "s"}, or a closed shape that
+# holds when the value passed, on a subject "s" = {"name", "collapsed"?, "host"?}:
+#   {"member": true, "eq"?}  equal to an element of a constant collection: an array,
 #                     Set, Go map or slice literal, or such a file-level constant
-#                     that the file never writes or hands out,
-#   {"prefix": {"value", "sep"}}  starts with a constant: its value when known,
-#                     and whether it is a constant that ends in a path separator,
+#                     that the file never writes or hands out ("eq" holds the literal
+#                     when known),
+#   {"prefix": {"value", "sep", "uses_sep"?, "base_ref"?}}  starts with a constant or
+#                     untainted absolute base: its value when known, and whether it is a
+#                     constant that ends in a path separator,
 #   {"regex": pattern, "flags"}  matches a literal or constant pattern,
 #   {"type": true}    is a number (Number.isInteger, typeof "number", a Go
 #                     strconv.Atoi that returned no error).
 # {"scheme": s} compares only the scheme of a URL (u.protocol, Go's u.Scheme). It
 # is never a guard, and is only named as a near miss (_ir_near_misses).
-# Any other call is {"call": {"line", "col", "args"}, "nil"?}: its callee's name
-# token, where a call edge starts, and each argument's subject or None. It holds
-# when the call returns true (nil when "nil"), and proves a check only when the
-# edge leads to a repo function that makes one (_Foreign.helper, _ir_helper).
+# Any other call is {"call": {"line", "col", "args", "arg_reads"?, "arg_roots"?},
+# "nil"?}: its callee's name token, where a call edge starts, and each argument's
+# subject or None. It holds when the call returns true (nil when "nil"), and
+# proves a check only when the edge leads to a repo function that makes one
+# (_Foreign.helper, _ir_helper).
 # The producers resolve constants, so every shape here is already closed; the
 # soundness rules that depend on the finding (its class, its variable, `..`
 # collapsed) are applied below, as for Python. A shape never counts for SSRF when
@@ -2981,43 +3283,66 @@ _IDENT = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
 class _Foreign:
     """The forms of the TypeScript, JavaScript and Go sink files, built on first
-    use, and the call edges out of them. One extractor run covers every
-    TypeScript and JavaScript sink file, and at most one more the files that the
-    calls in their checks land in."""
+    use, and the call edges out of them. Batches TS/JS files passed to ensure(),
+    and batches newly discovered callee files once per wave when a helper lookup
+    needs them."""
 
     def __init__(self, root: Path, findings: list[Finding], edges: list[CallEdge]):
         self.root = Path(root)
         sinks = {f.sink.file for f in findings if f.sink.file.endswith(_FOREIGN_EXTS)}
         self.calls: dict[tuple[str, int, int], list[CallEdge]] = {}
         for e in edges:
-            if e.file in sinks:
+            if not findings or e.file in sinks:
                 self.calls.setdefault((e.file, e.line, e.col), []).append(e)
         self.ts_files = sorted(f for f in sinks if f.endswith(_TS_EXTS))
         self.ts: dict | None = None
-        self.ts_callees_read = False
+        self.ts_callees_scanned: set[str] = set()
         self.go: dict[str, dict | None] = {}
         self.go_trees: dict[Path, object] = {}
-        self.helpers: dict[tuple, str | None] = {}
+        self.helpers: dict[tuple, tuple[str, frozenset[int]] | None] = {}
 
     def go_tree(self, path: Path):
         if path not in self.go_trees:
             self.go_trees[path] = _go_parse(path, self.root)
         return self.go_trees[path]
 
+    def ensure(self, rels) -> None:
+        """Fetch guard facts for any TS/JS files in `rels` not yet loaded."""
+        loaded = self.ts if self.ts is not None else {}
+        wanted = sorted({r for r in rels if r.endswith(_TS_EXTS)} - loaded.keys())
+        if not wanted:
+            return
+        if self.ts is None:
+            self.ts = self._ts_facts(sorted(set(self.ts_files) | set(wanted)))
+        else:
+            self.ts.update(self._ts_facts(wanted))
+
+    def _load_ts_callees(self) -> None:
+        if not self.ts:
+            return
+        new_files = set(self.ts) - self.ts_callees_scanned
+        if not new_files:
+            return
+        self.ts_callees_scanned |= new_files
+        wanted = set()
+        for file in new_files:
+            form = self.ts.get(file)
+            if not form:
+                continue
+            for call in _ir_calls(form):
+                for e in self.calls.get((file, call["line"], call["col"]), []):
+                    if e.callee_file:
+                        wanted.add(e.callee_file)
+        more = sorted({f for f in wanted if f.endswith(_TS_EXTS)} - self.ts.keys())
+        if more:
+            self.ts.update(self._ts_facts(more))
+
     def facts(self, rel: str) -> dict | None:
         if rel.endswith(_TS_EXTS):
             if self.ts is None:
-                self.ts = self._ts_facts(self.ts_files)
-            if rel not in self.ts and not self.ts_callees_read:
-                # A helper's file: read with every other file a call in a check lands in.
-                self.ts_callees_read = True
-                wanted = set()
-                for file, form in self.ts.items():
-                    for call in _ir_calls(form):
-                        for e in self.calls.get((file, call["line"], call["col"]), []):
-                            wanted.add(e.callee_file)
-                more = {f for f in wanted if f and f.endswith(_TS_EXTS)} - self.ts.keys()
-                self.ts.update(self._ts_facts(sorted(more)))
+                self.ts = self._ts_facts(sorted(set(self.ts_files) | {rel}))
+            elif rel not in self.ts:
+                self.ts.update(self._ts_facts([rel]))
             return self.ts.get(rel)
         if rel not in self.go:
             # A package-level var is shared by every file in the directory's package,
@@ -3035,15 +3360,15 @@ class _Foreign:
         try:
             return resolve_ts.guard_facts(self.root, files)
         except resolve_ts.ResolverError:
-            return {}
+            return {f: None for f in files}
 
     def helper(
         self, file: str, call: dict, i: int, cwe: str, nil: bool, direct: bool = True
-    ) -> str | None:
-        """The kind of check the function that `call` in `file` resolves to makes
-        on its i-th parameter before it returns true (nil when `nil`), or None.
-        The call must have one edge, type-resolved, to a function in the repo.
-        `direct` as for Repo.predicate."""
+    ) -> tuple[str, frozenset[int]] | None:
+        """(kind, base_param_indices) for the function that `call` in `file` resolves
+        to when it checks its i-th parameter before returning true (nil when `nil`),
+        or None. `base_param_indices` names any other parameters used as the base of
+        a path.relative() or absolute-prefix check, so callers can reject tainted bases."""
         found = self.calls.get((file, call["line"], call["col"]), [])
         if len(found) != 1 or found[0].how != "type-resolved" or not found[0].callee_file:
             return None
@@ -3051,6 +3376,10 @@ class _Foreign:
         key = (edge.callee_file, edge.callee_line, i, cwe, nil, direct)
         if key not in self.helpers:
             self.helpers[key] = None
+            if edge.callee_file.endswith(_TS_EXTS) and (
+                self.ts is None or edge.callee_file not in self.ts
+            ):
+                self._load_ts_callees()
             facts = (
                 self.facts(edge.callee_file) if edge.callee_file.endswith(_FOREIGN_EXTS) else None
             )
@@ -3076,6 +3405,143 @@ def _ir_calls(form):
             stack.extend(node)
 
 
+def _ir_flow_tainted(flow: list[FlowStep], file: str) -> frozenset[str]:
+    names: set[str] = set()
+    for step in flow:
+        if step.file != file:
+            continue
+        text = step.snippet
+        for m in _IDENT.finditer(text):
+            i = m.start()
+            if text[i - 1 : i] == "." and text[max(0, i - 3) : i] != "...":
+                continue
+            names.add(m.group())
+    return frozenset(names)
+
+
+def _ir_all_assigns(block: list[dict], until_line: int) -> list[dict]:
+    out: list[dict] = []
+    for stmt in block:
+        if stmt["line"] > until_line:
+            continue
+        out.extend(stmt.get("assigns", ()))
+        for sub in stmt.get("blocks", ()):
+            out.extend(_ir_all_assigns(sub, until_line))
+    return out
+
+
+def _ir_http_options_safe(
+    func: dict,
+    var: str,
+    sink_line: int,
+    sink_snippet: str,
+    dominating: list[dict],
+    tainted: set[str],
+) -> bool:
+    """True when the sole http/https .request/.get call on `sink_line` passes an
+    object literal (inline or assigned once without mutation/escape) with no
+    spread, computed key, accessor/method, or tainted routing field."""
+    calls = [entry for line, entry in func.get("http_calls", ()) if line == sink_line]
+    if len(calls) != 1:
+        return False
+    entry = calls[0]
+    if "obj" in entry:
+        if sink_snippet.strip() != entry.get("text"):
+            return False
+        obj = entry["obj"]
+    elif entry.get("var") == var:
+        if var in func.get("obj_escapes", ()):
+            return False
+        assigns = [a for s in dominating for a in s.get("assigns", ()) if var in a["targets"]]
+        if len(assigns) != 1:
+            return False
+        last = assigns[0]
+        obj = (last["value"] or {}).get("obj")
+        if obj is None or _ir_reassigned(func, var, last["line"], sink_line):
+            return False
+    else:
+        return False
+    if obj.get("dynamic"):
+        return False
+    return not (set(obj.get("routing", ())) & tainted)
+
+
+def _ir_find_return(block: list[dict], line: int) -> list[dict]:
+    found: list[dict] = []
+    stack = list(block)
+    while stack:
+        stmt = stack.pop()
+        if stmt.get("kind") == "return" and stmt["line"] <= line <= stmt["end"]:
+            found.append(stmt)
+        for sub in stmt.get("blocks", ()):
+            stack.extend(sub)
+    return found
+
+
+def _ir_returns_absolute(func: dict, var: str, step: FlowStep) -> bool:
+    rets = _ir_find_return(func["body"], step.line)
+    if len(rets) != 1:
+        return False
+    ret = rets[0]
+    text = step.snippet.strip()
+    ret_text = ret.get("ret_text")
+    if ret.get("ret_abs"):
+        return ret.get("ret_var") == var and ret_text is not None and text == ret_text
+    if ret.get("ret_var") == var:
+        if text != var:
+            return False
+    elif ret.get("ret_obj_vars") == [var]:
+        if ret_text is None or text != ret_text:
+            return False
+    else:
+        return False
+    found, dominating = _ir_dominating(func["body"], step.line)
+    if not found:
+        return False
+    for stmt in dominating:
+        for a in stmt.get("assigns", ()):
+            if a["targets"] == [var] and (a["value"] or {}).get("abs"):
+                if not _ir_reassigned(func, var, a["line"], step.line):
+                    return True
+    return False
+
+
+def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) -> bool:
+    sink = flow[-1]
+    funcs = [f for f in facts["funcs"] if f["start"] <= sink.line <= f["end"]]
+    if not funcs:
+        return False
+    func = max(funcs, key=lambda f: (f["start"], -f["end"]))
+    var = _ir_sink_var(func, flow)
+    if var is None:
+        return False
+    tainted = _ir_flow_tainted(flow, sink.file)
+
+    def helper(call: dict, i: int, nil: bool, direct: bool):
+        return foreign.helper(sink.file, call, i, cwe, nil, direct)
+
+    if cwe != "CWE-22":
+        return bool(
+            _ir_guard(
+                func,
+                var,
+                sink.line,
+                cwe,
+                facts["lang"],
+                helper,
+                direct=_ir_sink_direct(sink.snippet, var),
+                tainted=tainted,
+            )
+        )
+    if _ir_returns_absolute(func, var, sink) and _ir_guard(
+        func, var, sink.line, cwe, facts["lang"], helper, direct=True, tainted=tainted
+    ):
+        return True
+    return bool(
+        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)
+    )
+
+
 def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
     """The kind of guard that protects the finding's sink, or None: _check on the
     language-neutral form."""
@@ -3088,20 +3554,33 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
     var = _ir_sink_var(func, flow)
     if var is None:
         return None
+    tainted = _ir_flow_tainted(flow, finding.sink.file)
+    if finding.cwe == "CWE-918" and finding.rule.startswith("ts-ssrf."):
+        found, dominating = _ir_dominating(func["body"], sink_line)
+        if found:
+            closed_tainted = _ir_close_tainted(
+                tainted | {var}, _ir_all_assigns(func["body"], sink_line)
+            )
+            if _ir_http_options_safe(
+                func, var, sink_line, flow[-1].snippet, dominating, closed_tainted
+            ):
+                return "http-options"
 
-    def helper(call: dict, i: int, nil: bool, direct: bool) -> str | None:
+    def helper(call: dict, i: int, nil: bool, direct: bool):
         return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct)
 
     direct = _ir_sink_direct(flow[-1].snippet, var)
-    return _ir_guard(func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct)
+    return _ir_guard(
+        func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct, tainted=tainted
+    )
 
 
 def _ir_helper(
     func: dict, i: int, cwe: str, nil: bool, lang: str, direct: bool = True
-) -> str | None:
-    """_returns_checked on the neutral form: "helper" when every return of a value
-    that may pass (true, or nil when `nil`) is a closed-shape check on the i-th
-    parameter or sits behind one, and the function never stores to it; else None.
+) -> tuple[str, frozenset[int]] | None:
+    """_returns_checked on the neutral form: ("helper", base_params) when every return
+    of a value that may pass (true, or nil when `nil`) is a closed-shape check on the
+    i-th parameter or sits behind one, and the function never stores to it; else None.
     A wrapped function fails, as does a form that does not hold every return the
     function has, and a return that shares a line with another statement, which
     the line-based checks cannot tell apart from it."""
@@ -3123,14 +3602,29 @@ def _ir_helper(
     passing = [(r, above) for r, above in returns if r["ret"] != ("error" if nil else "false")]
     if not passing:
         return None
+    base_params: set[int] = set()
     for ret, above in passing:
         line = ret["line"]
         for stmt, _ in [*returns, *others]:
             if stmt is not ret and id(stmt) not in above and stmt["line"] <= line <= stmt["end"]:
                 return None
-        if not _ir_guard(func, param, line, cwe, lang, None, None if nil else ret, direct):
+        used_bases: set[str] = set()
+        if not _ir_guard(
+            func,
+            param,
+            line,
+            cwe,
+            lang,
+            None,
+            None if nil else ret,
+            direct,
+            used_bases=used_bases,
+        ):
             return None
-    return "helper"
+        for idx, pname in enumerate(params):
+            if idx != i and pname in used_bases:
+                base_params.add(idx)
+    return "helper", frozenset(base_params)
 
 
 def _ir_guard(
@@ -3142,6 +3636,8 @@ def _ir_guard(
     helper,
     ret: dict | None = None,
     direct: bool = True,
+    tainted: frozenset[str] = frozenset(),
+    used_bases: set[str] | None = None,
 ) -> str | None:
     """The kind of guard on `var` that protects line `sink_line` of `func`, or
     None. `helper(call, i, nil)` judges a call to a repo function; None inside a
@@ -3153,7 +3649,17 @@ def _ir_guard(
     if not found:
         return None
     ctx_at = functools.partial(
-        _ir_ctx, func, dominating, var, sink_line, cwe, lang, helper, direct=direct
+        _ir_ctx,
+        func,
+        dominating,
+        var,
+        sink_line,
+        cwe,
+        lang,
+        helper,
+        direct=direct,
+        tainted=tainted,
+        used_bases=used_bases,
     )
     if ret is not None:
         kind = _passes(ret.get("test"), ctx_at(ret))
@@ -3186,12 +3692,16 @@ def _ir_ctx(
     helper,
     stmt: dict,
     direct: bool = True,
+    tainted: frozenset[str] = frozenset(),
+    used_bases: set[str] | None = None,
 ) -> "_IrCtx":
     """What the test of `stmt`, one of `dominating` or around the sink, may assume."""
     before = [s for s in dominating if s["end"] < stmt["line"]]
     init = stmt.get("init", [])
     assigns = [a for s in before for a in s.get("assigns", ())] + init
-    ctx = _IrCtx(func, var, stmt["line"], sink_line, cwe, lang, assigns, helper)
+    ctx = _IrCtx(
+        func, var, stmt["line"], sink_line, cwe, lang, assigns, helper, tainted, used_bases
+    )
     ctx.direct = direct
     # Go's `if x := other; ...` tests a new x, not the one the sink reads.
     shadowed = {t for a in init for t in a["targets"]}
@@ -3221,6 +3731,7 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
     if not found:
         return []
     snippet = flow[-1].snippet
+    tainted = _ir_flow_tainted(flow, finding.sink.file)
     ctx_at = functools.partial(
         _ir_ctx,
         func,
@@ -3231,6 +3742,7 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
         facts["lang"],
         lambda call, i, nil, direct: None,
         direct=_ir_sink_direct(snippet, var),
+        tainted=tainted,
     )
     decoded = any(m.group(1) == var for m in _IR_DECODERS.finditer(snippet))
 
@@ -3499,6 +4011,20 @@ def _ir_reassigned(func: dict, name: str, after: int, until: int) -> bool:
     return any(nested or after < line <= end for line, nested in stores)
 
 
+def _ir_close_tainted(seeds: set[str] | frozenset[str], assigns: list[dict]) -> set[str]:
+    tainted = set(seeds)
+    changed = True
+    while changed:
+        changed = False
+        for a in assigns:
+            if set(a.get("reads") or ()) & tainted:
+                for t in a["targets"]:
+                    if t not in tainted:
+                        tainted.add(t)
+                        changed = True
+    return tainted
+
+
 class _IrCtx:
     """What a test at `line` may assume: the tainted names (the variable and its
     one-hop copies), the ones holding a `..`-collapsed path, the URL objects
@@ -3508,12 +4034,23 @@ class _IrCtx:
     a call to a repo function (_ir_check); it is None inside a helper."""
 
     def __init__(
-        self, func: dict, var: str, line: int, sink_line: int, cwe: str, lang: str, assigns, helper
+        self,
+        func: dict,
+        var: str,
+        line: int,
+        sink_line: int,
+        cwe: str,
+        lang: str,
+        assigns,
+        helper,
+        seed_tainted: frozenset[str] = frozenset(),
+        used_bases: set[str] | None = None,
     ):
         self.func, self.line, self.sink_line = func, line, sink_line
         self.cwe, self.lang, self.assigns = cwe, lang, assigns
         self.helper = helper
         self.direct = True  # the sink reads var itself (_ir_guard)
+        self.used_bases = used_bases
         self.names = {var}
         for a in assigns:
             target, value = a["targets"][0], a["value"] or {}
@@ -3526,12 +4063,81 @@ class _IrCtx:
                 stores = [n for n, _, _ in func["stores"] if n == target]
                 if value.get("collapse") and value.get("of") in self.names and len(stores) == 1:
                     self.names.add(target)
+        all_assigns = _ir_all_assigns(func["body"], sink_line)
+        self.tainted = _ir_close_tainted(self.names | seed_tainted, all_assigns)
+        self.reads_of: dict[str, set[str]] = {}
+        self.bare_roots: set[str] = set()
+        for a in all_assigns:
+            direct_reads = set(a.get("reads") or ())
+            val = a["value"] or {}
+            for t in a["targets"]:
+                self.reads_of.setdefault(t, set()).update(direct_reads)
+                if val.get("bare_root"):
+                    self.bare_roots.add(t)
+        changed = True
+        while changed:
+            changed = False
+            for rs in self.reads_of.values():
+                extra = set()
+                for r in rs:
+                    extra |= self.reads_of.get(r, set())
+                if extra - rs:
+                    rs |= extra
+                    changed = True
+            for a in all_assigns:
+                val = a["value"] or {}
+                if val.get("copy") in self.bare_roots:
+                    for t in a["targets"]:
+                        if t not in self.bare_roots:
+                            self.bare_roots.add(t)
+                            changed = True
         self.collapsed = set()
         self.urls = set()
+        self.rels: dict[str, dict] = {}
+        self.abs_bases: dict[str, frozenset[str]] = {}
+        self.abs_prefixes: dict[str, tuple[str | None, str | None, frozenset[str]]] = {}
         for a in assigns:
             target, value = a["targets"][0], a["value"] or {}
+            trans_reads = set(self.reads_of.get(target, ()))
             if value.get("collapse") and target in self.names and self.fresh(target, a):
                 self.collapsed.add(target)
+            if (
+                value.get("abs")
+                and target not in self.tainted
+                and target not in self.bare_roots
+                and not (trans_reads & (self.tainted | self.bare_roots))
+                and self.fresh(target, a)
+            ):
+                self.abs_bases[target] = frozenset(trans_reads)
+            bsep = value.get("base_sep")
+            if bsep is not None and target not in self.tainted and self.fresh(target, a):
+                base_name = bsep.get("base")
+                base_reads = set(bsep.get("reads") or ())
+                for r in list(base_reads):
+                    base_reads |= self.reads_of.get(r, set())
+                if bsep.get("abs"):
+                    if not (base_reads & (self.tainted | self.bare_roots)):
+                        full = frozenset(base_reads | trans_reads)
+                        self.abs_prefixes[target] = (None, bsep.get("expr"), full)
+                elif base_name in self.abs_bases and not (
+                    base_reads & (self.tainted | self.bare_roots)
+                ):
+                    full = frozenset(self.abs_bases[base_name] | base_reads)
+                    self.abs_prefixes[target] = (base_name, None, full)
+            rel = value.get("rel")
+            if rel is not None:
+                bre = set(rel.get("base_reads") or ())
+                expanded = set(bre)
+                for r in bre:
+                    expanded |= self.reads_of.get(r, set())
+                if (
+                    rel["target"] in self.names
+                    and not rel.get("base_root")
+                    and not (expanded & (self.tainted | self.bare_roots))
+                    and self.fresh(target, a)
+                    and self.fresh(rel["target"], a)
+                ):
+                    self.rels[target] = {**rel, "base_reads": frozenset(expanded)}
             source = value.get("url")
             if source in self.names and self.fresh(target, a) and self.fresh(source, a):
                 self.urls.add(target)
@@ -3541,6 +4147,166 @@ class _IrCtx:
         return not _ir_reassigned(self.func, name, assign["line"], self.sink_line)
 
 
+def _ir_facts(test: dict | None, holds: bool) -> list[tuple[dict, bool]]:
+    if not test:
+        return []
+    if "not" in test:
+        return _ir_facts(test["not"], not holds)
+    if "and" in test and holds:
+        return [f for part in test["and"] for f in _ir_facts(part, True)]
+    if "or" in test and not holds:
+        return [f for part in test["or"] for f in _ir_facts(part, False)]
+    return [(test, holds)]
+
+
+def _ir_relative_containment(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
+    """True when `test` (false if `negated`) proves a fresh path.relative(base, target)
+    is neither absolute nor climbing with '..'."""
+    if ctx.cwe != "CWE-22" or not ctx.direct or not ctx.rels:
+        return False
+    facts = _ir_facts(test, not negated)
+    no_abs: dict[str, set[str]] = {}
+    no_dotdot: set[str] = set()
+    no_eq_dotdot: set[str] = set()
+    no_dotdot_sep: dict[str, set[tuple[str, bool]]] = {}
+    for leaf, holds in facts:
+        if holds:
+            continue
+        if "is_abs" in leaf:
+            no_abs.setdefault(leaf["is_abs"], set()).add(leaf.get("flavor", "default"))
+            continue
+        subj = leaf.get("s")
+        if not subj or subj.get("host") or subj["name"] not in ctx.rels:
+            continue
+        rname = subj["name"]
+        if "prefix" in leaf:
+            pref = leaf["prefix"]
+            val = pref.get("value") or ""
+            if val == "..":
+                no_dotdot.add(rname)
+            elif pref.get("sep") and val in ("../", "..\\"):
+                no_dotdot_sep.setdefault(rname, set()).add((val, bool(pref.get("uses_sep"))))
+        elif leaf.get("eq") == "..":
+            no_eq_dotdot.add(rname)
+    for rname, rel in ctx.rels.items():
+        flavor = rel.get("flavor", "default")
+        if flavor not in no_abs.get(rname, ()):
+            continue
+        seps = no_dotdot_sep.get(rname, set())
+        sep_ok = (
+            (flavor == "posix" and any(v == "../" for v, _ in seps))
+            or (flavor == "win32" and any(v == "..\\" for v, _ in seps))
+            or (flavor == "default" and any(v == "../" and uses for v, uses in seps))
+        )
+        if rname in no_dotdot or (rname in no_eq_dotdot and sep_ok):
+            if ctx.used_bases is not None:
+                ctx.used_bases.update(rel.get("base_reads") or ())
+            return True
+    return False
+
+
+def _ir_expand_reads(reads: set[str], ctx: _IrCtx) -> frozenset[str]:
+    out = set(reads)
+    for r in reads:
+        out |= ctx.reads_of.get(r, set())
+    return frozenset(out)
+
+
+def _ir_abs_prefix_info(
+    prefix: dict, ctx: _IrCtx
+) -> tuple[str | None, str | None, frozenset[str]] | None:
+    """(base_var_or_none, expr_or_none, transitive_reads) when `prefix` is an untainted
+    absolute base + separator, else None."""
+    ref = prefix.get("base_ref")
+    if not ref:
+        return None
+    if "var" in ref:
+        return ctx.abs_prefixes.get(ref["var"])
+    reads = _ir_expand_reads(set(ref.get("reads") or ()), ctx)
+    if reads & (ctx.tainted | ctx.bare_roots):
+        return None
+    if ref.get("abs"):
+        return None, ref.get("expr"), reads
+    base_name = ref.get("base")
+    if base_name in ctx.abs_bases:
+        return base_name, None, frozenset(ctx.abs_bases[base_name] | reads)
+    return None
+
+
+def _ir_abs_prefix(prefix: dict, ctx: _IrCtx) -> bool:
+    info = _ir_abs_prefix_info(prefix, ctx)
+    if info is None:
+        return False
+    if ctx.used_bases is not None:
+        ctx.used_bases.update(info[2])
+    return True
+
+
+def _ir_abs_base_info(
+    leaf: dict, ctx: _IrCtx
+) -> tuple[str | None, str | None, frozenset[str]] | None:
+    if not ctx.direct or ctx.cwe != "CWE-22":
+        return None
+    if "eq_vars" in leaf:
+        a, b = leaf["eq_vars"]
+        if a in ctx.names and b in ctx.abs_bases:
+            return b, None, ctx.abs_bases[b]
+        if b in ctx.names and a in ctx.abs_bases:
+            return a, None, ctx.abs_bases[a]
+        return None
+    eq_base = leaf.get("eq_base")
+    if not eq_base:
+        return None
+    subj = leaf.get("s")
+    if not _ir_tested(subj, ctx) or subj.get("host"):
+        return None
+    reads = _ir_expand_reads(set(eq_base.get("reads") or ()), ctx)
+    if eq_base.get("abs") and eq_base.get("expr") and not (reads & (ctx.tainted | ctx.bare_roots)):
+        return None, eq_base["expr"], reads
+    return None
+
+
+def _unwrap_not(node: dict | None, negated: bool) -> tuple[dict | None, bool]:
+    while node and "not" in node:
+        node, negated = node["not"], not negated
+    return node, negated
+
+
+def _ir_base_key(info: tuple[str | None, str | None, frozenset[str]]) -> tuple | None:
+    if info[0] is not None:
+        return ("var", info[0])
+    if info[1]:
+        return ("expr", info[1])
+    return None
+
+
+def _ir_disjunction_prefix(parts: list[dict], kinds: list[str | None], ctx: _IrCtx, negated: bool):
+    if ctx.cwe != "CWE-22" or not any(k == "prefix" for k in kinds):
+        return False
+    pref_keys: set[tuple] = set()
+    for p, k in zip(parts, kinds, strict=True):
+        if k == "prefix":
+            leaf, leaf_neg = _unwrap_not(p, negated)
+            if not leaf_neg and leaf and "prefix" in leaf:
+                info = _ir_abs_prefix_info(leaf["prefix"], ctx)
+                key = _ir_base_key(info) if info is not None else None
+                if key is not None:
+                    pref_keys.add(key)
+    for p, k in zip(parts, kinds, strict=True):
+        if k:
+            continue
+        leaf, leaf_neg = _unwrap_not(p, negated)
+        if leaf_neg or not leaf:
+            return False
+        info = _ir_abs_base_info(leaf, ctx)
+        key = _ir_base_key(info) if info is not None else None
+        if info is None or key is None or key not in pref_keys:
+            return False
+        if ctx.used_bases is not None:
+            ctx.used_bases.update(info[2])
+    return True
+
+
 def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None:
     """The kind of closed check that `test` being true (false when negated)
     proves the tainted value passed, or None. A conjunction proves what any of
@@ -3548,14 +4314,21 @@ def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None
     (`!p.startsWith(BASE + sep) && p !== BASE` failing leaves p under BASE or BASE)."""
     if not test:
         return None
+    if _ir_relative_containment(test, ctx, negated):
+        return "relative"
     if "not" in test:
         return _passes(test["not"], ctx, not negated)
     for op, conjunction in (("and", True), ("or", False)):
         if op in test:
-            kinds = [_passes(part, ctx, negated) for part in test[op]]
+            parts = test[op]
+            kinds = [_passes(part, ctx, negated) for part in parts]
             if conjunction != negated:
                 return next((k for k in kinds if k), None)
-            return kinds[0] if kinds and all(kinds) else None
+            if kinds and all(kinds):
+                return kinds[0]
+            if _ir_disjunction_prefix(parts, kinds, ctx, negated):
+                return "prefix"
+            return None
     return None if negated else _ir_leaf(test, ctx)
 
 
@@ -3583,7 +4356,9 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
             # A prefix that is only a separator ("/", path.sep) admits every
             # absolute path.
             base = prefix["value"] is None or prefix["value"].strip("/\\")
-            return "prefix" if collapsed and prefix["sep"] and base else None
+            if collapsed and ((prefix["sep"] and base) or _ir_abs_prefix(prefix, ctx)):
+                return "prefix"
+            return None
         if ctx.cwe == "CWE-918":
             return "prefix" if _URL_PREFIX.match(prefix["value"] or "") else None
         return None
@@ -3612,9 +4387,35 @@ def _ir_call(test: dict, ctx: _IrCtx) -> str | None:
     (nil, for Go's `err == nil`) only when it passed a check: _Foreign.helper."""
     if ctx.helper is None:
         return None
-    for i, arg in enumerate(test["call"]["args"]):
-        if _ir_tested(arg, ctx) and ctx.helper(test["call"], i, test.get("nil", False), ctx.direct):
-            return "helper"
+    call = test["call"]
+    args = call["args"]
+    arg_reads = call.get("arg_reads")
+    arg_roots = call.get("arg_roots")
+    for i, arg in enumerate(args):
+        if not _ir_tested(arg, ctx):
+            continue
+        res = ctx.helper(call, i, test.get("nil", False), ctx.direct)
+        if not res:
+            continue
+        _, base_params = res
+        bad = False
+        for bi in base_params:
+            if bi >= len(args):
+                bad = True
+                break
+            if arg_roots is not None and bi < len(arg_roots) and arg_roots[bi]:
+                bad = True
+                break
+            if arg_reads is not None and bi < len(arg_reads):
+                if set(arg_reads[bi]) & (ctx.tainted | ctx.bare_roots):
+                    bad = True
+                    break
+            elif args[bi] is None or _ir_root(args[bi]["name"]) in (ctx.tainted | ctx.bare_roots):
+                bad = True
+                break
+        if bad:
+            continue
+        return "helper"
     return None
 
 
@@ -3654,8 +4455,27 @@ def _ir_subjects(test: dict | None) -> set[str]:
     if parts:
         return set().union(*(_ir_subjects(p) for p in parts))
     if "call" in test:
-        return {a["name"] for a in test["call"]["args"] if a}
-    return {test["s"]["name"]} if test.get("s") else set()
+        out = {a["name"] for a in test["call"]["args"] if a}
+        for reads in test["call"].get("arg_reads") or ():
+            out.update(reads)
+        return out
+    out: set[str] = set()
+    if test.get("s"):
+        out.add(test["s"]["name"])
+    if "is_abs" in test:
+        out.add(test["is_abs"])
+    if "eq_vars" in test:
+        out.update(test["eq_vars"])
+    if "eq_base" in test:
+        out.update(test["eq_base"].get("reads") or ())
+    ref = (test.get("prefix") or {}).get("base_ref")
+    if ref:
+        if "var" in ref:
+            out.add(ref["var"])
+        if ref.get("base"):
+            out.add(ref["base"])
+        out.update(ref.get("reads") or ())
+    return out
 
 
 def _ir_anchored(pattern: str, flags: str, lang: str) -> bool:

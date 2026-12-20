@@ -311,3 +311,143 @@ def test_minified_bundles_are_left_out_of_the_cross_file_layer(tmp_path, monkeyp
     assert (cov.files_parsed, cov.files_failed, cov.bounds_hit) == (1, 2, 0)
     assert cov.failed_files == ["bundle.js", "vendor/app.min.js"]
     assert [f.sink.file for f in result.findings] == ["app.js"]
+
+
+@needs_engines
+def test_crossfile_ts_returning_path_helpers(tmp_path):
+    (tmp_path / "helpers.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        'const ASSETS_DIR = "/srv/assets";\n\n'
+        "function resolveAsset(dir, assetPath) {\n"
+        "  const resolved = path.resolve(dir, assetPath);\n"
+        "  const realDir = fs.realpathSync(dir);\n"
+        "  const realResolved = fs.realpathSync(resolved);\n"
+        "  if (!realResolved.startsWith(realDir + path.sep)) return null;\n"
+        "  return realResolved;\n"
+        "}\n\n"
+        "function validatePathInProject(root, targetPath) {\n"
+        "  const resolved = path.resolve(root, targetPath);\n"
+        "  const normalizedRoot = path.resolve(root) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        "    return { valid: false };\n"
+        "  }\n"
+        "  return { valid: true, resolved };\n"
+        "}\n\n"
+        "function validateLeaksRaw(root, targetPath) {\n"
+        "  const resolved = path.resolve(root, targetPath);\n"
+        "  const normalizedRoot = path.resolve(root) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        "    return { valid: false };\n"
+        "  }\n"
+        "  return { valid: true, resolved, raw: targetPath };\n"
+        "}\n\n"
+        "function validateWithRel(root, targetPath) {\n"
+        "  const resolved = path.resolve(root, targetPath);\n"
+        "  const normalizedRoot = path.resolve(root) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        "    return { valid: false };\n"
+        "  }\n"
+        '  return { valid: true, resolved, rel: path.relative("/other/deep", resolved) };\n'
+        "}\n\n"
+        "function validateWithCall(root, targetPath) {\n"
+        "  const resolved = path.resolve(root, targetPath);\n"
+        "  const normalizedRoot = path.resolve(root) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        "    return { valid: false };\n"
+        "  }\n"
+        '  return { out: path.join("/other", resolved, "sub") };\n'
+        "}\n\n"
+        "module.exports = { ASSETS_DIR, resolveAsset, validatePathInProject, validateLeaksRaw, validateWithRel, validateWithCall };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text(
+        'const fs = require("fs");\n'
+        'const express = require("express");\n'
+        'const { ASSETS_DIR, resolveAsset, validatePathInProject, validateLeaksRaw, validateWithRel, validateWithCall } = require("./helpers");\n'
+        "const app = express();\n\n"
+        'app.get("/safe-asset", (req, res) => {\n'
+        "  const p = resolveAsset(ASSETS_DIR, req.query.asset);\n"
+        "  if (!p) return res.status(404).end();\n"
+        "  res.send(fs.readFileSync(p));\n"
+        "});\n\n"
+        'app.get("/kept-asset-tainted-dir", (req, res) => {\n'
+        '  const p = resolveAsset(req.query.dir, "a.png");\n'
+        "  if (!p) return res.status(404).end();\n"
+        "  res.send(fs.readFileSync(p));\n"
+        "});\n\n"
+        'app.get("/safe-validate", (req, res) => {\n'
+        "  const v = validatePathInProject(ASSETS_DIR, req.query.target);\n"
+        "  if (!v.valid) return res.status(403).end();\n"
+        "  res.send(fs.readFileSync(v.resolved));\n"
+        "});\n\n"
+        'app.get("/kept-validate-tainted-root", (req, res) => {\n'
+        '  const v = validatePathInProject(req.query.root, "a.txt");\n'
+        "  if (!v.valid) return res.status(403).end();\n"
+        "  res.send(fs.readFileSync(v.resolved));\n"
+        "});\n\n"
+        'app.get("/kept-validate-leaks-raw", (req, res) => {\n'
+        "  const v = validateLeaksRaw(ASSETS_DIR, req.query.target);\n"
+        "  if (!v.valid) return res.status(403).end();\n"
+        "  res.send(fs.readFileSync(v.raw));\n"
+        "});\n\n"
+        'app.get("/kept-validate-with-rel", (req, res) => {\n'
+        "  const v = validateWithRel(ASSETS_DIR, req.query.target);\n"
+        "  if (!v.valid) return res.status(403).end();\n"
+        "  res.send(fs.readFileSync(v.rel));\n"
+        "});\n\n"
+        'app.get("/kept-validate-with-call", (req, res) => {\n'
+        "  const v = validateWithCall(ASSETS_DIR, req.query.target);\n"
+        "  res.send(fs.readFileSync(v.out));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    got = _got(scan(tmp_path, load_rules()))
+    assert ("app.js", 9, "http_input") not in got
+    assert ("app.js", 21, "http_input") not in got
+    assert ("app.js", 15, "http_input") in got
+    assert ("app.js", 27, "http_input") in got
+    assert ("app.js", 33, "http_input") in got
+    assert ("app.js", 39, "http_input") in got
+    assert ("app.js", 44, "http_input") in got
+
+
+@needs_engines
+def test_crossfile_ts_ret_abs_and_nested_arg_not_suppressed(tmp_path):
+    (tmp_path / "helpers.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        'const BASE = "/srv/base";\n'
+        'const OTHER = "/srv/other";\n\n'
+        "function resolveOther(p) {\n"
+        '  if (!path.resolve(p).startsWith(BASE + "/")) return null;\n'
+        "  return path.resolve(OTHER, p);\n"
+        "}\n\n"
+        "function readUnderOther(p) {\n"
+        "  return fs.readFileSync(path.join(OTHER, p));\n"
+        "}\n\n"
+        "function wrapRead(p) {\n"
+        '  if (!path.resolve(p).startsWith(BASE + "/")) return null;\n'
+        "  return path.resolve(readUnderOther(p));\n"
+        "}\n\n"
+        "module.exports = { resolveOther, wrapRead };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text(
+        'const fs = require("fs");\n'
+        'const express = require("express");\n'
+        'const { resolveOther, wrapRead } = require("./helpers");\n'
+        "const app = express();\n\n"
+        'app.get("/other", (req, res) => {\n'
+        "  const p = resolveOther(req.query.p);\n"
+        "  if (!p) return res.status(403).end();\n"
+        "  res.send(fs.readFileSync(p));\n"
+        "});\n\n"
+        'app.get("/wrap", (req, res) => {\n'
+        "  res.send(wrapRead(req.query.p));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    got = _got(scan(tmp_path, load_rules()))
+    assert ("app.js", 9, "http_input") in got
+    assert ("helpers.js", 12, "http_input") in got

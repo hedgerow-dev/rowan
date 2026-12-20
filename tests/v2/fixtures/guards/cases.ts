@@ -618,3 +618,214 @@ function kept_path_prefix_decoded_sink(p: string) {
   if (!path.resolve(p).startsWith(BASE_DIR + "/")) throw new Error("outside");
   return fs.readFileSync(decodeURIComponent(p)); // sink: decodeURIComponent(p)
 }
+
+function guarded_path_match_regex_literal(name: string) {
+  if (!name.match(/^[\w.-]+$/)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, name)); // sink: path.join(BASE_DIR, name)
+}
+
+function kept_path_match_regex_unanchored(name: string) {
+  if (!name.match(/[\w.-]+/)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, name)); // sink: path.join(BASE_DIR, name)
+}
+
+function kept_cmd_match_regex_multiline(name: string) {
+  if (!name.match(/^a$/m)) return null;
+  return exec("ls " + name); // sink: "ls " + name
+}
+
+function guarded_path_relative_inline(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function guarded_path_relative_branch(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) {
+    return fs.readFileSync(resolved); // sink: resolved
+  }
+  return null;
+}
+
+function kept_path_relative_no_isabs(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel.startsWith("..")) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_no_dotdot(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_join_sink(target: string) {
+  const rel = path.relative(BASE_DIR, target);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, target)); // sink: path.join(BASE_DIR, target)
+}
+
+function kept_path_relative_bare_root(target: string) {
+  const resolved = path.resolve("/", target);
+  const rel = path.relative("/", resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function guarded_path_local_abs_prefix(target: string, dir: string) {
+  const root = path.resolve(dir);
+  const pref = root + path.sep;
+  const resolved = path.resolve(root, target);
+  if (!resolved.startsWith(pref)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function guarded_path_local_abs_prefix_or_root(target: string, dir: string) {
+  const root = path.resolve(dir);
+  const pref = root + path.sep;
+  const resolved = path.resolve(root, target);
+  if (!resolved.startsWith(pref) && resolved !== root) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_local_abs_no_sep(target: string, dir: string) {
+  const root = path.resolve(dir);
+  const resolved = path.resolve(root, target);
+  if (!resolved.startsWith(root)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_local_non_abs_prefix(target: string, dir: string) {
+  const pref = dir + path.sep;
+  const resolved = path.resolve(dir, target);
+  if (!resolved.startsWith(pref)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_local_prefix_or_other(target: string, dir: string, other: string) {
+  const root = path.resolve(dir);
+  const pref = root + path.sep;
+  const resolved = path.resolve(root, target);
+  if (!resolved.startsWith(pref) && resolved !== other) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function guarded_yoda_const_equals(mode: string) {
+  if ("fast" !== mode && "slow" !== mode) return null;
+  return exec("run --" + mode); // sink: "run --" + mode
+}
+
+function guarded_path_yoda_root_neq_resolved(target: string, dir: string) {
+  const root = path.resolve(dir);
+  const pref = root + path.sep;
+  const resolved = path.resolve(root, target);
+  if (!resolved.startsWith(pref) && root !== resolved) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function guarded_path_match_regex_const(name: string) {
+  if (!name.match(NAME_RE)) return null;
+  return fs.readFileSync(path.join(BASE_DIR, name)); // sink: path.join(BASE_DIR, name)
+}
+
+function kept_path_relative_sub_prefix(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel === ".." || rel.startsWith("../sub/") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_double_dotdot(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel === ".." || rel.startsWith("../../") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_local_bare_root(target: string) {
+  const base = "/";
+  const resolved = path.resolve(base, target);
+  const rel = path.relative(base, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_local_prefix_or_different_base(target: string, dirA: string, dirB: string) {
+  const rootA = path.resolve(dirA);
+  const rootB = path.resolve(dirB);
+  const prefA = rootA + path.sep;
+  const resolved = path.resolve(rootA, target);
+  if (!resolved.startsWith(prefA) && resolved !== rootB) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_inline_resolve_literal_collision(target: string) {
+  const resolved = path.resolve("/srv/uploads", target);
+  if (!resolved.startsWith(path.resolve("/srv/uploads") + path.sep) && resolved !== path.resolve("/etc/passwd")) {
+    return null;
+  }
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_inline_resolve_dir_collision(target: string, dir: string) {
+  const resolved = path.resolve(dir, target);
+  if (
+    !resolved.startsWith(path.resolve(dir, "uploads") + path.sep) &&
+    resolved !== path.resolve(dir, "..", "..", "etc", "passwd")
+  ) {
+    return null;
+  }
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_posix_wrong_sep(target: string) {
+  const resolved = path.resolve(BASE_DIR, target);
+  const rel = path.relative(BASE_DIR, resolved);
+  if (rel === ".." || rel.startsWith("..\\") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_win32_wrong_sep(target: string) {
+  const resolved = path.win32.resolve(BASE_DIR, target);
+  const rel = path.win32.relative(BASE_DIR, resolved);
+  if (rel === ".." || rel.startsWith("../") || path.win32.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_win32_posix_isabs(target: string) {
+  const resolved = path.win32.resolve(BASE_DIR, target);
+  const rel = path.win32.relative(BASE_DIR, resolved);
+  if (rel.startsWith("..") || path.posix.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_resolved_root(target: string) {
+  const base = path.resolve("/");
+  const resolved = path.resolve(base, target);
+  const rel = path.relative(base, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_aliased_root(target: string) {
+  const r = "/";
+  const base = r;
+  const resolved = path.resolve(base, target);
+  const rel = path.relative(base, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_relative_branch_root(target: string, flag: boolean) {
+  let base = "/srv/data";
+  if (flag) base = "/";
+  const resolved = path.resolve(base, target);
+  const rel = path.relative(base, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return fs.readFileSync(resolved); // sink: resolved
+}

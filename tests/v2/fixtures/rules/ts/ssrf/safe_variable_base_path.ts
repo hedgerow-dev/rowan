@@ -10,5 +10,6 @@ app.get("/item", async (req, res) => {
   await fetch(BASE + "/v1/items/" + x);
   await fetch(`${BASE}/v1/items/${x}?full=1`);
   await fetch(`${BASE}?q=${x}`);
+  await fetch(`http://localhost:${process.env.PORT || 3001}/api/${x}`);
   res.send("ok");
 });

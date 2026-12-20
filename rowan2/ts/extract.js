@@ -36,6 +36,16 @@ const GUARD_COLLAPSE_ONE = new Set([
 const GUARD_COLLAPSE = new Set([
   ...GUARD_COLLAPSE_ONE, "fs.promises.realpath", "fsp.realpath", "realpath",
 ]);
+const GUARD_ABSOLUTE = new Set([
+  "path.resolve", "path.posix.resolve", "fs.realpathSync", "fs.realpathSync.native",
+  "realpathSync", "fs.promises.realpath", "fsp.realpath", "realpath",
+]);
+const GUARD_RELATIVE = new Set(["path.relative", "path.posix.relative", "path.win32.relative"]);
+const GUARD_IS_ABS = new Set(["path.isAbsolute", "path.posix.isAbsolute", "path.win32.isAbsolute"]);
+const HTTP_ROUTING_KEYS = new Set([
+  "host", "hostname", "port", "socketPath", "protocol", "href", "lookup",
+  "createConnection", "agent", "defaultPort", "url", "baseURL",
+]);
 // The reads a constant collection or regex may get; anything else may change it.
 const GUARD_COLL_READS = new Set(["includes", "has", "indexOf", "length", "size"]);
 const GUARD_REGEX_READS = new Set(["test", "exec", "source", "flags"]);
@@ -119,8 +129,24 @@ function guardFile(sf) {
   // Each module-level const's initializer, so a base built from constants when the module
   // loads (`const PREFIX = ROOT + path.sep`) is read through like a literal.
   const constInits = new Map();
+  const httpModules = new Set();
   for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && /^(?:node:)?https?$/.test(st.moduleSpecifier.text)) {
+      const clause = st.importClause;
+      if (clause?.name) httpModules.add(clause.name.text);
+      if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) httpModules.add(clause.namedBindings.name.text);
+      continue;
+    }
     if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const d of st.declarationList.declarations) {
+      if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(unwrap(d.initializer))) {
+        const call = unwrap(d.initializer);
+        if (ts.isIdentifier(call.expression) && call.expression.text === "require" && call.arguments.length === 1) {
+          const mod = literalString(unwrap(call.arguments[0]));
+          if (mod && /^(?:node:)?https?$/.test(mod)) httpModules.add(d.name.text);
+        }
+      }
+    }
     // An exported array, Set or regex can be changed by any importer.
     const exported = (st.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
     for (const d of st.declarationList.declarations) {
@@ -171,6 +197,7 @@ function guardFile(sf) {
       consts.delete(name);
       colls.delete(name);
       regexes.delete(name);
+      httpModules.delete(name);
     }
   }
 
@@ -183,8 +210,9 @@ function guardFile(sf) {
       const declaration = ts.isVariableDeclaration(parent) && parent.name === n && outermost(n) === null;
       if (!declaration) {
         const reads = colls.has(n.text) ? GUARD_COLL_READS : GUARD_REGEX_READS;
-        const read = ts.isPropertyAccessExpression(parent) && parent.expression === n && reads.has(parent.name.text);
-        if (!read) {
+        const propRead = ts.isPropertyAccessExpression(parent) && parent.expression === n && reads.has(parent.name.text);
+        const matchArg = regexes.has(n.text) && ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === n && ts.isPropertyAccessExpression(unwrap(parent.expression)) && unwrap(parent.expression).name.text === "match";
+        if (!propRead && !matchArg) {
           colls.delete(n.text);
           regexes.delete(n.text);
         }
@@ -279,8 +307,83 @@ function guardFile(sf) {
   function isSep(e) {
     return ts.isPropertyAccessExpression(e) && calleeTextOf(e) === "path.sep";
   }
+  function isSepExpr(e, scope) {
+    if (isSep(e)) return true;
+    const v = stringValue(e, scope);
+    return v !== null && v.length > 0 && /^[/\\]+$/.test(v);
+  }
+  function isBareRoot(e, scope) {
+    e = unwrap(e);
+    if (isSep(e)) return true;
+    if (
+      ts.isCallExpression(e) &&
+      GUARD_COLLAPSE.has(calleeText(e)) &&
+      e.arguments.length > 0 &&
+      e.arguments.every((a) => isBareRoot(a, scope))
+    ) {
+      return true;
+    }
+    const v = stringValue(e, scope);
+    return v !== null && /^[/\\]+$/.test(v);
+  }
+  function pathFlavor(name) {
+    if (name.startsWith("path.posix.")) return "posix";
+    if (name.startsWith("path.win32.")) return "win32";
+    return "default";
+  }
   function calleeTextOf(e) {
     return e.getText().replace(/\s+/g, "");
+  }
+  function identReads(e) {
+    const out = new Set();
+    const walk = (n) => {
+      if (ts.isIdentifier(n)) {
+        const p = n.parent;
+        if (p && ts.isPropertyAccessExpression(p) && p.name === n) return;
+        if (p && (ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p)) && p.name === n) return;
+        out.add(n.text);
+        return;
+      }
+      n.forEachChild(walk);
+    };
+    walk(e);
+    return [...out];
+  }
+  function baseSepInfo(e, scope) {
+    e = unwrap(e);
+    let base = null;
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken && isSepExpr(e.right, scope)) {
+      base = unwrap(e.left);
+    } else if (ts.isTemplateExpression(e) && e.head.text === "" && e.templateSpans.length >= 1) {
+      const last = e.templateSpans[e.templateSpans.length - 1];
+      if (e.templateSpans.length === 1 && /^[/\\]+$/.test(last.literal.text)) {
+        base = unwrap(last.expression);
+      } else if (e.templateSpans.length === 2 && e.templateSpans[0].literal.text === "" && last.literal.text === "" && isSepExpr(last.expression, scope)) {
+        base = unwrap(e.templateSpans[0].expression);
+      }
+    }
+    if (!base) return null;
+    if (ts.isIdentifier(base)) return { base: base.text, abs: false, reads: [base.text] };
+    if (ts.isCallExpression(base) && GUARD_ABSOLUTE.has(calleeText(base))) {
+      return { base: null, abs: true, reads: identReads(base), expr: calleeTextOf(base) };
+    }
+    return null;
+  }
+  function httpObjInfo(obj) {
+    const routing = new Set();
+    for (const p of obj.properties) {
+      if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) {
+        return { dynamic: true, routing: [] };
+      }
+      if (p.name && ts.isComputedPropertyName(p.name)) return { dynamic: true, routing: [] };
+      const key = propertyName(p.name);
+      if (key === null || key === "__proto__") return { dynamic: true, routing: [] };
+      if (HTTP_ROUTING_KEYS.has(key)) {
+        const val = ts.isPropertyAssignment(p) ? p.initializer : p.name;
+        identReads(val).forEach((x) => routing.add(x));
+      }
+    }
+    return { dynamic: false, routing: [...routing] };
   }
 
   function isConst(e, scope) {
@@ -349,25 +452,53 @@ function guardFile(sf) {
         const s = ts.isIdentifier(of) || ts.isPropertyAccessExpression(of) ? subject(of) : null;
         if (s !== null && isConst(kind, scope)) {
           const leaf = { member: true, s };
+          const lit = literalString(kind);
+          if (lit !== null) leaf.eq = lit;
+          return equal ? leaf : { not: leaf };
+        }
+      }
+      // Equal to a local/absolute base: only paired with a prefix check in CWE-22.
+      const left = unwrap(e.left);
+      const right = unwrap(e.right);
+      if (ts.isIdentifier(left) && ts.isIdentifier(right)) {
+        const leaf = { eq_vars: [left.text, right.text] };
+        return equal ? leaf : { not: leaf };
+      }
+      for (const [a, b] of [[left, right], [right, left]]) {
+        const of = unwrap(a);
+        const kind = unwrap(b);
+        const s = ts.isIdentifier(of) || ts.isPropertyAccessExpression(of) ? subject(of) : null;
+        if (s !== null && ts.isCallExpression(kind) && GUARD_ABSOLUTE.has(calleeText(kind))) {
+          const leaf = {
+            eq_base: { abs: true, reads: identReads(kind), expr: calleeTextOf(kind) },
+            s,
+          };
           return equal ? leaf : { not: leaf };
         }
       }
       return null;
     }
     if (!ts.isCallExpression(e)) return null;
-    return knownCall(e, scope) ?? callLeaf(e);
+    return knownCall(e, scope) ?? callLeaf(e, scope);
   }
 
   // Any other call, as its callee's name token and its arguments' subjects; a
   // call edge says what it runs.
-  function callLeaf(e) {
+  function callLeaf(e, scope) {
     const callee = unwrap(e.expression);
     let token = null;
     if (ts.isIdentifier(callee)) token = callee;
     else if (ts.isPropertyAccessExpression(callee)) token = callee.name;
     if (token === null || e.arguments.some((a) => ts.isSpreadElement(a))) return null;
     const [line, col] = tokenAt(token);
-    return { call: { line, col, args: e.arguments.map((a) => subject(a)) } };
+    return {
+      call: {
+        line, col,
+        args: e.arguments.map((a) => subject(a)),
+        arg_reads: e.arguments.map((a) => identReads(a)),
+        arg_roots: e.arguments.map((a) => isBareRoot(a, scope)),
+      },
+    };
   }
 
   function knownCall(e, scope) {
@@ -383,14 +514,39 @@ function guardFile(sf) {
         : literalCollection(receiver);
       return known ? { member: true, s: subject(arg) } : null;
     }
+    if (GUARD_IS_ABS.has(calleeTextOf(callee)) && ts.isIdentifier(unwrap(arg))) {
+      return { is_abs: unwrap(arg).text, flavor: pathFlavor(calleeTextOf(callee)) };
+    }
     if (method === "startsWith") {
-      return { prefix: { value: stringValue(arg, scope), sep: endsWithSep(arg, scope) }, s: subject(receiver) };
+      const uarg = unwrap(arg);
+      let usesSep = isSep(uarg);
+      if (ts.isBinaryExpression(uarg) && uarg.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        usesSep = isSep(unwrap(uarg.right));
+      } else if (ts.isTemplateExpression(uarg) && uarg.templateSpans.length >= 1) {
+        const last = uarg.templateSpans[uarg.templateSpans.length - 1];
+        usesSep = last.literal.text === "" && isSep(unwrap(last.expression));
+      }
+      const pref = { value: stringValue(arg, scope), sep: endsWithSep(arg, scope), uses_sep: usesSep };
+      if (ts.isIdentifier(uarg) && !constName(uarg.text, scope)) {
+        pref.base_ref = { var: uarg.text };
+      } else {
+        const info = baseSepInfo(uarg, scope);
+        if (info) pref.base_ref = info;
+      }
+      return { prefix: pref, s: subject(receiver) };
     }
     if (method === "test") {
       let regex = null;
       if (ts.isRegularExpressionLiteral(receiver)) regex = splitRegex(receiver.text);
       else if (ts.isIdentifier(receiver) && !scope.has(receiver.text)) regex = regexes.get(receiver.text) ?? null;
       return regex === null ? null : { regex: regex[0], flags: regex[1], s: subject(arg) };
+    }
+    if (method === "match") {
+      let regex = null;
+      const uarg = unwrap(arg);
+      if (ts.isRegularExpressionLiteral(uarg)) regex = splitRegex(uarg.text);
+      else if (ts.isIdentifier(uarg) && !scope.has(uarg.text)) regex = regexes.get(uarg.text) ?? null;
+      return regex === null ? null : { regex: regex[0], flags: regex[1], s: subject(receiver) };
     }
     if (["Number.isInteger", "Number.isSafeInteger"].includes(calleeTextOf(callee))) {
       const inner = unwrap(arg);
@@ -403,12 +559,34 @@ function guardFile(sf) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
     if (ts.isIdentifier(e)) return { copy: e.text };
+    if (isBareRoot(e, scope)) return { bare_root: true };
     if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) {
       // path.join(base, "/etc/passwd") stays under base, so only a collapse of the
       // value alone is the same file as the value.
       const one = e.arguments.length === 1 && ts.isIdentifier(unwrap(e.arguments[0]));
-      return { collapse: true, of: one ? unwrap(e.arguments[0]).text : null };
+      const out = { collapse: true, of: one ? unwrap(e.arguments[0]).text : null };
+      if (GUARD_ABSOLUTE.has(calleeText(e))) {
+        out.abs = true;
+        out.reads = identReads(e);
+      }
+      return out;
     }
+    if (ts.isCallExpression(e) && GUARD_RELATIVE.has(calleeText(e)) && e.arguments.length === 2) {
+      const target = subject(e.arguments[1]);
+      if (target !== null && !target.host) {
+        return {
+          rel: {
+            target: target.name,
+            base_reads: identReads(e.arguments[0]),
+            base_root: isBareRoot(e.arguments[0], scope),
+            flavor: pathFlavor(calleeText(e)),
+          },
+        };
+      }
+    }
+    const baseSep = baseSepInfo(e, scope);
+    if (baseSep !== null) return { base_sep: baseSep };
+    if (ts.isObjectLiteralExpression(e)) return { obj: httpObjInfo(e) };
     const url = urlOf(e);
     if (url !== null) return { url };
     const test = cond(e, scope);
@@ -422,13 +600,20 @@ function guardFile(sf) {
         const targets = bindingNames(d.name);
         if (!targets.length) continue;
         const v = d.initializer !== undefined && ts.isIdentifier(d.name) ? value(d.initializer, scope) : null;
-        out.push({ line: lineOf(d), targets, value: v });
+        const reads = d.initializer !== undefined ? identReads(d.initializer) : [];
+        out.push({ line: lineOf(d), targets, value: v, reads });
       }
     } else if (ts.isExpressionStatement(node) && isAssignment(node.expression)) {
       const e = node.expression;
       const targets = targetNames(e.left);
       const plain = e.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrap(e.left));
-      if (targets.length) out.push({ line: lineOf(node), targets, value: plain ? value(e.right, scope) : null });
+      if (targets.length) {
+        out.push({
+          line: lineOf(node), targets,
+          value: plain ? value(e.right, scope) : null,
+          reads: identReads(e.right),
+        });
+      }
     }
     return out;
   }
@@ -454,7 +639,48 @@ function guardFile(sf) {
       (ts.isIdentifier(v) && v.text === "undefined" && !scope.has("undefined")) ||
       (ts.isNumericLiteral(v) && Number(v.text) === 0) ||
       ((ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v)) && v.text === "");
-    return { kind: "return", ret: never ? "false" : "other", test: cond(e, scope) };
+    const out = {
+      kind: "return", ret: never ? "false" : "other", test: cond(e, scope),
+      ret_text: v.getText(sf).trim(),
+    };
+    if (ts.isIdentifier(v)) out.ret_var = v.text;
+    else if (
+      ts.isCallExpression(v) &&
+      GUARD_ABSOLUTE.has(calleeText(v)) &&
+      v.arguments.length === 1 &&
+      ts.isIdentifier(unwrap(v.arguments[0]))
+    ) {
+      out.ret_abs = true;
+      out.ret_var = unwrap(v.arguments[0]).text;
+    } else if (ts.isObjectLiteralExpression(v)) {
+      const vars = [];
+      let simple = true;
+      for (const p of v.properties) {
+        if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) {
+          simple = false;
+          break;
+        }
+        if (p.name && ts.isComputedPropertyName(p.name)) {
+          simple = false;
+          break;
+        }
+        const pv = unwrap(ts.isPropertyAssignment(p) ? p.initializer : p.name);
+        if (ts.isIdentifier(pv)) {
+          vars.push(pv.text);
+        } else if (
+          !(
+            ts.isStringLiteral(pv) || ts.isNoSubstitutionTemplateLiteral(pv) ||
+            ts.isNumericLiteral(pv) ||
+            [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(pv.kind)
+          )
+        ) {
+          simple = false;
+          break;
+        }
+      }
+      if (simple) out.ret_obj_vars = vars;
+    }
+    return out;
   }
 
   function stmt(node, scope) {
@@ -485,6 +711,9 @@ function guardFile(sf) {
   function func(fn, scope) {
     const stores = [];
     const loops = [];
+    const httpCalls = [];
+    const httpArg0Nodes = new Set();
+    const objEscapes = new Set();
     let opaque = false; // a direct eval or `with` can write any local
     let returns = 0;
     const params = fn.parameters.flatMap((p) => bindingNames(p.name));
@@ -519,6 +748,36 @@ function guardFile(sf) {
         // arrow function inside too.
         params.forEach((x) => stores.push([x, line, true]));
       }
+      if (ts.isCallExpression(n) && n.arguments.length >= 1) {
+        const callee = unwrap(n.expression);
+        const isHttpCall =
+          ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(unwrap(callee.expression)) &&
+          httpModules.has(unwrap(callee.expression).text) &&
+          !scope.has(unwrap(callee.expression).text) &&
+          !written.has(unwrap(callee.expression).text) &&
+          ["request", "get"].includes(callee.name.text);
+        if (isHttpCall) {
+          const a0 = unwrap(n.arguments[0]);
+          httpArg0Nodes.add(a0);
+          if (ts.isIdentifier(a0)) httpCalls.push([line, { var: a0.text }]);
+          else if (ts.isObjectLiteralExpression(a0)) {
+            httpCalls.push([line, { obj: httpObjInfo(a0), text: a0.getText(sf).trim() }]);
+          }
+        }
+      }
+      if (ts.isIdentifier(n) && !httpArg0Nodes.has(n)) {
+        const p = n.parent;
+        const isDecl = p && ts.isVariableDeclaration(p) && p.name === n;
+        const isParam = p && ts.isParameter(p) && p.name === n;
+        const isPropName =
+          p &&
+          (ts.isPropertyAccessExpression(p) ||
+            ts.isPropertyAssignment(p) ||
+            ts.isMethodDeclaration(p)) &&
+          p.name === n;
+        if (!isDecl && !isParam && !isPropName) objEscapes.add(n.text);
+      }
       if (ts.isIterationStatement(n, false)) loops.push([line, endOf(n)]);
       n.forEachChild((c) => walk(c, nested));
     };
@@ -542,14 +801,21 @@ function guardFile(sf) {
     return {
       start: lineOf(fn), end: endOf(fn), locals: [...new Set([...params, ...stores.map((s) => s[0])])],
       stores, loops, body, params: positional, returns, wrapped,
+      http_calls: httpCalls, obj_escapes: [...objEscapes],
     };
   }
 
-  // Every name an assignment or a declaration with a value anywhere in the file
-  // writes (`var f = ...` replaces a function f declared before it).
+  // Every name an assignment writes, or a declaration with a value anywhere in the
+  // file writes (`var f = ...` replaces a function f declared before it).
   const assigned = new Set();
+  const written = new Set();
   const visitStores = (n) => {
-    if (isAssignment(n)) targetNames(n.left).forEach((x) => assigned.add(x));
+    if (isAssignment(n)) {
+      targetNames(n.left).forEach((x) => {
+        assigned.add(x);
+        written.add(x);
+      });
+    }
     if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
       bindingNames(n.name).forEach((x) => assigned.add(x));
     }

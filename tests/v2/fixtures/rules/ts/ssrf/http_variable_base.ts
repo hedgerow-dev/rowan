@@ -2,6 +2,7 @@ import express from "express";
 
 // Input that is the base, or that comes before the base's "/" ends its host.
 const BASE = process.env.API_BASE ?? "";
+const PORT = process.env.PORT || 3001;
 const SCHEME = "https:";
 const app = express();
 
@@ -17,5 +18,8 @@ app.get("/fetch", async (req, res) => {
   await fetch("" + "/" + x); // expect: http_input
   await fetch(SCHEME + "/" + x); // expect: http_input
   await fetch(`${SCHEME}/${x}`); // expect: http_input
+  await fetch(`http://localhost:${x}/api/tasks`); // expect: http_input
+  await fetch(`http://localhost:${PORT}${x}`); // expect: http_input
+  await fetch(`http://localhost:${PORT}//${x}`); // expect: http_input
   res.send("ok");
 });

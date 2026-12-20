@@ -314,6 +314,30 @@ sanitizers:
         - pattern: path.basename(...)
         - pattern: basename(...)
 
+  - id: ts-hash-digest-hex
+    language: typescript
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    reason: >
+      Node crypto digest("hex") emits only 0-9 and a-f, so it cannot carry path
+      separators, quotes, leading dashes, or other metacharacters whatever was
+      hashed. `exact` clears only the digest call's return value, so any sink
+      nested in .update(...) is still checked.
+    opengrep:
+      exact: true
+      pattern: $H.digest("hex")
+
+  - id: ts-hash-digest-base64url
+    language: typescript
+    clears: [path, sql, code, ssrf, redirect, xss, template, nosql]
+    reason: >
+      Node crypto digest("base64url") emits only A-Z, a-z, 0-9, - and _, so it
+      cannot carry path separators or quotes. It is excluded from `command`
+      because a leading "-" could act as a CLI option, and plain "base64" is
+      omitted because it contains "/". `exact` clears only the return value.
+    opengrep:
+      exact: true
+      pattern: $H.digest("base64url")
+
   - id: ts-number-cast
     language: typescript
     clears: [sql, command]
@@ -1093,20 +1117,23 @@ sanitizers:
     # own.
     clears: [ssrf]
     reason: >
-      f"{base}/v1/{x}": the text of an f-string after its leading {base} and a
-      single "/", "?" or "#" is cleared, so every later {x} is, and {base} is
-      not. Not cleared: no separator, "//", a base with a conversion or format
-      spec, raw or triple-quoted f-strings.
+      f"{base}/v1/{x}" and f"http://localhost:{port}/v1/{x}": the text of an
+      f-string after its leading {base} (or a fixed host and :{port}) and a
+      single "/", "?" or "#" is cleared, so every later {x} is, and {base} or
+      {port} is not. Not cleared: no separator, "//", a base with a conversion
+      or format spec, raw or triple-quoted f-strings.
     opengrep:
-      patterns:
-        - pattern-regex: '\bf["'']\{[A-Za-z_][\w.]*\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
-        - pattern-not-inside:
-            patterns:
-              - pattern: f"{$B}..."
-              - metavariable-pattern:
-                  metavariable: $B
-                  patterns:
-                    - pattern: '"=~/^(.*[\/:])?$/"'
+      pattern-either:
+        - patterns:
+            - pattern-regex: '\bf["'']\{[A-Za-z_][\w.]*\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
+            - pattern-not-inside:
+                patterns:
+                  - pattern: f"{$B}..."
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
+        - pattern-regex: '\bf["'']https?://[^/?#"''{@\s:]+:\{[^}"''\n]+\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
 
   - id: py-url-format-after-base
     language: python
@@ -1186,21 +1213,25 @@ sanitizers:
     # own.
     clears: [ssrf]
     reason: >
-      `${base}/v1/${x}`: the text of a template literal after its leading
-      ${base} and a single "/", "?" or "#" is cleared, so every later ${x} is,
-      and ${base} is not (unlike ts-url-fixed-host-template, which clears a
-      whole literal and so needs a fixed host). Not cleared: no separator,
-      "//", or a base that is an expression other than a name or property.
+      `${base}/v1/${x}` and `http://localhost:${port}/v1/${x}`: the text of a
+      template literal after its leading ${base} (or a fixed host and :${port})
+      and a single "/", "?" or "#" is cleared, so every later ${x} is, and
+      ${base} or ${port} is not (unlike ts-url-fixed-host-template, which
+      clears a whole literal and so needs a fixed host). Not cleared: no
+      separator, "//", or a base that is an expression other than a name or
+      property.
     opengrep:
-      patterns:
-        - pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
-        - pattern-not-inside:
-            patterns:
-              - pattern: '`${$B}...`'
-              - metavariable-pattern:
-                  metavariable: $B
-                  patterns:
-                    - pattern: '"=~/^(.*[\/:])?$/"'
+      pattern-either:
+        - patterns:
+            - pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
+            - pattern-not-inside:
+                patterns:
+                  - pattern: '`${$B}...`'
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
+        - pattern-regex: '`https?://[^/?#`"''@$\s:]+:\$\{[^}`\n]+\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
 
   - id: py-secret-masked
     language: python

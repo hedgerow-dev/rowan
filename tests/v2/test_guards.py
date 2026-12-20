@@ -866,3 +866,557 @@ def test_a_typescript_finding_carries_its_near_miss_guard_as_a_flow_step():
     assert len(kept.flow) == 3
     assert kept.flow[1].snippet == 'if (new URL(url).protocol !== "https:") return null;'
     assert kept.flow[1].note.startswith("near-miss guard (url-scheme-only): ")
+
+
+def test_python_relative_to_raiser_and_two_hop_helper(tmp_path):
+    (tmp_path / "path_safety.py").write_text(
+        "from pathlib import Path\n\n"
+        "class UnsafePathError(ValueError):\n"
+        "    pass\n\n"
+        "def assert_within(root: Path, target: Path) -> None:\n"
+        "    resolved_root = root.resolve()\n"
+        "    resolved_target: Path = target.resolve()\n"
+        "    try:\n"
+        "        resolved_target.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(target)) from exc\n\n"
+        "def resolve_under(root: Path, raw: str) -> Path:\n"
+        "    candidate = root / raw\n"
+        "    resolved = candidate.resolve()\n"
+        "    assert_within(root, resolved)\n"
+        "    return resolved\n\n"
+        "def assert_uncollapsed(root: Path, target: Path) -> None:\n"
+        "    try:\n"
+        "        target.relative_to(root.resolve())\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(target)) from exc\n\n"
+        "def assert_self(target: Path) -> None:\n"
+        "    resolved = target.resolve()\n"
+        "    try:\n"
+        "        resolved.relative_to(resolved)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(target)) from exc\n\n"
+        "def assert_swallowed(root: Path, target: Path) -> None:\n"
+        "    resolved = target.resolve()\n"
+        "    try:\n"
+        "        resolved.relative_to(root.resolve())\n"
+        "    except ValueError:\n"
+        "        pass\n\n"
+        "def assert_walk_up(root: Path, target: Path) -> None:\n"
+        "    resolved = target.resolve()\n"
+        "    try:\n"
+        "        resolved.relative_to(root.resolve(), walk_up=True)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(target)) from exc\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from pathlib import Path\n"
+        "from path_safety import assert_self, assert_swallowed, assert_uncollapsed, assert_walk_up, resolve_under\n\n"
+        "ROOT = Path('/srv/renders')\n\n"
+        "def kept_uncollapsed(raw):\n"
+        "    target = ROOT / raw\n"
+        "    assert_uncollapsed(ROOT, target)\n"
+        "    return open(target)\n\n"
+        "def kept_self(raw):\n"
+        "    target = (ROOT / raw).resolve()\n"
+        "    assert_self(target)\n"
+        "    return open(target)\n\n"
+        "def kept_swallowed(raw):\n"
+        "    target = (ROOT / raw).resolve()\n"
+        "    assert_swallowed(ROOT, target)\n"
+        "    return open(target)\n\n"
+        "def kept_walk_up(raw):\n"
+        "    target = (ROOT / raw).resolve()\n"
+        "    assert_walk_up(ROOT, target)\n"
+        "    return open(target)\n",
+        encoding="utf-8",
+    )
+    repo = Repo(tmp_path)
+    safe_flow = _finding("path_safety.py", 14, "raw", 18, "resolved", "CWE-22").flow
+    assert guarded(repo, safe_flow, "CWE-22")
+
+    kept_cases = [
+        _finding("routes.py", 6, "raw", 9, "target", "CWE-22"),
+        _finding("routes.py", 11, "raw", 14, "target", "CWE-22"),
+        _finding("routes.py", 16, "raw", 19, "target", "CWE-22"),
+        _finding("routes.py", 21, "raw", 24, "target", "CWE-22"),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, kept_cases)
+    assert kept == kept_cases
+    assert suppressed == []
+
+
+def test_python_config_dictcomp_allowlist(tmp_path):
+    (tmp_path / "allow.py").write_text(
+        'IMPORTED_KEYS = frozenset({"host", "port"})\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from allow import IMPORTED_KEYS\n\n"
+        'ALLOWED_KEYS = {"theme", "lang"}\n'
+        'BLOCKED_KEYS = {"ld_preload"}\n\n'
+        "def safe_loop(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def safe_update(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def safe_imported(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in IMPORTED_KEYS}\n"
+        "    for key in safe_body:\n"
+        "        os.environ[key] = '1'\n\n"
+        "def kept_blocklist(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k not in BLOCKED_KEYS}\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_value_as_key(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    for key, value in safe_body.items():\n"
+        "        os.environ[value] = '1'\n\n"
+        "def kept_mixed_key(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    for key, value in safe_body.items():\n"
+        '        os.environ[f"{key}_{value}"] = "1"\n\n'
+        "def kept_mutated_subscript(body, req_k):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    safe_body[req_k] = '1'\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_mutated_update(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    safe_body.update(body)\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_nonconst_allowed(body, allowed):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in allowed}\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_cmd_value(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED_KEYS}\n"
+        "    for key, value in safe_body.items():\n"
+        "        os.system(value)\n",
+        encoding="utf-8",
+    )
+
+    def cfg(line_src, var_src, line_snk, expr_snk, cwe="CWE-15"):
+        f = _finding("app.py", line_src, var_src, line_snk, expr_snk, cwe)
+        return f.model_copy(
+            update={"rule": "py-config-injection.http_input" if cwe == "CWE-15" else f.rule}
+        )
+
+    safe_cases = [
+        cfg(7, "body", 11, "env_key"),
+        cfg(13, "body", 15, "safe_body"),
+        cfg(17, "body", 20, "key"),
+    ]
+    kept_cases = [
+        cfg(22, "body", 24, "safe_body"),
+        cfg(26, "body", 29, "value"),
+        cfg(31, "body", 34, 'f"{key}_{value}"'),
+        cfg(36, "body", 39, "safe_body"),
+        cfg(41, "body", 44, "safe_body"),
+        cfg(46, "body", 48, "safe_body"),
+        cfg(50, "body", 53, "value", cwe="CWE-78"),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, [*safe_cases, *kept_cases])
+    assert suppressed == safe_cases
+    assert kept == kept_cases
+
+
+def test_python_config_dictcomp_bypasses_and_relative_import(tmp_path):
+    (tmp_path / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "consts.py").write_text(
+        'REL_KEYS = frozenset({"host", "port"})\nMUT_KEYS = ["theme", "lang"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mutator.py").write_text(
+        'from consts import MUT_KEYS as MK\nMK.append("LD_PRELOAD")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from . import consts\n"
+        "from .consts import REL_KEYS\n"
+        "from consts import MUT_KEYS\n"
+        'ALLOWED = {"theme", "lang"}\n\n'
+        "def safe_annotated(body):\n"
+        "    safe_body: dict[str, str] = {k: v for k, v in body.items() if k in REL_KEYS}\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_subscript_value(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        '    os.environ[safe_body["theme"]] = "1"\n\n'
+        "def kept_get_value(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        '    os.environ[safe_body.get("theme")] = "1"\n\n'
+        "def kept_multi_gen(body):\n"
+        '    safe_body = {k: v for k in ["theme"] if k in ALLOWED for k, v in body.items()}\n'
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_walrus(body):\n"
+        '    k = "theme"\n'
+        "    safe_body = {k: v for x, v in body.items() if k in ALLOWED and (k := x)}\n"
+        "    os.environ.update(safe_body)\n\n"
+        "def kept_preloop_key(body, key):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        '    env_key = f"APP_{key.upper()}"\n'
+        "    for key, value in safe_body.items():\n"
+        "        os.environ[env_key] = str(value)\n\n"
+        "def kept_aliased_mut(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in MUT_KEYS}\n"
+        "    os.environ.update(safe_body)\n",
+        encoding="utf-8",
+    )
+
+    def cfg(line_src, var_src, line_snk, expr_snk):
+        f = _finding("app.py", line_src, var_src, line_snk, expr_snk, "CWE-15")
+        return f.model_copy(update={"rule": "py-config-injection.http_input"})
+
+    safe = [cfg(7, "body", 9, "safe_body")]
+    kept = [
+        cfg(11, "body", 13, 'safe_body["theme"]'),
+        cfg(15, "body", 17, 'safe_body.get("theme")'),
+        cfg(19, "body", 21, "safe_body"),
+        cfg(23, "body", 26, "safe_body"),
+        cfg(28, "key", 32, "env_key"),
+        cfg(34, "body", 36, "safe_body"),
+    ]
+    got_kept, got_suppressed = filter_guarded(tmp_path, [*safe, *kept])
+    assert got_suppressed == safe
+    assert got_kept == kept
+
+
+def test_ts_tainted_base_and_http_options(tmp_path):
+    (tmp_path / "server.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        'const http = require("http");\n\n'
+        "function keptRelTaintedBase(dir, target) {\n"
+        "  const resolved = path.resolve(dir, target);\n"
+        "  const rel = path.relative(dir, resolved);\n"
+        '  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;\n'
+        "  return fs.readFileSync(resolved);\n"
+        "}\n\n"
+        "function keptPrefixTaintedBase(dir, target) {\n"
+        "  const root = path.resolve(dir);\n"
+        "  const pref = root + path.sep;\n"
+        "  const resolved = path.resolve(root, target);\n"
+        "  if (!resolved.startsWith(pref)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n\n"
+        "function safeInlineHttp(p) {\n"
+        '  return http.request({ hostname: "127.0.0.1", port: 3001, path: "/" + p });\n'
+        "}\n\n"
+        "function safeVarHttp(p) {\n"
+        '  const opts = { hostname: "127.0.0.1", port: 3001, path: "/" + p };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptTaintedHostname(h) {\n"
+        '  const opts = { hostname: h, port: 3001, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptTaintedHost(h) {\n"
+        '  const opts = { host: h, port: 3001, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptTaintedPort(port) {\n"
+        '  const opts = { hostname: "127.0.0.1", port, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptTaintedSocket(sock) {\n"
+        '  const opts = { hostname: "127.0.0.1", socketPath: sock, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptSpreadOpts(userOpts) {\n"
+        '  const opts = { ...userOpts, hostname: "127.0.0.1" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptMutatedOpts(h) {\n"
+        '  const opts = { hostname: "127.0.0.1", port: 3001, path: "/" };\n'
+        "  opts.hostname = h;\n"
+        "  return http.request(opts);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    def ts_finding(src_line, src_var, sink_line, sink_expr, rule, cwe, mid=()):
+        flow = [
+            FlowStep(file="server.js", line=src_line, snippet=src_var, kind=StepKind.source),
+            *(
+                FlowStep(file="server.js", line=ln, snippet=sn, kind=StepKind.propagate)
+                for ln, sn in mid
+            ),
+            FlowStep(file="server.js", line=sink_line, snippet=sink_expr, kind=StepKind.sink),
+        ]
+        return Finding(
+            rule=rule,
+            cwe=cwe,
+            base_severity=Severity.high,
+            evidence_tier=EvidenceTier.taint_flow,
+            source_kind=SourceKind.http_input,
+            flow=flow,
+            message="test",
+        )
+
+    safe_cases = [
+        ts_finding(
+            20,
+            "p",
+            21,
+            '{ hostname: "127.0.0.1", port: 3001, path: "/" + p }',
+            "ts-ssrf.http_input",
+            "CWE-918",
+        ),
+        ts_finding(24, "p", 26, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(25, "opts")]),
+    ]
+    kept_cases = [
+        ts_finding(
+            5,
+            "dir",
+            9,
+            "resolved",
+            "ts-path-traversal.http_input",
+            "CWE-22",
+            mid=[(6, "resolved")],
+        ),
+        ts_finding(
+            12,
+            "dir",
+            17,
+            "resolved",
+            "ts-path-traversal.http_input",
+            "CWE-22",
+            mid=[(13, "root"), (15, "resolved")],
+        ),
+        ts_finding(29, "h", 31, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(30, "opts")]),
+        ts_finding(34, "h", 36, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(35, "opts")]),
+        ts_finding(39, "port", 41, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(40, "opts")]),
+        ts_finding(44, "sock", 46, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(45, "opts")]),
+        ts_finding(49, "userOpts", 51, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(50, "opts")]),
+        ts_finding(54, "h", 57, "opts", "ts-ssrf.http_input", "CWE-918", mid=[(56, "opts")]),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, [*safe_cases, *kept_cases])
+    assert suppressed == safe_cases
+    assert kept == kept_cases
+
+
+def test_ts_thermos_bypass_regressions(tmp_path):
+    (tmp_path / "app.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        'const http = require("http");\n\n'
+        "function keptExpressHttpHost(req) {\n"
+        '  const opts = { hostname: req.query.host, port: 3001, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptExpressRelDir(req) {\n"
+        '  const resolved = path.resolve(req.query.dir, "x");\n'
+        "  const rel = path.relative(req.query.dir, resolved);\n"
+        '  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;\n'
+        "  return fs.readFileSync(resolved);\n"
+        "}\n\n"
+        "function keptExpressPrefixDir(req) {\n"
+        '  const resolved = path.resolve(req.query.dir, "x");\n'
+        "  if (!resolved.startsWith(path.resolve(req.query.dir) + path.sep)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n\n"
+        "function keptConditionalHost(flag, evilHost) {\n"
+        '  let targetHost = "127.0.0.1";\n'
+        "  if (flag) { targetHost = evilHost; }\n"
+        '  const opts = { hostname: targetHost, port: 3001, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptSameLineFetch(evilUrl) {\n"
+        '  fetch(evilUrl); http.request({ hostname: "127.0.0.1", port: 3001, path: "/" });\n'
+        "}\n\n"
+        "function keptGetterHost(h) {\n"
+        '  const opts = { get hostname() { return h; }, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptMethodLookup(ip) {\n"
+        '  const opts = { hostname: "127.0.0.1", lookup(h, o, cb) { cb(null, ip, 4); } };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptCreateConn(evilFn) {\n"
+        '  const opts = { hostname: "127.0.0.1", createConnection: evilFn, path: "/" };\n'
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptObjectAssignOpts(h) {\n"
+        '  const opts = { hostname: "127.0.0.1", port: 3001, path: "/" };\n'
+        "  Object.assign(opts, { hostname: h });\n"
+        "  return http.request(opts);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "axios_alias.js").write_text(
+        'const http = require("axios");\n'
+        "function keptAxiosAlias(evilUrl) {\n"
+        "  const opts = { url: evilUrl };\n"
+        "  return http.request(opts);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    def ts(file, src_line, src_sn, sink_line, sink_sn, rule, cwe, mid=()):
+        flow = [
+            FlowStep(file=file, line=src_line, snippet=src_sn, kind=StepKind.source),
+            *(FlowStep(file=file, line=ln, snippet=sn, kind=StepKind.propagate) for ln, sn in mid),
+            FlowStep(file=file, line=sink_line, snippet=sink_sn, kind=StepKind.sink),
+        ]
+        return Finding(
+            rule=rule,
+            cwe=cwe,
+            base_severity=Severity.high,
+            evidence_tier=EvidenceTier.taint_flow,
+            source_kind=SourceKind.http_input,
+            flow=flow,
+            message="test",
+        )
+
+    kept_cases = [
+        ts(
+            "app.js", 6, "req.query.host", 7, "opts", "ts-ssrf.http_input", "CWE-918", [(6, "opts")]
+        ),
+        ts(
+            "app.js",
+            11,
+            "req.query.dir",
+            14,
+            "resolved",
+            "ts-path-traversal.http_input",
+            "CWE-22",
+            [(11, "resolved")],
+        ),
+        ts(
+            "app.js",
+            18,
+            "req.query.dir",
+            20,
+            "resolved",
+            "ts-path-traversal.http_input",
+            "CWE-22",
+            [(18, "resolved")],
+        ),
+        ts(
+            "app.js",
+            23,
+            "evilHost",
+            27,
+            "opts",
+            "ts-ssrf.http_input",
+            "CWE-918",
+            [(25, "targetHost"), (26, "opts")],
+        ),
+        ts("app.js", 30, "evilUrl", 31, "evilUrl", "ts-ssrf.http_input", "CWE-918"),
+        ts("app.js", 34, "h", 36, "opts", "ts-ssrf.http_input", "CWE-918", [(35, "opts")]),
+        ts("app.js", 39, "ip", 41, "opts", "ts-ssrf.http_input", "CWE-918", [(40, "opts")]),
+        ts("app.js", 44, "evilFn", 46, "opts", "ts-ssrf.http_input", "CWE-918", [(45, "opts")]),
+        ts("app.js", 49, "h", 52, "opts", "ts-ssrf.http_input", "CWE-918"),
+        ts(
+            "axios_alias.js",
+            2,
+            "evilUrl",
+            4,
+            "opts",
+            "ts-ssrf.http_input",
+            "CWE-918",
+            [(3, "opts")],
+        ),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, kept_cases)
+    assert suppressed == []
+    assert kept == kept_cases
+
+
+def test_second_pass_thermos_regressions(tmp_path):
+    (tmp_path / "allow.py").write_text(
+        'KEYS = {"theme", "lang"}\nKEYS.add("LD_PRELOAD")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "py_cases.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from allow import KEYS\n"
+        'ALLOWED = {"theme", "lang"}\n\n'
+        "def assert_root_str(target: Path) -> None:\n"
+        "    resolved = target.resolve()\n"
+        '    resolved.relative_to("/")\n\n'
+        "def assert_root_path(target: Path) -> None:\n"
+        "    resolved = target.resolve()\n"
+        '    resolved.relative_to(Path("/"))\n\n'
+        "def kept_rel_root_str(raw):\n"
+        "    target = Path(raw).resolve()\n"
+        "    assert_root_str(target)\n"
+        "    return open(target)\n\n"
+        "def kept_rel_root_path(raw):\n"
+        "    target = Path(raw).resolve()\n"
+        "    assert_root_path(target)\n"
+        "    return open(target)\n\n"
+        "def kept_request_form_key(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    for key, value in safe_body.items():\n"
+        "        os.environ[request.form[key]] = value\n\n"
+        "def kept_unscanned_import(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in KEYS}\n"
+        "    os.environ.update(safe_body)\n",
+        encoding="utf-8",
+    )
+    py_kept = [
+        _finding("py_cases.py", 14, "raw", 17, "target", "CWE-22"),
+        _finding("py_cases.py", 19, "raw", 22, "target", "CWE-22"),
+        _finding("py_cases.py", 24, "body", 27, "request.form[key]", "CWE-15").model_copy(
+            update={"rule": "py-config-injection.http_input"}
+        ),
+        _finding("py_cases.py", 29, "body", 31, "safe_body", "CWE-15").model_copy(
+            update={"rule": "py-config-injection.http_input"}
+        ),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, py_kept, scanned=["py_cases.py"])
+    assert suppressed == []
+    assert kept == py_kept
+
+    (tmp_path / "opts.js").write_text(
+        'const http = require("http");\n\n'
+        "function keptAlias(h) {\n"
+        '  const opts = { hostname: "127.0.0.1", path: "/" };\n'
+        "  const alias = opts;\n"
+        "  alias.hostname = h;\n"
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptWrappedArg(h) {\n"
+        '  const opts = { hostname: "127.0.0.1", path: "/" };\n'
+        "  mutate({ opts }, h);\n"
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptNewEscape(h) {\n"
+        '  const opts = { hostname: "127.0.0.1", path: "/" };\n'
+        "  new Mutator(opts, h);\n"
+        "  return http.request(opts);\n"
+        "}\n\n"
+        "function keptProtoKey(p) {\n"
+        '  const opts = { hostname: "127.0.0.1", "__proto__": p };\n'
+        "  return http.request(opts);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    js_kept = [
+        Finding(
+            rule="ts-ssrf.http_input",
+            cwe="CWE-918",
+            base_severity=Severity.high,
+            evidence_tier=EvidenceTier.taint_flow,
+            source_kind=SourceKind.http_input,
+            flow=[
+                FlowStep(file="opts.js", line=src, snippet=sn, kind=StepKind.source),
+                FlowStep(file="opts.js", line=snk, snippet="opts", kind=StepKind.sink),
+            ],
+            message="test",
+        )
+        for src, sn, snk in [
+            (3, "h", 7),
+            (10, "h", 13),
+            (16, "h", 19),
+            (22, "p", 24),
+        ]
+    ]
+    kept, suppressed = filter_guarded(tmp_path, js_kept)
+    assert suppressed == []
+    assert kept == js_kept

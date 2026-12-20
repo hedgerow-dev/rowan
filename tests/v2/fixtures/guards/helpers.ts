@@ -185,3 +185,96 @@ function kept_path_helper_checks_a_join(p: string) {
   if (!joinedInsideBase(p)) return null;
   return readFileSync(p); // sink: p
 }
+
+function isUnder(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function guarded_path_helper_relative(target: string) {
+  if (!isUnder(HELPER_BASE, target)) return null;
+  return readFileSync(target); // sink: target
+}
+
+function isUnderDerived(base: string, target: string): boolean {
+  const root = path.resolve(base);
+  const rel = path.relative(root, target);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isUnderPrefix(base: string, target: string): boolean {
+  const root = path.resolve(base);
+  const pref = root + path.sep;
+  const full = path.resolve(target);
+  return full.startsWith(pref) || full === root;
+}
+
+function isUnderInlineAlias(dir: string, target: string): boolean {
+  const d = dir;
+  return path.resolve(target).startsWith(path.resolve(d) + path.sep);
+}
+
+function isUnderDestructured(opts: { x: string; base: string }, target: string): boolean {
+  const { x, base } = opts;
+  const rel = path.relative(base, target);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isUnderBranchBase(base: string, target: string): boolean {
+  let dir = "/srv/data";
+  if (base) dir = base;
+  const rel = path.relative(dir, target);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function kept_path_helper_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnder(dir, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_resolved_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnder(path.resolve(dir, "sub"), resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_bare_root_base(target: string) {
+  if (!isUnder("/", target)) return null;
+  return readFileSync(target); // sink: target
+}
+
+function kept_path_helper_resolve_bare_root_base(target: string) {
+  if (!isUnder(path.resolve("/"), target)) return null;
+  return readFileSync(target); // sink: target
+}
+
+function kept_path_helper_derived_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnderDerived(dir, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_prefix_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnderPrefix(dir, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_inline_alias_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnderInlineAlias(dir, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_destructured_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnderDestructured({ x: "a", base: dir }, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}
+
+function kept_path_helper_branch_tainted_base(dir: string) {
+  const resolved = path.resolve(dir, "a.txt");
+  if (!isUnderBranchBase(dir, resolved)) return null;
+  return readFileSync(resolved); // sink: resolved
+}

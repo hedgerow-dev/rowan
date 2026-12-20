@@ -61,7 +61,7 @@ from pathlib import Path
 import yaml
 
 from rowan2 import opengrep, resolve_go, stores
-from rowan2.guards import Repo, guarded
+from rowan2.guards import Repo, _Foreign, guarded
 from rowan2.resolve_py import (
     CallEdge,
     LangserverError,
@@ -2454,6 +2454,7 @@ class _Walk:
         self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.arg_calls: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
+        self.guard_foreign = _Foreign(root, [], edges) if self.language == "typescript" else None
         self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
         self.py_fields = _PyFields(self)
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
@@ -3012,12 +3013,26 @@ class _Walk:
                     self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
         asked = [(key, targets) for key, targets in sorted(args.items())]
         asked += [(key[:4], targets) for key, targets in sorted(fields.items())]
+        if self.guard_foreign is not None:
+            want = {hit.steps[-1].file for key in args for hit in self.answers.get(key, [])}
+            for (cls, path, qualname), _ in returns.items():
+                f = self.file(path)
+                if any(
+                    self.answers.get((cls, path, *sp))
+                    for sp, q in f.returns.items()
+                    if q == qualname
+                ):
+                    want.add(path)
+            self.guard_foreign.ensure(want)
         for key, targets in asked:
             for hit in self.answers.get(key, []):
                 # A caller that exits unless the argument passed a closed-shape check
                 # hands the callee only checked values, as a helper does its result.
                 if key in args and guarded(
-                    self.guard_repo, list(hit.steps), self.classes[key[0]].cwe
+                    self.guard_repo,
+                    list(hit.steps),
+                    self.classes[key[0]].cwe,
+                    foreign=self.guard_foreign,
                 ):
                     continue
                 # An argument's sources are in its own function, so they share its context.
@@ -3048,7 +3063,12 @@ class _Walk:
             for at, hit in hits:
                 # A helper that exits unless the value it returns passed a closed-shape
                 # check returns only checked values.
-                if guarded(self.guard_repo, list(hit.steps), self.classes[cls].cwe):
+                if guarded(
+                    self.guard_repo,
+                    list(hit.steps),
+                    self.classes[cls].cwe,
+                    foreign=self.guard_foreign,
+                ):
                     continue
                 for result, e in results:
                     # Only the return values at the result's own position, if both known.
@@ -3323,10 +3343,13 @@ def _second_order(
         wwalk.run()
         unresolved |= wwalk.unresolved
         bounded += len(wwalk.gaps())
-        for src, sink, steps, a in wwalk.chains():
+        chains = list(wwalk.chains())
+        if wwalk.guard_foreign is not None:
+            wwalk.guard_foreign.ensure(steps[-1].file for _, _, steps, _ in chains if steps)
+        for src, sink, steps, a in chains:
             cls = by_id[src[0].removesuffix("--store")]
             # A write behind a check that rejects bad values stores only checked ones.
-            if guarded(wwalk.guard_repo, steps, cls.cwe):
+            if guarded(wwalk.guard_repo, steps, cls.cwe, foreign=wwalk.guard_foreign):
                 continue
             for w in wwalk.wrote(src[0], sink[2:5]):
                 tainted.setdefault((cls.id, w), (steps, a))
