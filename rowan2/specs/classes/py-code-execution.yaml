@@ -96,26 +96,53 @@ sinks:
       patterns:
         - pattern-either:
             - patterns:
-                - pattern-inside: |
-                    $REPL = $CLS(...)
-                    ...
+                - pattern-either:
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.utilities.PythonREPL(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.utilities.python.PythonREPL(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.tools.PythonREPLTool(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.tools.PythonAstREPLTool(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.tools.python.tool.PythonREPLTool(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = langchain_experimental.tools.python.tool.PythonAstREPLTool(...)
+                        ...
+                    - pattern-inside: |
+                        $REPL = llama_index.tools.code_interpreter.CodeInterpreterToolSpec(...)
+                        ...
                 - pattern-either:
                     - pattern: $REPL.run($CODE, ...)
                     - pattern: $REPL.invoke($CODE, ...)
                     - pattern: $REPL.code_interpreter($CODE, ...)
-            - pattern: $CLS(...).run($CODE, ...)
-            - pattern: $CLS(...).invoke($CODE, ...)
-            - pattern: $CLS(...).code_interpreter($CODE, ...)
-        - metavariable-pattern:
-            metavariable: $CLS
-            pattern-either:
-              - pattern: langchain_experimental.utilities.PythonREPL
-              - pattern: langchain_experimental.utilities.python.PythonREPL
-              - pattern: langchain_experimental.tools.PythonREPLTool
-              - pattern: langchain_experimental.tools.PythonAstREPLTool
-              - pattern: langchain_experimental.tools.python.tool.PythonREPLTool
-              - pattern: langchain_experimental.tools.python.tool.PythonAstREPLTool
-              - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec
+            - pattern: langchain_experimental.utilities.PythonREPL(...).run($CODE, ...)
+            - pattern: langchain_experimental.utilities.PythonREPL(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.utilities.PythonREPL(...).code_interpreter($CODE, ...)
+            - pattern: langchain_experimental.utilities.python.PythonREPL(...).run($CODE, ...)
+            - pattern: langchain_experimental.utilities.python.PythonREPL(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.utilities.python.PythonREPL(...).code_interpreter($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonREPLTool(...).run($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonREPLTool(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonREPLTool(...).code_interpreter($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonAstREPLTool(...).run($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonAstREPLTool(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.tools.PythonAstREPLTool(...).code_interpreter($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonREPLTool(...).run($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonREPLTool(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonREPLTool(...).code_interpreter($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonAstREPLTool(...).run($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonAstREPLTool(...).invoke($CODE, ...)
+            - pattern: langchain_experimental.tools.python.tool.PythonAstREPLTool(...).code_interpreter($CODE, ...)
+            - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec(...).run($CODE, ...)
+            - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec(...).invoke($CODE, ...)
+            - pattern: llama_index.tools.code_interpreter.CodeInterpreterToolSpec(...).code_interpreter($CODE, ...)
         - focus-metavariable: $CODE
 
   - id: sympy-parse

@@ -390,7 +390,7 @@ def _scan_dir(
         if lang in stats:
             data["calls_unresolved"] += stats[lang].calls_unresolved
             data["bounds_hit"] += stats[lang].bounds_hit
-        if lang == "python":
+        if lang == "python" and (use_crossfile or sca):
             data["unmodelled_packages"] = deps.unmodelled_packages(
                 target, by_lang["python"], ruleset
             )

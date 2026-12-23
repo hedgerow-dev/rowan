@@ -119,59 +119,74 @@ sources:
       like a PATCH route) are mocks, so taking them would add false
       positives for almost no recall.
     opengrep:
-      patterns:
-        - pattern-either:
-            - pattern-inside: |
-                @$APP.$METHOD(...)
-                def $HANDLER(..., $PARAM: $TYPE, ...):
-                  ...
-            - pattern-inside: |
-                @$APP.$METHOD(...)
-                async def $HANDLER(..., $PARAM: $TYPE, ...):
-                  ...
-        - metavariable-regex:
-            metavariable: $METHOD
-            regex: ^(get|post|put|patch|delete|api_route)$
-        # A nested `patterns` binds $PARAM and $TYPE again (see
-        # py-fastapi-body-model). A `def` pattern also matches `async def`.
-        # metavariable-pattern finds its pattern anywhere inside $TYPE, so a
-        # bare `str` is checked by regex and only wrapped forms by pattern,
-        # so a `str` dict key does not make `dict[str, int]` a source.
-        - pattern-either:
-            - patterns:
+      pattern-either:
+        - patterns:
+            - pattern-either:
                 - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|api_route)$
+            - pattern: $PARAM
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
                     def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
-                - metavariable-regex:
-                    metavariable: $TYPE
-                    regex: ^(str|bytes)$
-                - pattern: $PARAM
-            - patterns:
                 - pattern-inside: |
-                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                    @$APP.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
-                - metavariable-pattern:
-                    metavariable: $TYPE
-                    patterns:
-                      - pattern-either:
-                          - pattern: Annotated[$T, ...]
-                          - pattern: Optional[$T]
-                          - pattern: Union[$T, None]
-                          - pattern: Union[None, $T]
-                          - pattern: $T | None
-                          - pattern: None | $T
-                          - pattern: list[$T]
-                          - pattern: List[$T]
-                      - metavariable-regex:
-                          metavariable: $T
-                          regex: ^(str|bytes)$
-                - pattern: $PARAM
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
-              ...
-        - pattern-not-inside: |
-            def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
-              ...
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|api_route)$
+            - metavariable-pattern:
+                metavariable: $TYPE
+                patterns:
+                  - pattern-either:
+                      - pattern: Annotated[$T, ...]
+                      - pattern: Optional[$T]
+                      - pattern: Union[$T, None]
+                      - pattern: Union[None, $T]
+                      - pattern: $T | None
+                      - pattern: None | $T
+                      - pattern: list[$T]
+                      - pattern: List[$T]
+                  - metavariable-regex:
+                      metavariable: $T
+                      regex: ^(str|bytes)$
+            - pattern-not-inside: |
+                @$APP.$METHOD(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.$METHOD(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.$METHOD(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.$METHOD(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern: $PARAM
 
   - id: py-starlette-request
     kind: http_input
@@ -444,47 +459,51 @@ sources:
         - pattern-either:
             - pattern-inside: |
                 @$APP.$METHOD(...)
-                def $HANDLER(..., $PARAM: $TYPE, ...):
+                def $HANDLER(..., $PARAM: UploadFile, ...):
                   ...
             - pattern-inside: |
                 @$APP.$METHOD(...)
-                async def $HANDLER(..., $PARAM: $TYPE, ...):
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
                   ...
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        @$APP.$METHOD(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.$METHOD(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                - metavariable-pattern:
+                    metavariable: $TYPE
+                    pattern-either:
+                      - pattern: Annotated[UploadFile, ...]
+                      - pattern: Optional[UploadFile]
+                      - pattern: Union[UploadFile, None]
+                      - pattern: Union[None, UploadFile]
+                      - pattern: UploadFile | None
+                      - pattern: None | UploadFile
+                      - pattern: list[UploadFile]
+                      - pattern: List[UploadFile]
+                      - pattern: Annotated[Optional[UploadFile], ...]
+                      - pattern: Annotated[UploadFile | None, ...]
+                      - pattern: Annotated[list[UploadFile], ...]
+                      - pattern: Annotated[List[UploadFile], ...]
+                      - pattern: Optional[list[UploadFile]]
+                      - pattern: Optional[List[UploadFile]]
         - metavariable-regex:
             metavariable: $METHOD
             regex: ^(get|post|put|patch|delete|api_route)$
-        - pattern-either:
-            - patterns:
-                - pattern-inside: |
-                    def $HANDLER(..., $PARAM: $TYPE, ...):
-                      ...
-                - metavariable-regex:
-                    metavariable: $TYPE
-                    regex: ^UploadFile$
-                - pattern: $PARAM
-            - patterns:
-                - pattern-inside: |
-                    def $HANDLER(..., $PARAM: $TYPE, ...):
-                      ...
-                - metavariable-pattern:
-                    metavariable: $TYPE
-                    patterns:
-                      - pattern-either:
-                          - pattern: Annotated[$T, ...]
-                          - pattern: Optional[$T]
-                          - pattern: Union[$T, None]
-                          - pattern: Union[None, $T]
-                          - pattern: $T | None
-                          - pattern: None | $T
-                          - pattern: list[$T]
-                          - pattern: List[$T]
-                      - metavariable-regex:
-                          metavariable: $T
-                          regex: ^UploadFile$
-                - pattern: $PARAM
         - pattern-not-inside: |
+            @$APP.$METHOD(...)
             def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
               ...
+        - pattern-not-inside: |
+            @$APP.$METHOD(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern: $PARAM
 
   - id: py-http-server-handler
     kind: http_input
@@ -544,10 +563,16 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
+                class $MODEL(..., pydantic.BaseModel, ...):
+                  ...
+                ...
                 @$APP.$METHOD(...)
                 def $HANDLER(..., $PARAM: $TYPE, ...):
                   ...
             - pattern-inside: |
+                class $MODEL(..., pydantic.BaseModel, ...):
+                  ...
+                ...
                 @$APP.$METHOD(...)
                 async def $HANDLER(..., $PARAM: $TYPE, ...):
                   ...
@@ -555,10 +580,20 @@ sources:
             metavariable: $METHOD
             regex: ^(get|post|put|patch|delete|api_route)$
         - pattern-not-inside: |
+            @$APP.$METHOD(...)
             def $HANDLER(..., $PARAM: $TYPE = Depends(...), ...):
               ...
         - pattern-not-inside: |
+            @$APP.$METHOD(...)
+            async def $HANDLER(..., $PARAM: $TYPE = Depends(...), ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.$METHOD(...)
             def $HANDLER(..., $PARAM: $TYPE = Security(...), ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.$METHOD(...)
+            async def $HANDLER(..., $PARAM: $TYPE = Security(...), ...):
               ...
         - metavariable-pattern:
             metavariable: $TYPE
@@ -566,25 +601,69 @@ sources:
               - pattern: $MODEL
               - pattern: Optional[$MODEL]
               - pattern: $MODEL | None
-        - pattern-inside: |
-            class $MODEL(..., $BASE, ...):
-              ...
-            ...
-        - metavariable-pattern:
-            metavariable: $BASE
-            pattern: pydantic.BaseModel
         # Opengrep evaluates a nested `patterns` on its own, so each branch
         # binds $PARAM and $TYPE again for its negative patterns.
         - pattern-either:
             - patterns:
                 - pattern-inside: |
+                    @$APP.$METHOD(...)
                     def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
                 - pattern: $PARAM
                 - pattern-not-inside: $PARAM.$FIELD
             - patterns:
                 - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern: $PARAM
+                - pattern-not-inside: $PARAM.$FIELD
+            - patterns:
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
                     def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern: $PARAM.$FIELD
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: int
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: int = ...
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: float
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: float = ...
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: bool
+                      ...
+                    ...
+                - pattern-not-inside: |
+                    class $TYPE(...):
+                      ...
+                      $FIELD: bool = ...
+                      ...
+                    ...
+            - patterns:
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
                 - pattern: $PARAM.$FIELD
                 - pattern-not-inside: |
@@ -691,34 +770,35 @@ sources:
       two names as different variables.
     opengrep:
       patterns:
-        - pattern-either:
-            - pattern-inside: |
-                import gradio
-                ...
-            - pattern-inside: |
-                from gradio import $NAME
-                ...
-        - pattern-inside: |
-            def $F(..., $PARAM, ...):
-              ...
-        # A parameter fed from gr.State holds a server-side session value.
-        - pattern-not-inside: |
-            def $F(..., $PARAM: gradio.State, ...):
-              ...
-        - pattern-not-inside: |
-            def $F(..., $PARAM=gradio.State(...), ...):
-              ...
-        # Each wiring form checks the name it binds: $UI or $EVENT.
+        # Each wiring form nests the gradio import so non-gradio files skip immediately.
         - pattern-either:
             - patterns:
                 - pattern-either:
                     - pattern-inside: |
-                        def $F(...):
+                        import gradio
+                        ...
+                        def $F(..., $PARAM, ...):
                           ...
                         ...
                         <... gradio.$UI($F, ...) ...>
                     - pattern-inside: |
-                        def $F(...):
+                        import gradio
+                        ...
+                        def $F(..., $PARAM, ...):
+                          ...
+                        ...
+                        <... gradio.$UI(..., fn=$F, ...) ...>
+                    - pattern-inside: |
+                        from gradio import $NAME
+                        ...
+                        def $F(..., $PARAM, ...):
+                          ...
+                        ...
+                        <... gradio.$UI($F, ...) ...>
+                    - pattern-inside: |
+                        from gradio import $NAME
+                        ...
+                        def $F(..., $PARAM, ...):
                           ...
                         ...
                         <... gradio.$UI(..., fn=$F, ...) ...>
@@ -728,18 +808,43 @@ sources:
             - patterns:
                 - pattern-either:
                     - pattern-inside: |
-                        def $F(...):
+                        import gradio
+                        ...
+                        def $F(..., $PARAM, ...):
                           ...
                         ...
                         <... $COMPONENT.$EVENT($F, ...) ...>
                     - pattern-inside: |
-                        def $F(...):
+                        import gradio
+                        ...
+                        def $F(..., $PARAM, ...):
+                          ...
+                        ...
+                        <... $COMPONENT.$EVENT(..., fn=$F, ...) ...>
+                    - pattern-inside: |
+                        from gradio import $NAME
+                        ...
+                        def $F(..., $PARAM, ...):
+                          ...
+                        ...
+                        <... $COMPONENT.$EVENT($F, ...) ...>
+                    - pattern-inside: |
+                        from gradio import $NAME
+                        ...
+                        def $F(..., $PARAM, ...):
                           ...
                         ...
                         <... $COMPONENT.$EVENT(..., fn=$F, ...) ...>
                 - metavariable-regex:
                     metavariable: $EVENT
                     regex: ^(click|submit|change|input|upload|select|release|then|success)$
+        # A parameter fed from gr.State holds a server-side session value.
+        - pattern-not-inside: |
+            def $F(..., $PARAM: gradio.State, ...):
+              ...
+        - pattern-not-inside: |
+            def $F(..., $PARAM=gradio.State(...), ...):
+              ...
         - pattern: $PARAM
 
   - id: py-streamlit-widget

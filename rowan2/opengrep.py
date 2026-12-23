@@ -89,7 +89,7 @@ ARGV_BYTES = 100_000
 # Files per in-file run, too: a run that hits the time limit loses all of its files, so a
 # whole repo in one run went unanalyzed for one slow stretch. Each run costs a few seconds
 # of startup from the same time limit, so the cap is not lower.
-MAX_BATCH_FILES = 500
+MAX_BATCH_FILES = 200
 MAX_TARGET_BYTES = 1_000_000
 # A Python file whose syntax tree nests deeper is not analyzed (_too_deep).
 MAX_AST_DEPTH = 200

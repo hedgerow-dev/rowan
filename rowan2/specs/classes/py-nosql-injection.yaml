@@ -48,17 +48,32 @@ sinks:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                import $MOD
+                import pymongo
                 ...
             - pattern-inside: |
-                from $MOD import $NAME
+                import motor
                 ...
             - pattern-inside: |
-                from $MOD.$SUB import $NAME
+                import bson
                 ...
-        - metavariable-regex:
-            metavariable: $MOD
-            regex: ^(pymongo|motor|bson)$
+            - pattern-inside: |
+                from pymongo import $NAME
+                ...
+            - pattern-inside: |
+                from pymongo.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from motor import $NAME
+                ...
+            - pattern-inside: |
+                from motor.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from bson import $NAME
+                ...
+            - pattern-inside: |
+                from bson.$SUB import $NAME
+                ...
         - pattern-either:
             - pattern: $COLL.$METHOD($FILTER, ...)
             - pattern: $COLL.$METHOD(..., filter=$FILTER, ...)
@@ -85,17 +100,32 @@ sinks:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                import $MOD
+                import pymongo
                 ...
             - pattern-inside: |
-                from $MOD import $NAME
+                import motor
                 ...
             - pattern-inside: |
-                from $MOD.$SUB import $NAME
+                import bson
                 ...
-        - metavariable-regex:
-            metavariable: $MOD
-            regex: ^(pymongo|motor|bson)$
+            - pattern-inside: |
+                from pymongo import $NAME
+                ...
+            - pattern-inside: |
+                from pymongo.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from motor import $NAME
+                ...
+            - pattern-inside: |
+                from motor.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from bson import $NAME
+                ...
+            - pattern-inside: |
+                from bson.$SUB import $NAME
+                ...
         - pattern-either:
             - patterns:
                 - pattern-either:

@@ -137,22 +137,45 @@ sinks:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                $CLIENT = $CTOR(...)
+                $CLIENT = openai.OpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AsyncOpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AzureOpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AsyncAzureOpenAI(...)
                 ...
             - pattern-inside: |
                 class $CLASS(...):
                   ...
                   def $INIT(...):
                     ...
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = openai.OpenAI(...)
                   ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: openai.OpenAI
-              - pattern: openai.AsyncOpenAI
-              - pattern: openai.AzureOpenAI
-              - pattern: openai.AsyncAzureOpenAI
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AsyncOpenAI(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AzureOpenAI(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AsyncAzureOpenAI(...)
+                  ...
         - pattern-either:
             - pattern: $CLIENT.responses.create(..., input=$IN, ...)
         - focus-metavariable: $IN
@@ -167,22 +190,45 @@ sinks:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                $CLIENT = $CTOR(...)
+                $CLIENT = anthropic.Anthropic(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.AsyncAnthropic(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.Client(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.AsyncClient(...)
                 ...
             - pattern-inside: |
                 class $CLASS(...):
                   ...
                   def $INIT(...):
                     ...
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = anthropic.Anthropic(...)
                   ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: anthropic.Anthropic
-              - pattern: anthropic.AsyncAnthropic
-              - pattern: anthropic.Client
-              - pattern: anthropic.AsyncClient
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.AsyncAnthropic(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.Client(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.AsyncClient(...)
+                  ...
         - pattern-either:
             - pattern: $CLIENT.messages.stream(..., messages=$IN, ...)
             - pattern: $CLIENT.beta.messages.stream(..., messages=$IN, ...)
@@ -221,20 +267,25 @@ sinks:
         - patterns:
             - pattern-either:
                 - pattern-inside: |
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = ollama.Client(...)
+                    ...
+                - pattern-inside: |
+                    $CLIENT = ollama.AsyncClient(...)
                     ...
                 - pattern-inside: |
                     class $CLASS(...):
                       ...
                       def $INIT(...):
                         ...
-                        $CLIENT = $CTOR(...)
+                        $CLIENT = ollama.Client(...)
                       ...
-            - metavariable-pattern:
-                metavariable: $CTOR
-                pattern-either:
-                  - pattern: ollama.Client
-                  - pattern: ollama.AsyncClient
+                - pattern-inside: |
+                    class $CLASS(...):
+                      ...
+                      def $INIT(...):
+                        ...
+                        $CLIENT = ollama.AsyncClient(...)
+                      ...
             - pattern-either:
                 - pattern: $CLIENT.chat(..., messages=$IN, ...)
                 - pattern: $CLIENT.chat($MODEL, $IN, ...)

@@ -52,20 +52,21 @@ sinks:
       patterns:
         - pattern-either:
             - patterns:
-                - pattern-inside: |
-                    $P = $PARSER
-                    ...
+                - pattern-either:
+                    - pattern-inside: |
+                        $P = lxml.etree.XMLParser(..., resolve_entities=True, ...)
+                        ...
+                    - pattern-inside: |
+                        $P = lxml.etree.XMLParser(..., no_network=False, ...)
+                        ...
                 - pattern-either:
                     - pattern: lxml.etree.$FUNC($XML, $P, ...)
                     - pattern: lxml.etree.$FUNC($XML, ..., parser=$P, ...)
                     - pattern: $P.feed($XML)
-            - pattern: lxml.etree.$FUNC($XML, $PARSER, ...)
-            - pattern: lxml.etree.$FUNC($XML, ..., parser=$PARSER, ...)
-        - metavariable-pattern:
-            metavariable: $PARSER
-            pattern-either:
-              - pattern: lxml.etree.XMLParser(..., resolve_entities=True, ...)
-              - pattern: lxml.etree.XMLParser(..., no_network=False, ...)
+            - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., resolve_entities=True, ...), ...)
+            - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., no_network=False, ...), ...)
+            - pattern: lxml.etree.$FUNC($XML, ..., parser=lxml.etree.XMLParser(..., resolve_entities=True, ...), ...)
+            - pattern: lxml.etree.$FUNC($XML, ..., parser=lxml.etree.XMLParser(..., no_network=False, ...), ...)
         - focus-metavariable: $XML
 
   - id: lxml-iterparse-unsafe-options
