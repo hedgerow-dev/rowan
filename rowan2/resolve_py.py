@@ -45,7 +45,7 @@ import sys
 import sysconfig
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import astuple, dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -116,8 +116,29 @@ def _lines(text: str) -> list[str]:
 def _cols(lines: list[str], line: int, col_bytes: int) -> tuple[int, int]:
     """ast's UTF-8 byte column -> (character column, LSP UTF-16 column)."""
     text = lines[line - 1] if 0 < line <= len(lines) else ""
+    if col_bytes >= 0 and text.isascii():
+        c = col_bytes if col_bytes <= len(text) else len(text)
+        return c, c
     prefix = text.encode("utf-8")[:col_bytes].decode("utf-8", errors="replace")
     return len(prefix), len(prefix.encode("utf-16-le")) // 2
+
+
+def _iter_stmts(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield every statement nested inside body without descending into expressions."""
+    stack: list[ast.stmt] = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        yield node
+        for sub in getattr(node, "cases", ()):
+            if sub.body:
+                stack.extend(reversed(sub.body))
+        for sub in getattr(node, "handlers", ()):
+            if sub.body:
+                stack.extend(reversed(sub.body))
+        for fld in ("finalbody", "orelse", "body"):
+            children = getattr(node, fld, None)
+            if isinstance(children, list) and children:
+                stack.extend(reversed(children))
 
 
 def _module_name(rel: Path) -> str:
@@ -157,7 +178,7 @@ class _Source:
         opengrep.read_source); such a file has no tree, as if it did not parse."""
         self.path, self.module, self.is_package = path, module, is_package
         text = "" if data is None else data.decode("utf-8", errors="replace")
-        self.lines = _lines(text)
+        self.lines: list[str] | None = _lines(text)
         self.tree: ast.Module | None = None if data is None else opengrep.parse_python(text)
         # (line, utf16 col) of a name token -> ("def", qualname, line), or for `x = y`
         # ("alias", line, col16, name) of y
@@ -180,13 +201,17 @@ class _Source:
         if self.tree is not None:
             self._walk(self.tree.body, "")
             self._registrations(self.tree.body)
-            for node in ast.walk(self.tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    end = node.end_lineno or node.lineno
-                    self.import_lines.update(range(node.lineno, end + 1))
-                    for a in node.names:
-                        if a.asname:
-                            self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
+
+    def get_lines(self) -> list[str]:
+        if self.lines is not None:
+            return self.lines
+        try:
+            text = self.path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            self.lines = []
+            return self.lines
+        self.lines = _lines(text)
+        return self.lines
 
     def _registrations(self, body: list[ast.stmt]) -> None:
         """Fill registrars and decorated from the module's top level."""
@@ -199,28 +224,27 @@ class _Source:
         for node in body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            # the function handed to it is a parameter of it or of a function inside it;
-            # storing anything else (`CACHE[k] = fn(*a)`) does not register the function
-            params = {
-                a.arg
-                for f in ast.walk(node)
-                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
-                for a in [*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs]
-            }
-            for n in ast.walk(node):
-                if not (
-                    isinstance(n, ast.Assign)
-                    and isinstance(n.value, ast.Name)
-                    and n.value.id in params
-                ):
-                    continue
-                for t in n.targets:
-                    if (
-                        isinstance(t, ast.Subscript)
-                        and isinstance(t.value, ast.Name)
-                        and t.value.id in names
-                    ):
-                        self.registrars.setdefault(node.name, t.value.id)
+            if names:
+                # the function handed to it is a parameter of it or of a function inside it;
+                # storing anything else (`CACHE[k] = fn(*a)`) does not register the function
+                params: set[str] = set()
+                candidates: list[tuple[str, str]] = []
+                for n in _iter_stmts([node]):
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for a in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs):
+                            params.add(a.arg)
+                    elif isinstance(n, ast.Assign) and isinstance(n.value, ast.Name):
+                        for t in n.targets:
+                            if (
+                                isinstance(t, ast.Subscript)
+                                and isinstance(t.value, ast.Name)
+                                and t.value.id in names
+                            ):
+                                candidates.append((t.value.id, n.value.id))
+                for target_id, value_id in candidates:
+                    if value_id in params:
+                        self.registrars.setdefault(node.name, target_id)
+                        break
             decorators = []
             for d in node.decorator_list:
                 dotted = _dotted(d.func if isinstance(d, ast.Call) else d)
@@ -230,7 +254,7 @@ class _Source:
                 self.decorated.append((decorators, ("def", node.name, node.lineno)))
 
     def _token(self, line: int, col_bytes: int) -> tuple[int, int]:
-        return line, _cols(self.lines, line, col_bytes)[1]
+        return line, _cols(self.get_lines(), line, col_bytes)[1]
 
     def _bind(self, prefix: str, name: str, entry: tuple) -> None:
         if not prefix:
@@ -296,13 +320,20 @@ class _Source:
                 if len(targets) == 1 and isinstance(targets[0], ast.Name) and named:
                     self.tables[targets[0].id] = named
             elif isinstance(node, ast.ImportFrom):
+                end = node.end_lineno or node.lineno
+                self.import_lines.update(range(node.lineno, end + 1))
                 base = self._import_base(node)
                 for a in node.names:
+                    if a.asname:
+                        self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
                     if a.name != "*":
                         self._bind(prefix, a.asname or a.name, ("import", base, a.name))
             elif isinstance(node, ast.Import):
+                end = node.end_lineno or node.lineno
+                self.import_lines.update(range(node.lineno, end + 1))
                 for a in node.names:
                     if a.asname:
+                        self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
                         self._bind(prefix, a.asname, ("module", a.name))
                     else:
                         top = a.name.split(".")[0]
@@ -337,7 +368,7 @@ def _attr_col(node: ast.Attribute) -> int:
     return (node.end_col_offset or 0) - len(node.attr.encode("utf-8"))
 
 
-@dataclass
+@dataclass(slots=True)
 class _Site:
     caller: str
     src: _Source
@@ -362,16 +393,24 @@ def _table_of(node: ast.expr) -> list[str] | None:
 def _local_tables(body: list[ast.stmt]) -> dict[str, list[str]]:
     """Names a function assigns from a dict lookup, `fn = T.get(k)`, outside nested defs."""
     out: dict[str, list[str]] = {}
-    todo: list[ast.AST] = list(body)
+    todo: list[ast.stmt] = list(body)
     while todo:
         node = todo.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             t, table = node.targets[0], _table_of(node.value)
             if isinstance(t, ast.Name) and table:
                 out[t.id] = table
-        todo.extend(ast.iter_child_nodes(node))
+            continue
+        for fld in ("body", "orelse", "finalbody"):
+            children = getattr(node, fld, None)
+            if isinstance(children, list):
+                todo.extend(children)
+        for sub in getattr(node, "handlers", ()):
+            todo.extend(sub.body)
+        for sub in getattr(node, "cases", ()):
+            todo.extend(sub.body)
     return out
 
 
@@ -380,7 +419,9 @@ class _Sites(ast.NodeVisitor):
 
     def __init__(self, src: _Source):
         self.src = src
+        self.lines = src.get_lines()
         self.stack: list[tuple[str, bool]] = []  # (name, is_function)
+        self.caller_stack: list[str] = []  # qualified name of each enclosing function
         self.out: list[_Site] = []
         self.locals: list[dict[str, list[str]]] = []  # each function's _local_tables
 
@@ -403,23 +444,23 @@ class _Sites(ast.NodeVisitor):
         self.stack.append((name, is_function))
         if is_function:
             self.locals.append(_local_tables(body))
+            self.caller_stack.append(_qualify(self.src.module, ".".join(n for n, _ in self.stack)))
         for s in body:
             self.visit(s)
         if is_function:
+            self.caller_stack.pop()
             self.locals.pop()
         self.stack.pop()
 
     def visit_Call(self, node: ast.Call) -> None:
-        funcs = [i for i, (_, is_fn) in enumerate(self.stack) if is_fn]
-        if funcs:
-            caller = ".".join(n for n, _ in self.stack[: funcs[-1] + 1])
+        if self.caller_stack:
+            caller = self.caller_stack[-1]
             f = node.func
             if isinstance(f, ast.Attribute):
                 line, col_bytes = f.end_lineno or f.lineno, _attr_col(f)
             else:
                 line, col_bytes = f.lineno, f.col_offset
-            col, col16 = _cols(self.src.lines, line, col_bytes)
-            caller = _qualify(self.src.module, caller)
+            col, col16 = _cols(self.lines, line, col_bytes)
             token = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
             dispatch = isinstance(f, ast.Attribute) and not (
                 isinstance(f.value, ast.Call)
@@ -439,7 +480,7 @@ class _Sites(ast.NodeVisitor):
                     name = target.attr
                 else:
                     line, col_bytes, name = target.lineno, target.col_offset, target.id
-                col, col16 = _cols(self.src.lines, line, col_bytes)
+                col, col16 = _cols(self.lines, line, col_bytes)
                 dispatch = isinstance(target, ast.Attribute)
                 self.out.append(
                     _Site(caller, self.src, line, col, col16, name, _dotted(target), dispatch)
@@ -502,9 +543,10 @@ class _Repo:
                 visitor = _Sites(src)
                 visitor.visit(src.tree)
                 self.sites += visitor.out
-                # The syntax trees are most of the memory on a large repo, and nothing
-                # reads them once the calls are found.
+                # The syntax trees and split source lines are most of the memory on a
+                # large repo; lines reload lazily in _named only for queried targets.
                 src.tree = None
+            src.lines = None
         self.external: dict[Path, _Source | None] = {}
         self.suffixes: dict[str, list[str]] | None = None  # built when a loose lookup asks
         # (module, dict name) -> functions a registering decorator stores in that dict,
@@ -1187,15 +1229,17 @@ def _named(repo: _Repo, locs: list[dict], names: set[str]) -> list[dict]:
     for loc in locs:
         src, _ = repo.source_at(_path(loc))
         start, end = loc["range"]["start"], loc["range"]["end"]
+        if src is None:
+            continue
+        lines = src.get_lines()
         if (
-            src is None
-            or start["line"] != end["line"]
-            or not (0 <= start["line"] < len(src.lines))
+            start["line"] != end["line"]
+            or not (0 <= start["line"] < len(lines))
             or start["character"] < 0
             or end["character"] < start["character"]
         ):
             continue
-        text = src.lines[start["line"]].encode("utf-16-le")
+        text = lines[start["line"]].encode("utf-16-le")
         name = text[2 * start["character"] : 2 * end["character"]].decode("utf-16-le", "replace")
         if name in names:
             out.append(loc)
