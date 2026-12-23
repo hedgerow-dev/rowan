@@ -910,7 +910,12 @@ class _Hit:
     steps: tuple[FlowStep, ...]
 
 
-def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int):
+_RUN_JOBS = threading.local()
+
+
+def _run(
+    binary: str, root: Path, files: list[str], rules: list[dict], timeout: int, jobs: int = 1
+):
     """(taint hits, real source spans -> kinds) for these rules, or None when a run timed
     out or failed (opengrep.OpengrepRunError).
     The files go in batches that fit on a command line (opengrep._batches), all within
@@ -919,31 +924,36 @@ def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: 
     so a file's answer does not depend on the others run with it."""
     text = yaml.dump({"rules": rules}, Dumper=_NoAliasDumper, sort_keys=True, width=1000)
     saved = _ANSWERS.get(root)
-    if saved is None:
-        return _run_opengrep(binary, root, files, text, timeout)
-    keys = saved.file_keys(binary, files, text)
-    hits: list[_Hit] = []
-    kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
-    misses = []
-    for rel in files:
-        got = saved.get(keys[rel]) if keys[rel] else None
-        if got is None:
-            misses.append(rel)
-        else:
+    prev_jobs = getattr(_RUN_JOBS, "value", 1)
+    _RUN_JOBS.value = jobs
+    try:
+        if saved is None:
+            return _run_opengrep(binary, root, files, text, timeout)
+        keys = saved.file_keys(binary, files, text)
+        hits: list[_Hit] = []
+        kinds: dict[tuple[str, int, int], set[SourceKind]] = {}
+        misses = []
+        for rel in files:
+            got = saved.get(keys[rel]) if keys[rel] else None
+            if got is None:
+                misses.append(rel)
+            else:
+                hits += got[0]
+                for at, ks in got[1].items():
+                    kinds.setdefault(at, set()).update(ks)
+        if misses:
+            got = _run_opengrep(binary, root, misses, text, timeout)
+            if got is None:
+                return None
+            for rel in misses:
+                if keys[rel]:
+                    saved.put(keys[rel], _file_answer(got, rel))
             hits += got[0]
             for at, ks in got[1].items():
                 kinds.setdefault(at, set()).update(ks)
-    if misses:
-        got = _run_opengrep(binary, root, misses, text, timeout)
-        if got is None:
-            return None
-        for rel in misses:
-            if keys[rel]:
-                saved.put(keys[rel], _file_answer(got, rel))
-        hits += got[0]
-        for at, ks in got[1].items():
-            kinds.setdefault(at, set()).update(ks)
-    return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
+        return sorted(hits, key=lambda h: (h.cls, h.sink, h.origin)), kinds
+    finally:
+        _RUN_JOBS.value = prev_jobs
 
 
 def _file_answer(answer, rel: str):
@@ -956,6 +966,7 @@ def _file_answer(answer, rel: str):
 
 
 def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout: int):
+    jobs = getattr(_RUN_JOBS, "value", 1)
     results = []
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="rowan2_xf_") as tmp:
@@ -964,9 +975,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
         for batch in opengrep._batches(files):
             left = deadline - time.monotonic()
             try:
-                # One core each: PARALLEL_RUNS of these go at once, so --jobs bounds
-                # the cores as well as the runs.
-                out = opengrep._run(binary, rules_file, root, batch, left, 1) if left > 0 else None
+                out = opengrep._run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
             except (subprocess.TimeoutExpired, opengrep.OpengrepRunError):
                 out = None
             if out is None:
@@ -2744,8 +2753,8 @@ class _Walk:
             if sources
         ]
 
-    def ask(self, files: list[str], rules: list[dict]) -> list[_Hit] | None:
-        got = self.ask_one(files, rules)
+    def ask(self, files: list[str], rules: list[dict], *, jobs: int = 1) -> list[_Hit] | None:
+        got = self.ask_one(files, rules, jobs=jobs)
         if got is None:
             return None
         hits, kinds = got
@@ -2753,11 +2762,11 @@ class _Walk:
             self.kinds.setdefault(at, set()).update(k)
         return hits
 
-    def ask_one(self, files: list[str], rules: list[dict]):
+    def ask_one(self, files: list[str], rules: list[dict], *, jobs: int = 1):
         """_run, once a slot is free. A run that times out or fails is counted
         (counting_timeouts)."""
         with _SLOTS:
-            got = _run(self.binary, self.root, files, rules, self.timeout)
+            got = _run(self.binary, self.root, files, rules, self.timeout, jobs=jobs)
         if got is None:
             with _TIMED_OUT_LOCK:
                 counts = _TIMED_OUT.get(Path(self.root).resolve())
@@ -2815,7 +2824,14 @@ class _Walk:
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
         if not files:
             return []
-        if self.ask(files, _kind_rules(self.ruleset, kinds, self.language)) is None:
+        if (
+            self.ask(
+                files,
+                _kind_rules(self.ruleset, kinds, self.language),
+                jobs=PARALLEL_RUNS,
+            )
+            is None
+        ):
             self.bounded.add(("source search",))
             return []
         if self.language == "python":

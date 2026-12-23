@@ -62,6 +62,53 @@ def test_batches_hold_at_most_max_files():
     assert opengrep._batches(files) == [files]  # cross-file runs: no file cap
 
 
+def test_set_file_timeout_and_crossfile_search_jobs(tmp_path, monkeypatch):
+    import json
+
+    from rowan2 import crossfile
+    from rowan2.rules import load_rules
+
+    captured_args = []
+    fake = tmp_path / "fake-opengrep"
+    capture = tmp_path / "args.json"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(capture)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        "print(json.dumps({'results': [], 'errors': [], 'paths': {'scanned': [], 'skipped': []}}))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    rules_file = tmp_path / "rules.yaml"
+    rules_file.write_text("rules: []", encoding="utf-8")
+
+    try:
+        opengrep.set_file_timeout(15)
+        opengrep._run(str(fake), rules_file, tmp_path, ["a.py"], timeout=5, jobs=2)
+        argv = json.loads(capture.read_text(encoding="utf-8"))
+        assert argv[argv.index("--timeout") + 1] == "15"
+        assert argv[argv.index("--timeout-threshold") + 1] == "3"
+        assert argv[argv.index("-j") + 1] == "2"
+
+        (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+        seen_jobs = []
+        monkeypatch.setattr(opengrep, "find_opengrep", lambda: str(fake))
+        monkeypatch.setattr(crossfile, "PARALLEL_RUNS", 3)
+        real_run = opengrep._run
+
+        def spy_run(binary, rf, root, files, timeout, jobs):
+            seen_jobs.append(jobs)
+            captured_args.append(files)
+            return real_run(binary, rf, root, files, timeout, jobs)
+
+        monkeypatch.setattr(opengrep, "_run", spy_run)
+        walk = crossfile._Walk(tmp_path, load_rules(), [], set(), 10)
+        walk.search()
+        assert seen_jobs == [3]
+    finally:
+        opengrep.set_file_timeout(0)
+
+
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_a_timed_out_batch_loses_only_its_own_files(tmp_path, monkeypatch):
     from rowan2.rules import load_rules

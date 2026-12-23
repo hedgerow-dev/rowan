@@ -327,3 +327,26 @@ def test_timeout_option_reaches_the_scan(tmp_path, monkeypatch):
         assert _run("scan", str(tmp_path), *args).exit_code == 0
     assert seen == [600, 2400]
     assert _run("scan", str(tmp_path), "--timeout", "0").exit_code == 2
+
+
+def test_no_crossfile_and_file_timeout_options(tmp_path, monkeypatch):
+    from rowan2 import opengrep
+
+    try:
+        assert _run("scan", str(tmp_path), "--file-timeout", "-1").exit_code == 2
+        if opengrep.find_opengrep() is None:
+            pytest.skip("Opengrep not found")
+        (tmp_path / "app.py").write_text(
+            "import subprocess\nfrom flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/run')\n"
+            "def run():\n"
+            "    subprocess.run(request.args['cmd'], shell=True)\n",
+            encoding="utf-8",
+        )
+        res = _run("scan", str(tmp_path), "--no-crossfile", "--file-timeout", "15", "--no-cache")
+        assert res.exit_code == 0, res.output
+        assert "Cross-file analysis disabled (--no-crossfile)" in res.output
+        assert opengrep._FILE_TIMEOUT == 15
+    finally:
+        opengrep.set_file_timeout(0)

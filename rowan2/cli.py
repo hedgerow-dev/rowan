@@ -236,6 +236,21 @@ Exit codes: 0 scan finished, 1 a --fail-on match, 2 error or no file analyzed.""
     show_default=True,
     help="Time limit for each analysis pass. Raise it for a large repo on a slow machine.",
 )
+@click.option(
+    "--file-timeout",
+    type=click.IntRange(min=0),
+    metavar="SECONDS",
+    default=0,
+    show_default=True,
+    help="Per-file Opengrep time limit in seconds (0 disables it).",
+)
+@click.option(
+    "--crossfile/--no-crossfile",
+    "use_crossfile",
+    default=True,
+    help="Follow taint across function calls and files (on by default). "
+    "--no-crossfile runs in-file, model, and dependency checks only.",
+)
 @click.option("--no-cache", is_flag=True, help="Ignore saved results and redo everything.")
 def scan(
     path: Path,
@@ -246,6 +261,8 @@ def scan(
     no_cache: bool,
     jobs: int,
     timeout: int,
+    file_timeout: int,
+    use_crossfile: bool,
     base: str | None,
     sca: bool,
     authz: bool,
@@ -254,6 +271,7 @@ def scan(
 ):
     """Scan a folder (or one file) for security problems."""
     crossfile.set_parallel_runs(jobs)
+    opengrep.set_file_timeout(file_timeout)
     changes = None
     if base is not None:
         try:
@@ -270,6 +288,8 @@ def scan(
             sca=sca,
             authz=authz,
             exclude=exclude,
+            use_crossfile=use_crossfile,
+            file_timeout=file_timeout,
         )
     except (opengrep.OpengrepError, ValueError) as exc:
         _fail(str(exc))
@@ -282,6 +302,10 @@ def scan(
     notes = []
     if exclude:
         notes.append(f"Excluded by --exclude: {', '.join(exclude)}")
+    if not use_crossfile:
+        notes.append(
+            "Cross-file analysis disabled (--no-crossfile): in-file, model, and dependency checks only"
+        )
     if not sca and "dependencies" in result.coverage:
         notes.append("dependencies not checked for known CVEs; --sca checks them on osv.dev")
     if changes is not None:

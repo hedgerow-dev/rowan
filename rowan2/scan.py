@@ -40,6 +40,8 @@ def scan(
     jobs: int | None = None,
     suppressed: list[Finding] | None = None,
     exclude: tuple[str, ...] = (),
+    use_crossfile: bool = True,
+    file_timeout: int | None = None,
 ) -> ScanResult:
     """Scan a file or directory. `python` is the project's interpreter, so the resolver
     sees its installed dependencies. A single file has no other files to follow calls
@@ -49,14 +51,42 @@ def scan(
     only, since it needs the route table. `jobs` sets the parallel Opengrep runs when given. A
     `suppressed` list gets the findings the guard check dropped (rowan2.mcp_server
     re-checks them when only a guard changed). `exclude` globs leave paths out of the
-    scan (opengrep.is_excluded), as if they were not there."""
+    scan (opengrep.is_excluded), as if they were not there. `use_crossfile` turns off
+    cross-file call resolution when False. `file_timeout` sets Opengrep's per-file
+    timeout in seconds when given."""
     with opengrep.excluding(exclude):
-        return _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed)
+        return _scan(
+            path,
+            ruleset,
+            python,
+            timeout,
+            cache,
+            sca,
+            authz,
+            jobs,
+            suppressed,
+            use_crossfile,
+            file_timeout,
+        )
 
 
-def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -> ScanResult:
+def _scan(
+    path,
+    ruleset,
+    python,
+    timeout,
+    cache,
+    sca,
+    authz,
+    jobs,
+    suppressed,
+    use_crossfile=True,
+    file_timeout=None,
+) -> ScanResult:
     if jobs is not None:
         crossfile.set_parallel_runs(jobs)
+    if file_timeout is not None:
+        opengrep.set_file_timeout(file_timeout)
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
@@ -90,7 +120,18 @@ def _scan(path, ruleset, python, timeout, cache, sca, authz, jobs, suppressed) -
     # The cross-file layer's Opengrep runs reuse an earlier scan's answers when nothing
     # they depend on changed (crossfile.Answers).
     with crossfile.saved_answers(target, cache), crossfile.counting_timeouts(target) as timed:
-        result = _scan_dir(path, target, ruleset, python, timeout, cache, sca, authz, suppressed)
+        result = _scan_dir(
+            path,
+            target,
+            ruleset,
+            python,
+            timeout,
+            cache,
+            sca,
+            authz,
+            suppressed,
+            use_crossfile=use_crossfile,
+        )
     return _with_timeouts(result, timed)
 
 
@@ -239,6 +280,7 @@ def _scan_dir(
     sca: bool,
     authz: bool,
     suppressed: list[Finding] | None,
+    use_crossfile: bool = True,
 ) -> ScanResult:
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
@@ -252,35 +294,39 @@ def _scan_dir(
     }
     ts_tables: dict[str, dict] = {}
     ts_edges = None
-    if any(by_lang[lang] for lang in TS_LANGUAGES):
-        try:
-            ts_edges, ts_tables = resolve_ts.resolve_calls(target, cache=cache)
-        except resolve_ts.ResolverError:
-            for lang in TS_LANGUAGES:
-                gaps[lang] = crossfile.count_calls(target, by_lang[lang])
-    # Only the calls the walks can follow are resolved (crossfile.demand). TypeScript
-    # goes first: Python reads back what its clients send (crossfile._second_order).
     resolver = search = None
-    try:
-        resolver = Resolver(target, python, cache)
+    py_edges = None
+    go_edges: list = []
+    go_tables: dict[str, dict] = {}
+    if use_crossfile:
+        if any(by_lang[lang] for lang in TS_LANGUAGES):
+            try:
+                ts_edges, ts_tables = resolve_ts.resolve_calls(target, cache=cache)
+            except resolve_ts.ResolverError:
+                for lang in TS_LANGUAGES:
+                    gaps[lang] = crossfile.count_calls(target, by_lang[lang])
+        # Only the calls the walks can follow are resolved (crossfile.demand). TypeScript
+        # goes first: Python reads back what its clients send (crossfile._second_order).
         try:
-            py_edges, search = crossfile.demand(target, ruleset, resolver, timeout, ts_tables)
-        finally:
-            resolver.close()  # its server is not needed while Opengrep runs
-    except LangserverError:
-        py_edges = None
-        gaps["python"] = crossfile.count_calls(target, by_lang["python"])
-    else:
-        if by_lang["python"]:
-            versions.append(_resolver_version(python))
-    if ts_edges is not None:
-        versions.append(f"typescript {resolve_ts.version()}")
-    go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
-    if go_edges:
-        versions.append(f"tree-sitter-go {resolve_go.version()}")
-    # Java and Kotlin have no call resolver: the in-file scan is all they get.
-    for lang in ("java", "kotlin"):
-        gaps[lang] = crossfile.count_calls(target, opengrep.sources(target, {lang}))
+            resolver = Resolver(target, python, cache)
+            try:
+                py_edges, search = crossfile.demand(target, ruleset, resolver, timeout, ts_tables)
+            finally:
+                resolver.close()  # its server is not needed while Opengrep runs
+        except LangserverError:
+            py_edges = None
+            gaps["python"] = crossfile.count_calls(target, by_lang["python"])
+        else:
+            if by_lang["python"]:
+                versions.append(_resolver_version(python))
+        if ts_edges is not None:
+            versions.append(f"typescript {resolve_ts.version()}")
+        go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
+        if go_edges:
+            versions.append(f"tree-sitter-go {resolve_go.version()}")
+        # Java and Kotlin have no call resolver: the in-file scan is all they get.
+        for lang in ("java", "kotlin"):
+            gaps[lang] = crossfile.count_calls(target, opengrep.sources(target, {lang}))
 
     # Calls into repo code are followed by the cross-file layer, in-file scan included.
     # Each language's rules get that language's opaque calls as sanitizers.
@@ -288,11 +334,11 @@ def _scan_dir(
     ts_opaque = set()
     if ts_edges is not None:
         ts_opaque = crossfile.opaque_calls(target, ts_edges, ruleset, "typescript")
-    go_opaque = crossfile.opaque_calls(target, go_edges, ruleset, "go")
+    go_opaque = crossfile.opaque_calls(target, go_edges, ruleset, "go") if go_edges else set()
     sanitizers = {
-        "python": crossfile.opaque_sanitizers(py_opaque),
-        "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript"),
-        "go": crossfile.opaque_sanitizers(go_opaque, "go"),
+        "python": crossfile.opaque_sanitizers(py_opaque) if use_crossfile else [],
+        "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript") if use_crossfile else [],
+        "go": crossfile.opaque_sanitizers(go_opaque, "go") if use_crossfile else [],
     }
     result = opengrep.scan(
         path, ruleset, timeout, sanitizers, cache=cache, jobs=crossfile.PARALLEL_RUNS
@@ -373,17 +419,25 @@ def _scan_dir(
         if reach is not None and search is not None:
             flows = functools.partial(crossfile.dep_flows, target, ruleset, timeout, search)
         # TypeScript's and Go's walks run their own source search.
-        go_flows = functools.partial(
-            crossfile.dep_flows, target, ruleset, timeout, None, language="go", tables=go_tables
+        go_flows = (
+            functools.partial(
+                crossfile.dep_flows, target, ruleset, timeout, None, language="go", tables=go_tables
+            )
+            if use_crossfile
+            else None
         )
-        ts_flows = functools.partial(
-            crossfile.dep_flows,
-            target,
-            ruleset,
-            timeout,
-            None,
-            language="typescript",
-            tables=ts_tables,
+        ts_flows = (
+            functools.partial(
+                crossfile.dep_flows,
+                target,
+                ruleset,
+                timeout,
+                None,
+                language="typescript",
+                tables=ts_tables,
+            )
+            if use_crossfile
+            else None
         )
         dep_findings, dep_coverage = deps.scan_deps(
             target, reach, sca, flows, go_edges, ts_edges, go_flows, ts_flows

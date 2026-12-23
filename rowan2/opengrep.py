@@ -430,6 +430,17 @@ def _run(
     return out
 
 
+_FILE_TIMEOUT: int = 0
+
+
+def set_file_timeout(seconds: int) -> None:
+    """Set the per-file Opengrep timeout in seconds (0 disables it)."""
+    if seconds < 0:
+        raise ValueError(f"file timeout must be non-negative, got {seconds}")
+    global _FILE_TIMEOUT
+    _FILE_TIMEOUT = seconds
+
+
 def _run_once(
     binary: str, rules_file: Path, root: Path, files: list[str], timeout: float, jobs: int
 ) -> dict:
@@ -444,9 +455,9 @@ def _run_once(
         "--no-git-ignore",
         "--x-ignore-semgrepignore-files",
         "--timeout",
-        "0",
+        str(_FILE_TIMEOUT),
         "--timeout-threshold",
-        "0",
+        "3" if _FILE_TIMEOUT > 0 else "0",
         "--max-memory",
         str(MAX_MEMORY_MIB),
         "--max-target-bytes",
