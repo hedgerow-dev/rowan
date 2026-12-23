@@ -493,6 +493,37 @@ def test_two_stage_python_routes_only_matched_files_and_keeps_findings(tmp_path,
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_two_stage_python_credential_prefilter_routes_and_skips_stage1_rule(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+
+    (tmp_path / "cred.py").write_text(
+        "import logging\n"
+        "def login(password):\n"
+        "    logging.info('pw=%s', password)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "clean.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    real_run = opengrep._run
+    stage1_yaml: list[str] = []
+    cred_files: list[list[str]] = []
+
+    def spy_run(binary, rules_file, root, files, timeout, jobs):
+        rf = Path(rules_file)
+        if rf.name == "stage1.yaml":
+            stage1_yaml.append(rf.read_text(encoding="utf-8"))
+        elif rf.name == "stage2_credential.yaml":
+            cred_files.append(list(files))
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", spy_run)
+    res = opengrep.scan(tmp_path, load_rules())
+    assert stage1_yaml and "__src__.credential" not in stage1_yaml[0]
+    assert cred_files == [["cred.py"]]
+    assert any(f.rule == "py-secret-in-log.credential" and f.flow[0].file == "cred.py" for f in res.findings)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_two_stage_python_cache_reuses_saved_answers(tmp_path, monkeypatch):
     from rowan2.rules import load_rules
 

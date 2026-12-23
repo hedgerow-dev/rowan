@@ -648,10 +648,26 @@ class _PyRouter:
     deps: list  # [(file, expr)]: what each route of the router depends on
 
 
+class _LazyLines:
+    """Reads and caches a file's lines only when a finding actually needs them."""
+
+    def __init__(self, root: Path):
+        self._root = root
+        self._cache: dict[str, list[str]] = {}
+
+    def __getitem__(self, rel: str) -> list[str]:
+        lines = self._cache.get(rel)
+        if lines is None:
+            data = opengrep.read_source(self._root / rel, self._root)
+            lines = data.decode("utf-8", errors="replace").split("\n") if data is not None else []
+            self._cache[rel] = lines
+        return lines
+
+
 @dataclass
 class _PyRepo:
     trees: dict = field(default_factory=dict)
-    lines: dict = field(default_factory=dict)
+    lines: dict | _LazyLines = field(default_factory=dict)
     imports: dict = field(default_factory=dict)  # file -> {local name: dotted target}
     modules: dict = field(default_factory=dict)  # file -> dotted module name
     funcs: dict = field(default_factory=dict)  # name -> [(file, def)], a class by __call__
@@ -666,6 +682,7 @@ class _PyRepo:
     routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
+    field_index: dict[str, tuple[bool, list]] | None = None
 
 
 def scan_py(root: Path) -> list[Finding]:
@@ -741,11 +758,7 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
                 route = _py_route(repo, rel, deco)
                 if route is not None:
                     out.append((rel, fn, rel, deco, *route, []))
-    classes: dict[str, list] = {}
-    for rel, tree in repo.trees.items():
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                classes.setdefault(node.name, []).append((rel, node))
+    classes = repo.class_defs
     resources = set(RESOURCE_BASES)
     while True:
         more = {
@@ -863,7 +876,8 @@ def _py_repo(
     When `with_lines` is false, files already in `parsed` reuse that tree without
     reading from disk, and `repo.lines` is left empty."""
     root = Path(root).resolve()
-    repo = _PyRepo()
+    repo = _PyRepo(lines=_LazyLines(root) if with_lines else {})
+    includes = []
     for rel in opengrep.sources(root, {"python"}):
         name = rel.rsplit("/", 1)[-1]
         # A test's app is not what is deployed.
@@ -880,17 +894,9 @@ def _py_repo(
             tree = opengrep.parse_python(data)
             if tree is None:
                 continue
-            if with_lines:
-                repo.lines[rel] = data.decode("utf-8", errors="replace").split("\n")
         repo.trees[rel] = tree
         repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-        _py_index(repo, rel, tree)
-    includes = []
-    for rel, tree in repo.trees.items():
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in MOUNT_CALLS and node.args:
-                    includes.append((rel, node))
+        _py_index(repo, rel, tree, includes)
     for rel, call in includes:
         parent = None
         if isinstance(call.func.value, ast.Name):
@@ -906,8 +912,9 @@ def _py_repo(
     return repo
 
 
-def _py_index(repo: _PyRepo, rel: str, tree) -> None:
+def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     imports = repo.imports.setdefault(rel, {})
+    hooks: list[tuple[str, ast.AST]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -919,6 +926,13 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
                 imports[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             repo.funcs.setdefault(node.name, []).append((rel, node))
+            for deco in node.decorator_list:
+                if (
+                    isinstance(deco, ast.Attribute)
+                    and deco.attr in ("before_request", "before_app_request")
+                    and isinstance(deco.value, ast.Name)
+                ):
+                    hooks.append((deco.value.id, ast.Name(id=node.name, lineno=node.lineno, col_offset=0)))
         elif isinstance(node, ast.ClassDef):
             repo.class_defs.setdefault(node.name, []).append((rel, node))
             for item in node.body:
@@ -929,6 +943,9 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
             info = _py_model(node)
             if info is not None:
                 repo.model_info[node.name] = info
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in MOUNT_CALLS and node.args:
+                includes.append((rel, node))
         elif isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, value = node.targets[0], node.value
             if not isinstance(target, ast.Name):
@@ -957,17 +974,9 @@ def _py_index(repo: _PyRepo, rel: str, tree) -> None:
             if target is not None:
                 repo.aliases.setdefault(var, []).append((rel, target))
     # Flask's before_request hooks run ahead of every route of their blueprint.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            for deco in node.decorator_list:
-                if (
-                    isinstance(deco, ast.Attribute)
-                    and deco.attr in ("before_request", "before_app_request")
-                    and isinstance(deco.value, ast.Name)
-                    and (rel, deco.value.id) in repo.routers
-                ):
-                    hook = ast.Name(id=node.name, lineno=node.lineno, col_offset=0)
-                    repo.routers[(rel, deco.value.id)].deps.append((rel, hook))
+    for router_var, hook in hooks:
+        if (rel, router_var) in repo.routers:
+            repo.routers[(rel, router_var)].deps.append((rel, hook))
 
 
 def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
@@ -1759,12 +1768,7 @@ def _py_config_value(repo: _PyRepo, rel: str, expr):
         return given
     if call.args:
         return None  # passed by position: which field gets which value is not followed
-    classes = [
-        n
-        for tree in repo.trees.values()
-        for n in ast.walk(tree)
-        if isinstance(n, ast.ClassDef) and n.name == _py_name(call.func)
-    ]
+    classes = [c for _, c in repo.class_defs.get(_py_name(call.func), [])]
     if len(classes) != 1:
         return None
     defaults = _py_top_bindings(classes[0], expr.attr)
@@ -2051,10 +2055,27 @@ def _py_ships_empty(repo: _PyRepo, rel: str, fn, secret) -> bool:
         )
     if not isinstance(value, ast.Attribute):
         return False
-    classes = [cls for found in repo.class_defs.values() for _, cls in found]
-    if any(_py_required_field(cls, value.attr) for cls in classes):
+    if repo.field_index is None:
+        index: dict[str, list] = {}
+        required: set[str] = set()
+        for found in repo.class_defs.values():
+            for _, cls in found:
+                for stmt in cls.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        if stmt.value is None:
+                            required.add(stmt.target.id)
+                        else:
+                            index.setdefault(stmt.target.id, []).append(stmt.value)
+                    elif isinstance(stmt, ast.Assign):
+                        for t in stmt.targets:
+                            if isinstance(t, ast.Name):
+                                index.setdefault(t.id, []).append(stmt.value)
+        repo.field_index = {
+            name: (name in required, index.get(name, [])) for name in required | index.keys()
+        }
+    is_req, defaults = repo.field_index.get(value.attr, (False, []))
+    if is_req:
         return False
-    defaults = [d for cls in classes for d in _py_top_bindings(cls, value.attr)]
     defaults = [_py_field_default(d) for d in defaults]
     return bool(defaults) and all(
         isinstance(d, ast.Constant) and d.value in ("", None) for d in defaults
@@ -2204,11 +2225,7 @@ def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
     DEFAULT_PERMISSION_CLASSES), no other permission class or permission mixin is on
     it, and neither get_queryset nor get_object (its own or a base's) reads
     `request.user`. Bases are followed by name."""
-    classes: dict[str, list] = {}
-    for rel, tree in repo.trees.items():
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                classes.setdefault(node.name, []).append((rel, node))
+    classes = repo.class_defs
     default_login = _drf_default_login(repo)
     out = []
     for _, found in sorted(classes.items()):

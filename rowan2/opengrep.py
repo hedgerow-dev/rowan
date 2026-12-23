@@ -821,6 +821,9 @@ def _parse(part: dict, rules: dict) -> tuple:
 
 
 _TAINT_ONLY_KEYS = ("by-side-effect", "exact")
+_CREDENTIAL_HINT = re.compile(
+    rb"(?i)(?:password|passwd|secret|api_?key|private_?key|(?:access|refresh|auth|id|bearer)_?token)"
+)
 
 
 def _python_source_kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
@@ -962,6 +965,20 @@ def scan(
                 else {}
             )
             needed_kinds = set() if py_source_files is not None else set(py_taint_by_kind.keys())
+            if (
+                SourceKind.credential in needed_kinds
+                and {
+                    s.id
+                    for s in ruleset.sources
+                    if s.language == "python" and s.kind == SourceKind.credential
+                }
+                == {"py-credential-value"}
+            ):
+                needed_kinds.discard(SourceKind.credential)
+                for rel in py_misses:
+                    data = read_source(root / rel, root)
+                    if data is not None and _CREDENTIAL_HINT.search(data):
+                        files_by_kind.setdefault(SourceKind.credential, set()).add(rel)
             stage1_rules = [*_python_source_kind_rules(ruleset, needed_kinds), *py_check_rules]
             file_parts: dict[str, dict] = {}
             if stage1_rules:

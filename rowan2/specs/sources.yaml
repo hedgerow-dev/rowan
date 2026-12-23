@@ -123,38 +123,152 @@ sources:
         - patterns:
             - pattern-either:
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.get(...)
                     def $HANDLER(..., $PARAM: str, ...):
                       ...
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.post(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.get(...)
                     async def $HANDLER(..., $PARAM: str, ...):
                       ...
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.post(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.get(...)
                     def $HANDLER(..., $PARAM: bytes, ...):
                       ...
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.post(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.get(...)
                     async def $HANDLER(..., $PARAM: bytes, ...):
                       ...
-            - metavariable-regex:
-                metavariable: $METHOD
-                regex: ^(get|post|put|patch|delete|api_route)$
+                - pattern-inside: |
+                    @$APP.post(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
             - pattern: $PARAM
         - patterns:
             - pattern-either:
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.get(...)
                     def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
                 - pattern-inside: |
-                    @$APP.$METHOD(...)
+                    @$APP.post(...)
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.get(...)
                     async def $HANDLER(..., $PARAM: $TYPE, ...):
                       ...
-            - metavariable-regex:
-                metavariable: $METHOD
-                regex: ^(get|post|put|patch|delete|api_route)$
+                - pattern-inside: |
+                    @$APP.post(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.put(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.patch(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.delete(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.api_route(...)
+                    async def $HANDLER(..., $PARAM: $TYPE, ...):
+                      ...
             - metavariable-pattern:
                 metavariable: $TYPE
                 patterns:
@@ -171,19 +285,99 @@ sources:
                       metavariable: $T
                       regex: ^(str|bytes)$
             - pattern-not-inside: |
-                @$APP.$METHOD(...)
+                @$APP.get(...)
                 def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
                   ...
             - pattern-not-inside: |
-                @$APP.$METHOD(...)
+                @$APP.post(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.put(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.patch(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.delete(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.api_route(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.get(...)
                 async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
                   ...
             - pattern-not-inside: |
-                @$APP.$METHOD(...)
+                @$APP.post(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.put(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.patch(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.delete(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.api_route(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.get(...)
                 def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
                   ...
             - pattern-not-inside: |
-                @$APP.$METHOD(...)
+                @$APP.post(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.put(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.patch(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.delete(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.api_route(...)
+                def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.get(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.post(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.put(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.patch(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.delete(...)
+                async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
+                  ...
+            - pattern-not-inside: |
+                @$APP.api_route(...)
                 async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
                   ...
             - pattern: $PARAM
@@ -237,27 +431,53 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                @$TOOL
+                @langchain_core.tools.tool
                 def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL(...)
+                @langchain.tools.tool
                 def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL
+                @langchain.agents.tool
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain_core.tools.tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain.tools.tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain.agents.tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain_core.tools.tool
                 async def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL(...)
+                @langchain.tools.tool
                 async def $FUNC(..., $PARAM, ...):
                   ...
-        - metavariable-pattern:
-            metavariable: $TOOL
-            pattern-either:
-              - pattern: langchain_core.tools.tool
-              - pattern: langchain.tools.tool
-              - pattern: langchain.agents.tool
+            - pattern-inside: |
+                @langchain.agents.tool
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain_core.tools.tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain.tools.tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @langchain.agents.tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
         - pattern: $PARAM
 
   - id: py-function-tool-decorator
@@ -272,27 +492,53 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                @$TOOL
+                @agents.function_tool
                 def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL(...)
+                @crewai.tools.tool
                 def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL
+                @crewai.tool
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @agents.function_tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @crewai.tools.tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @crewai.tool(...)
+                def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @agents.function_tool
                 async def $FUNC(..., $PARAM, ...):
                   ...
             - pattern-inside: |
-                @$TOOL(...)
+                @crewai.tools.tool
                 async def $FUNC(..., $PARAM, ...):
                   ...
-        - metavariable-pattern:
-            metavariable: $TOOL
-            pattern-either:
-              - pattern: agents.function_tool
-              - pattern: crewai.tools.tool
-              - pattern: crewai.tool
+            - pattern-inside: |
+                @crewai.tool
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @agents.function_tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @crewai.tools.tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
+            - pattern-inside: |
+                @crewai.tool(...)
+                async def $FUNC(..., $PARAM, ...):
+                  ...
         - pattern: $PARAM
 
   - id: py-tool-schema-dispatch
@@ -336,20 +582,25 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                class $CLS(..., $BASE, ...):
+                class $CLS(..., langchain_core.tools.BaseTool, ...):
                   ...
                   def $RUN(self, ..., $PARAM, ...):
                     ...
             - pattern-inside: |
-                class $CLS(..., $BASE, ...):
+                class $CLS(..., langchain.tools.BaseTool, ...):
+                  ...
+                  def $RUN(self, ..., $PARAM, ...):
+                    ...
+            - pattern-inside: |
+                class $CLS(..., langchain_core.tools.BaseTool, ...):
                   ...
                   async def $RUN(self, ..., $PARAM, ...):
                     ...
-        - metavariable-pattern:
-            metavariable: $BASE
-            pattern-either:
-              - pattern: langchain_core.tools.BaseTool
-              - pattern: langchain.tools.BaseTool
+            - pattern-inside: |
+                class $CLS(..., langchain.tools.BaseTool, ...):
+                  ...
+                  async def $RUN(self, ..., $PARAM, ...):
+                    ...
         - metavariable-regex:
             metavariable: $RUN
             regex: ^_a?run$
@@ -458,21 +709,101 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                @$APP.$METHOD(...)
+                @$APP.get(...)
                 def $HANDLER(..., $PARAM: UploadFile, ...):
                   ...
             - pattern-inside: |
-                @$APP.$METHOD(...)
+                @$APP.post(...)
+                def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.put(...)
+                def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.patch(...)
+                def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.delete(...)
+                def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.api_route(...)
+                def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.get(...)
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.post(...)
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.put(...)
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.patch(...)
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.delete(...)
+                async def $HANDLER(..., $PARAM: UploadFile, ...):
+                  ...
+            - pattern-inside: |
+                @$APP.api_route(...)
                 async def $HANDLER(..., $PARAM: UploadFile, ...):
                   ...
             - patterns:
                 - pattern-either:
                     - pattern-inside: |
-                        @$APP.$METHOD(...)
+                        @$APP.get(...)
                         def $HANDLER(..., $PARAM: $TYPE, ...):
                           ...
                     - pattern-inside: |
-                        @$APP.$METHOD(...)
+                        @$APP.post(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.put(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.patch(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.delete(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.api_route(...)
+                        def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.get(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.post(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.put(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.patch(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.delete(...)
+                        async def $HANDLER(..., $PARAM: $TYPE, ...):
+                          ...
+                    - pattern-inside: |
+                        @$APP.api_route(...)
                         async def $HANDLER(..., $PARAM: $TYPE, ...):
                           ...
                 - metavariable-pattern:
@@ -492,15 +823,52 @@ sources:
                       - pattern: Annotated[List[UploadFile], ...]
                       - pattern: Optional[list[UploadFile]]
                       - pattern: Optional[List[UploadFile]]
-        - metavariable-regex:
-            metavariable: $METHOD
-            regex: ^(get|post|put|patch|delete|api_route)$
         - pattern-not-inside: |
-            @$APP.$METHOD(...)
+            @$APP.get(...)
             def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
               ...
         - pattern-not-inside: |
-            @$APP.$METHOD(...)
+            @$APP.post(...)
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.put(...)
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.patch(...)
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.delete(...)
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.api_route(...)
+            def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.get(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.post(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.put(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.patch(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.delete(...)
+            async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
+              ...
+        - pattern-not-inside: |
+            @$APP.api_route(...)
             async def $HANDLER(..., $PARAM: Annotated[$X, Depends(...)], ...):
               ...
         - pattern: $PARAM
@@ -519,19 +887,20 @@ sources:
       source.
     opengrep:
       patterns:
-        - pattern-inside: |
-            class $CLS(..., $BASE, ...):
-              ...
-        - metavariable-pattern:
-            metavariable: $BASE
-            pattern-either:
-              - patterns:
-                  - pattern: http.server.$HANDLER
-                  - metavariable-regex:
-                      metavariable: $HANDLER
-                      regex: ^\w*Handler$
-              - pattern: BaseHTTPServer.BaseHTTPRequestHandler
-              - pattern: SimpleHTTPServer.SimpleHTTPRequestHandler
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    class $CLS(..., http.server.$HANDLER, ...):
+                      ...
+                - metavariable-regex:
+                    metavariable: $HANDLER
+                    regex: ^\w*Handler$
+            - pattern-inside: |
+                class $CLS(..., BaseHTTPServer.BaseHTTPRequestHandler, ...):
+                  ...
+            - pattern-inside: |
+                class $CLS(..., SimpleHTTPServer.SimpleHTTPRequestHandler, ...):
+                  ...
         - pattern-either:
             - pattern: self.path
             - pattern: self.headers
@@ -721,17 +1090,23 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                import $MOD
+                import flask
                 ...
             - pattern-inside: |
-                from $MOD import $NAME
+                import werkzeug
                 ...
             - pattern-inside: |
-                from $MOD.$SUB import $NAME
+                from flask import $NAME
                 ...
-        - metavariable-regex:
-            metavariable: $MOD
-            regex: ^(flask|werkzeug)$
+            - pattern-inside: |
+                from werkzeug import $NAME
+                ...
+            - pattern-inside: |
+                from flask.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from werkzeug.$SUB import $NAME
+                ...
         - pattern-inside: |
             def $FUNC(..., $REQ, ...):
               ...
@@ -936,17 +1311,22 @@ sources:
       by the client, and is not a source.
     opengrep:
       patterns:
-        - pattern-inside: |
-            $SERVER = $CTOR(...)
-            ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: fastmcp.FastMCP
-              - pattern: mcp.server.FastMCP
-              - pattern: mcp.server.fastmcp.FastMCP
-              - pattern: mcp.server.Server
-              - pattern: mcp.server.lowlevel.Server
+        - pattern-either:
+            - pattern-inside: |
+                $SERVER = fastmcp.FastMCP(...)
+                ...
+            - pattern-inside: |
+                $SERVER = mcp.server.FastMCP(...)
+                ...
+            - pattern-inside: |
+                $SERVER = mcp.server.fastmcp.FastMCP(...)
+                ...
+            - pattern-inside: |
+                $SERVER = mcp.server.Server(...)
+                ...
+            - pattern-inside: |
+                $SERVER = mcp.server.lowlevel.Server(...)
+                ...
         - pattern-either:
             - pattern-inside: |
                 @$SERVER.$DEC
@@ -1058,15 +1438,16 @@ sources:
       module level.
     opengrep:
       patterns:
-        - pattern-inside: |
-            $RUNNER = $CTOR(...)
-            ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: google.adk.runners.Runner
-              - pattern: google.adk.runners.InMemoryRunner
-              - pattern: google.adk.Runner
+        - pattern-either:
+            - pattern-inside: |
+                $RUNNER = google.adk.runners.Runner(...)
+                ...
+            - pattern-inside: |
+                $RUNNER = google.adk.runners.InMemoryRunner(...)
+                ...
+            - pattern-inside: |
+                $RUNNER = google.adk.Runner(...)
+                ...
         - pattern-either:
             - pattern: $RUNNER.run_async(...)
             - pattern: $RUNNER.run(...)
@@ -1109,22 +1490,45 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                $CLIENT = $CTOR(...)
+                $CLIENT = openai.OpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AsyncOpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AzureOpenAI(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = openai.AsyncAzureOpenAI(...)
                 ...
             - pattern-inside: |
                 class $CLASS(...):
                   ...
                   def $INIT(...):
                     ...
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = openai.OpenAI(...)
                   ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: openai.OpenAI
-              - pattern: openai.AsyncOpenAI
-              - pattern: openai.AzureOpenAI
-              - pattern: openai.AsyncAzureOpenAI
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AsyncOpenAI(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AzureOpenAI(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = openai.AsyncAzureOpenAI(...)
+                  ...
         - pattern: $CLIENT.responses.create(...)
 
   - id: py-anthropic-messages-stream
@@ -1142,22 +1546,45 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                $CLIENT = $CTOR(...)
+                $CLIENT = anthropic.Anthropic(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.AsyncAnthropic(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.Client(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = anthropic.AsyncClient(...)
                 ...
             - pattern-inside: |
                 class $CLASS(...):
                   ...
                   def $INIT(...):
                     ...
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = anthropic.Anthropic(...)
                   ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: anthropic.Anthropic
-              - pattern: anthropic.AsyncAnthropic
-              - pattern: anthropic.Client
-              - pattern: anthropic.AsyncClient
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.AsyncAnthropic(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.Client(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = anthropic.AsyncClient(...)
+                  ...
         - pattern-either:
             - pattern: $CLIENT.messages.stream(...)
             - pattern: $CLIENT.beta.messages.stream(...)
@@ -1192,20 +1619,25 @@ sources:
         - patterns:
             - pattern-either:
                 - pattern-inside: |
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = ollama.Client(...)
+                    ...
+                - pattern-inside: |
+                    $CLIENT = ollama.AsyncClient(...)
                     ...
                 - pattern-inside: |
                     class $CLASS(...):
                       ...
                       def $INIT(...):
                         ...
-                        $CLIENT = $CTOR(...)
+                        $CLIENT = ollama.Client(...)
                       ...
-            - metavariable-pattern:
-                metavariable: $CTOR
-                pattern-either:
-                  - pattern: ollama.Client
-                  - pattern: ollama.AsyncClient
+                - pattern-inside: |
+                    class $CLASS(...):
+                      ...
+                      def $INIT(...):
+                        ...
+                        $CLIENT = ollama.AsyncClient(...)
+                      ...
             - pattern-either:
                 - pattern: $CLIENT.chat(...)
                 - pattern: $CLIENT.generate(...)
@@ -1247,21 +1679,29 @@ sources:
                 - patterns:
                     - pattern-either:
                         - pattern-inside: |
-                            $C = $CTOR(...)
+                            $C = requests.Session(...)
                             ...
                         - pattern-inside: |
-                            with $CTOR(...) as $C:
+                            $C = requests.session(...)
+                            ...
+                        - pattern-inside: |
+                            $C = httpx.Client(...)
+                            ...
+                        - pattern-inside: |
+                            $C = httpx.AsyncClient(...)
+                            ...
+                        - pattern-inside: |
+                            with requests.Session(...) as $C:
                               ...
                         - pattern-inside: |
-                            async with $CTOR(...) as $C:
+                            with requests.session(...) as $C:
                               ...
-                    - metavariable-pattern:
-                        metavariable: $CTOR
-                        pattern-either:
-                          - pattern: requests.Session
-                          - pattern: requests.session
-                          - pattern: httpx.Client
-                          - pattern: httpx.AsyncClient
+                        - pattern-inside: |
+                            with httpx.Client(...) as $C:
+                              ...
+                        - pattern-inside: |
+                            async with httpx.AsyncClient(...) as $C:
+                              ...
                     - pattern-either:
                         - patterns:
                             - pattern: $C.$M($URL, ...)
@@ -1356,22 +1796,45 @@ sources:
       patterns:
         - pattern-either:
             - pattern-inside: |
-                $CLIENT = $CTOR(...)
+                $CLIENT = cohere.Client(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = cohere.ClientV2(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = cohere.AsyncClient(...)
+                ...
+            - pattern-inside: |
+                $CLIENT = cohere.AsyncClientV2(...)
                 ...
             - pattern-inside: |
                 class $CLASS(...):
                   ...
                   def $INIT(...):
                     ...
-                    $CLIENT = $CTOR(...)
+                    $CLIENT = cohere.Client(...)
                   ...
-        - metavariable-pattern:
-            metavariable: $CTOR
-            pattern-either:
-              - pattern: cohere.Client
-              - pattern: cohere.ClientV2
-              - pattern: cohere.AsyncClient
-              - pattern: cohere.AsyncClientV2
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = cohere.ClientV2(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = cohere.AsyncClient(...)
+                  ...
+            - pattern-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $CLIENT = cohere.AsyncClientV2(...)
+                  ...
         - pattern-either:
             - pattern: $CLIENT.chat(...)
             - pattern: $CLIENT.chat_stream(...)
@@ -2265,15 +2728,16 @@ sources:
     opengrep:
       pattern-either:
         - patterns:
-            - pattern-inside: |
-                class $CLS(..., $BASE, ...):
-                  ...
-            - metavariable-pattern:
-                metavariable: $BASE
-                pattern-either:
-                  - pattern: rest_framework.views.APIView
-                  - pattern: rest_framework.generics.$VIEW
-                  - pattern: rest_framework.viewsets.$VIEW
+            - pattern-either:
+                - pattern-inside: |
+                    class $CLS(..., rest_framework.views.APIView, ...):
+                      ...
+                - pattern-inside: |
+                    class $CLS(..., rest_framework.generics.$VIEW, ...):
+                      ...
+                - pattern-inside: |
+                    class $CLS(..., rest_framework.viewsets.$VIEW, ...):
+                      ...
             - pattern-either:
                 - patterns:
                     - pattern-inside: |
@@ -2323,23 +2787,20 @@ sources:
         - patterns:
             - pattern-either:
                 - pattern-inside: |
-                    import $MOD
+                    import django
                     ...
                 - pattern-inside: |
-                    import $MOD.$SUB
+                    import django.$SUB
                     ...
                 - pattern-inside: |
-                    from $MOD import $NAME
+                    from django import $NAME
                     ...
                 - pattern-inside: |
-                    from $MOD.$SUB import $NAME
+                    from django.$SUB import $NAME
                     ...
                 - pattern-inside: |
-                    from $MOD.$SUB.$SUB2 import $NAME
+                    from django.$SUB.$SUB2 import $NAME
                     ...
-            - metavariable-regex:
-                metavariable: $MOD
-                regex: ^django$
             - pattern-inside: |
                 def $FUNC(..., request, ...):
                   ...
