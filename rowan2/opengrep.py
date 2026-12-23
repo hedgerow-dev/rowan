@@ -821,9 +821,90 @@ def _parse(part: dict, rules: dict) -> tuple:
 
 
 _TAINT_ONLY_KEYS = ("by-side-effect", "exact")
-_CREDENTIAL_HINT = re.compile(
-    rb"(?i)(?:password|passwd|secret|api_?key|private_?key|(?:access|refresh|auth|id|bearer)_?token)"
-)
+_PY_SOURCE_HINTS: dict[SourceKind, tuple[frozenset[str], re.Pattern[bytes]]] = {
+    SourceKind.credential: (
+        frozenset({"py-credential-value"}),
+        re.compile(
+            rb"(?i)(?:password|passwd|secret|api_?key|private_?key|(?:access|refresh|auth|id|bearer)_?token)"
+        ),
+    ),
+    SourceKind.weak_random: (
+        frozenset({"py-weak-random"}),
+        re.compile(rb"\b(?:random|uuid)\b"),
+    ),
+    SourceKind.exception: (
+        frozenset({"py-broad-exception"}),
+        re.compile(rb"\b(?:Exception|BaseException|traceback|exc_info)\b"),
+    ),
+    SourceKind.file: (
+        frozenset({"py-hf-hub-download"}),
+        re.compile(rb"\b(?:hf_hub_download|snapshot_download)\b"),
+    ),
+    SourceKind.tool_param: (
+        frozenset(
+            {
+                "py-langchain-tool-decorator",
+                "py-function-tool-decorator",
+                "py-tool-schema-dispatch",
+                "py-langchain-basetool-run",
+                "py-mcp-server-tool",
+                "py-pydantic-ai-tool",
+            }
+        ),
+        re.compile(
+            rb"(?:langchain|crewai|function_tool|fastmcp|\bmcp\b|pydantic_ai|input_schema|['\"]parameters['\"])"
+        ),
+    ),
+    SourceKind.llm_output: (
+        frozenset(
+            {
+                "py-openai-chat-completion",
+                "py-anthropic-messages",
+                "py-langchain-invoke",
+                "py-openai-agents-runner",
+                "py-pydantic-ai-run",
+                "py-google-adk-runner",
+                "py-claude-agent-sdk",
+                "py-openai-responses",
+                "py-anthropic-messages-stream",
+                "py-litellm-completion",
+                "py-ollama-chat",
+                "py-llm-http-endpoint",
+                "py-google-genai",
+                "py-bedrock-runtime",
+                "py-cohere-chat",
+            }
+        ),
+        re.compile(
+            rb"(?:\b(?:completions|max_tokens|invoke|ainvoke|Runner|pydantic_ai|adk|claude_agent_sdk|openai|anthropic|litellm|ollama|genai|cohere)\b|bedrock-runtime|/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses|/v1/messages)"
+        ),
+    ),
+    SourceKind.http_input: (
+        frozenset(
+            {
+                "py-flask-request",
+                "py-fastapi-route-param",
+                "py-starlette-request",
+                "py-django-request",
+                "py-flask-request-body",
+                "py-quart-request",
+                "py-django-request-files",
+                "py-fastapi-upload-file",
+                "py-http-server-handler",
+                "py-fastapi-body-model",
+                "py-flask-request-param",
+                "py-gradio-handler",
+                "py-streamlit-widget",
+                "py-chainlit-on-message",
+                "py-drf-request",
+                "py-django-request-body",
+            }
+        ),
+        re.compile(
+            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
+        ),
+    ),
+}
 
 
 def _python_source_kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
@@ -965,27 +1046,13 @@ def scan(
                 else {}
             )
             needed_kinds = set() if py_source_files is not None else set(py_taint_by_kind.keys())
-            if (
-                SourceKind.credential in needed_kinds
-                and {
-                    s.id
-                    for s in ruleset.sources
-                    if s.language == "python" and s.kind == SourceKind.credential
-                }
-                == {"py-credential-value"}
-            ):
-                needed_kinds.discard(SourceKind.credential)
-                for rel in py_misses:
-                    data = read_source(root / rel, root)
-                    if data is not None and _CREDENTIAL_HINT.search(data):
-                        files_by_kind.setdefault(SourceKind.credential, set()).add(rel)
-            stage1_rules = [*_python_source_kind_rules(ruleset, needed_kinds), *py_check_rules]
             file_parts: dict[str, dict] = {}
-            if stage1_rules:
+            # Stage 1a: run only Python check rules on every miss for fast error/skip reporting.
+            if py_check_rules:
                 stage1_file = tmp_dir / "stage1.yaml"
                 stage1_file.write_text(
                     yaml.dump(
-                        {"rules": stage1_rules},
+                        {"rules": py_check_rules},
                         Dumper=_NoAliasDumper,
                         sort_keys=True,
                         allow_unicode=True,
@@ -1002,14 +1069,7 @@ def scan(
                     if out is None:
                         timed_out.update(batch)
                         continue
-                    clean_results = []
-                    for r in out.get("results", []):
-                        sk = r.get("extra", {}).get("metadata", {}).get("rowan_source_kind")
-                        if sk is not None:
-                            files_by_kind.setdefault(SourceKind(sk), set()).add(r["path"])
-                        else:
-                            clean_results.append(r)
-                    part = _reduce({**out, "results": clean_results})
+                    part = _reduce(out)
                     for rel in batch:
                         file_parts[rel] = _slice_part(part, rel)
             else:
@@ -1017,8 +1077,66 @@ def scan(
                     rel: {"results": [], "errors": [], "scanned": [rel], "skipped": []}
                     for rel in py_misses
                 }
+            # Stage 1b: byte-prefilter each Python SourceKind once per file, then discover sources.
+            if needed_kinds and file_parts:
+                actual_ids_by_kind: dict[SourceKind, set[str]] = {}
+                for s in ruleset.sources:
+                    if s.language == "python":
+                        actual_ids_by_kind.setdefault(s.kind, set()).add(s.id)
+                active_hints: dict[SourceKind, re.Pattern[bytes]] = {}
+                for kind in needed_kinds:
+                    spec = _PY_SOURCE_HINTS.get(kind)
+                    if spec is not None and actual_ids_by_kind.get(kind, set()) == spec[0]:
+                        active_hints[kind] = spec[1]
+                candidates_by_kind: dict[SourceKind, list[str]] = {k: [] for k in needed_kinds}
+                for rel in sorted(file_parts):
+                    data = read_source(root / rel, root) if active_hints else None
+                    for kind in needed_kinds:
+                        hint_re = active_hints.get(kind)
+                        if hint_re is None or (data is not None and hint_re.search(data)):
+                            candidates_by_kind[kind].append(rel)
+                for kind in sorted(needed_kinds, key=lambda k: k.value):
+                    cands = candidates_by_kind[kind]
+                    if not cands:
+                        continue
+                    if len(py_taint_by_kind[kind]) == 1:
+                        files_by_kind.setdefault(kind, set()).update(cands)
+                        continue
+                    kind_src_rules = _python_source_kind_rules(ruleset, {kind})
+                    if not kind_src_rules:
+                        continue
+                    stage1b_file = tmp_dir / f"stage1b_{kind.value}.yaml"
+                    stage1b_file.write_text(
+                        yaml.dump(
+                            {"rules": kind_src_rules},
+                            Dumper=_NoAliasDumper,
+                            sort_keys=True,
+                            allow_unicode=True,
+                            width=1000,
+                        ),
+                        encoding="utf-8",
+                    )
+                    for batch in _batches(cands, MAX_BATCH_FILES):
+                        left = deadline - time.monotonic()
+                        try:
+                            out = (
+                                _run(binary, stage1b_file, root, batch, left, jobs)
+                                if left > 0
+                                else None
+                            )
+                        except subprocess.TimeoutExpired:
+                            out = None
+                        if out is None:
+                            timed_out.update(batch)
+                            continue
+                        for r in out.get("results", []):
+                            sk = r.get("extra", {}).get("metadata", {}).get("rowan_source_kind")
+                            if sk is not None:
+                                files_by_kind.setdefault(SourceKind(sk), set()).add(r["path"])
             for kind in sorted(py_taint_by_kind, key=lambda k: k.value):
-                kind_files = sorted(f for f in files_by_kind.get(kind, ()) if f in file_parts)
+                kind_files = sorted(
+                    f for f in files_by_kind.get(kind, ()) if f in file_parts and f not in timed_out
+                )
                 if not kind_files:
                     continue
                 kind_file = tmp_dir / f"stage2_{kind.value}.yaml"

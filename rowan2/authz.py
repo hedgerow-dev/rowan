@@ -648,6 +648,26 @@ class _PyRouter:
     deps: list  # [(file, expr)]: what each route of the router depends on
 
 
+_PY_SQL_WRITE_HINT = re.compile(rb"(?i)(?:create\s+table|insert\s+into|update\s+)")
+_PY_MCP_HINT = re.compile(
+    rb"\b(?:FastMCP|custom_route|SseServerTransport|StreamableHTTPSessionManager)\b"
+)
+_PY_MIDDLEWARE_HINT = re.compile(rb"(?i)middleware")
+_PY_DJANGO_HINT = re.compile(rb"\b(?:django|rest_framework)\b")
+_PY_DRF_SETTINGS_HINT = re.compile(rb"\bREST_FRAMEWORK\b")
+_PY_SECRET_HINT = re.compile(rb"(?i)(?:key|secret|token|password)")
+_PY_REFUSE_HINT = re.compile(
+    rb"(?i)(?:401|403|abort|exception|error|response|http|unauthori|forbidden|permission|denied|auth)"
+)
+_PY_ROUTE_HINT = re.compile(
+    rb"(?:@|\b(?:Resource|MethodView|FastAPI|APIRouter|Flask|Blueprint|Namespace|Api)\b|add_\w*resource)"
+)
+_PY_WEB_FILE_HINT = re.compile(
+    rb"(?:\b(?:FastAPI|APIRouter|Flask|Blueprint|Namespace|Api|django|rest_framework|Resource|MethodView|FastMCP|custom_route|SseServerTransport|StreamableHTTPSessionManager)\b|add_\w*resource|@[^\n]*\.(?:get|post|put|patch|delete|route|api_route|head|options|before_request|before_app_request)\b)"
+)
+_PY_CLASS_HINT = re.compile(rb"^\s*class\s+", re.M)
+
+
 class _LazyLines:
     """Reads and caches a file's lines only when a finding actually needs them."""
 
@@ -683,13 +703,20 @@ class _PyRepo:
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
     field_index: dict[str, tuple[bool, list]] | None = None
+    sql_write_files: set[str] = field(default_factory=set)
+    mcp_files: set[str] = field(default_factory=set)
+    middleware_files: set[str] = field(default_factory=set)
+    django_files: set[str] = field(default_factory=set)
+    drf_settings_files: set[str] = field(default_factory=set)
+    secret_refuse_files: set[str] = field(default_factory=set)
+    route_files: set[str] = field(default_factory=set)
 
 
 def scan_py(root: Path) -> list[Finding]:
     """The rule's findings for the FastAPI and Flask apps under root."""
     repo = _py_repo(root)
     repo.models = _py_owned(repo.model_info)
-    repo.tables = _sql_owned_tables(repo.trees)
+    repo.tables = _sql_owned_tables({rel: repo.trees[rel] for rel in repo.sql_write_files})
     findings = []
     idor_seen: set[tuple[str, int]] = set()
     states: dict[tuple[str, int], list] = {}  # handler -> [state per mount, route]
@@ -750,9 +777,10 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
     wrapper named add_..._resource). A resource's extra dependencies are its
     `decorators` and `method_decorators` lists, its bases' included."""
     out = []
-    for rel, tree in sorted(repo.trees.items()):
+    for rel in sorted(repo.route_files):
+        tree = repo.trees[rel]
         for fn in ast.walk(tree):
-            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) or not fn.decorator_list:
                 continue
             for deco in fn.decorator_list:
                 route = _py_route(repo, rel, deco)
@@ -771,28 +799,29 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
             break
         resources |= more
     registrations = []  # (file, call, receiver, class name, path)
-    for rel, tree in sorted(repo.trees.items()):
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name in resources:
-                for deco in node.decorator_list:
-                    if isinstance(deco, ast.Call) and _py_name(deco.func) == "route":
-                        if isinstance(deco.func, ast.Attribute) and deco.args:
+    if resources & classes.keys():
+        for rel, tree in sorted(repo.trees.items()):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name in resources:
+                    for deco in node.decorator_list:
+                        if isinstance(deco, ast.Call) and _py_name(deco.func) == "route":
+                            if isinstance(deco.func, ast.Attribute) and deco.args:
+                                registrations.append(
+                                    (rel, deco, deco.func.value, node.name, _py_str(deco.args[0]))
+                                )
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and RESOURCE_ADD.match(node.func.attr)
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id in resources
+                ):
+                    for url in node.args[1:]:
+                        if _py_str(url):
                             registrations.append(
-                                (rel, deco, deco.func.value, node.name, _py_str(deco.args[0]))
+                                (rel, node, node.func.value, node.args[0].id, _py_str(url))
                             )
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and RESOURCE_ADD.match(node.func.attr)
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in resources
-            ):
-                for url in node.args[1:]:
-                    if _py_str(url):
-                        registrations.append(
-                            (rel, node, node.func.value, node.args[0].id, _py_str(url))
-                        )
     out += _py_django_views(repo)
     for d_rel, call, receiver, name, path in registrations:
         key = _py_resource_router(repo, d_rel, receiver)
@@ -812,7 +841,8 @@ def _py_django_views(repo: _PyRepo) -> list[tuple]:
     in the module the name was imported from, else all). Method ANY, path as written
     (an include() prefix is not added)."""
     out = []
-    for rel, tree in sorted(repo.trees.items()):
+    for rel in sorted(repo.django_files):
+        tree = repo.trees[rel]
         imports = repo.imports.get(rel, {})
         if not any(t.startswith("django.") for t in imports.values()):
             continue
@@ -869,6 +899,23 @@ def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
     return out
 
 
+def _record_py_hints(repo: _PyRepo, rel: str, data: bytes) -> None:
+    if _PY_SQL_WRITE_HINT.search(data):
+        repo.sql_write_files.add(rel)
+    if _PY_MCP_HINT.search(data):
+        repo.mcp_files.add(rel)
+    if _PY_MIDDLEWARE_HINT.search(data):
+        repo.middleware_files.add(rel)
+    if _PY_DJANGO_HINT.search(data):
+        repo.django_files.add(rel)
+    if _PY_DRF_SETTINGS_HINT.search(data):
+        repo.drf_settings_files.add(rel)
+    if _PY_SECRET_HINT.search(data) and _PY_REFUSE_HINT.search(data):
+        repo.secret_refuse_files.add(rel)
+    if _PY_ROUTE_HINT.search(data):
+        repo.route_files.add(rel)
+
+
 def _py_repo(
     root: Path, parsed: dict[str, ast.Module] | None = None, *, with_lines: bool = True
 ) -> _PyRepo:
@@ -878,6 +925,7 @@ def _py_repo(
     root = Path(root).resolve()
     repo = _PyRepo(lines=_LazyLines(root) if with_lines else {})
     includes = []
+    candidates: list[str] = []
     for rel in opengrep.sources(root, {"python"}):
         name = rel.rsplit("/", 1)[-1]
         # A test's app is not what is deployed.
@@ -885,18 +933,65 @@ def _py_repo(
             continue
         if {"tests", "test"} & set(rel.split("/")[:-1]):
             continue
-        if not with_lines and parsed and rel in parsed:
-            tree = parsed[rel]
+        candidates.append(rel)
+    if with_lines and parsed is None:
+        has_web = False
+        class_files: set[str] = set()
+        for rel in candidates:
+            data = opengrep.read_source(root / rel, root)
+            if data is None:
+                continue
+            _record_py_hints(repo, rel, data)
+            if _PY_WEB_FILE_HINT.search(data):
+                has_web = True
+            if _PY_CLASS_HINT.search(data):
+                class_files.add(rel)
+        if has_web:
+            to_parse = candidates
+        elif repo.secret_refuse_files:
+            to_parse = sorted(repo.secret_refuse_files | class_files)
         else:
-            data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
+            to_parse = []
+        for rel in to_parse:
+            data = opengrep.read_source(root / rel, root)
             if data is None:
                 continue
             tree = opengrep.parse_python(data)
             if tree is None:
                 continue
-        repo.trees[rel] = tree
-        repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-        _py_index(repo, rel, tree, includes)
+            repo.trees[rel] = tree
+            repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+            _py_index(repo, rel, tree, includes)
+        parsed_keys = set(repo.trees)
+        repo.sql_write_files &= parsed_keys
+        repo.mcp_files &= parsed_keys
+        repo.middleware_files &= parsed_keys
+        repo.django_files &= parsed_keys
+        repo.drf_settings_files &= parsed_keys
+        repo.secret_refuse_files &= parsed_keys
+        repo.route_files &= parsed_keys
+    else:
+        for rel in candidates:
+            if not with_lines and parsed and rel in parsed:
+                tree = parsed[rel]
+                repo.sql_write_files.add(rel)
+                repo.mcp_files.add(rel)
+                repo.middleware_files.add(rel)
+                repo.django_files.add(rel)
+                repo.drf_settings_files.add(rel)
+                repo.secret_refuse_files.add(rel)
+                repo.route_files.add(rel)
+            else:
+                data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
+                if data is None:
+                    continue
+                _record_py_hints(repo, rel, data)
+                tree = opengrep.parse_python(data)
+                if tree is None:
+                    continue
+            repo.trees[rel] = tree
+            repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+            _py_index(repo, rel, tree, includes)
     for rel, call in includes:
         parent = None
         if isinstance(call.func.value, ast.Name):
@@ -1209,7 +1304,8 @@ def _py_auth_middleware(repo: _PyRepo, refusing: bool = False) -> bool:
     """Whether an app adds an auth-named middleware, or an @app.middleware function that
     mentions auth: its routes are then guarded outside their chains. With refusing, only
     a middleware that refuses requests counts (_py_refusing_middleware)."""
-    for tree in repo.trees.values():
+    for rel in sorted(repo.middleware_files):
+        tree = repo.trees[rel]
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _py_name(node.func) in (
                 "add_middleware",
@@ -1300,8 +1396,11 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     name or through a dict table. Low-level servers wired by hand are in
     _py_mcp_lowlevel_findings. An app with a middleware that refuses requests is skipped
     (_py_refusing_middleware)."""
+    if not repo.mcp_files:
+        return []
     servers = {}  # (file, var) -> FastMCP(...) call
-    for rel, tree in repo.trees.items():
+    for rel in sorted(repo.mcp_files):
+        tree = repo.trees[rel]
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Assign)
@@ -1314,7 +1413,19 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     if _py_auth_middleware(repo, refusing=True):
         return []
     findings = _py_mcp_lowlevel_findings(repo)
-    for rel, tree in sorted(repo.trees.items()):
+    server_vars = {var for _, var in servers}
+    serve_files = (
+        sorted(repo.mcp_files)
+        if not servers
+        else [
+            rel
+            for rel in sorted(repo.trees)
+            if rel in repo.mcp_files
+            or any(t.rsplit(".", 1)[-1] in server_vars for t in repo.imports.get(rel, {}).values())
+        ]
+    )
+    for rel in serve_files:
+        tree = repo.trees[rel]
         apps = {}  # `app = mcp.http_app(...)` -> the http_app call
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -1356,7 +1467,8 @@ def _py_mcp_lowlevel_findings(repo: _PyRepo) -> list[Finding]:
     host may be local names bound once in the serving function or at the top of the
     file; the host ships with its literal default, as in _py_mcp_served."""
     findings = []
-    for rel, tree in sorted(repo.trees.items()):
+    for rel in sorted(repo.mcp_files):
+        tree = repo.trees[rel]
         transports = [
             n
             for n in ast.walk(tree)
@@ -1890,16 +2002,34 @@ def _py_unset_secret_findings(repo: _PyRepo) -> list[Finding]:
     The secret's default is read from an env lookup or from the config classes' fields
     of that name; a secret whose default is not found is not reported."""
     findings = []
-    for rel, tree in repo.trees.items():
+    for rel in sorted(repo.secret_refuse_files):
+        tree = repo.trees[rel]
         for fn in ast.walk(tree):
-            if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
-                for node in _py_own_nodes(fn):
-                    if isinstance(node, ast.If) and (f := _py_unset_gate(repo, rel, fn, node)):
-                        findings.append(f)
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+
+            def _walk_stmts(stmts: list[ast.stmt], _rel: str = rel, _fn: ast.AST = fn) -> None:
+                for i, stmt in enumerate(stmts):
+                    if isinstance(stmt, ast.If):
+                        f = _py_unset_gate(repo, _rel, _fn, stmt, stmts[i + 1 :])
+                        if f is not None:
+                            findings.append(f)
+                    elif isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                        continue
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub = getattr(stmt, attr, None)
+                        if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
+                            _walk_stmts(sub, _rel, _fn)
+                    for handler in getattr(stmt, "handlers", ()):
+                        _walk_stmts(handler.body, _rel, _fn)
+                    for case in getattr(stmt, "cases", ()):
+                        _walk_stmts(case.body, _rel, _fn)
+
+            _walk_stmts(fn.body)
     return findings
 
 
-def _py_unset_gate(repo: _PyRepo, rel: str, fn, node: ast.If) -> Finding | None:
+def _py_unset_gate(repo: _PyRepo, rel: str, fn, node: ast.If, after: list | None = None) -> Finding | None:
     test, unset_first = node.test, False
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         test, unset_first = test.operand, True
@@ -1918,7 +2048,7 @@ def _py_unset_gate(repo: _PyRepo, rel: str, fn, node: ast.If) -> Finding | None:
         unset = node.body
         if not isinstance(unset[-1], ast.Return) or _py_rejects(unset):
             return None
-        checked = _py_after(fn, node)
+        checked = _py_after(fn, node) if after is None else after
     else:
         unset, checked = node.orelse, node.body
         if _py_rejects(unset):
@@ -2225,6 +2355,8 @@ def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
     DEFAULT_PERMISSION_CLASSES), no other permission class or permission mixin is on
     it, and neither get_queryset nor get_object (its own or a base's) reads
     `request.user`. Bases are followed by name."""
+    if not repo.django_files:
+        return []
     classes = repo.class_defs
     default_login = _drf_default_login(repo)
     out = []
@@ -2309,7 +2441,8 @@ def _py_chain_names_model(repo: _PyRepo, expr) -> bool:
 def _drf_default_login(repo: _PyRepo) -> bool:
     """Whether REST_FRAMEWORK's DEFAULT_PERMISSION_CLASSES, in any module, is
     IsAuthenticated alone (so a DRF view with no permission_classes requires a login)."""
-    for tree in repo.trees.values():
+    for rel in sorted(repo.drf_settings_files):
+        tree = repo.trees[rel]
         for node in tree.body:
             if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)):
                 continue

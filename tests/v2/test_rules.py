@@ -422,7 +422,7 @@ def test_file_list_is_split_under_the_argv_budget(monkeypatch):
 
     def run(binary, rules_file, root, files, timeout, jobs):
         batches.append(files)
-        if not Path(rules_file).name.startswith("stage2_"):
+        if Path(rules_file).name in ("rules.yaml", "stage1.yaml"):
             initial_files.extend(files)
         return real_run(binary, rules_file, root, files, timeout, jobs)
 

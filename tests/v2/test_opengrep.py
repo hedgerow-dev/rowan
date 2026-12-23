@@ -486,10 +486,27 @@ def test_two_stage_python_routes_only_matched_files_and_keeps_findings(tmp_path,
     assert res.coverage["python"].files_failed == 0
 
     stage1_calls = [files for name, files in calls if name == "stage1.yaml"]
+    stage1b_calls = [(name, files) for name, files in calls if name.startswith("stage1b_")]
     stage2_calls = [(name, files) for name, files in calls if name.startswith("stage2_")]
     assert stage1_calls == [["clean.py", "vuln.py"]]
+    assert any(name == "stage1b_http_input.yaml" and files == ["vuln.py"] for name, files in stage1b_calls)
+    assert all(name not in ("stage1b_tool_param.yaml", "stage1b_llm_output.yaml") for name, _ in stage1b_calls)
+    assert all("clean.py" not in files for _, files in stage1b_calls)
     assert any(name == "stage2_http_input.yaml" for name, _ in stage2_calls)
     assert all("clean.py" not in files for _, files in stage2_calls)
+
+
+def test_py_source_hints_cover_all_python_sources():
+    from rowan2.rules import load_rules
+
+    rs = load_rules()
+    actual: dict = {}
+    for s in rs.sources:
+        if s.language == "python":
+            actual.setdefault(s.kind, set()).add(s.id)
+    assert set(opengrep._PY_SOURCE_HINTS) == set(actual)
+    for kind, ids in actual.items():
+        assert opengrep._PY_SOURCE_HINTS[kind][0] == ids
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
