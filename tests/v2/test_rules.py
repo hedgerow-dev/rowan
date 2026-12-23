@@ -417,10 +417,13 @@ def test_file_list_is_split_under_the_argv_budget(monkeypatch):
     whole = opengrep.scan(FIXTURES_DIR, rules)
     budget = 2000
     batches = []
+    initial_files = []
     real_run = opengrep._run
 
     def run(binary, rules_file, root, files, timeout, jobs):
         batches.append(files)
+        if not Path(rules_file).name.startswith("stage2_"):
+            initial_files.extend(files)
         return real_run(binary, rules_file, root, files, timeout, jobs)
 
     monkeypatch.setattr(opengrep, "ARGV_BYTES", budget, raising=False)
@@ -429,7 +432,7 @@ def test_file_list_is_split_under_the_argv_budget(monkeypatch):
     assert len(batches) > 1
     assert all(sum(len(f.encode()) + 1 for f in b) <= budget for b in batches)
     languages = set(opengrep.EXTENSIONS)
-    assert [f for b in batches for f in b] == opengrep.discover(FIXTURES_DIR, languages)[1]
+    assert sorted(initial_files) == opengrep.discover(FIXTURES_DIR, languages)[1]
     assert to_canonical_json(split) == to_canonical_json(whole)
 
 

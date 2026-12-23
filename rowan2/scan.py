@@ -24,7 +24,7 @@ from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
-from rowan2.schema import Finding, LanguageCoverage, ScanResult
+from rowan2.schema import Finding, LanguageCoverage, ScanResult, SourceKind
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
 
@@ -340,8 +340,20 @@ def _scan_dir(
         "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript") if use_crossfile else [],
         "go": crossfile.opaque_sanitizers(go_opaque, "go") if use_crossfile else [],
     }
+    py_source_files: dict[SourceKind, set[str]] | None = None
+    if search is not None and ("source search",) not in search.bounded:
+        py_source_files = {}
+        for (src_path, _, _), src_kinds in search.kinds.items():
+            for sk in src_kinds:
+                py_source_files.setdefault(sk, set()).add(src_path)
     result = opengrep.scan(
-        path, ruleset, timeout, sanitizers, cache=cache, jobs=crossfile.PARALLEL_RUNS
+        path,
+        ruleset,
+        timeout,
+        sanitizers,
+        cache=cache,
+        jobs=crossfile.PARALLEL_RUNS,
+        py_source_files=py_source_files,
     )
     version = "; ".join([result.engine_version, *versions, models.RULES_VERSION])
 

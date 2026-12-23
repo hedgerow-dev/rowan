@@ -449,3 +449,163 @@ def test_require_opengrep_and_self_test_locate_once(monkeypatch):
     result = CliRunner().invoke(main, ["self-test"])
     assert result.exit_code == 1
     assert calls == 1
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_two_stage_python_routes_only_matched_files_and_keeps_findings(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+
+    (tmp_path / "vuln.py").write_text(
+        "import subprocess\n"
+        "import requests\n"
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/run')\n"
+        "def run():\n"
+        "    cmd = request.args.get('cmd')\n"
+        "    requests.get('https://example.com', verify=False)\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "clean.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    real_run = opengrep._run
+    calls: list[tuple[str, list[str]]] = []
+
+    def spy_run(binary, rules_file, root, files, timeout, jobs):
+        calls.append((Path(rules_file).name, list(files)))
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", spy_run)
+    res = opengrep.scan(tmp_path, load_rules())
+    rule_ids = {(f.rule, f.flow[0].file) for f in res.findings}
+    assert ("py-command-injection.http_input", "vuln.py") in rule_ids
+    assert ("py-tls-verify-off", "vuln.py") in rule_ids
+    assert all(f.flow[0].file != "clean.py" for f in res.findings)
+    assert res.coverage["python"].files_parsed == 2
+    assert res.coverage["python"].files_failed == 0
+
+    stage1_calls = [files for name, files in calls if name == "stage1.yaml"]
+    stage2_calls = [(name, files) for name, files in calls if name.startswith("stage2_")]
+    assert stage1_calls == [["clean.py", "vuln.py"]]
+    assert any(name == "stage2_http_input.yaml" for name, _ in stage2_calls)
+    assert all("clean.py" not in files for _, files in stage2_calls)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_two_stage_python_cache_reuses_saved_answers(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+
+    target = tmp_path / "repo"
+    target.mkdir()
+    (target / "vuln.py").write_text(
+        "import subprocess\n"
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/run')\n"
+        "def run():\n"
+        "    cmd = request.args.get('cmd')\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    (target / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
+
+    rs = load_rules()
+    first = opengrep.scan(target, rs, cache=True)
+    assert any(f.rule == "py-command-injection.http_input" for f in first.findings)
+
+    calls = 0
+    real_run = opengrep._run
+
+    def spy_run(binary, rules_file, root, files, timeout, jobs):
+        nonlocal calls
+        calls += 1
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", spy_run)
+    second = opengrep.scan(target, rs, cache=True)
+    assert calls == 0
+    assert [(f.rule, f.flow[0].file, f.flow[0].line) for f in second.findings] == [
+        (f.rule, f.flow[0].file, f.flow[0].line) for f in first.findings
+    ]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_two_stage_python_reuses_precomputed_py_source_files(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+    from rowan2.schema import SourceKind
+
+    (tmp_path / "vuln.py").write_text(
+        "import subprocess\n"
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/run')\n"
+        "def run():\n"
+        "    cmd = request.args.get('cmd')\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "clean.py").write_text("x = 1\n", encoding="utf-8")
+
+    real_run = opengrep._run
+    stage1_yaml_seen: list[str] = []
+
+    def spy_run(binary, rules_file, root, files, timeout, jobs):
+        rf = Path(rules_file)
+        if rf.name == "stage1.yaml":
+            stage1_yaml_seen.append(rf.read_text(encoding="utf-8"))
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", spy_run)
+    res = opengrep.scan(tmp_path, load_rules(), py_source_files={SourceKind.http_input: {"vuln.py"}})
+    assert stage1_yaml_seen
+    assert "__src__." not in stage1_yaml_seen[0]
+    assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_two_stage_python_stage2_timeout_marks_failed_and_skips_cache(tmp_path, monkeypatch):
+    from rowan2.rules import load_rules
+
+    target = tmp_path / "repo"
+    target.mkdir()
+    (target / "vuln.py").write_text(
+        "import subprocess\n"
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/run')\n"
+        "def run():\n"
+        "    cmd = request.args.get('cmd')\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROWAN2_CACHE_DIR", str(tmp_path / "cache"))
+    rs = load_rules()
+
+    real_run = opengrep._run
+
+    def stage2_times_out(binary, rules_file, root, files, timeout, jobs):
+        if Path(rules_file).name.startswith("stage2_"):
+            raise subprocess.TimeoutExpired(binary, timeout)
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", stage2_times_out)
+    res = opengrep.scan(target, rs, cache=True)
+    cov = res.coverage["python"]
+    assert cov.files_failed == 1
+    assert cov.bounds_hit == 1
+    assert cov.failed_files == ["vuln.py"]
+
+    calls = 0
+
+    def spy_run(binary, rules_file, root, files, timeout, jobs):
+        nonlocal calls
+        calls += 1
+        return real_run(binary, rules_file, root, files, timeout, jobs)
+
+    monkeypatch.setattr(opengrep, "_run", spy_run)
+    res2 = opengrep.scan(target, rs, cache=True)
+    assert calls >= 2
+    assert res2.coverage["python"].files_failed == 0
+    assert any(f.rule == "py-command-injection.http_input" for f in res2.findings)

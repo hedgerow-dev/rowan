@@ -820,6 +820,33 @@ def _parse(part: dict, rules: dict) -> tuple:
     return findings, untraced, errors, skipped, scanned
 
 
+_TAINT_ONLY_KEYS = ("by-side-effect", "exact")
+
+
+def _python_source_kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
+    """Search rules that mark which Python files hold at least one source of a kind."""
+    out = []
+    for kind in sorted(kinds, key=lambda k: k.value):
+        patterns = [
+            {k: v for k, v in s.opengrep.items() if k not in _TAINT_ONLY_KEYS}
+            for s in sorted(ruleset.sources, key=lambda s: s.id)
+            if s.language == "python" and s.kind == kind
+        ]
+        if not patterns:
+            continue
+        out.append(
+            {
+                "id": f"__src__.{kind.value}",
+                "languages": list(OPENGREP_LANGUAGES["python"]),
+                "severity": "INFO",
+                "message": kind.value,
+                "metadata": {"rowan_source_kind": kind.value},
+                "pattern-either": patterns,
+            }
+        )
+    return out
+
+
 def scan(
     target: Path,
     ruleset: RuleSet,
@@ -827,13 +854,15 @@ def scan(
     sanitizers: dict[str, list[dict]] | None = None,
     cache: bool = False,
     jobs: int = 6,
+    py_source_files: dict[SourceKind, set[str]] | None = None,
 ) -> ScanResult:
     """Scan a file or directory. Paths in the result are relative to the
     directory (or to the file's parent) and use POSIX separators. `sanitizers` maps a
     class language to patterns added to that language's rules (rowan2.crossfile uses
     them to stop calls into repo code passing taint through); the rules version is that
     of the specs alone. `cache` reuses and saves batch answers (_Runs). `jobs` is the
-    cores Opengrep may use (--jobs)."""
+    cores Opengrep may use (--jobs). `py_source_files`, when provided, supplies the
+    Python files containing each SourceKind so Stage 1 skips source discovery."""
     binary = require_opengrep()
     unknown = sorted(
         {c.language for c in [*ruleset.classes, *ruleset.checks]} - OPENGREP_LANGUAGES.keys()
@@ -852,9 +881,9 @@ def scan(
     # The store specs change what the cross-file layer reports, so they version it too.
     stores = [s.model_dump() for s in ruleset.stores]
     versioned = rules_yaml + (yaml.safe_dump(stores, sort_keys=True) if stores else "")
+    doc = yaml.safe_load(rules_yaml)
     run_yaml = rules_yaml
     if sanitizers and any(sanitizers.values()):
-        doc = yaml.safe_load(rules_yaml)
         for rule in doc["rules"]:
             if rule.get("mode") != "taint":
                 continue  # a setting check: no taint to sanitize
@@ -886,31 +915,136 @@ def scan(
                 scanned.update(parsed[4])
     else:
         misses = to_scan
+    py_misses = [p for p in misses if p.endswith(EXTENSIONS["python"])]
+    other_misses = [p for p in misses if not p.endswith(EXTENSIONS["python"])]
+    py_check_rules = [
+        r for r in doc["rules"] if "python" in r.get("languages", []) and r.get("mode") != "taint"
+    ]
+    py_taint_by_kind: dict[SourceKind, list[dict]] = {}
+    for r in doc["rules"]:
+        if "python" in r.get("languages", []) and r.get("mode") == "taint" and r.get("pattern-sources"):
+            kind = rules[r["id"]][1]
+            py_taint_by_kind.setdefault(kind, []).append(r)
+    if py_misses and not py_taint_by_kind:
+        other_misses = misses
+        py_misses = []
     with tempfile.TemporaryDirectory(prefix="rowan2_rules_") as tmp:
-        rules_file = Path(tmp) / "rules.yaml"
-        rules_file.write_text(run_yaml, encoding="utf-8")
-        for batch in _batches(misses, MAX_BATCH_FILES):
-            left = deadline - time.monotonic()
-            try:
-                out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
-            except subprocess.TimeoutExpired:
-                out = None
-            if out is None:
-                timed_out.update(batch)
-                continue
-            part = _reduce(out)
-            parsed = _parse(part, rules)
-            # Saved per file, as looked up above, so one edited file reruns alone.
-            if runs:
-                for rel in batch:
+        tmp_dir = Path(tmp)
+        if other_misses:
+            rules_file = tmp_dir / "rules.yaml"
+            rules_file.write_text(run_yaml, encoding="utf-8")
+            for batch in _batches(other_misses, MAX_BATCH_FILES):
+                left = deadline - time.monotonic()
+                try:
+                    out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
+                except subprocess.TimeoutExpired:
+                    out = None
+                if out is None:
+                    timed_out.update(batch)
+                    continue
+                part = _reduce(out)
+                parsed = _parse(part, rules)
+                # Saved per file, as looked up above, so one edited file reruns alone.
+                if runs:
+                    for rel in batch:
+                        fkey = runs.key(binary, run_yaml, [rel])
+                        if fkey:
+                            runs.put(fkey, _slice_part(part, rel))
+                findings += parsed[0]
+                untraced += parsed[1]
+                errors += parsed[2]
+                skipped += parsed[3]
+                scanned.update(parsed[4])
+        if py_misses:
+            files_by_kind: dict[SourceKind, set[str]] = (
+                {k: set(v) for k, v in py_source_files.items()}
+                if py_source_files is not None
+                else {}
+            )
+            needed_kinds = set() if py_source_files is not None else set(py_taint_by_kind.keys())
+            stage1_rules = [*_python_source_kind_rules(ruleset, needed_kinds), *py_check_rules]
+            file_parts: dict[str, dict] = {}
+            if stage1_rules:
+                stage1_file = tmp_dir / "stage1.yaml"
+                stage1_file.write_text(
+                    yaml.dump(
+                        {"rules": stage1_rules},
+                        Dumper=_NoAliasDumper,
+                        sort_keys=True,
+                        allow_unicode=True,
+                        width=1000,
+                    ),
+                    encoding="utf-8",
+                )
+                for batch in _batches(py_misses, MAX_BATCH_FILES):
+                    left = deadline - time.monotonic()
+                    try:
+                        out = _run(binary, stage1_file, root, batch, left, jobs) if left > 0 else None
+                    except subprocess.TimeoutExpired:
+                        out = None
+                    if out is None:
+                        timed_out.update(batch)
+                        continue
+                    clean_results = []
+                    for r in out.get("results", []):
+                        sk = r.get("extra", {}).get("metadata", {}).get("rowan_source_kind")
+                        if sk is not None:
+                            files_by_kind.setdefault(SourceKind(sk), set()).add(r["path"])
+                        else:
+                            clean_results.append(r)
+                    part = _reduce({**out, "results": clean_results})
+                    for rel in batch:
+                        file_parts[rel] = _slice_part(part, rel)
+            else:
+                file_parts = {
+                    rel: {"results": [], "errors": [], "scanned": [rel], "skipped": []}
+                    for rel in py_misses
+                }
+            for kind in sorted(py_taint_by_kind, key=lambda k: k.value):
+                kind_files = sorted(f for f in files_by_kind.get(kind, ()) if f in file_parts)
+                if not kind_files:
+                    continue
+                kind_file = tmp_dir / f"stage2_{kind.value}.yaml"
+                kind_file.write_text(
+                    yaml.dump(
+                        {"rules": py_taint_by_kind[kind]},
+                        Dumper=_NoAliasDumper,
+                        sort_keys=True,
+                        allow_unicode=True,
+                        width=1000,
+                    ),
+                    encoding="utf-8",
+                )
+                for batch in _batches(kind_files, MAX_BATCH_FILES):
+                    left = deadline - time.monotonic()
+                    try:
+                        out = _run(binary, kind_file, root, batch, left, jobs) if left > 0 else None
+                    except subprocess.TimeoutExpired:
+                        out = None
+                    if out is None:
+                        timed_out.update(batch)
+                        continue
+                    part = _reduce(out)
+                    for rel in batch:
+                        sub = _slice_part(part, rel)
+                        dst = file_parts[rel]
+                        dst["results"].extend(sub["results"])
+                        dst["errors"].extend(sub["errors"])
+                        dst["skipped"].extend(sub["skipped"])
+                        for p in sub["scanned"]:
+                            if p not in dst["scanned"]:
+                                dst["scanned"].append(p)
+            for rel, part in file_parts.items():
+                parsed = _parse(part, rules)
+                findings += parsed[0]
+                untraced += parsed[1]
+                errors += parsed[2]
+                skipped += parsed[3]
+                scanned.update(parsed[4])
+                if runs and rel not in timed_out:
                     fkey = runs.key(binary, run_yaml, [rel])
                     if fkey:
-                        runs.put(fkey, _slice_part(part, rel))
-            findings += parsed[0]
-            untraced += parsed[1]
-            errors += parsed[2]
-            skipped += parsed[3]
-            scanned.update(parsed[4])
+                        runs.put(fkey, part)
     if runs:
         runs.save()
 
@@ -921,6 +1055,8 @@ def scan(
     for path, bound in skipped:
         if path in files:
             failed[path] = failed.get(path, False) or bound
+    for path in timed_out:
+        failed[path] = True
     failed.update(left_out)
     for path in files:
         if path not in scanned:
