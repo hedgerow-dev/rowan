@@ -977,3 +977,89 @@ def test_a_failed_opengrep_run_is_a_lost_run_not_a_failed_scan(tmp_path, monkeyp
     monkeypatch.setattr(opengrep, "_run", rejected)
     with pytest.raises(opengrep.OpengrepError):
         crossfile._run("opengrep", tmp_path, ["a.py"], [], 60)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_round0_sink_routing_skips_classes_and_files_without_sinks(tmp_path, monkeypatch):
+    from rowan2 import scan as scan_mod
+
+    (tmp_path / "app.py").write_text(
+        "import flask\n"
+        "from helper import run_cmd\n"
+        "app = flask.Flask(__name__)\n"
+        "@app.route('/r')\n"
+        "def route():\n"
+        "    cmd = flask.request.args.get('cmd')\n"
+        "    return run_cmd(cmd)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "helper.py").write_text(
+        "import subprocess\n"
+        "def run_cmd(cmd):\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "clean.py").write_text(
+        "def add(a, b):\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+
+    real_run = crossfile._run
+    seen_rules: list[tuple[list[str], list[str]]] = []
+
+    def spy_run(binary, root, files, rules, timeout, jobs=1):
+        seen_rules.append((list(files), [r["id"] for r in rules]))
+        return real_run(binary, root, files, rules, timeout, jobs)
+
+    monkeypatch.setattr(crossfile, "_run", spy_run)
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
+    assert any(any(rid.startswith("xf-has-sink.") for rid in rids) for _, rids in seen_rules)
+    round0_taint_ids = [
+        rid for _, rids in seen_rules for rid in rids if rid.startswith("xf-sink-")
+    ]
+    assert round0_taint_ids
+    assert all("py-xxe" not in rid and "py-sql-injection" not in rid and "py-nosql-injection" not in rid for rid in round0_taint_ids)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_step_omits_src_rule_for_files_without_real_sources(tmp_path, monkeypatch):
+    from rowan2 import scan as scan_mod
+
+    (tmp_path / "a.py").write_text(
+        "import flask\n"
+        "from b import relay\n"
+        "app = flask.Flask(__name__)\n"
+        "@app.route('/r')\n"
+        "def route():\n"
+        "    cmd = flask.request.args.get('cmd')\n"
+        "    return relay(cmd)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "from c import run_cmd\n"
+        "def relay(val):\n"
+        "    return run_cmd(val)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "c.py").write_text(
+        "import subprocess\n"
+        "def run_cmd(cmd):\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+
+    real_run = crossfile._run
+    b_only_rules: list[str] = []
+
+    def spy_run(binary, root, files, rules, timeout, jobs=1):
+        if list(files) == ["b.py"]:
+            b_only_rules.extend(r["id"] for r in rules)
+        return real_run(binary, root, files, rules, timeout, jobs)
+
+    monkeypatch.setattr(crossfile, "_run", spy_run)
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
+    assert b_only_rules
+    assert all(not rid.startswith("xf-flow") or "-src." not in rid for rid in b_only_rules)

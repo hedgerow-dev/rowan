@@ -589,6 +589,8 @@ def _kind_rules(ruleset: RuleSet, kinds: set[SourceKind], language: str) -> list
             for s in sorted(ruleset.sources, key=lambda s: s.id)
             if s.language == language and s.kind == kind
         ]
+        if not patterns:
+            continue
         out.append(
             {
                 "id": f"xf-kind.{kind.value}",
@@ -982,6 +984,7 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
                 return None
             results += out.get("results", [])
     hits, kinds = [], {}
+    seen_sinks: set[tuple[str, str]] = set()
     texts: dict[str, bytes] = {}  # the files read for _trace_span, and its answers
     spans: dict[tuple[str, int, int], tuple[str, int, int]] = {}
     for r in results:
@@ -989,6 +992,14 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
         if "rowan_kind" in meta:
             at = (r["path"], r["start"]["offset"], r["end"]["offset"])
             kinds.setdefault(at, set()).add(SourceKind(meta["rowan_kind"]))
+            continue
+        if "rowan_sink_cls" in meta:
+            cls_id = meta["rowan_sink_cls"]
+            key = (cls_id, r["path"])
+            if key not in seen_sinks:
+                seen_sinks.add(key)
+                at = (r["path"], 0, 0)
+                hits.append(_Hit(cls_id, at, at, ()))
             continue
         trace = r["extra"].get("dataflow_trace")
         origin_loc, sink_loc, steps = opengrep.parse_trace(trace) if trace else (None, None, [])
@@ -2729,7 +2740,9 @@ class _Walk:
         calls = _calls(call_names, self.syntax) + _assigned(call_names, self.syntax)
         groups = {"params": [self.syntax.params], "calls": calls}
         if real:
-            groups["src"] = self.src(cls)
+            src_patterns = self.src_for(cls, files)
+            if src_patterns:
+                groups["src"] = src_patterns
         # Repo calls do not pass taint through on their own: the walk follows the
         # callee instead. Except calls asked about (Opengrep checks no sink that is a
         # direct argument of a sanitized call, exact or not; `exact` only keeps sinks
@@ -2778,8 +2791,13 @@ class _Walk:
         """ask() for each (files, rules) group, as Opengrep runs side by side. One run
         applies a file's rules one after another, so a large file asked many questions
         held up a whole round; separate runs spread those rules over the cores."""
-        with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
-            got = list(pool.map(lambda g: self.ask_one(*g), groups))
+        if not groups:
+            return []
+        if len(groups) == 1:
+            got = [self.ask_one(*groups[0], jobs=PARALLEL_RUNS)]
+        else:
+            with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
+                got = list(pool.map(lambda g: self.ask_one(*g), groups))
         if any(g is None for g in got):
             return None
         hits = []
@@ -2792,6 +2810,22 @@ class _Walk:
     def src(self, cls: BugClass) -> list[dict]:
         """The source patterns of a class's rules."""
         return _real_sources(self.ruleset, cls)
+
+    def src_for(self, cls: BugClass, files: list[str]) -> list[dict]:
+        """The source patterns for only the SourceKinds present in `files`."""
+        file_set = set(files)
+        present_kinds: set[SourceKind] = set()
+        for (path, _, _), ks in self.kinds.items():
+            if path in file_set:
+                present_kinds |= ks
+        needed = present_kinds & set(cls.source_kinds)
+        if not needed:
+            return []
+        return [
+            s.opengrep
+            for s in sorted(self.ruleset.sources, key=lambda s: s.id)
+            if s.language == cls.language and s.kind in needed
+        ]
 
     def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
         """The extra sources (DB reads and the like) the rule of one group gets."""
@@ -2824,7 +2858,33 @@ class _Walk:
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
         if not files:
             return []
-        if (
+        if self.language == "python" and len(files) > 10:
+            actual_ids_by_kind: dict[SourceKind, set[str]] = {}
+            for s in self.ruleset.sources:
+                if s.language == "python":
+                    actual_ids_by_kind.setdefault(s.kind, set()).add(s.id)
+            active_hints: dict[SourceKind, re.Pattern[bytes]] = {}
+            for kind in kinds:
+                spec = opengrep._PY_SOURCE_HINTS.get(kind)
+                if spec is not None and actual_ids_by_kind.get(kind, set()) == spec[0]:
+                    active_hints[kind] = spec[1]
+            cands_by_kind: dict[SourceKind, list[str]] = {k: [] for k in kinds}
+            for rel in files:
+                data = opengrep.read_source(self.root / rel, self.root) if active_hints else None
+                for kind in kinds:
+                    hint_re = active_hints.get(kind)
+                    if hint_re is None or (data is not None and hint_re.search(data)):
+                        cands_by_kind[kind].append(rel)
+            groups = []
+            for kind in sorted(kinds, key=lambda k: k.value):
+                cands = cands_by_kind[kind]
+                krules = _kind_rules(self.ruleset, {kind}, "python") if cands else []
+                if krules:
+                    groups.append((cands, krules))
+            if groups and self.ask_all(groups) is None:
+                self.bounded.add(("source search",))
+                return []
+        elif (
             self.ask(
                 files,
                 _kind_rules(self.ruleset, kinds, self.language),
@@ -2864,18 +2924,60 @@ class _Walk:
         sources in round 0 too, for sinks the in-file scan does not report."""
         if not files:
             return  # Opengrep given no files would scan the whole directory
-        rules = []
-        for cls in self.classes.values():
+        if self.kinds:
+            found_kinds = set().union(*self.kinds.values())
+            active_classes = [
+                cls
+                for cls in self.classes.values()
+                if (set(cls.source_kinds) & found_kinds) and self.sinks(cls)
+            ]
+        else:
+            active_classes = [cls for cls in self.classes.values() if self.sinks(cls)]
+        if not active_classes:
+            return
+        # Stage 1: discover which (class, file) pairs actually contain a sink.
+        sink_rules = [
+            {
+                "id": f"xf-has-sink.{cls.id}",
+                "languages": list(self.syntax.languages),
+                "severity": "INFO",
+                "message": cls.id,
+                "metadata": {"rowan_sink_cls": cls.id},
+                "pattern-either": [
+                    {k: v for k, v in s.items() if k not in ("by-side-effect", "exact")}
+                    for s in self.sinks(cls)
+                ],
+            }
+            for cls in active_classes
+        ]
+        sink_hits = self.ask(files, sink_rules, jobs=PARALLEL_RUNS)
+        if sink_hits is None:
+            self.bounded.add(("round 0",))
+            return
+        sink_files: dict[str, set[str]] = {}
+        for h in sink_hits:
+            sink_files.setdefault(h.cls, set()).add(h.sink[0])
+        # Stage 2: run taint Round 0 only on matched (class, file) pairs in parallel.
+        groups = []
+        for cls in active_classes:
+            cls_files = sorted(sink_files.get(cls.id, ()))
+            if not cls_files:
+                continue
             # A cache entry read by a parameter and handed to a sink in the same
             # function is the cache's, as when it is returned (_CACHE_GET). Not the
             # database reads: here they lose the key passed on beside a row
             # (announce_by_id in the db_lookup fixture), cause not yet known.
-            rules += self.rules(
-                "xf-sink", cls, self.sinks(cls), files, real=real, extra=(_CACHE_GET,)
+            cls_rules = self.rules(
+                "xf-sink", cls, self.sinks(cls), cls_files, real=real, extra=(_CACHE_GET,)
             )
-        hits = self.ask(files, rules)
-        if hits is None:
-            self.bounded.add(("round 0",))
+            if cls_rules:
+                groups.append((cls_files, cls_rules))
+        if groups:
+            hits = self.ask_all(groups)
+            if hits is None:
+                self.bounded.add(("round 0",))
+                hits = []
+        else:
             hits = []
         for hit in hits:
             node = self.origin(hit, ())
@@ -3230,6 +3332,13 @@ class _StoreWalk(_Walk):
 
     def src(self, cls: BugClass) -> list[dict]:
         return stores.source_patterns(self.reads) if self.reads else super().src(cls)
+
+    def src_for(self, cls: BugClass, files: list[str]) -> list[dict]:
+        if self.reads:
+            file_set = set(files)
+            local_reads = [r for r in self.reads if r.file in file_set]
+            return stores.source_patterns(local_reads) if local_reads else []
+        return super().src_for(cls, files)
 
     def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
         # The store reads are this walk's real sources: nothing else starts a chain.
