@@ -1,0 +1,95 @@
+# Python mass assignment (CWE-915). Request input chooses which attributes of
+# an ORM model instance are written (via setattr, __dict__.update, or **kwargs
+# unpacking into a model constructor or ORM update), or directly sets a
+# privilege field such as admin, superuser, staff, role, or permissions.
+#
+# Config and settings objects written via setattr are already reported as
+# CWE-15 by py-config-injection and excluded here to avoid double reporting.
+# Pydantic model_dump() / dict() keys and full dumps are schema-fixed and
+# cleared by sanitizers.yaml; allowlisted loops and repo-defined non-ORM
+# schema classes (BaseModel, TypedDict, dataclass) are suppressed by guards.py.
+
+id: py-mass-assignment
+language: python
+cwe: CWE-915
+base_severity: high
+sink_class: mass-assignment
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input controls which object attributes are written or sets a
+  privilege field directly. Assign only explicitly allowlisted fields (or
+  validate through a Pydantic schema and copy only safe fields).
+
+sinks:
+  - id: setattr-attr-name
+    reason: >
+      setattr with a request-controlled attribute name can overwrite protected
+      fields such as is_admin, role, owner_id, or internal attributes.
+      Settings/config receivers are excluded because py-config-injection covers
+      them as CWE-15.
+    opengrep:
+      patterns:
+        - pattern: setattr($OBJ, $KEY, $V)
+        - metavariable-regex:
+            metavariable: $OBJ
+            regex: (?i)^(?!(?:[\w.]*\.)?_?(?:settings|config|cfg|conf)$)
+        - focus-metavariable: $KEY
+
+  - id: dunder-dict-update
+    reason: >
+      Updating an object's __dict__ directly from untrusted mapping input
+      overwrites arbitrary attributes on the instance.
+    opengrep:
+      patterns:
+        - pattern: $OBJ.__dict__.update($DATA, ...)
+        - focus-metavariable: $DATA
+
+  - id: orm-unpack-kwargs
+    reason: >
+      Unpacking an untrusted dict into a model constructor, ORM create/update
+      call, or update_or_create defaults lets clients supply protected fields.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $MODEL.objects.create(**$DATA)
+            - pattern: $MODEL.objects.update_or_create(..., defaults=$DATA, ...)
+            - pattern: $MODEL.objects.filter(...).update(**$DATA)
+            - pattern: $DB.query(...).filter(...).update(**$DATA)
+            - pattern: $DB.query(...).filter_by(...).update(**$DATA)
+            - pattern: $DB.query(...).where(...).update(**$DATA)
+            - patterns:
+                - pattern: $MODEL(**$DATA)
+                - metavariable-regex:
+                    metavariable: $MODEL
+                    regex: ^(?!HTTPException$|JSONResponse$|Response$|RedirectResponse$|StreamingResponse$|FileResponse$|PlainTextResponse$|HTMLResponse$|ValidationError$|ValueError$|RuntimeError$|TypeError$|KeyError$|Exception$|Path$|PurePosixPath$|PurePath$|URL$|Query$|Body$|Header$|Cookie$|Field$|Depends$|FastAPI$|APIRouter$|Flask$|Blueprint$|CORSMiddleware$|BaseModel$|SimpleNamespace$|Namespace$|Config$|Settings$|Options$|Params$|Args$|Client$|Session$|Request$|Headers$|Cookies$|Message$|Event$|Error$|Logger$|Dict$|List$|Set$|Tuple$|NamedTuple$|TypedDict$|Enum$|IntEnum$|StrEnum$)[A-Z][A-Za-z0-9_]*$
+        - focus-metavariable: $DATA
+
+  - id: privilege-field-write
+    reason: >
+      Writing untrusted input directly into a privilege-named attribute or
+      constructor/write keyword argument (admin, superuser, staff, role,
+      permission, privilege) lets a caller escalate privileges. Read filters
+      such as `.filter(role=role)` and non-model method calls are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $OBJ.$PRIV = $VAL
+            - pattern: $MODEL.objects.create(..., $PRIV=$VAL, ...)
+            - pattern: $MODEL.objects.filter(...).update(..., $PRIV=$VAL, ...)
+            - pattern: $DB.query(...).filter(...).update(..., $PRIV=$VAL, ...)
+            - pattern: $DB.query(...).filter_by(...).update(..., $PRIV=$VAL, ...)
+            - patterns:
+                - pattern: $CLS(..., $PRIV=$VAL, ...)
+                - metavariable-regex:
+                    metavariable: $CLS
+                    regex: ^(?!Response$|JSONResponse$|HTTPException$|Dict$|Config$|Settings$|Message$|Event$|Error$)[A-Z][A-Za-z0-9_]*$
+        - metavariable-regex:
+            metavariable: $PRIV
+            regex: ^(is_)?(admin|superuser|super_user|staff|role|roles|permissions?|privileges?)$
+        - focus-metavariable: $VAL
+
+fixtures:
+  vulnerable:
+    - mass_assignment/http_mass_assignment.py
+  safe:
+    - mass_assignment/safe_mass_assignment.py

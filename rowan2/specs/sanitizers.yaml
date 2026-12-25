@@ -1302,7 +1302,7 @@ sanitizers:
 
   - id: py-pydantic-dump-keys
     language: python
-    clears: [config]
+    clears: [config, mass-assignment]
     reason: >
       The keys of a pydantic model's model_dump() or dict() are the field names
       its class declares, so the key variable of a loop over them (for field,
@@ -1335,3 +1335,14 @@ sanitizers:
             metavariable: $M
             regex: ^(?!.*\.(POST|GET)$)
         - pattern: $K
+
+  - id: py-pydantic-dump-dict
+    language: python
+    clears: [mass-assignment]
+    reason: >
+      A validated pydantic v2 model's model_dump() returns only the fields its
+      schema declares, so unpacking it into a model constructor or ORM update
+      does not accept arbitrary client keys. `.dict()` is left out because
+      Django's QueryDict and arbitrary dicts/helpers expose `.dict()` too.
+    opengrep:
+      pattern: $M.model_dump(...)

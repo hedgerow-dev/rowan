@@ -1785,3 +1785,77 @@ def test_python_thermos_guard_bypasses(tmp_path):
     got_kept_15, got_supp_15 = filter_guarded(tmp_path, kept_15)
     assert got_supp_15 == []
     assert got_kept_15 == kept_15
+
+
+def test_mass_assignment_allowlist_and_schema_unpack_guards(tmp_path):
+    (tmp_path / "schemas.py").write_text(
+        "import dataclasses\n"
+        "from pydantic import BaseModel, ConfigDict\n"
+        "from sqlalchemy import Column, Integer, String\n"
+        "class Base:\n"
+        "    pass\n"
+        "class UpdateSchema(BaseModel):\n"
+        "    bio: str\n"
+        "class OpenPatch(BaseModel):\n"
+        '    model_config = ConfigDict(extra="allow")\n'
+        "    bio: str\n"
+        "class HybridUser(BaseModel, Base):\n"
+        "    bio: str\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class PatchDC:\n"
+        "    bio: str\n"
+        "class UserRow:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    name = Column(String)\n"
+        "class AdminUser:\n"
+        "    id = Column(Integer, primary_key=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "views.py").write_text(
+        "import schemas\n"
+        "from schemas import AdminUser, HybridUser, OpenPatch, UpdateSchema, UserRow\n"
+        'ALLOWED = {"bio", "display_name"}\n'
+        "def safe_loop(body, user):\n"
+        "    for k, v in body.items():\n"
+        "        if k in ALLOWED:\n"
+        "            setattr(user, k, v)\n"
+        "def safe_dictcomp(body):\n"
+        "    safe = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    return UserRow(**safe)\n"
+        "def safe_pydantic(body):\n"
+        "    return UpdateSchema(**body)\n"
+        "def safe_dataclass(body):\n"
+        "    return schemas.PatchDC(**body)\n"
+        "def vuln_loop(body, user):\n"
+        "    for k, v in body.items():\n"
+        "        setattr(user, k, v)\n"
+        "def vuln_orm_unpack(body):\n"
+        "    return UserRow(**body)\n"
+        "def vuln_extra_allow(body):\n"
+        "    return OpenPatch(**body)\n"
+        "def vuln_hybrid(body):\n"
+        "    return HybridUser(**body)\n"
+        "def vuln_cond(body, other, cond):\n"
+        "    return AdminUser(**body) if cond else UpdateSchema(**other)\n",
+        encoding="utf-8",
+    )
+
+    def ma(line_src, src_snip, line_snk, snk_snip):
+        return _finding("views.py", line_src, src_snip, line_snk, snk_snip, "CWE-915").model_copy(
+            update={"rule": "py-mass-assignment.http_input"}
+        )
+
+    findings = [
+        ma(4, "body", 7, "k"),
+        ma(8, "body", 10, "safe"),
+        ma(11, "body", 12, "body"),
+        ma(13, "body", 14, "body"),
+        ma(15, "body", 17, "k"),
+        ma(18, "body", 19, "body"),
+        ma(20, "body", 21, "body"),
+        ma(22, "body", 23, "body"),
+        ma(24, "body", 25, "body"),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, findings)
+    assert [f.sink.line for f in suppressed] == [7, 10, 12, 14]
+    assert [f.sink.line for f in kept] == [17, 19, 21, 23, 25]

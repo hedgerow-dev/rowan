@@ -1775,12 +1775,14 @@ def _check(
     if var is None:
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
-    if cwe == "CWE-15":
+    if cwe in ("CWE-15", "CWE-915"):
         line = _allowlisted_keys(
             repo, tree, flow[-1].file, func, var, flow[-1].snippet, sink_line, colls
         )
         if line:
             return "allowlist", line
+    if cwe == "CWE-915" and _is_schema_unpack(repo, tree, func, flow[-1].file, var, sink_line):
+        return "schema_unpack", sink_line
     line = _looked_up(func, var, flow[-1].snippet, sink_line, repo.constant_maps(flow[-1].file))
     if line:
         return "lookup", line
@@ -1878,6 +1880,142 @@ _SET_READ_METHODS = frozenset(
     }
 )
 _KEY_STR_METHODS = frozenset({"upper", "lower", "strip", "lstrip", "rstrip"})
+
+
+def _tail_name(expr: ast.AST | None) -> str:
+    if expr is None:
+        return ""
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return getattr(expr, "id", "")
+
+
+def _is_schema_unpack(
+    repo: "Repo", tree: ast.Module, func: ast.AST, rel: str, var: str, sink_line: int
+) -> bool:
+    """True when a CWE-915 `Cls(**data)` sink unpacks `var` into a repo-defined
+    non-ORM schema class (BaseModel, TypedDict, Schema, or @dataclass without ORM
+    columns, ORM bases, SQLModel `table=True`, or `extra="allow"`)."""
+    schema_bases = {"BaseModel", "TypedDict", "Schema"}
+    orm_bases = {"Base", "DeclarativeBase", "Model", "Document"}
+    orm_calls = {"Column", "mapped_column"}
+
+    def allows_extra(cls_node: ast.ClassDef) -> bool:
+        for stmt in cls_node.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "model_config" for t in stmt.targets)
+                and isinstance(stmt.value, ast.Call)
+            ):
+                for kw in stmt.value.keywords:
+                    if kw.arg == "extra":
+                        if isinstance(kw.value, ast.Constant) and kw.value.value == "allow":
+                            return True
+                        if _tail_name(kw.value) == "allow":
+                            return True
+            elif isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
+                for inner in stmt.body:
+                    if isinstance(inner, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == "extra" for t in inner.targets
+                    ):
+                        if isinstance(inner.value, ast.Constant) and inner.value.value == "allow":
+                            return True
+                        if _tail_name(inner.value) == "allow":
+                            return True
+        return False
+
+    def is_non_orm_schema(cls_node: ast.ClassDef) -> bool:
+        if any(
+            kw.arg == "table" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in cls_node.keywords
+        ):
+            return False
+        if allows_extra(cls_node):
+            return False
+        base_names = {_tail_name(b) for b in cls_node.bases}
+        if base_names & orm_bases:
+            return False
+        has_dataclass = any(_tail_name(d) == "dataclass" for d in cls_node.decorator_list)
+        if not (base_names & schema_bases or has_dataclass):
+            return False
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.AnnAssign):
+                ann = stmt.annotation
+                head = ann.value if isinstance(ann, ast.Subscript) else ann
+                if _tail_name(head) == "Mapped":
+                    return False
+            value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
+            if isinstance(value, ast.Call):
+                cname = _tail_name(value.func)
+                recv = (
+                    value.func.value.id
+                    if isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name)
+                    else ""
+                )
+                if cname in orm_calls or (
+                    recv == "models" and (cname.endswith("Field") or cname == "ForeignKey")
+                ):
+                    return False
+        return True
+
+    def find_class(call_func: ast.AST) -> ast.ClassDef | None:
+        if isinstance(call_func, ast.Name):
+            name = call_func.id
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == name:
+                    return node
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        if (a.asname or a.name) == name:
+                            home = repo._module_file(rel, node.module or "", node.level)
+                            other = repo.tree(home) if home else None
+                            if other is None:
+                                continue
+                            for item in other.body:
+                                if isinstance(item, ast.ClassDef) and item.name == a.name:
+                                    return item
+        elif isinstance(call_func, ast.Attribute) and isinstance(call_func.value, ast.Name):
+            alias_name = call_func.value.id
+            cls_name = call_func.attr
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if (a.asname or a.name.split(".")[0]) == alias_name:
+                            mod_name = a.name if a.asname else a.name.split(".")[0]
+                            home = repo._module_file(rel, mod_name, 0)
+                            other = repo.tree(home) if home else None
+                            if other is None:
+                                continue
+                            for item in other.body:
+                                if isinstance(item, ast.ClassDef) and item.name == cls_name:
+                                    return item
+        return None
+
+    matched_calls = []
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (node.lineno <= sink_line <= (node.end_lineno or node.lineno)):
+            continue
+        for kw in node.keywords:
+            if kw.arg is not None:
+                continue
+            v_end = kw.value.end_lineno or kw.value.lineno
+            if not (kw.value.lineno <= sink_line <= v_end):
+                continue
+            if any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(kw.value)):
+                matched_calls.append(node)
+                break
+    if not matched_calls:
+        return False
+    return all(
+        (cls_node := find_class(call.func)) is not None and is_non_orm_schema(cls_node)
+        for call in matched_calls
+    )
 
 
 def _allowlisted_keys(
@@ -2125,6 +2263,8 @@ def _dict_not_mutated(
             return False
         if isinstance(parent, (ast.If, ast.Compare, ast.UnaryOp)):
             continue
+        if isinstance(parent, ast.keyword) and parent.arg is None and parent.value is node:
+            continue  # `**safe` unpacking reads the allowlisted dict without mutating it
         if isinstance(parent, ast.Call) and node in parent.args:
             fn = parent.func
             if isinstance(fn, ast.Name) and fn.id in _READ_CALLS and fn.id not in active:
