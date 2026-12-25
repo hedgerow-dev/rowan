@@ -493,6 +493,111 @@ def test_cross_module_mcp_and_pydantic_ai_sources(tmp_path):
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_indirect_mcp_tool_registrations(tmp_path):
+    (tmp_path / "srv.py").write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "from variants import register_variants\n\n"
+        'mcp = FastMCP("kicad")\n'
+        "other = object()\n\n"
+        "def export_same_file(output_path: str):\n"
+        '    return open(output_path, "w").write("x")\n\n'
+        "mcp.tool()(export_same_file)\n\n"
+        "def direct_same_file(output_path: str):\n"
+        '    return open(output_path, "w").write("x")\n\n'
+        "def not_mcp_tool(output_path: str):\n"
+        '    return open(output_path, "w").write("x")\n\n'
+        "mcp.tool(direct_same_file)\n"
+        "other.tool()(not_mcp_tool)\n"
+        "register_variants(mcp)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "variants.py").write_text(
+        "def export_variant(output_path: str):\n"
+        '    return open(output_path, "w").write("x")\n\n'
+        "def register_variants(mcp):\n"
+        '    mcp.tool(name="variant_export")(export_variant)\n',
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    by_sink = {
+        (f.rule, f.sink.file, f.sink.line): f
+        for f in result.findings
+        if f.rule == "py-path-traversal.tool_param"
+    }
+    assert ("py-path-traversal.tool_param", "srv.py", 8) in by_sink
+    assert ("py-path-traversal.tool_param", "srv.py", 13) in by_sink
+    assert ("py-path-traversal.tool_param", "variants.py", 2) in by_sink
+    assert ("py-path-traversal.tool_param", "srv.py", 16) not in by_sink
+    assert by_sink[("py-path-traversal.tool_param", "variants.py", 2)].entries[0].tool == (
+        "variant_export"
+    )
+    assert by_sink[("py-path-traversal.tool_param", "srv.py", 8)].entries[0].tool == (
+        "export_same_file"
+    )
+    assert by_sink[("py-path-traversal.tool_param", "srv.py", 13)].entries[0].tool == (
+        "direct_same_file"
+    )
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_mcp_registration_scope_shadowing_inline_and_staticmethod(tmp_path):
+    (tmp_path / "cases.py").write_text(
+        "from mcp.server.fastmcp import FastMCP\n\n"
+        'mcp = FastMCP("srv")\n'
+        "other = object()\n\n"
+        "def register_nested(server: FastMCP):\n"
+        '    @server.tool(name="nested_served")\n'
+        "    def inner_tool(path: str):\n"
+        "        return open(path).read()\n\n"
+        "@other.tool()\n"
+        "def param_is_not_decorator_scope(other: FastMCP, path: str):\n"
+        "    return open(path).read()\n\n"
+        "def reassigned_local(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def shadowed_mod(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def param_reassigned_fn(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def inline_fn(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def direct_alias_fn(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def static_fn(path: str):\n"
+        "    return open(path).read()\n\n"
+        "def setup():\n"
+        '    s = FastMCP("tmp")\n'
+        "    s = object()\n"
+        "    s.tool()(reassigned_local)\n"
+        "    mcp = object()\n"
+        "    mcp.tool()(shadowed_mod)\n\n"
+        "def reg_reassigned(s):\n"
+        "    s = object()\n"
+        "    s.tool()(param_reassigned_fn)\n\n"
+        "reg_reassigned(mcp)\n"
+        'FastMCP("inline").tool()(inline_fn)\n'
+        'mcp.tool(direct_alias_fn, name="direct_alias")\n\n'
+        "class Registrar:\n"
+        "    @staticmethod\n"
+        "    def register(server):\n"
+        "        server.tool()(static_fn)\n\n"
+        "    def run(self):\n"
+        "        self.register(mcp)\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    by_line = {
+        f.sink.line: f
+        for f in result.findings
+        if f.rule == "py-path-traversal.tool_param" and f.sink.file == "cases.py"
+    }
+    # Expected TPs: inner_tool (9), inline_fn (25), direct_alias_fn (28), static_fn (31)
+    assert {9, 25, 28, 31} == set(by_line)
+    assert by_line[9].entries[0].kind == "mcp"
+    assert by_line[9].entries[0].tool == "nested_served"
+    assert by_line[28].entries[0].tool == "direct_alias"
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_fastapi_body_model_imported_from_another_module(tmp_path):
     (tmp_path / "app").mkdir()
     (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
@@ -1063,3 +1168,32 @@ def test_step_omits_src_rule_for_files_without_real_sources(tmp_path, monkeypatc
     assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
     assert b_only_rules
     assert all(not rid.startswith("xf-flow") or "-src." not in rid for rid in b_only_rules)
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_cross_file_python_nested_callback_in_unresolved_runner(tmp_path):
+    (tmp_path / "worker.py").write_text(
+        "import subprocess\n\n"
+        "def run_cmd(cmd: str):\n"
+        "    return subprocess.run(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import flask\n"
+        "from worker import run_cmd\n\n"
+        "app = flask.Flask(__name__)\n\n"
+        '@app.route("/run")\n'
+        "def run():\n"
+        '    cmd = flask.request.args.get("cmd")\n'
+        "    def _work():\n"
+        "        return run_cmd(cmd)\n"
+        "    return external_async_runner(_work)\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    assert any(
+        f.rule == "py-command-injection.http_input"
+        and f.sink.file == "worker.py"
+        and f.sink.line == 4
+        for f in res.findings
+    )

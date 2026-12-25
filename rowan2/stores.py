@@ -336,6 +336,485 @@ class _Repo:
         return mod, mod.defs[name]
 
 
+DEFAULT_MCP_SERVERS: tuple[str, ...] = (
+    r"^(fastmcp(\.\w+)*|mcp\.server(\.\w+)*)\.(FastMCP|Server)$",
+)
+
+
+def unwrap_annotation(ann: ast.AST | None, *, parse_strings: bool = True) -> ast.AST | None:
+    """Unwrap Annotated / Optional / Union[..., None] / T | None and string forward refs."""
+    node = ann
+    for _ in range(4):
+        if node is None:
+            return None
+        if parse_strings and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+                continue
+            except SyntaxError:
+                return None
+        if isinstance(node, ast.Subscript):
+            head = _dotted(node.value) or ""
+            name = head.rpartition(".")[2]
+            if name == "Annotated":
+                if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                    node = node.slice.elts[0]
+                    continue
+                return None
+            if name == "Optional":
+                node = node.slice
+                continue
+            if name == "Union" and isinstance(node.slice, ast.Tuple):
+                non_none = [
+                    e
+                    for e in node.slice.elts
+                    if not (isinstance(e, ast.Constant) and e.value is None)
+                ]
+                node = non_none[0] if len(non_none) == 1 else None
+                continue
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            non_none = [
+                s
+                for s in (node.left, node.right)
+                if not (isinstance(s, ast.Constant) and s.value is None)
+            ]
+            node = non_none[0] if len(non_none) == 1 else None
+            continue
+        break
+    return node
+
+
+def served_tool_name(call: ast.Call | None, default: str) -> str:
+    """The tool name passed to `mcp.tool(...)` / `mcp.add_tool(...)`, else `default`."""
+    if call is None:
+        return default
+    for kw in call.keywords:
+        if (
+            kw.arg == "name"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            return kw.value.value
+    if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
+        return call.args[0].value
+    return default
+
+
+def _is_staticmethod(func: ast.AST) -> bool:
+    return any(
+        (isinstance(d, ast.Name) and d.id == "staticmethod")
+        or (isinstance(d, ast.Attribute) and d.attr == "staticmethod")
+        for d in getattr(func, "decorator_list", ())
+    )
+
+
+def _walk_scope_nodes(node: ast.AST):
+    """Yield nodes in lexical (source) order inside a scope, without descending into
+    nested defs, classes, or lambdas."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (*_FUNCS, ast.ClassDef, ast.Lambda)):
+            continue
+        yield child
+        yield from _walk_scope_nodes(child)
+
+
+def scan_tool_registrations(
+    repo: _Repo,
+    server_patterns: list[re.Pattern[str]],
+    pydantic_ai_ctors: frozenset[str] = frozenset(),
+) -> tuple[
+    dict[tuple[str, int], str],
+    list[tuple[_Module, ast.AST, bool, str]],
+    list[tuple[str, int, int, str]],
+]:
+    """Scan Python modules in `repo` for MCP server and Pydantic AI agent tool
+    registrations: direct decorators (`@mcp.tool()`), indirect decorator calls
+    (`mcp.tool(...)(fn)`), single-call form (`mcp.tool(fn)`), `mcp.add_tool(fn)` /
+    `mcp.add_tool(Tool.from_function(fn))`, local/annotated server bindings, and
+    interprocedural `register_tools(mcp)` parameter propagation.
+
+    Returns `(mcp_served_names, tool_targets, llm_calls)`:
+    - `mcp_served_names`: `(rel, fn_lineno) -> served_tool_name` for FastMCP/MCP tools.
+    - `tool_targets`: list of `(target_mod, target_func, is_method, skip_type)`.
+    - `llm_calls`: list of `(rel, start, end, attr_name)` for Pydantic AI run calls.
+    """
+
+    def ctor_kind(mod: _Module, expr: ast.AST | None) -> str | None:
+        ctor = repo.qualify(mod, expr)
+        if not ctor:
+            return None
+        if any(r.match(ctor) for r in server_patterns):
+            return "mcp"
+        if ctor in pydantic_ai_ctors:
+            return "pydantic_ai"
+        return None
+
+    def record(table: dict, multi: set, key, kind: str | None) -> None:
+        if key in multi:
+            return
+        if kind is None or (key in table and table[key] != kind):
+            multi.add(key)
+            table.pop(key, None)
+        else:
+            table[key] = kind
+
+    # Walk modules in source order capturing every function with its enclosing scope.
+    scopes: list[tuple[_Module, ast.AST | None, ast.ClassDef | None]] = []
+    funcs_with_parent: list[tuple[_Module, ast.AST, ast.AST | None, ast.ClassDef | None]] = []
+
+    def collect_scopes(
+        mod: _Module, node: ast.AST, parent_func: ast.AST | None, parent_cls: ast.ClassDef | None
+    ) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _FUNCS):
+                funcs_with_parent.append((mod, child, parent_func, parent_cls))
+                scopes.append((mod, child, parent_cls))
+                collect_scopes(mod, child, child, None)
+            elif isinstance(child, ast.ClassDef):
+                collect_scopes(mod, child, parent_func, child)
+            else:
+                collect_scopes(mod, child, parent_func, parent_cls)
+
+    objs: dict[str, str] = {}
+    multi: set[str] = set()
+    func_locals: dict[tuple[str, ast.AST], dict[str, str]] = {}
+    func_multi: dict[tuple[str, ast.AST], set[str]] = {}
+    func_assigned: dict[tuple[str, ast.AST], set[str]] = {}
+    scope_calls: list[tuple[_Module, ast.AST | None, ast.ClassDef | None, ast.Call]] = []
+    has_inline_ctor = False
+
+    for mod in repo.mods.values():
+        scopes.append((mod, None, None))
+        collect_scopes(mod, mod.tree, None, None)
+        for node in _walk_scope_nodes(mod.tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+                if isinstance(target, ast.Name):
+                    kind = ctor_kind(mod, value.func) if isinstance(value, ast.Call) else None
+                    record(objs, multi, f"{mod.name}.{target.id}", kind)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    kind = (
+                        ctor_kind(mod, node.value.func)
+                        if isinstance(node.value, ast.Call)
+                        else None
+                    )
+                    record(objs, multi, f"{mod.name}.{node.target.id}", kind)
+            elif isinstance(node, ast.Call):
+                scope_calls.append((mod, None, None, node))
+                if ctor_kind(mod, node.func) is not None:
+                    has_inline_ctor = True
+
+    for mod, func, _, _ in funcs_with_parent:
+        fkey = (mod.rel, func)
+        locals_map: dict[str, str] = {}
+        bad: set[str] = set()
+        assigned: set[str] = set()
+        for p in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs):
+            if p.annotation is not None:
+                k = ctor_kind(mod, unwrap_annotation(p.annotation))
+                if k is not None:
+                    record(locals_map, bad, p.arg, k)
+        for node in _walk_scope_nodes(func):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+                if isinstance(target, ast.Name):
+                    assigned.add(target.id)
+                    kind = ctor_kind(mod, value.func) if isinstance(value, ast.Call) else None
+                    record(locals_map, bad, target.id, kind)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    assigned.add(node.target.id)
+                    kind = (
+                        ctor_kind(mod, node.value.func)
+                        if isinstance(node.value, ast.Call)
+                        else None
+                    )
+                    record(locals_map, bad, node.target.id, kind)
+            elif isinstance(node, ast.Call):
+                scope_calls.append((mod, func, None, node))
+                if ctor_kind(mod, node.func) is not None:
+                    has_inline_ctor = True
+        if locals_map:
+            func_locals[fkey] = locals_map
+        if bad:
+            func_multi[fkey] = bad
+        if assigned:
+            func_assigned[fkey] = assigned
+
+    if not objs and not func_locals and not has_inline_ctor:
+        return {}, [], []
+
+    # Attach enclosing class to method scopes for self.<method> resolution.
+    class_of_func = {(mod.rel, fn): cls for mod, fn, _, cls in funcs_with_parent}
+
+    def resolve_kind(mod: _Module, expr: ast.AST | None) -> str | None:
+        if isinstance(expr, ast.Name):
+            local_mod_key = f"{mod.name}.{expr.id}"
+            if local_mod_key in multi:
+                return None
+            if local_mod_key in objs:
+                return objs[local_mod_key]
+        cur_mod, cur_expr = mod, expr
+        for _ in range(4):
+            qual = repo.canonical(repo.qualify(cur_mod, cur_expr))
+            if not qual:
+                return None
+            if qual in objs:
+                return objs[qual]
+            modname, _, name = qual.rpartition(".")
+            next_mod = repo.module(modname) if modname else None
+            if next_mod is None or name not in next_mod.imports:
+                return None
+            cur_mod = next_mod
+            cur_expr = ast.Name(id=name)
+        return None
+
+    def expr_kind(
+        mod: _Module,
+        expr: ast.AST | None,
+        local_map: dict[str, str],
+        bad: set[str],
+        assigned: set[str],
+    ) -> str | None:
+        if isinstance(expr, ast.Name):
+            if expr.id in bad:
+                return None
+            if expr.id in local_map:
+                return local_map[expr.id]
+            if expr.id in assigned:
+                return None  # local assignment shadows any module-level server
+        if isinstance(expr, ast.Call):
+            direct = ctor_kind(mod, expr.func)
+            if direct is not None:
+                return direct
+        return resolve_kind(mod, expr)
+
+    def resolve_fn(
+        mod: _Module,
+        enclosing_func: ast.AST | None,
+        enclosing_cls: ast.ClassDef | None,
+        expr: ast.AST,
+    ) -> tuple[_Module, ast.AST, bool] | None:
+        if isinstance(expr, ast.Name):
+            if enclosing_func is not None:
+                for child in ast.iter_child_nodes(enclosing_func):
+                    if isinstance(child, _FUNCS) and child.name == expr.id:
+                        return mod, child, False
+            local_def = mod.defs.get(expr.id)
+            if isinstance(local_def, _FUNCS):
+                return mod, local_def, False
+            found = repo.definition(repo.qualify(mod, expr))
+            if found and isinstance(found[1], _FUNCS):
+                return found[0], found[1], False
+            return None
+        if isinstance(expr, ast.Attribute):
+            if (
+                isinstance(expr.value, ast.Name)
+                and expr.value.id == "self"
+                and enclosing_cls is not None
+            ):
+                for item in enclosing_cls.body:
+                    if isinstance(item, _FUNCS) and item.name == expr.attr:
+                        return mod, item, not _is_staticmethod(item)
+            qual = repo.qualify(mod, expr)
+            found = repo.definition(qual)
+            if found and isinstance(found[1], _FUNCS):
+                return found[0], found[1], False
+            if qual and "." in qual:
+                owner_qual, _, method_name = qual.rpartition(".")
+                owner = repo.definition(owner_qual)
+                if owner and isinstance(owner[1], ast.ClassDef):
+                    for item in owner[1].body:
+                        if isinstance(item, _FUNCS) and item.name == method_name:
+                            return owner[0], item, not _is_staticmethod(item)
+        return None
+
+    # Interprocedural parameter propagation for helper functions such as register_tools(mcp).
+    for _ in range(3):
+        changed = False
+        for mod, caller_func, _, call in scope_calls:
+            if not call.args and not call.keywords:
+                continue
+            caller_cls = class_of_func.get((mod.rel, caller_func)) if caller_func else None
+            ckey = (mod.rel, caller_func) if caller_func is not None else None
+            local_map = func_locals.get(ckey, {}) if ckey else {}
+            bad = func_multi.get(ckey, set()) if ckey else set()
+            assigned = func_assigned.get(ckey, set()) if ckey else set()
+            callee = resolve_fn(mod, caller_func, caller_cls, call.func)
+            if callee is None:
+                continue
+            callee_mod, callee_func, is_method = callee
+            params = _positional(callee_func, is_method)
+            tkey = (callee_mod.rel, callee_func)
+            tbad = func_multi.setdefault(tkey, set())
+            tmap = func_locals.setdefault(tkey, {})
+            bindings: list[tuple[str, ast.AST]] = []
+            for idx, arg in enumerate(call.args):
+                if isinstance(arg, ast.Starred):
+                    break
+                if idx < len(params):
+                    bindings.append((params[idx].arg, arg))
+            for kw in call.keywords:
+                if kw.arg:
+                    bindings.append((kw.arg, kw.value))
+            for pname, arg in bindings:
+                if pname in tbad:
+                    continue
+                k = expr_kind(mod, arg, local_map, bad, assigned)
+                if k is None:
+                    continue
+                if pname in tmap:
+                    if tmap[pname] != k:
+                        tbad.add(pname)
+                        tmap.pop(pname, None)
+                        changed = True
+                else:
+                    tmap[pname] = k
+                    changed = True
+        if not changed:
+            break
+
+    def pick_arg(call: ast.Call, names: tuple[str, ...]) -> ast.AST | None:
+        if call.args and not isinstance(call.args[0], ast.Starred):
+            return call.args[0]
+        for kw in call.keywords:
+            if kw.arg in names:
+                return kw.value
+        return None
+
+    mcp_names: dict[tuple[str, int], str] = {}
+    targets: list[tuple[_Module, ast.AST, bool, str]] = []
+    llm_calls: list[tuple[str, int, int, str]] = []
+
+    def scope_env(mod: _Module, func: ast.AST | None):
+        if func is None:
+            return {}, set(), set()
+        fkey = (mod.rel, func)
+        return (
+            func_locals.get(fkey, {}),
+            func_multi.get(fkey, set()),
+            func_assigned.get(fkey, set()),
+        )
+
+    def is_same_file_obj(
+        mod: _Module, expr: ast.AST, local_map: dict[str, str], assigned: set[str]
+    ) -> bool:
+        return (
+            isinstance(expr, ast.Name)
+            and f"{mod.name}.{expr.id}" in objs
+            and expr.id not in local_map
+            and expr.id not in assigned
+        )
+
+    # 1. Decorated functions: decorator runs in the enclosing function's scope.
+    for mod, func, parent_func, parent_cls in funcs_with_parent:
+        local_map, bad, assigned = scope_env(mod, parent_func)
+        for dec in func.decorator_list:
+            call = dec if isinstance(dec, ast.Call) else None
+            callee = call.func if call else dec
+            if not isinstance(callee, ast.Attribute):
+                continue
+            kind = expr_kind(mod, callee.value, local_map, bad, assigned)
+            covered_in_file = parent_func is None and is_same_file_obj(
+                mod, callee.value, local_map, assigned
+            )
+            if kind == "mcp" and callee.attr in ("tool", "call_tool"):
+                if not covered_in_file:
+                    targets.append(
+                        (
+                            mod,
+                            func,
+                            parent_cls is not None and not _is_staticmethod(func),
+                            "Context",
+                        )
+                    )
+                if callee.attr == "tool":
+                    mcp_names.setdefault((mod.rel, func.lineno), served_tool_name(call, func.name))
+            elif kind == "pydantic_ai" and callee.attr in ("tool", "tool_plain"):
+                if not covered_in_file:
+                    targets.append(
+                        (
+                            mod,
+                            func,
+                            parent_cls is not None and not _is_staticmethod(func),
+                            "RunContext",
+                        )
+                    )
+
+    # 2. Indirect registrations and pydantic_ai run calls across all scopes.
+    for mod, func, _, node in scope_calls:
+        cls = class_of_func.get((mod.rel, func)) if func else None
+        local_map, bad, assigned = scope_env(mod, func)
+
+        # Indirect decorator call: mcp.tool(...)(fn) / agent.tool(...)(fn)
+        if (
+            isinstance(node.func, ast.Call)
+            and isinstance(node.func.func, ast.Attribute)
+            and len(node.args) == 1
+        ):
+            inner_attr = node.func.func
+            kind = expr_kind(mod, inner_attr.value, local_map, bad, assigned)
+            if (kind == "mcp" and inner_attr.attr in ("tool", "call_tool")) or (
+                kind == "pydantic_ai" and inner_attr.attr in ("tool", "tool_plain")
+            ):
+                skip = "Context" if kind == "mcp" else "RunContext"
+                target = resolve_fn(mod, func, cls, node.args[0])
+                if target is not None:
+                    tmod, tfn, is_method = target
+                    targets.append((tmod, tfn, is_method, skip))
+                    if kind == "mcp" and inner_attr.attr == "tool":
+                        mcp_names.setdefault(
+                            (tmod.rel, tfn.lineno), served_tool_name(node.func, tfn.name)
+                        )
+            continue
+
+        if not isinstance(node.func, ast.Attribute):
+            continue
+        kind = expr_kind(mod, node.func.value, local_map, bad, assigned)
+        attr = node.func.attr
+
+        # Direct decorator call: mcp.tool(fn, name="alias") / agent.tool(fn)
+        if attr in ("tool", "tool_plain") and kind in ("mcp", "pydantic_ai"):
+            if node.args and not isinstance(node.args[0], ast.Starred):
+                target = resolve_fn(mod, func, cls, node.args[0])
+                if target is not None:
+                    tmod, tfn, is_method = target
+                    skip = "Context" if kind == "mcp" else "RunContext"
+                    targets.append((tmod, tfn, is_method, skip))
+                    if kind == "mcp" and attr == "tool":
+                        mcp_names.setdefault(
+                            (tmod.rel, tfn.lineno), served_tool_name(node, tfn.name)
+                        )
+        # Programmatic mcp.add_tool(fn) / mcp.add_tool(Tool.from_function(fn)):
+        # record served names for entries.py without changing store-only tool_param contracts.
+        elif attr == "add_tool" and kind == "mcp":
+            arg = pick_arg(node, ("fn", "func", "tool"))
+            inner_call = None
+            if (
+                isinstance(arg, ast.Call)
+                and isinstance(arg.func, ast.Attribute)
+                and arg.func.attr == "from_function"
+            ):
+                inner_call = arg
+                arg = pick_arg(arg, ("fn", "func"))
+            if arg is not None:
+                target = resolve_fn(mod, func, cls, arg)
+                if target is not None:
+                    tmod, tfn, _ = target
+                    name = served_tool_name(node, "")
+                    if not name:
+                        name = served_tool_name(inner_call, tfn.name)
+                    mcp_names.setdefault((tmod.rel, tfn.lineno), name)
+        # Pydantic AI run calls returning LLM output (skip same-file module-level objs).
+        elif attr in ("run", "run_sync", "run_stream") and kind == "pydantic_ai":
+            if not is_same_file_obj(mod, node.func.value, local_map, assigned):
+                start, end = mod.span(node)
+                llm_calls.append((mod.rel, start, end, attr))
+
+    return mcp_names, targets, llm_calls
+
+
 # ---------------------------------------------------------------------------
 # The index
 # ---------------------------------------------------------------------------

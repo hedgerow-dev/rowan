@@ -650,11 +650,28 @@ class _File:
     multi: set[Span] = field(default_factory=set)  # Go: those multi-value calls
     spans: list[tuple[int, int, str]] = field(default_factory=list)  # function extents
     _called: dict[str, set[str]] | None = None  # by function, built on first use
+    _nested: dict[str, set[str]] | None = None  # qualname -> immediate nested functions
 
     def enclosing(self, start: int) -> str | None:
         """The qualname of the innermost function around an offset."""
         inside = [(e - s, q) for s, e, q in self.spans if s <= start < e]
         return min(inside)[1] if inside else None
+
+    def nested(self, qualname: str) -> set[str]:
+        """The immediate lexically nested functions declared inside `qualname`."""
+        if self._nested is None:
+            self._nested = {}
+            ordered = sorted(self.spans, key=lambda item: (item[0], -(item[1] - item[0])))
+            stack: list[tuple[int, str]] = []
+            for s, e, q in ordered:
+                while stack and stack[-1][0] <= s:
+                    stack.pop()
+                if stack and e <= stack[-1][0]:
+                    parent = stack[-1][1]
+                    if parent != q:
+                        self._nested.setdefault(parent, set()).add(q)
+                stack.append((e, q))
+        return self._nested.get(qualname, set())
 
     def called(self, qualname: str) -> set[str]:
         """The names of the calls made directly in a function ("" for module level)."""
@@ -2931,6 +2948,21 @@ class _Walk:
             frontier, self.next = sorted(self.next), set()
             self.step(frontier)
 
+    def down_closure(self, start: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Downward closure over both call edges and lexically nested functions, so
+        callbacks passed to unresolved wrappers (e.g. tryCatch(async () => ...))
+        stay reachable from their enclosing function."""
+        out, todo = set(start), sorted(start)
+        while todo:
+            cur = todo.pop()
+            nexts = set(self.down.get(cur, ()))
+            path, q = cur
+            nexts.update((path, child) for child in self.file(path).nested(q))
+            for nxt in sorted(nexts - out):
+                out.add(nxt)
+                todo.append(nxt)
+        return out
+
     def prune(self) -> None:
         """Find the functions a real source's value can be in, from the source search.
 
@@ -2944,7 +2976,7 @@ class _Walk:
             q = self.file(path).enclosing(s)
             if q:
                 start.add((path, q))
-        self.near = _closure(_closure(start, self.up), self.down)
+        self.near = self.down_closure(_closure(start, self.up))
         # Results of repo calls are sources (the callee may return a source or pass
         # an argument through), and so are unresolved calls, to be counted when reached.
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
@@ -3492,7 +3524,7 @@ class _PrivilegeWalk(_Walk):
         self.funcs = funcs
 
     def run(self) -> None:
-        self.near = _closure(set(self.funcs), self.down)
+        self.near = self.down_closure(set(self.funcs))
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
         followed = [e for e in near if e.callee_file or e.how == "unresolved"]
         self.call_names = _call_names(self.root, followed, self.syntax)
@@ -3923,93 +3955,32 @@ def _cross_module_sources(
     root: Path, files: list[str], ruleset: RuleSet
 ) -> tuple[dict[tuple[str, int, int], set[SourceKind]], set[str]]:
     """Tool parameters and agent run calls whose MCP server or Pydantic AI agent
-    was constructed in another repo module and imported here (issue #44). MCP
-    servers are what the mcp_tool store specs build."""
+    was constructed in another repo module and imported here (issue #44), passed into
+    a helper function, or registered indirectly via `mcp.tool(...)(fn)`, `mcp.tool(fn)`,
+    or `mcp.add_tool(fn)`. MCP servers are what the mcp_tool store specs build."""
     servers = [
         re.compile(r) for s in ruleset.stores if s.kind == "mcp_tool" for r in s.shapes["servers"]
     ]
     repo = stores._Repo(root, files)
     kinds = _body_models(repo)
-    objs: dict[str, str] = {}
-    multi: set[str] = set()
-    for mod in repo.mods.values():
-        for stmt in mod.tree.body:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target, value = stmt.targets[0], stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                target, value = stmt.target, stmt.value
-            else:
-                continue
-            if not isinstance(target, ast.Name):
-                continue
-            key = f"{mod.name}.{target.id}"
-            kind = None
-            if isinstance(value, ast.Call):
-                ctor = repo.qualify(mod, value.func)
-                if ctor and any(r.match(ctor) for r in servers):
-                    kind = "mcp"
-                elif ctor in _PYDANTIC_AI_CTORS:
-                    kind = "pydantic_ai"
-            if key in objs and objs[key] != kind:
-                multi.add(key)
-            elif kind is not None:
-                objs[key] = kind
-            else:
-                multi.add(key)
-    for k in multi:
-        objs.pop(k, None)
-    if not objs:
-        return kinds, set()
-
-    def resolve_kind(mod: stores._Module, expr: ast.AST | None) -> str | None:
-        cur_mod, cur_expr = mod, expr
-        for _ in range(4):
-            qual = repo.canonical(repo.qualify(cur_mod, cur_expr))
-            if not qual:
-                return None
-            if qual in objs:
-                return objs[qual]
-            modname, _, name = qual.rpartition(".")
-            next_mod = repo.module(modname) if modname else None
-            if next_mod is None or name not in next_mod.imports:
-                return None
-            cur_mod = next_mod
-            cur_expr = ast.Name(id=name)
-        return None
-
+    _, targets, llm_calls = stores.scan_tool_registrations(repo, servers, _PYDANTIC_AI_CTORS)
+    for target_mod, target_func, is_method, skip_type in targets:
+        params = stores._positional(target_func, is_method) + list(target_func.args.kwonlyargs)
+        for p in params:
+            if p.annotation is not None:
+                ann = _dotted(_unsubscript(p.annotation)) or []
+                if ann and ann[-1] == skip_type:
+                    continue
+            start = target_mod.starts[p.lineno - 1] + p.col_offset
+            name_end = start + len(p.arg.encode("utf-8"))
+            kinds.setdefault((target_mod.rel, start, name_end), set()).add(SourceKind.tool_param)
+            kinds.setdefault((target_mod.rel, *target_mod.span(p)), set()).add(
+                SourceKind.tool_param
+            )
     call_names: set[str] = set()
-    for mod in repo.mods.values():
-        for func, cls in stores._functions(mod.tree):
-            for dec in func.decorator_list:
-                callee = dec.func if isinstance(dec, ast.Call) else dec
-                if not isinstance(callee, ast.Attribute):
-                    continue
-                kind = resolve_kind(mod, callee.value)
-                if kind == "mcp" and callee.attr in ("tool", "call_tool"):
-                    skip_type = "Context"
-                elif kind == "pydantic_ai" and callee.attr in ("tool", "tool_plain"):
-                    skip_type = "RunContext"
-                else:
-                    continue
-                params = stores._positional(func, cls is not None) + list(func.args.kwonlyargs)
-                for p in params:
-                    if p.annotation is not None:
-                        ann = _dotted(_unsubscript(p.annotation)) or []
-                        if ann and ann[-1] == skip_type:
-                            continue
-                    start = mod.starts[p.lineno - 1] + p.col_offset
-                    name_end = start + len(p.arg.encode("utf-8"))
-                    kinds.setdefault((mod.rel, start, name_end), set()).add(SourceKind.tool_param)
-                    kinds.setdefault((mod.rel, *mod.span(p)), set()).add(SourceKind.tool_param)
-        for node in ast.walk(mod.tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("run", "run_sync", "run_stream")
-                and resolve_kind(mod, node.func.value) == "pydantic_ai"
-            ):
-                kinds.setdefault((mod.rel, *mod.span(node)), set()).add(SourceKind.llm_output)
-                call_names.add(node.func.attr)
+    for rel, start, end, attr in llm_calls:
+        kinds.setdefault((rel, start, end), set()).add(SourceKind.llm_output)
+        call_names.add(attr)
     return kinds, call_names
 
 
@@ -4032,9 +4003,10 @@ class Demand(list):
     the functions asked about so far. A walk that starts from functions found later, an
     agent's tools, asks for theirs first (privileged)."""
 
-    def __init__(self, resolver: Resolver):
+    def __init__(self, resolver: Resolver, nested=None):
         super().__init__()
         self.resolver = resolver
+        self._nested = nested
 
     def reach(self, starts: set[tuple[str, str]]) -> None:
         """Resolve the calls _Walk.prune follows from these (file, qualname) functions:
@@ -4048,12 +4020,16 @@ class Demand(list):
         self.down(up)
 
     def down(self, funcs: set[tuple[str, str]]) -> None:
-        """Resolve the calls made in these functions and in their callees, at any depth."""
+        """Resolve the calls made in these functions, their lexically nested functions
+        (when `nested` is provided), and their callees, at any depth."""
         near, todo = set(funcs), set(funcs)
         while todo:
             called = self.resolver.calls_in(todo)
-            todo = {(e.callee_file, e.callee) for e in called if e.callee_file and e.callee}
-            todo -= near
+            next_todo = {(e.callee_file, e.callee) for e in called if e.callee_file and e.callee}
+            if self._nested is not None:
+                for path, q in todo:
+                    next_todo.update((path, child) for child in self._nested(path, q))
+            todo = next_todo - near
             near |= todo
         self[:] = self.resolver.edges()
 
@@ -4080,7 +4056,7 @@ def demand(
         qualname = walk.file(path).enclosing(start)
         if qualname:
             starts.add((path, qualname))
-    edges = Demand(resolver)
+    edges = Demand(resolver, nested=lambda path, q: walk.file(path).nested(q))
     edges.reach(starts)
     return edges, Search(
         files,

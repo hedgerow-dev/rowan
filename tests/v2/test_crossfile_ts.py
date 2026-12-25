@@ -451,3 +451,75 @@ def test_crossfile_ts_ret_abs_and_nested_arg_not_suppressed(tmp_path):
     got = _got(scan(tmp_path, load_rules()))
     assert ("app.js", 9, "http_input") in got
     assert ("helpers.js", 12, "http_input") in got
+
+
+@needs_engines
+def test_cross_file_callback_inside_unresolved_try_catch(tmp_path):
+    # Matches the git-mcp-server shape: server.tool(...) wraps the cross-file call
+    # inside an inline arrow passed to an unresolved ErrorHandler.tryCatch helper.
+    (tmp_path / "logic.ts").write_text(
+        'import { execSync } from "child_process";\n\n'
+        "export function gitLogLogic(params: { repo: string }): string {\n"
+        '  return execSync("git log " + params.repo).toString();\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.ts").write_text(
+        'import { gitLogLogic } from "./logic.js";\n\n'
+        "declare const ErrorHandler: { tryCatch(fn: () => Promise<string>): Promise<string> };\n"
+        "declare const server: any;\n\n"
+        'server.tool("git_log", {}, async (params: { repo: string }) =>\n'
+        "  ErrorHandler.tryCatch(async () => {\n"
+        "    return gitLogLogic(params);\n"
+        "  })\n"
+        ");\n\n"
+        'server.tool("git_safe", {}, async (_params: { repo: string }) =>\n'
+        "  ErrorHandler.tryCatch(async () => {\n"
+        '    return gitLogLogic({ repo: "fixed" });\n'
+        "  })\n"
+        ");\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    got = _got(result)
+    assert ("logic.ts", 4, "tool_param") in got
+    assert all(f.flow[0].line != 12 for f in result.findings)
+
+
+@needs_engines
+def test_cross_file_callback_inside_array_foreach_and_three_file_chain(tmp_path):
+    (tmp_path / "shell.ts").write_text(
+        'import { execSync } from "child_process";\n\n'
+        "export function runShell(cmd: string): string {\n"
+        "  return execSync(cmd).toString();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mid.ts").write_text(
+        'import { runShell } from "./shell.js";\n\n'
+        "declare function tryCatch(fn: () => string): string;\n\n"
+        "export function wrap(cmd: string): string {\n"
+        "  return tryCatch(() => runShell(cmd));\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.ts").write_text(
+        'import express from "express";\n'
+        'import { wrap } from "./mid.js";\n'
+        'import { runShell } from "./shell.js";\n\n'
+        "const app = express();\n\n"
+        'app.get("/a", (req, res) => {\n'
+        "  [1].forEach(() => {\n"
+        "    runShell(req.query.cmd as string);\n"
+        "  });\n"
+        '  res.send("ok");\n'
+        "});\n\n"
+        'app.get("/b", (req, res) => {\n'
+        "  res.send(wrap(req.query.cmd as string));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    flows = [_files(f) for f in result.findings if f.rule == "ts-command-injection.http_input"]
+    assert ["app.ts", "shell.ts"] in flows
+    assert ["app.ts", "mid.ts", "shell.ts"] in flows
