@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Wave 15: `guarded_sinks` verification surface and redirect-following SSRF checks (`CWE-918`)**.
+  Added `GuardedSink` and optional `ScanResult.guarded_sinks` (omitted from
+  JSON when empty, regenerated `docs/schema/v2-finding.schema.json`) to emit
+  guard-suppressed taint flows with `guard_file`, `guard_line`, `guard_kind`,
+  and attached `entries` without polluting SAST findings or recording FP
+  filters (`_through_http_body`, `_shadowed_module`, `http-options`). Updated
+  `_ir_guard()` to return `(kind, line)` and attached findings and guarded
+  sinks in a single `entries.attach()` pass on directory scans (skipping it on
+  single-file scans). Added `py-ssrf-guard-follows-redirects` and
+  `ts-ssrf-guard-follows-redirects` (`CWE-918`, medium, pattern-only) for
+  requests that follow redirects after an explicit SSRF/URL/IP validator call
+  (including `if`/`assert` checks) or bound `ipaddress` check in the same
+  function, honoring library defaults (`requests.head` and `httpx` default to
+  no redirects; Node `http`/`https` and `undici.request` excluded) and
+  disabling options (`allow_redirects=False`, `follow_redirects=False`,
+  `redirect=False/0`, `retries=False/0`, `redirect: "manual"|"error"`,
+  `maxRedirects: 0`, `followRedirect: false`).
+
 - **Wave 14: JS/TS packaging discovery, tainted executables (`CWE-78`), and curated CLI argument injection (`CWE-88`)**.
   Added `opengrep.root_skip_dirs()` (shared by `discover()`, `sources()`,
   `deps.discover()`, and `models.discover_models()`) so top-level `build/` and

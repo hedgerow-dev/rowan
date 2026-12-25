@@ -24,7 +24,7 @@ from rowan2.authz import scan_py as scan_authz_py
 from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
-from rowan2.schema import Finding, LanguageCoverage, ScanResult, SourceKind
+from rowan2.schema import Finding, GuardedSink, LanguageCoverage, ScanResult, SourceKind
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
 
@@ -70,6 +70,25 @@ def scan(
         )
 
 
+def _build_guarded_sinks(
+    attached: list[Finding], records: list[tuple[Finding, str, str, int]]
+) -> list[GuardedSink]:
+    """Build canonical GuardedSink records from findings with entries already attached."""
+    return [
+        GuardedSink(
+            rule=f.rule,
+            cwe=f.cwe,
+            source_kind=f.source_kind,
+            sink=f.sink,
+            guard_file=gfile,
+            guard_line=gline,
+            guard_kind=gkind,
+            entries=f.entries,
+        )
+        for f, (_, gkind, gfile, gline) in zip(attached, records, strict=True)
+    ]
+
+
 def _scan(
     path,
     ruleset,
@@ -90,7 +109,13 @@ def _scan(
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
-        kept, dropped = filter_guarded(target.parent, result.findings, scanned=[target.name])
+        guarded_records: list[tuple[Finding, str, str, int]] = []
+        kept, dropped = filter_guarded(
+            target.parent,
+            result.findings,
+            scanned=[target.name],
+            guarded_out=guarded_records,
+        )
         if suppressed is not None:
             suppressed += dropped
         with crossfile.counting_timeouts(target.parent) as timed:
@@ -109,6 +134,9 @@ def _scan(
                 **dict(result),
                 "findings": [*kept, *dep_findings],
                 "coverage": coverage,
+                "guarded_sinks": _build_guarded_sinks(
+                    [r[0] for r in guarded_records], guarded_records
+                ),
                 "input_hash": deps.input_hash(result.input_hash, target)
                 if sca
                 else result.input_hash,
@@ -415,7 +443,10 @@ def _scan_dir(
     helper_edges = [*(ts_edges or []), *go_edges]
     # A TypeScript client's call to a route shows as the route's own finding.
     findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
-    findings, dropped = filter_guarded(target, findings, edges=helper_edges)
+    guarded_records: list[tuple[Finding, str, str, int]] = []
+    findings, dropped = filter_guarded(
+        target, findings, edges=helper_edges, guarded_out=guarded_records
+    )
     if suppressed is not None:
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.
@@ -464,7 +495,11 @@ def _scan_dir(
         findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
     findings = opengrep.with_source_assumptions(target, ruleset, findings, timeout)
     # How an attacker reaches each web finding's source, for validators (rowan2.entries).
-    findings = entries.attach(target, findings)
+    # Attach findings and guarded sinks in one pass so authz/MCP indexing runs once.
+    n_findings = len(findings)
+    attached = entries.attach(target, [*findings, *(r[0] for r in guarded_records)])
+    findings = attached[:n_findings]
+    guarded_sinks = _build_guarded_sinks(attached[n_findings:], guarded_records)
     skipped = 0
     if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()
@@ -475,6 +510,7 @@ def _scan_dir(
         input_hash=deps.input_hash(result.input_hash, target) if sca else result.input_hash,
         coverage=_with_bounds(coverage, bounds, skipped),
         findings=[*findings, *model_findings, *dep_findings],
+        guarded_sinks=guarded_sinks,
     )
 
 

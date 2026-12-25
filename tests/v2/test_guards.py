@@ -2762,3 +2762,154 @@ def test_ts_cwe88_leading_dash_guard(tmp_path, name, body, cwe, should_suppress)
         assert suppressed == [finding] and kept == []
     else:
         assert kept == [finding] and suppressed == []
+
+
+def test_filter_guarded_records_security_guards_only(tmp_path):
+    (tmp_path / "py_guard.py").write_text(
+        "ALLOWED = {'a.example'}\n"
+        "def fetch(host):\n"
+        "    if host not in ALLOWED:\n"
+        "        return None\n"
+        "    return requests.get(host)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ts_guard.ts").write_text(
+        'const ALLOWED = new Set(["a.example"]);\n'
+        "function fetchHost(host: string) {\n"
+        "  if (!ALLOWED.has(host)) return null;\n"
+        "  return fetch(host);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "http_body.py").write_text(
+        "import requests\n"
+        "def f(model):\n"
+        '    addr = requests.post("https://fixed.example/api", json={"model": model}).json()["url"]\n'
+        "    return requests.get(addr)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "shadow.py").write_text(
+        "from queue import Queue\ndef f(x):\n    requests = Queue()\n    requests.put(x)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ts_opts.ts").write_text(
+        'import http from "http";\n'
+        "function f(p: string) {\n"
+        '  return http.request({ hostname: "127.0.0.1", port: 3001, path: "/" + p });\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    f_py = _finding("py_guard.py", 2, "host", 5, "host", "CWE-918")
+    f_ts = Finding(
+        rule="ts-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="ts_guard.ts", line=2, snippet="host", kind=StepKind.source),
+            FlowStep(file="ts_guard.ts", line=4, snippet="host", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    f_body = Finding(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="http_body.py", line=2, snippet="model", kind=StepKind.source),
+            FlowStep(
+                file="http_body.py",
+                line=3,
+                snippet='requests.post("https://fixed.example/api", json={"model": model}).json()["url"]',
+                kind=StepKind.propagate,
+            ),
+            FlowStep(file="http_body.py", line=4, snippet="addr", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    f_shadow = _finding("shadow.py", 2, "x", 4, "x", "CWE-918")
+    f_ts_opts = Finding(
+        rule="ts-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="ts_opts.ts", line=2, snippet="p", kind=StepKind.source),
+            FlowStep(
+                file="ts_opts.ts",
+                line=3,
+                snippet='{ hostname: "127.0.0.1", port: 3001, path: "/" + p }',
+                kind=StepKind.sink,
+            ),
+        ],
+        message="test",
+    )
+    records = []
+    kept, suppressed = filter_guarded(
+        tmp_path, [f_py, f_ts, f_body, f_shadow, f_ts_opts], guarded_out=records
+    )
+    assert kept == []
+    assert len(suppressed) == 5
+    # Only actual security guards are recorded, never FP filters.
+    got = [(f.sink.file, kind, gfile, gline) for f, kind, gfile, gline in records]
+    assert got == [
+        ("py_guard.py", "membership", "py_guard.py", 3),
+        ("ts_guard.ts", "membership", "ts_guard.ts", 3),
+    ]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_emits_canonical_guarded_sinks_with_entries(tmp_path):
+    from rowan2.schema import to_canonical_json
+
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask, request\n"
+        "import requests\n"
+        "app = Flask(__name__)\n"
+        'ALLOWED_HOSTS = {"https://a.example/", "https://b.example/"}\n'
+        '@app.route("/fetch")\n'
+        "def fetch_url():\n"
+        '    url = request.args["url"]\n'
+        "    if url not in ALLOWED_HOSTS:\n"
+        '        return "no", 400\n'
+        "    return requests.get(url, allow_redirects=False).text\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "server.js").write_text(
+        'const express = require("express");\n'
+        "const app = express();\n"
+        'const ALLOWED = new Set(["https://a.example/"]);\n'
+        'app.get("/go", (req, res) => {\n'
+        "  const url = String(req.query.url);\n"
+        "  if (!ALLOWED.has(url)) return res.status(400).end();\n"
+        '  return fetch(url, { redirect: "manual" });\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    rules = load_rules()
+    r1 = scan(tmp_path, rules, cache=False)
+    r2 = scan(tmp_path, rules, cache=False)
+    assert r1.findings == []
+    assert to_canonical_json(r1) == to_canonical_json(r2)
+    by_file = {g.sink.file: g for g in r1.guarded_sinks}
+    assert sorted(by_file) == ["app.py", "server.js"]
+    assert by_file["app.py"].guard_kind == "membership"
+    assert by_file["app.py"].guard_line == 8
+    assert by_file["app.py"].entries and by_file["app.py"].entries[0].path == "/fetch"
+    assert by_file["app.py"].entries[0].methods == ["GET"]
+    assert by_file["app.py"].entries[0].field == "url"
+    assert by_file["server.js"].guard_kind == "membership"
+    assert by_file["server.js"].guard_line == 6
+    assert by_file["server.js"].entries == []
+
+    # Single-file scan records guarded_sinks without walking sibling files via entries.attach.
+    single = scan(tmp_path / "app.py", rules, cache=False)
+    assert single.findings == []
+    assert len(single.guarded_sinks) == 1
+    assert single.guarded_sinks[0].guard_kind == "membership"
+    assert single.guarded_sinks[0].guard_line == 8
+    assert single.guarded_sinks[0].entries == []

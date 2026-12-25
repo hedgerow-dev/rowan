@@ -100,35 +100,49 @@ def filter_guarded(
     candidates: list[tuple[Finding, int]] | None = None,
     edges: list[CallEdge] | None = None,
     scanned: list[str] | None = None,
+    guarded_out: list[tuple[Finding, str, str, int]] | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """Split findings into (kept, suppressed), each in input order. A finding
     is suppressed when a closed-shape guard on its tainted variable dominates
     its sink. When `candidates` is given, each kept finding behind a generic
-    predicate guard is appended to it with the guard's line. `edges` are the
+    predicate guard is appended to it with the guard's line. When `guarded_out`
+    is given, each finding suppressed by an actual security guard (never an FP
+    filter such as _through_http_body, _shadowed_module, or http-options) is
+    appended as (finding, guard_kind, guard_file, guard_line). `edges` are the
     TypeScript, JavaScript and Go call edges (rowan2.resolve_ts, rowan2.resolve_go):
     a call in a check there is a helper guard only through one of them."""
     repo = Repo(root, scanned)
     foreign = _Foreign(root, findings, edges or [])
     kept, suppressed = [], []
+
+    def record(finding: Finding, kind: str, line: int) -> None:
+        if guarded_out is not None:
+            guarded_out.append((finding, kind, finding.sink.file, line or finding.sink.line))
+
     for finding in findings:
         if finding.sink.file.endswith(_FOREIGN_EXTS):
             facts = foreign.facts(finding.sink.file)
             try:
-                kind = _ir_check(facts, finding, foreign) if facts else None
+                kind, line = _ir_check(facts, finding, foreign) if facts else (None, 0)
             except (KeyError, IndexError, TypeError, ValueError, RecursionError):
-                kind = None  # a malformed or too deeply nested form keeps the finding
+                kind, line = None, 0  # a malformed or too deeply nested form keeps the finding
+            if kind and kind != "http-options":
+                record(finding, kind, line)
             (suppressed if kind else kept).append(finding)
             continue
         if _through_http_body(repo, finding.flow) or _shadowed_module(repo, finding):
             suppressed.append(finding)
             continue
         if finding.cwe == "CWE-88" and _after_option_terminator(repo, finding):
+            record(finding, "option-terminator", finding.sink.line)
             suppressed.append(finding)
             continue
         tree = repo.tree(finding.sink.file)
         kind, line = _check(repo, tree, finding.flow, finding.cwe) if tree else (None, 0)
         if kind == "candidate" and candidates is not None:
             candidates.append((finding, line))
+        if kind and kind != "candidate":
+            record(finding, kind, line)
         (suppressed if kind and kind != "candidate" else kept).append(finding)
     return kept, suppressed
 
@@ -4837,29 +4851,34 @@ def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) 
                 helper,
                 direct=_ir_sink_direct(sink.snippet, var),
                 tainted=tainted,
-            )
+            )[0]
         )
-    if _ir_returns_absolute(func, var, sink) and _ir_guard(
-        func, var, sink.line, cwe, facts["lang"], helper, direct=True, tainted=tainted
+    if (
+        _ir_returns_absolute(func, var, sink)
+        and _ir_guard(
+            func, var, sink.line, cwe, facts["lang"], helper, direct=True, tainted=tainted
+        )[0]
     ):
         return True
     return bool(
-        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)
+        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)[
+            0
+        ]
     )
 
 
-def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
-    """The kind of guard that protects the finding's sink, or None: _check on the
+def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> tuple[str | None, int]:
+    """(guard kind, guard line) for the finding's sink, or (None, 0): _check on the
     language-neutral form."""
     flow = finding.flow
     sink_line = flow[-1].line
     funcs = [f for f in facts["funcs"] if f["start"] <= sink_line <= f["end"]]
     if not funcs:
-        return None
+        return None, 0
     func = max(funcs, key=lambda f: (f["start"], -f["end"]))
     var = _ir_sink_var(func, flow)
     if var is None:
-        return None
+        return None, 0
     tainted = _ir_flow_tainted(flow, finding.sink.file)
     if finding.cwe == "CWE-918" and finding.rule.startswith("ts-ssrf."):
         found, dominating = _ir_dominating(func["body"], sink_line)
@@ -4870,7 +4889,7 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
             if _ir_http_options_safe(
                 func, var, sink_line, flow[-1].snippet, dominating, closed_tainted
             ):
-                return "http-options"
+                return "http-options", sink_line
 
     def helper(call: dict, i: int, nil: bool, direct: bool, arity: int = 1):
         return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct, arity=arity)
@@ -4968,7 +4987,7 @@ def _ir_helper(
             None if nil else ret,
             direct,
             used_bases=used_bases,
-        ):
+        )[0]:
             return None
         for idx, pname in enumerate(params):
             if idx != i and pname in used_bases:
@@ -4987,16 +5006,16 @@ def _ir_guard(
     direct: bool = True,
     tainted: frozenset[str] = frozenset(),
     used_bases: set[str] | None = None,
-) -> str | None:
-    """The kind of guard on `var` that protects line `sink_line` of `func`, or
-    None. `helper(call, i, nil)` judges a call to a repo function; None inside a
+) -> tuple[str | None, int]:
+    """(guard kind, guard line) for `var` protecting line `sink_line` of `func`, or
+    (None, 0). `helper(call, i, nil)` judges a call to a repo function; None inside a
     helper, which follows no further helper and lets a name assigned once from a
     collapsing call on the checked value count as it. `ret`, a return statement
     at the line, may hold the check itself. `direct`: the sink reads var itself, so
     a containment (prefix) check on it covers the sink (_same_value)."""
     found, dominating = _ir_dominating(func["body"], sink_line)
     if not found:
-        return None
+        return None, 0
     ctx_at = functools.partial(
         _ir_ctx,
         func,
@@ -5013,7 +5032,7 @@ def _ir_guard(
     if ret is not None:
         kind = _passes(ret.get("test"), ctx_at(ret))
         if kind:
-            return kind
+            return kind, ret["line"]
     # Stores are counted from the line before the branch that is known to run (the
     # one after an exiting then-branch, or the then-branch itself), so an else
     # branch or a store sharing the check's line is never skipped.
@@ -5022,13 +5041,13 @@ def _ir_guard(
             continue
         kind = _passes({"not": stmt["test"]}, ctx_at(stmt))
         if kind and not _ir_reassigned(func, var, stmt["blocks"][0][-1]["end"] - 1, sink_line):
-            return kind
+            return kind, stmt["line"]
     # The sink inside the branch a check selects: `if (ALLOWED.includes(h)) fetch(h)`.
     for stmt in _ir_enclosing_ifs(func["body"], sink_line):
         kind = _passes(stmt["test"], ctx_at(stmt))
         if kind and not _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
-            return kind
-    return None
+            return kind, stmt["line"]
+    return None, 0
 
 
 def _ir_ctx(

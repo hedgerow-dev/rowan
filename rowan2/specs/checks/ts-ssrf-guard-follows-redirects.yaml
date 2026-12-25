@@ -1,0 +1,245 @@
+# TypeScript and JavaScript HTTP request that follows redirects after an SSRF
+# check on the initial URL. Validating only the initial URL or resolved IP
+# leaves a 3xx redirect free to point fetch, axios, or got at an internal host.
+# On by default: requires an explicit SSRF/URL/IP validator call inside the same
+# function. Node core http/https and undici.request do not follow redirects
+# automatically and are excluded. Known pattern-only limit: validator-after-request
+# ordering is not flow-checked.
+
+id: ts-ssrf-guard-follows-redirects
+language: typescript
+cwe: CWE-918
+base_severity: medium
+reason: >
+  The function validates a URL or resolved IP against SSRF, then sends the
+  request with automatic redirect following enabled, allowing an
+  attacker-controlled URL to redirect to an internal address after passing the
+  initial check.
+message: >
+  This HTTP request follows redirects after an SSRF check on the initial URL,
+  so a 3xx response can redirect to an internal address (such as
+  169.254.169.254 or 127.0.0.1). Disable automatic redirects (redirect:
+  "manual" or redirect: "error" for fetch, maxRedirects: 0 for axios,
+  followRedirect: false for got) or revalidate every redirect target.
+opengrep:
+  patterns:
+    - patterns:
+        - pattern-either:
+            - pattern-inside: |
+                function $F(...) {
+                  ...
+                  $V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                async function $F(...) {
+                  ...
+                  $V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                function $F(...) {
+                  ...
+                  $OBJ.$V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                async function $F(...) {
+                  ...
+                  $OBJ.$V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                (...) => {
+                  ...
+                  $V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                async (...) => {
+                  ...
+                  $V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                (...) => {
+                  ...
+                  $OBJ.$V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                async (...) => {
+                  ...
+                  $OBJ.$V($URL, ...);
+                  ...
+                }
+            - pattern-inside: |
+                function $F(...) {
+                  ...
+                  if (<... $V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                async function $F(...) {
+                  ...
+                  if (<... $V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                function $F(...) {
+                  ...
+                  if (<... $OBJ.$V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                async function $F(...) {
+                  ...
+                  if (<... $OBJ.$V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                (...) => {
+                  ...
+                  if (<... $V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                async (...) => {
+                  ...
+                  if (<... $V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                (...) => {
+                  ...
+                  if (<... $OBJ.$V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                async (...) => {
+                  ...
+                  if (<... $OBJ.$V($URL, ...) ...>) { ... }
+                  ...
+                }
+            - pattern-inside: |
+                function $F(...) {
+                  ...
+                  if (<... $V($URL, ...) ...>) ...
+                  ...
+                }
+            - pattern-inside: |
+                async function $F(...) {
+                  ...
+                  if (<... $V($URL, ...) ...>) ...
+                  ...
+                }
+            - pattern-inside: |
+                (...) => {
+                  ...
+                  if (<... $V($URL, ...) ...>) ...
+                  ...
+                }
+            - pattern-inside: |
+                async (...) => {
+                  ...
+                  if (<... $V($URL, ...) ...>) ...
+                  ...
+                }
+        - metavariable-regex:
+            metavariable: $V
+            regex: (?i)^_?(?:validate|check|verify|assert|ensure|guard|isSafe|isAllowed|isPublic|reject|block|deny|sanitize)_?(?:Safe_?)?(?:Url|Ssrf|Host|Hostname|Ip|Address|Target|Endpoint)s?$
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: fetch($URL)
+                - pattern: undici.fetch($URL)
+            - pattern-not: fetch("...", ...)
+            - pattern-not: undici.fetch("...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: fetch($URL, $OPTS)
+                - pattern: undici.fetch($URL, $OPTS)
+            - pattern-not: fetch("...", ...)
+            - pattern-not: undici.fetch("...", ...)
+            - pattern-not: 'fetch($URL, { ..., redirect: "manual", ... })'
+            - pattern-not: 'fetch($URL, { ..., redirect: "error", ... })'
+            - pattern-not: 'undici.fetch($URL, { ..., redirect: "manual", ... })'
+            - pattern-not: 'undici.fetch($URL, { ..., redirect: "error", ... })'
+            - pattern-not-inside: |
+                const $OPTS = { ..., redirect: "manual", ... };
+                ...
+            - pattern-not-inside: |
+                const $OPTS = { ..., redirect: "error", ... };
+                ...
+        - patterns:
+            - pattern-either:
+                - pattern: axios($URL)
+                - pattern: 'axios({ ..., url: $URL, ... })'
+                - patterns:
+                    - pattern: axios.$METHOD($URL)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|options|request)$
+            - pattern-not: axios("...", ...)
+            - pattern-not: 'axios({ ..., url: "...", ... })'
+            - pattern-not: axios.$METHOD("...", ...)
+            - pattern-not: 'axios({ ..., url: $URL, ..., maxRedirects: 0, ... })'
+        - patterns:
+            - pattern-either:
+                - pattern: axios($URL, $OPTS)
+                - patterns:
+                    - pattern: axios.$METHOD($URL, $OPTS)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|options|request)$
+            - pattern-not: axios("...", ...)
+            - pattern-not: axios.$METHOD("...", ...)
+            - pattern-not: 'axios($URL, { ..., maxRedirects: 0, ... })'
+            - pattern-not: 'axios.$METHOD($URL, { ..., maxRedirects: 0, ... })'
+            - pattern-not-inside: |
+                const $OPTS = { ..., maxRedirects: 0, ... };
+                ...
+        - patterns:
+            - pattern-inside: |
+                const $AX = axios.create(...);
+                ...
+            - pattern-not-inside: |
+                const $AX = axios.create({ ..., maxRedirects: 0, ... });
+                ...
+            - pattern: $AX.$METHOD($URL, ...)
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|head|options|request)$
+            - pattern-not: $AX.$METHOD("...", ...)
+            - pattern-not: '$AX.$METHOD($URL, { ..., maxRedirects: 0, ... })'
+        - patterns:
+            - pattern-either:
+                - pattern: got($URL)
+                - patterns:
+                    - pattern: got.$METHOD($URL)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|stream|paginate)$
+            - pattern-not: got("...", ...)
+            - pattern-not: got.$METHOD("...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: got($URL, $OPTS)
+                - patterns:
+                    - pattern: got.$METHOD($URL, $OPTS)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|stream|paginate)$
+            - pattern-not: got("...", ...)
+            - pattern-not: got.$METHOD("...", ...)
+            - pattern-not: 'got($URL, { ..., followRedirect: false, ... })'
+            - pattern-not: 'got.$METHOD($URL, { ..., followRedirect: false, ... })'
+            - pattern-not-inside: |
+                const $OPTS = { ..., followRedirect: false, ... };
+                ...
+
+fixtures:
+  vulnerable:
+    - checks/ssrf_guard_redirects.ts
+  safe:
+    - checks/safe_ssrf_guard_redirects.ts
