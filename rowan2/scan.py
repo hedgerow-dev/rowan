@@ -4,6 +4,7 @@ TypeScript compiler, Go on its syntax tree), merged into one ScanResult."""
 
 import functools
 import importlib.metadata
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -27,6 +28,21 @@ from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
 from rowan2.schema import Finding, LanguageCoverage, ScanResult, SourceKind
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
+
+
+def _python_crossfile_budget(timeout: int) -> float | None:
+    """Wall-clock cap for basedpyright so cross-file resolution never starves Opengrep."""
+    raw = os.environ.get("ROWAN_CROSSFILE_TIMEOUT", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        else:
+            return None if parsed <= 0 else parsed
+    if timeout <= 0:
+        return None
+    return float(min(240, max(30, timeout // 2)))
 
 
 def scan(
@@ -308,7 +324,12 @@ def _scan_dir(
         # Only the calls the walks can follow are resolved (crossfile.demand). TypeScript
         # goes first: Python reads back what its clients send (crossfile._second_order).
         try:
-            resolver = Resolver(target, python, cache)
+            resolver = Resolver(
+                target,
+                python,
+                cache,
+                budget_s=_python_crossfile_budget(timeout),
+            )
             try:
                 py_edges, search = crossfile.demand(target, ruleset, resolver, timeout, ts_tables)
             finally:
