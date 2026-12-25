@@ -198,9 +198,13 @@ class _Source:
         self.registrars: dict[str, str] = {}
         # module-level functions with decorators: (each decorator, dotted; its def entry)
         self.decorated: list[tuple[list[list[str]], tuple]] = []
+        self.has_star_import: bool = False
+        self.module_bound: frozenset[str] = frozenset()
+        self.dynamic_base_classes: set[str] = set()
         if self.tree is not None:
             self._walk(self.tree.body, "")
             self._registrations(self.tree.body)
+            self.module_bound = frozenset(_scope_bound(self.tree.body) & _BUILTIN_CALLEES.keys())
 
     def get_lines(self) -> list[str]:
         if self.lines is not None:
@@ -277,6 +281,8 @@ class _Source:
                 self._bind(prefix, node.name, entry)
                 if isinstance(node, ast.ClassDef):
                     bases = [_dotted(_unsubscript(b)) for b in node.bases]
+                    if any(b is None for b in bases):
+                        self.dynamic_base_classes.add(q)
                     methods = {
                         s.name: s.lineno
                         for s in node.body
@@ -326,7 +332,9 @@ class _Source:
                 for a in node.names:
                     if a.asname:
                         self.renames.setdefault(a.asname, set()).add(a.name.split(".")[-1])
-                    if a.name != "*":
+                    if a.name == "*":
+                        self.has_star_import = True
+                    else:
                         self._bind(prefix, a.asname or a.name, ("import", base, a.name))
             elif isinstance(node, ast.Import):
                 end = node.end_lineno or node.lineno
@@ -379,6 +387,7 @@ class _Site:
     names: list[str] | None  # dotted callee for name matching: ["pkg", "impl", "run_it"]
     dispatch: bool  # a method call on an object (`x.m()`), not on super() and not `m()`
     table: list[str] | None = None  # the dict called through: `T` in T[k](), T.get(k)()
+    shadowed: bool = False  # bare builtin name shadowed in an enclosing scope
 
 
 def _table_of(node: ast.expr) -> list[str] | None:
@@ -414,6 +423,43 @@ def _local_tables(body: list[ast.stmt]) -> dict[str, list[str]]:
     return out
 
 
+def _scope_bound(body: list[ast.stmt]) -> set[str]:
+    """Every name bound inside `body` without descending into nested functions or classes."""
+    out: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            out.add(node.id)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            out.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            out.add(node.rest)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            out |= {(a.asname or a.name).split(".")[0] for a in node.names}
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            out |= set(node.names)
+        stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def _args_bound(a: ast.arguments) -> frozenset[str]:
+    return frozenset(
+        p.arg
+        for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg)
+        if p is not None and p.arg in _BUILTIN_CALLEES
+    )
+
+
+def _func_bound(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    return _args_bound(node.args) | (_scope_bound(node.body) & _BUILTIN_CALLEES.keys())
+
+
 class _Sites(ast.NodeVisitor):
     """Calls inside a function or method, each attributed to its innermost function."""
 
@@ -424,21 +470,54 @@ class _Sites(ast.NodeVisitor):
         self.caller_stack: list[str] = []  # qualified name of each enclosing function
         self.out: list[_Site] = []
         self.locals: list[dict[str, list[str]]] = []  # each function's _local_tables
+        self.bound_stack: list[frozenset[str]] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # decorators, defaults and annotations run in the enclosing scope
         for n in [*node.decorator_list, node.args, node.returns]:
             if n is not None:
                 self.visit(n)
+        parent_bound = self.bound_stack[-1] if self.bound_stack else frozenset()
+        self.bound_stack.append(parent_bound | _func_bound(node))
         self._body(node.name, True, node.body)
+        self.bound_stack.pop()
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self.visit_FunctionDef(node)
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.visit(node.args)
+        parent_bound = self.bound_stack[-1] if self.bound_stack else frozenset()
+        self.bound_stack.append(parent_bound | _args_bound(node.args))
+        self.visit(node.body)
+        self.bound_stack.pop()
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for n in [*node.decorator_list, *node.bases, *node.keywords]:
             self.visit(n)
-        self._body(node.name, False, node.body)
+        if not self.bound_stack:
+            self._body(node.name, False, node.body)
+            return
+        # Direct class-body bindings shadow builtins only inside non-def statements
+        # of the class body, never inside its methods (Python scoping rule).
+        cls_bound = _scope_bound(node.body) & _BUILTIN_CALLEES.keys()
+        outer = self.bound_stack[-1]
+        self.stack.append((node.name, False))
+        for s in node.body:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.bound_stack.append(outer | cls_bound)
+                for n in [*s.decorator_list, s.args, s.returns]:
+                    if n is not None:
+                        self.visit(n)
+                self.bound_stack.pop()
+                self.bound_stack.append(outer | _func_bound(s))
+                self._body(s.name, True, s.body)
+                self.bound_stack.pop()
+            else:
+                self.bound_stack.append(outer | cls_bound)
+                self.visit(s)
+                self.bound_stack.pop()
+        self.stack.pop()
 
     def _body(self, name: str, is_function: bool, body: list[ast.stmt]) -> None:
         self.stack.append((name, is_function))
@@ -455,6 +534,7 @@ class _Sites(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self.caller_stack:
             caller = self.caller_stack[-1]
+            active_bound = self.bound_stack[-1] if self.bound_stack else frozenset()
             f = node.func
             if isinstance(f, ast.Attribute):
                 line, col_bytes = f.end_lineno or f.lineno, _attr_col(f)
@@ -467,7 +547,9 @@ class _Sites(ast.NodeVisitor):
                 and isinstance(f.value.func, ast.Name)
                 and f.value.func.id == "super"
             )
+            shadowed = isinstance(f, ast.Name) and f.id in active_bound
             site = _Site(caller, self.src, line, col, col16, token, _dotted(f), dispatch)
+            site.shadowed = shadowed
             if isinstance(f, ast.Name):
                 site.table = self.locals[-1].get(f.id) if self.locals else None
             else:
@@ -482,9 +564,9 @@ class _Sites(ast.NodeVisitor):
                     line, col_bytes, name = target.lineno, target.col_offset, target.id
                 col, col16 = _cols(self.lines, line, col_bytes)
                 dispatch = isinstance(target, ast.Attribute)
-                self.out.append(
-                    _Site(caller, self.src, line, col, col16, name, _dotted(target), dispatch)
-                )
+                t_site = _Site(caller, self.src, line, col, col16, name, _dotted(target), dispatch)
+                t_site.shadowed = isinstance(target, ast.Name) and target.id in active_bound
+                self.out.append(t_site)
         self.generic_visit(node)
 
 
@@ -914,7 +996,7 @@ def _resolve(
     reuse = reuse or {}
     exe = find_langserver()
     sites = [s for s in repo.sites if repo.rel(s.src) not in reuse]
-    lsp = _Lsp(exe, root, python) if any(s.token for s in sites) else None
+    lsp = _Lsp(exe, root, python) if _needs_lsp(sites, repo) else None
     try:
         if lsp is not None:
             lsp.start()
@@ -928,9 +1010,86 @@ def _resolve(
     return edges
 
 
+# Unshadowed bare builtins whose exact CallEdge callee string matches basedpyright.
+_BUILTIN_CALLEES: dict[str, str] = {
+    "len": "builtins.len",
+    "isinstance": "builtins.isinstance",
+    "str": "builtins.str",
+    "int": "builtins.int",
+    "list": "builtins.list.__init__",
+    "dict": "builtins.dict.__init__",
+    "set": "builtins.set.__init__",
+    "tuple": "builtins.tuple",
+    "any": "builtins.any",
+    "all": "builtins.all",
+    "sorted": "builtins.sorted",
+    "range": "builtins.range",
+    "enumerate": "builtins.enumerate",
+    "zip": "builtins.zip",
+    "print": "builtins.print",
+    "ValueError": "builtins.ValueError",
+    "RuntimeError": "builtins.RuntimeError",
+    "Exception": "builtins.Exception",
+    "getattr": "builtins.getattr",
+    "hasattr": "builtins.hasattr",
+    "setattr": "builtins.setattr",
+    "object": "builtins.object.__init__",
+    "min": "builtins.min",
+    "max": "builtins.max",
+    "sum": "builtins.sum",
+    "abs": "builtins.abs",
+    "bool": "builtins.bool",
+    "float": "builtins.float",
+    "bytes": "builtins.bytes",
+    "repr": "builtins.repr",
+    "hash": "builtins.hash",
+    "id": "builtins.id",
+    "type": "builtins.type.__init__",
+    "open": "builtins.open",
+    "iter": "builtins.iter",
+    "next": "builtins.next",
+    "reversed": "builtins.reversed",
+    "map": "builtins.map",
+    "filter": "builtins.filter",
+    "frozenset": "builtins.frozenset",
+}
+
+
+def _needs_lsp(sites, repo: _Repo) -> bool:
+    return any(s.token and _fast_builtin_edge(s, repo) is None for s in sites)
+
+
+def _fast_builtin_edge(site: _Site, repo: _Repo) -> CallEdge | None:
+    if (
+        site.dispatch
+        or site.table
+        or site.shadowed
+        or not site.names
+        or len(site.names) != 1
+        or site.src.has_star_import
+    ):
+        return None
+    name = site.names[0]
+    callee = _BUILTIN_CALLEES.get(name)
+    if callee is None or name in site.src.module_bound:
+        return None
+    return CallEdge(
+        site.caller, repo.rel(site.src), site.line, site.col, callee, None, None, "type-resolved"
+    )
+
+
 def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[CallEdge]]:
     """Each site's edges. `lsp` is a started server, or None when no site has a name."""
-    asked = [i for i, s in enumerate(sites) if s.token]  # x[0]() has no name to look up
+    fast: dict[int, CallEdge] = {}
+    asked = []
+    for i, s in enumerate(sites):
+        if not s.token:
+            continue  # x[0]() has no name to look up
+        edge = _fast_builtin_edge(s, repo)
+        if edge is not None:
+            fast[i] = edge
+        else:
+            asked.append(i)
     answers: list[list[dict]] = [[] for _ in sites]
     targets: list[list[tuple]] = [[] for _ in sites]
     if asked:
@@ -943,7 +1102,10 @@ def _answer(lsp: _Lsp | None, repo: _Repo, sites: list[_Site]) -> list[list[Call
         targets = _follow_aliases(lsp, repo, answers)
 
     out = []
-    for site, found, locs in zip(sites, targets, answers, strict=True):
+    for idx, (site, found, locs) in enumerate(zip(sites, targets, answers, strict=True)):
+        if idx in fast:
+            out.append([fast[idx]])
+            continue
         file = repo.rel(site.src)
         how = "type-resolved"
         if not found and site.names and _gave_up(repo, locs):
@@ -1037,13 +1199,52 @@ class Resolver:
         assert self.by_caller is not None
         return self._ask(i for f in funcs for i in self.by_caller.get(f, []))
 
+    def _keep_init_site(self, site_idx: int, target_classes: set[_Class]) -> bool:
+        site = self.repo.sites[site_idx]
+        if site.dispatch or site.token != "__init__" or site.names is not None:  # noqa: S105
+            return True
+        self.classes = self.classes or _Classes(self.repo)
+        caller = site.caller[len(site.src.module) + 1 :] if site.src.module else site.caller
+        own_cls = caller.rpartition(".")[0]
+        if own_cls not in site.src.classes:
+            return True
+        own = (site.src, own_cls)
+        ancestors = [own, *self.classes._closure(own, self.classes.parents)]
+        if any(c in target_classes for c in ancestors[1:]):
+            return True
+        # Keep if any class in the hierarchy has a dynamic or external/unresolved base.
+        for c_src, c_q in ancestors:
+            if c_q in c_src.dynamic_base_classes:
+                return True
+            if any(
+                b != ["object"] and self.classes._base(c_src, b) is None
+                for b in c_src.classes[c_q][0]
+            ):
+                return True
+        return False
+
     def calls_to(self, funcs: set[tuple[str, str]]) -> list[CallEdge]:
         """The edges of the calls into these (file, qualname) functions. Every call that
         may land on one is asked about: a call written with its name, or with a name an
         import or an `x = y` makes stand for it (the names _named lets through)."""
         self._index()
         names = {n for _, qualname in funcs for n in _def_names(qualname)}
-        edges = self._ask(i for n in names for i in self.by_name.get(n, []))
+        target_classes: set[_Class] = set()
+        for f, q in funcs:
+            if not q.endswith(".__init__"):
+                continue
+            src = self.repo.files.get(self.repo.root / f)
+            if src is None:
+                continue
+            qual = q[len(src.module) + 1 :] if src.module and q.startswith(src.module + ".") else q
+            target_classes.add((src, qual.removesuffix(".__init__")))
+        indexes = [
+            i
+            for n in names
+            for i in self.by_name.get(n, [])
+            if n != "__init__" or not target_classes or self._keep_init_site(i, target_classes)
+        ]
+        edges = self._ask(indexes)
         return [e for e in edges if (e.callee_file, e.callee) in funcs]
 
     def calls_named(self, names: list[str], keep: Callable[[str, str], bool]) -> list[CallEdge]:
@@ -1125,7 +1326,7 @@ class Resolver:
                 rest.append(i)
         if rest:
             try:
-                if self.lsp is None and any(self.repo.sites[i].token for i in rest):
+                if self.lsp is None and _needs_lsp((self.repo.sites[i] for i in rest), self.repo):
                     self.lsp = _Lsp(self.exe, self.root, self.python, keep_open=True)
                     self.lsp.start()
                 found = _answer(self.lsp, self.repo, [self.repo.sites[i] for i in rest])

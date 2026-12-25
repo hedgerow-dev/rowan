@@ -400,7 +400,7 @@ def test_changed_file_invalidates_it_and_its_importers(monkeypatch, tmp_path):
     repo = _cache_repo(monkeypatch, tmp_path)
     spy = _Spy(monkeypatch)
     resolve_calls(repo)
-    (repo / "base.py").write_text("def helper():\n    return int(2)\n", encoding="utf-8")
+    (repo / "base.py").write_text("def helper():\n    return hex(2)\n", encoding="utf-8")
     spy.reset()
     got = resolve_calls(repo)
     assert spy.asked == {"base.py", "mid.py", "top.py"}  # lone.py and pkg/ reuse the cache
@@ -584,7 +584,7 @@ def test_demand_reuses_and_extends_the_cache(monkeypatch, tmp_path):
     first.close()
     assert spy.starts == 1  # only the whole run's
     # A changed file is asked again; the part resolved on demand is saved and reused.
-    (repo / "base.py").write_text("def helper():\n    return int(2)\n", encoding="utf-8")
+    (repo / "base.py").write_text("def helper():\n    return hex(2)\n", encoding="utf-8")
     spy.reset()
     second = resolve_py.Resolver(repo)
     second.calls_in({("top.py", "top.g")})
@@ -866,3 +866,117 @@ def test_kill_survives_eperm_from_killpg(monkeypatch):
     lsp.proc = proc
     lsp._kill()
     assert proc.wait(timeout=10) != 0
+
+
+@needs_langserver
+def test_builtin_fast_path_skips_lsp_and_respects_shadowing(tmp_path, monkeypatch):
+    (tmp_path / "ext.py").write_text("def len(x):\n    return 99\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "def plain(x):\n"
+        "    return len(x) + int(x) + len(list(x)) + dict() + set() + object() + type(x) + frozenset(x)\n"
+        "def param_shadow(x, len):\n"
+        "    return len(x)\n"
+        "def local_shadow(x):\n"
+        "    def str(v): return v\n"
+        "    return str(x)\n"
+        "def lam_shadow(x):\n"
+        "    return (lambda len: len(x))(lambda v: v)\n"
+        "def match_shadow(x):\n"
+        "    match x:\n"
+        "        case len:\n"
+        "            return len(x)\n"
+        "def cls_shadow(x):\n"
+        "    class C:\n"
+        "        len = lambda v: 7\n"
+        "        y = len(x)\n"
+        "        def m(self, z):\n"
+        "            return len(z)\n"
+        "    return C()\n"
+        "def dup_def(flag, x):\n"
+        "    if flag:\n"
+        "        def f(len): return len(x)\n"
+        "    else:\n"
+        "        def f(x): return len(x)\n"
+        "    return f\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mod_shadow.py").write_text(
+        "def len(x): return 42\ndef use(x): return len(x)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "star.py").write_text(
+        "from ext import *\ndef use(x): return len(x)\n",
+        encoding="utf-8",
+    )
+    spy = _Spy(monkeypatch)
+    edges = resolve_calls(tmp_path, cache=False)
+    by_loc = {(e.file, e.line, e.col): e.callee for e in edges}
+    assert by_loc[("app.py", 2, 11)] == "builtins.len"
+    assert by_loc[("app.py", 2, 20)] == "builtins.int"
+    assert by_loc[("app.py", 2, 29)] == "builtins.len"
+    assert by_loc[("app.py", 2, 33)] == "builtins.list.__init__"
+    assert by_loc[("app.py", 2, 44)] == "builtins.dict.__init__"
+    assert by_loc[("app.py", 2, 53)] == "builtins.set.__init__"
+    assert by_loc[("app.py", 2, 61)] == "builtins.object.__init__"
+    assert by_loc[("app.py", 2, 72)] == "builtins.type.__init__"
+    assert by_loc[("app.py", 2, 82)] == "builtins.frozenset"
+    assert by_loc[("app.py", 4, 11)] is None  # param shadows len
+    assert by_loc[("app.py", 7, 11)] == "app.local_shadow.str"
+    assert by_loc[("app.py", 9, 24)] is None  # lambda param shadows len
+    assert by_loc[("app.py", 13, 19)] is None  # match binding shadows len
+    assert by_loc[("app.py", 19, 19)] == "builtins.len"  # method does not see class body
+    assert by_loc[("mod_shadow.py", 2, 19)] == "mod_shadow.len"
+    assert by_loc[("star.py", 2, 19)] == "ext.len"
+    assert "app.py" in spy.asked
+    # Pure builtin-only repo never starts the LSP at all (in both resolve_calls and calls_in).
+    plain_dir = tmp_path / "pure"
+    plain_dir.mkdir()
+    (plain_dir / "pure.py").write_text("def f(x): return len(x)\n", encoding="utf-8")
+    spy.reset()
+    pure_edges = resolve_calls(plain_dir, cache=False)
+    r = resolve_py.Resolver(plain_dir, cache=False)
+    got = r.calls_in({("pure.py", "pure.f")})
+    r.close()
+    assert spy.starts == 0
+    assert [(e.callee, e.how) for e in got] == [("builtins.len", "type-resolved")]
+    assert [(e.callee, e.how) for e in pure_edges] == [("builtins.len", "type-resolved")]
+
+
+@needs_langserver
+def test_calls_to_init_filters_unrelated_super_init(tmp_path):
+    (tmp_path / "m.py").write_text(
+        "from unknown_pkg import ExtBase\n"
+        "def make_base(): return object\n"
+        "class Base:\n"
+        "    def __init__(self): pass\n"
+        "class Sub(Base):\n"
+        "    def __init__(self): super().__init__()\n"
+        "class Other:\n"
+        "    def __init__(self): pass\n"
+        "class Unrel(Other):\n"
+        "    def __init__(self): super().__init__()\n"
+        "class Mid(ExtBase):\n"
+        "    pass\n"
+        "class SubExt(Mid):\n"
+        "    def __init__(self): super().__init__()\n"
+        "class Dyn(make_base()):\n"
+        "    def __init__(self): super().__init__()\n",
+        encoding="utf-8",
+    )
+    r = resolve_py.Resolver(tmp_path, cache=False)
+    r._index()
+    target = ("m.py", "m.Base.__init__")
+    target_cls = {(r.repo.files[r.repo.root / "m.py"], "Base")}
+
+    def init_site(caller):
+        return next(
+            i for i, s in enumerate(r.repo.sites) if s.caller == caller and s.token == "__init__"
+        )
+
+    assert r._keep_init_site(init_site("m.Sub.__init__"), target_cls) is True
+    assert r._keep_init_site(init_site("m.Unrel.__init__"), target_cls) is False
+    assert r._keep_init_site(init_site("m.SubExt.__init__"), target_cls) is True
+    assert r._keep_init_site(init_site("m.Dyn.__init__"), target_cls) is True
+    got = r.calls_to({target})
+    r.close()
+    assert {(e.caller, e.callee) for e in got} == {("m.Sub.__init__", "m.Base.__init__")}
