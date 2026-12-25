@@ -207,6 +207,97 @@ sinks:
                 - pattern: $OPEN($TARGET, ...)
         - focus-metavariable: $TARGET
 
+  - id: node-pty-spawn
+    reason: >
+      node-pty spawns an interactive pseudo-terminal process. An untrusted
+      first argument selects the executable to run, and a shell invocation such
+      as spawn("bash", ["-c", cmd]) executes the script string directly. Fixed
+      executables with non-command-string flags (such as ["--login"]) are not
+      sinks. The callee must come from an import or require of "node-pty" in
+      the same file.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $PTY from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        import $PTY from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const $PTY = require("node-pty");
+                        ...
+                - pattern: $PTY.spawn($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { spawn } from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const { spawn } = require("node-pty");
+                        ...
+                - pattern: spawn($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { spawn as $ALIAS } from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const { spawn: $ALIAS } = require("node-pty");
+                        ...
+                - pattern: $ALIAS($CMD, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $PTY from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        import $PTY from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const $PTY = require("node-pty");
+                        ...
+                - pattern: $PTY.spawn($SHELL, [..., $FLAG, $CMD, ...], ...)
+                - metavariable-regex:
+                    metavariable: $SHELL
+                    regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(sh|bash|zsh|dash|ash|ksh|cmd(\.exe)?|powershell(\.exe)?|pwsh)["']$
+                - metavariable-regex:
+                    metavariable: $FLAG
+                    regex: ^["'](-[a-z]*c|/[cCkK]|-[Cc]ommand)["']$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { spawn } from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const { spawn } = require("node-pty");
+                        ...
+                - pattern: spawn($SHELL, [..., $FLAG, $CMD, ...], ...)
+                - metavariable-regex:
+                    metavariable: $SHELL
+                    regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(sh|bash|zsh|dash|ash|ksh|cmd(\.exe)?|powershell(\.exe)?|pwsh)["']$
+                - metavariable-regex:
+                    metavariable: $FLAG
+                    regex: ^["'](-[a-z]*c|/[cCkK]|-[Cc]ommand)["']$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { spawn as $ALIAS } from "node-pty";
+                        ...
+                    - pattern-inside: |
+                        const { spawn: $ALIAS } = require("node-pty");
+                        ...
+                - pattern: $ALIAS($SHELL, [..., $FLAG, $CMD, ...], ...)
+                - metavariable-regex:
+                    metavariable: $SHELL
+                    regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(sh|bash|zsh|dash|ash|ksh|cmd(\.exe)?|powershell(\.exe)?|pwsh)["']$
+                - metavariable-regex:
+                    metavariable: $FLAG
+                    regex: ^["'](-[a-z]*c|/[cCkK]|-[Cc]ommand)["']$
+        - focus-metavariable: $CMD
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `// expect: <source_kind>`.
 fixtures:
@@ -221,9 +312,11 @@ fixtures:
     - ts/command/mcp_oauth_open.ts
     - ts/command/mcp_oauth_open_require.js
     - ts/command/llm_fetch_deepseek.ts
+    - ts/command/http_ws_pty_spawn.ts
   safe:
     - ts/command/safe_execfile_array.ts
     - ts/command/safe_number_cast.ts
     - ts/command/safe_unrelated_receivers.ts
     - ts/command/safe_fetch_own_route.ts
     - ts/command/safe_open_lookalikes.ts
+    - ts/command/safe_ws_pty_and_ipc.ts

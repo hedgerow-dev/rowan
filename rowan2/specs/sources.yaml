@@ -1959,6 +1959,104 @@ sources:
             - pattern: $CTX.cookies.get(...)
             - pattern: $CTX.get(...)
 
+  - id: ts-websocket-message
+    kind: http_input
+    language: typescript
+    reason: >
+      Node WebSocket server message handlers receive attacker-controlled frames
+      from remote clients. Matching requires either a WebSocketServer connection
+      listener, an import or require of "ws" in the same file (excluding IPC
+      emitters such as process, worker, parentPort, child and cluster), or an
+      explicit WebSocket type annotation, so ordinary EventEmitter and process
+      IPC message listeners do not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $WSS.on("connection", ($WS, ...) => {
+                      ...
+                    })
+                - pattern-inside: |
+                    $WS.on("message", ($MSG, ...) => {
+                      ...
+                    })
+            - patterns:
+                - pattern-inside: |
+                    $WSS.on("connection", ($WS: $WT, ...) => {
+                      ...
+                    })
+                - pattern-inside: |
+                    $WS.on("message", ($MSG: $MT, ...) => {
+                      ...
+                    })
+            - patterns:
+                - pattern-inside: |
+                    $WSS.on("connection", ($WS: $WT, ...) => {
+                      ...
+                    })
+                - pattern-inside: |
+                    $WS.on("message", ($MSG, ...) => {
+                      ...
+                    })
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $WSPKG from "ws";
+                        ...
+                    - pattern-inside: |
+                        import * as $WSPKG from "ws";
+                        ...
+                    - pattern-inside: |
+                        import { ... } from "ws";
+                        ...
+                    - pattern-inside: |
+                        const $WSPKG = require("ws");
+                        ...
+                    - pattern-inside: |
+                        const { ... } = require("ws");
+                        ...
+                - pattern-either:
+                    - pattern-inside: |
+                        $WS.on("message", ($MSG, ...) => {
+                          ...
+                        })
+                    - pattern-inside: |
+                        $WS.on("message", ($MSG: $MT, ...) => {
+                          ...
+                        })
+                - metavariable-regex:
+                    metavariable: $WS
+                    regex: (?i)^(ws|websocket|socket)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        ($WS: WebSocket, ...) => {
+                          ...
+                        }
+                    - pattern-inside: |
+                        ($WS: ws.WebSocket, ...) => {
+                          ...
+                        }
+                    - pattern-inside: |
+                        function $F($WS: WebSocket, ...) {
+                          ...
+                        }
+                    - pattern-inside: |
+                        function $F($WS: ws.WebSocket, ...) {
+                          ...
+                        }
+                - pattern-either:
+                    - pattern-inside: |
+                        $WS.on("message", ($MSG, ...) => {
+                          ...
+                        })
+                    - pattern-inside: |
+                        $WS.on("message", ($MSG: $MT, ...) => {
+                          ...
+                        })
+        - pattern: $MSG
+
   - id: ts-mcp-server-tool
     kind: tool_param
     language: typescript
