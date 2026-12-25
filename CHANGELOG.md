@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- **Performance and peak memory (`#62`, `#148`)**. `authz.py` now streams AST
+  indexing with a bounded LRU tree cache instead of holding every file tree in RAM.
+  `resolve_py.py` skips LSP calls for unshadowed Python builtins and ignores
+  unrelated `super().__init__()` edges. Opengrep pre-excludes deeply nested Python
+  files that would hit parser depth limits. Added parallel cross-file search,
+  `--file-timeout`, and `--no-crossfile`.
+
+- **MCP and agent recall (`#103`, `#104`)**. Indirect Python MCP registrations
+  (`mcp.tool(...)(fn)`, `mcp.tool(fn)`, helper registrars) and nested cross-file
+  callbacks now propagate taint. Added the JS/TS WebSocket message source and
+  `node-pty` spawn sink. The finding `Entry` schema now covers indirect MCP tool
+  names, FastAPI body model `required_fields`, and in-process agent tools.
+
+- **Authz, IDOR, and Mass Assignment (`#79`, `#80`, `#123`, `#124`)**. Login checks
+  are isolated per root app with scoped middleware (ignoring `OPTIONS`/`HEAD`
+  preflights). Added Starlette `Route`/`Mount` lists with `@requires` scopes and
+  class-scoped Flask `self._app` apps. Expanded IDOR checks to cover handler-body
+  IDs, caller fallbacks, tightened join-table ownership, and `.all()` reads. Added
+  the Python Mass Assignment rule class (`py-mass-assignment`, `CWE-915`) with
+  allowlist and non-ORM schema unpack guards.
+
+- **Second-order stores, CLI, and guards (`#74`, `#85`, `#86`, `#125`)**. Raw SQL
+  reads and writes now pair with ORM models by declared table name (`__tablename__`,
+  Django `Meta.db_table`, and SQLModel `table=True`). The text report groups
+  findings sharing a sink with the routes that reach it (JSON and SARIF stay
+  unchanged). Added support for returning filename-cleaner helpers with raising
+  containment checks, hardened Python path-raiser and `CWE-15` dict-comp allowlist
+  guards, and repaired dropped Python parenthesis spans in flow snippets. Fixed-host
+  TS SSRF templates now allow literal ports, bracketed IPv6 hosts, and port-named
+  `process.env.*` vars, and TS path guards handle ternary separator-terminated
+  roots.
+
 - **Opengrep engine bumped from v1.31.0 to v2.1.0**. `rowan install-engine` now
   defaults to Rowan's private versioned directory
   (`~/.local/share/rowan/engines/opengrep/<version>`) so it never overwrites
