@@ -489,8 +489,13 @@ def test_two_stage_python_routes_only_matched_files_and_keeps_findings(tmp_path,
     stage1b_calls = [(name, files) for name, files in calls if name.startswith("stage1b_")]
     stage2_calls = [(name, files) for name, files in calls if name.startswith("stage2_")]
     assert stage1_calls == [["clean.py", "vuln.py"]]
-    assert any(name == "stage1b_http_input.yaml" and files == ["vuln.py"] for name, files in stage1b_calls)
-    assert all(name not in ("stage1b_tool_param.yaml", "stage1b_llm_output.yaml") for name, _ in stage1b_calls)
+    assert any(
+        name == "stage1b_http_input.yaml" and files == ["vuln.py"] for name, files in stage1b_calls
+    )
+    assert all(
+        name not in ("stage1b_tool_param.yaml", "stage1b_llm_output.yaml")
+        for name, _ in stage1b_calls
+    )
     assert all("clean.py" not in files for _, files in stage1b_calls)
     assert any(name == "stage2_http_input.yaml" for name, _ in stage2_calls)
     assert all("clean.py" not in files for _, files in stage2_calls)
@@ -514,9 +519,7 @@ def test_two_stage_python_credential_prefilter_routes_and_skips_stage1_rule(tmp_
     from rowan2.rules import load_rules
 
     (tmp_path / "cred.py").write_text(
-        "import logging\n"
-        "def login(password):\n"
-        "    logging.info('pw=%s', password)\n",
+        "import logging\ndef login(password):\n    logging.info('pw=%s', password)\n",
         encoding="utf-8",
     )
     (tmp_path / "clean.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -537,7 +540,10 @@ def test_two_stage_python_credential_prefilter_routes_and_skips_stage1_rule(tmp_
     res = opengrep.scan(tmp_path, load_rules())
     assert stage1_yaml and "__src__.credential" not in stage1_yaml[0]
     assert cred_files == [["cred.py"]]
-    assert any(f.rule == "py-secret-in-log.credential" and f.flow[0].file == "cred.py" for f in res.findings)
+    assert any(
+        f.rule == "py-secret-in-log.credential" and f.flow[0].file == "cred.py"
+        for f in res.findings
+    )
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
@@ -606,7 +612,9 @@ def test_two_stage_python_reuses_precomputed_py_source_files(tmp_path, monkeypat
         return real_run(binary, rules_file, root, files, timeout, jobs)
 
     monkeypatch.setattr(opengrep, "_run", spy_run)
-    res = opengrep.scan(tmp_path, load_rules(), py_source_files={SourceKind.http_input: {"vuln.py"}})
+    res = opengrep.scan(
+        tmp_path, load_rules(), py_source_files={SourceKind.http_input: {"vuln.py"}}
+    )
     assert stage1_yaml_seen
     assert "__src__." not in stage1_yaml_seen[0]
     assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
@@ -657,3 +665,77 @@ def test_two_stage_python_stage2_timeout_marks_failed_and_skips_cache(tmp_path, 
     assert calls >= 2
     assert res2.coverage["python"].files_failed == 0
     assert any(f.rule == "py-command-injection.http_input" for f in res2.findings)
+
+
+def test_parse_trace_repairs_python_parenthesis_spans(tmp_path):
+    src = 'def f(x):\n    y = (\n        x or "").strip()\n    z = x.strip()\n'
+    py_file = tmp_path / "sample.py"
+    py_file.write_text(src, encoding="utf-8")
+    raw_src = py_file.read_bytes()
+
+    broken = b'x or "").strip()'
+    b_start = raw_src.index(broken)
+    b_end = b_start + len(broken)
+    ok = b"x.strip()"
+    ok_start = raw_src.index(ok)
+    ok_end = ok_start + len(ok)
+
+    nodes = [
+        {
+            "kind": "intermediate",
+            "location": {
+                "path": "sample.py",
+                "start": {"line": 3, "col": 9, "offset": b_start},
+                "end": {"line": 3, "col": 25, "offset": b_end},
+            },
+            "content": broken.decode(),
+        },
+        {
+            "kind": "sink",
+            "location": {
+                "path": "sample.py",
+                "start": {"line": 4, "col": 9, "offset": ok_start},
+                "end": {"line": 4, "col": 18, "offset": ok_end},
+            },
+            "content": ok.decode(),
+        },
+    ]
+    tr = opengrep.parse_trace(nodes, root=tmp_path)
+    assert tr.steps[0].snippet == '( x or "").strip()'
+    assert tr.steps[0].line == 2
+    assert tr.steps[0].column == 9
+    assert tr.steps[1].snippet == "x.strip()"
+    assert tr.steps[1].line == 4
+    assert tr.steps[1].column == 9
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_repairs_parenthesized_step_and_keeps_unrelated_id(tmp_path):
+    from rowan2.rules import load_rules
+
+    (tmp_path / "app.py").write_text(
+        "import subprocess\n"
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/a')\n"
+        "def a():\n"
+        "    cmd = (request.args.get('cmd') or '').strip()\n"
+        "    return subprocess.run(cmd, shell=True)\n"
+        "@app.route('/b')\n"
+        "def b():\n"
+        "    other = request.args.get('other').strip()\n"
+        "    return subprocess.run(other, shell=True)\n",
+        encoding="utf-8",
+    )
+    res = opengrep.scan(tmp_path, load_rules())
+    by_sink = {f.sink.line: f for f in res.findings if f.rule == "py-command-injection.http_input"}
+    assert 7 in by_sink and 11 in by_sink
+    for step in by_sink[7].flow:
+        assert step.snippet.count("(") == step.snippet.count(")")
+    # Unrelated finding uses plain expression; snippet and column are untouched.
+    assert by_sink[11].sink.snippet == "other"
+    from rowan2.schema import fingerprint
+
+    assert by_sink[11].id == fingerprint(
+        by_sink[11].rule, by_sink[11].sink.file, by_sink[11].sink.snippet, by_sink[11].source_kind
+    )

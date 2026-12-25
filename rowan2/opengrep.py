@@ -521,12 +521,105 @@ def _version(binary: str) -> str:
     return probe.version or "unknown"
 
 
-def _step(loc: dict, content: str, kind: StepKind) -> FlowStep:
+def _is_expression(text: bytes) -> bool:
+    try:
+        ast.parse(text.strip(), mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def repair_py_span(
+    root: Path, loc: dict, texts: dict[str, bytes], done: dict
+) -> tuple[str, int, int]:
+    """(file, start, end) of a Python trace location, with its parentheses made whole.
+
+    In Python, Opengrep's trace leaves out a parenthesis the expression begins or
+    ends with: it gives `x or "").strip()` for `(x or "").strip()` and `"-" * (n` for
+    `"-" * (n)`. A search result keeps it, and so do syntax trees, so such a return
+    value, argument, or step snippet loses its outer parenthesis. Each unmatched
+    parenthesis inside the span is given back its partner just outside it.
+
+    The count below does not know comments or triple quotes, so its answer is taken
+    only when the span as given is no expression and the wider one is."""
+    path, start, end = key = (loc["path"], loc["start"]["offset"], loc["end"]["offset"])
+    if not path.endswith(".py"):
+        return key
+    if key in done:
+        return done[key]
+    if path not in texts:
+        texts[path] = read_source(root / path, root) or b""
+    data = texts[path]
+    done[key] = key
+    if _is_expression(data[start:end]):
+        return key
+    opened = closed = 0  # unmatched "(" and ")" inside the span
+    quote = None
+    i = start
+    while i < min(end, len(data)):
+        c = data[i : i + 1]
+        if quote:
+            if c == b"\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in (b"'", b'"'):
+            quote = c
+        elif c == b"(":
+            opened += 1
+        elif c == b")":
+            opened, closed = (opened - 1, closed) if opened else (0, closed + 1)
+        i += 1
+    for _ in range(closed):
+        k = start - 1
+        while k >= 0 and data[k : k + 1].isspace():
+            k -= 1
+        if k < 0 or data[k : k + 1] != b"(":
+            break
+        start = k
+    for _ in range(opened):
+        k = end
+        while data[k : k + 1].isspace():
+            k += 1
+        if data[k : k + 1] != b")":
+            break
+        end = k + 1
+    if (start, end) != key[1:] and _is_expression(data[start:end]):
+        done[key] = (path, start, end)
+    return done[key]
+
+
+def _step(
+    loc: dict,
+    content: str,
+    kind: StepKind,
+    root: Path | None = None,
+    texts: dict[str, bytes] | None = None,
+    done: dict | None = None,
+) -> FlowStep:
+    line = loc["start"]["line"]
+    col = loc["start"].get("col")
+    snippet = " ".join(content.split())
+    if (
+        root is not None
+        and loc["path"].endswith(".py")
+        and "offset" in loc["start"]
+        and "offset" in loc["end"]
+    ):
+        texts = texts if texts is not None else {}
+        done = done if done is not None else {}
+        path, start, end = repair_py_span(root, loc, texts, done)
+        if (start, end) != (loc["start"]["offset"], loc["end"]["offset"]):
+            data = texts.get(path, b"")
+            snippet = " ".join(data[start:end].decode("utf-8", errors="replace").split())
+            line = data.count(b"\n", 0, start) + 1
+            last_nl = data.rfind(b"\n", 0, start)
+            col = len(data[last_nl + 1 : start].decode("utf-8", errors="replace")) + 1
     return FlowStep(
         file=loc["path"],
-        line=loc["start"]["line"],
-        column=loc["start"].get("col"),
-        snippet=" ".join(content.split()),
+        line=line,
+        column=col,
+        snippet=snippet,
         kind=kind,
     )
 
@@ -540,11 +633,19 @@ class ParsedTrace(NamedTuple):
     steps: list[FlowStep]
 
 
-def parse_trace(nodes: Sequence[dict[str, Any]]) -> ParsedTrace:
+def parse_trace(
+    nodes: Sequence[dict[str, Any]],
+    root: Path | None = None,
+    texts: dict[str, bytes] | None = None,
+    done: dict | None = None,
+) -> ParsedTrace:
     """Flatten Opengrep 2.x's tree-shaped `dataflow_trace` in one pass."""
     origin_loc: dict[str, Any] | None = None
     sink_loc: dict[str, Any] | None = None
     steps: list[FlowStep] = []
+    if root is not None:
+        texts = texts if texts is not None else {}
+        done = done if done is not None else {}
 
     def walk(items: Sequence[dict[str, Any]]) -> None:
         nonlocal origin_loc, sink_loc
@@ -555,7 +656,9 @@ def parse_trace(nodes: Sequence[dict[str, Any]]) -> ParsedTrace:
                 origin_loc = loc
             elif kind == "sink" and sink_loc is None:
                 sink_loc = loc
-            step = _step(loc, node["content"], _STEP_KINDS.get(kind, StepKind.propagate))
+            step = _step(
+                loc, node["content"], _STEP_KINDS.get(kind, StepKind.propagate), root, texts, done
+            )
             children = node.get("children") or ()
             if kind in ("source_in_call", "sink"):
                 walk(children)
@@ -589,7 +692,13 @@ def _check_finding(result: dict[str, Any], check: Check) -> Finding:
     )
 
 
-def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind]]) -> Finding:
+def _finding(
+    result: dict[str, Any],
+    rules: dict[str, tuple[BugClass, SourceKind]],
+    root: Path | None = None,
+    texts: dict[str, bytes] | None = None,
+    done: dict | None = None,
+) -> Finding:
     rule_id = result["extra"]["metadata"]["rowan_rule"]
     cls, kind = rules[rule_id]
     return Finding(
@@ -598,7 +707,7 @@ def _finding(result: dict[str, Any], rules: dict[str, tuple[BugClass, SourceKind
         base_severity=cls.base_severity,
         evidence_tier=EvidenceTier.taint_flow,
         source_kind=kind,
-        flow=parse_trace(result["extra"]["dataflow_trace"]).steps,
+        flow=parse_trace(result["extra"]["dataflow_trace"], root, texts, done).steps,
         message=" ".join(cls.message.split()),
     )
 
@@ -730,7 +839,7 @@ class _Runs:
         if part is None:
             return None
         try:
-            parsed = _parse(part, rules)
+            parsed = _parse(part, rules, self.root)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
             return None
         self.used[key] = part
@@ -788,15 +897,17 @@ def _slice_part(part: dict, rel: str) -> dict:
     }
 
 
-def _parse(part: dict, rules: dict) -> tuple:
+def _parse(part: dict, rules: dict, root: Path | None = None) -> tuple:
     """(findings, paths of results without a trace, errors and skips as (path, a bound
     was hit), paths scanned) of a _reduce()d run. Raises on any other shape."""
     findings, untraced, errors, skipped = [], [], [], []
+    texts: dict[str, bytes] = {}
+    done: dict = {}
     for r in part["results"]:
         if not isinstance(r["path"], str):
             raise TypeError("path")
         if r["extra"].get("dataflow_trace"):
-            findings.append(_finding(r, rules))
+            findings.append(_finding(r, rules, root, texts, done))
         elif "lines" in r["extra"]:
             check = rules[r["extra"]["metadata"]["rowan_rule"]][0]
             if not isinstance(check, Check):
@@ -1006,7 +1117,11 @@ def scan(
     ]
     py_taint_by_kind: dict[SourceKind, list[dict]] = {}
     for r in doc["rules"]:
-        if "python" in r.get("languages", []) and r.get("mode") == "taint" and r.get("pattern-sources"):
+        if (
+            "python" in r.get("languages", [])
+            and r.get("mode") == "taint"
+            and r.get("pattern-sources")
+        ):
             kind = rules[r["id"]][1]
             py_taint_by_kind.setdefault(kind, []).append(r)
     if py_misses and not py_taint_by_kind:
@@ -1027,7 +1142,7 @@ def scan(
                     timed_out.update(batch)
                     continue
                 part = _reduce(out)
-                parsed = _parse(part, rules)
+                parsed = _parse(part, rules, root)
                 # Saved per file, as looked up above, so one edited file reruns alone.
                 if runs:
                     for rel in batch:
@@ -1063,7 +1178,9 @@ def scan(
                 for batch in _batches(py_misses, MAX_BATCH_FILES):
                     left = deadline - time.monotonic()
                     try:
-                        out = _run(binary, stage1_file, root, batch, left, jobs) if left > 0 else None
+                        out = (
+                            _run(binary, stage1_file, root, batch, left, jobs) if left > 0 else None
+                        )
                     except subprocess.TimeoutExpired:
                         out = None
                     if out is None:
@@ -1170,7 +1287,7 @@ def scan(
                             if p not in dst["scanned"]:
                                 dst["scanned"].append(p)
             for rel, part in file_parts.items():
-                parsed = _parse(part, rules)
+                parsed = _parse(part, rules, root)
                 findings += parsed[0]
                 untraced += parsed[1]
                 errors += parsed[2]

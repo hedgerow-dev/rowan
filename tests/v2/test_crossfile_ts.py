@@ -275,10 +275,10 @@ def test_a_timed_out_source_search_counts_as_a_bound(tmp_path, monkeypatch):
     )
     real = crossfile._run
 
-    def run(binary, root, files, rules, timeout):
+    def run(binary, root, files, rules, timeout, jobs=1):
         if any(r["id"].startswith("xf-kind.") for r in rules):
             return None  # the source search hit its timeout
-        return real(binary, root, files, rules, timeout)
+        return real(binary, root, files, rules, timeout, jobs=jobs)
 
     monkeypatch.setattr(crossfile, "_run", run)
     coverage = scan(tmp_path, load_rules()).coverage
@@ -300,9 +300,9 @@ def test_minified_bundles_are_left_out_of_the_cross_file_layer(tmp_path, monkeyp
     seen = set()
     real = crossfile._run
 
-    def run(binary, root, files, rules, timeout):
+    def run(binary, root, files, rules, timeout, jobs=1):
         seen.update(files)
-        return real(binary, root, files, rules, timeout)
+        return real(binary, root, files, rules, timeout, jobs=jobs)
 
     monkeypatch.setattr(crossfile, "_run", run)
     result = scan(repo, load_rules())

@@ -837,71 +837,9 @@ def _index_ts(rel: str, data: dict | None) -> _File:
 # ---------------------------------------------------------------------------
 
 
-def _is_expression(text: bytes) -> bool:
-    try:
-        ast.parse(text.strip(), mode="eval")
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return False
-    return True
-
-
 def _trace_span(root: Path, loc: dict, texts: dict[str, bytes], done: dict) -> tuple[str, int, int]:
-    """(file, start, end) of a trace location, with its parentheses made whole.
-
-    In Python, Opengrep's trace leaves out a parenthesis the expression begins or
-    ends with: it gives `x or "").strip()` for `(x or "").strip()` and `"-" * (n` for
-    `"-" * (n)`. A search result keeps it, and so do the syntax trees the walk matches
-    spans against, so such a return value, argument or real source matched nothing
-    and the flow through it was lost. Each unmatched parenthesis inside the span is
-    given back its partner just outside it.
-
-    The count below does not know comments or triple quotes, so its answer is taken
-    only when the span as given is no expression and the wider one is."""
-    path, start, end = key = (loc["path"], loc["start"]["offset"], loc["end"]["offset"])
-    if not path.endswith(".py"):
-        return key
-    if key in done:
-        return done[key]
-    if path not in texts:
-        texts[path] = opengrep.read_source(root / path, root) or b""
-    data = texts[path]
-    done[key] = key
-    if _is_expression(data[start:end]):
-        return key
-    opened = closed = 0  # unmatched "(" and ")" inside the span
-    quote = None
-    i = start
-    while i < min(end, len(data)):
-        c = data[i : i + 1]
-        if quote:
-            if c == b"\\":
-                i += 1
-            elif c == quote:
-                quote = None
-        elif c in (b"'", b'"'):
-            quote = c
-        elif c == b"(":
-            opened += 1
-        elif c == b")":
-            opened, closed = (opened - 1, closed) if opened else (0, closed + 1)
-        i += 1
-    for _ in range(closed):
-        k = start - 1
-        while k >= 0 and data[k : k + 1].isspace():
-            k -= 1
-        if k < 0 or data[k : k + 1] != b"(":
-            break
-        start = k
-    for _ in range(opened):
-        k = end
-        while data[k : k + 1].isspace():
-            k += 1
-        if data[k : k + 1] != b")":
-            break
-        end = k + 1
-    if (start, end) != key[1:] and _is_expression(data[start:end]):
-        done[key] = (path, start, end)
-    return done[key]
+    """(file, start, end) of a trace location, with its parentheses made whole."""
+    return opengrep.repair_py_span(root, loc, texts, done)
 
 
 @dataclass(frozen=True)
@@ -915,9 +853,7 @@ class _Hit:
 _RUN_JOBS = threading.local()
 
 
-def _run(
-    binary: str, root: Path, files: list[str], rules: list[dict], timeout: int, jobs: int = 1
-):
+def _run(binary: str, root: Path, files: list[str], rules: list[dict], timeout: int, jobs: int = 1):
     """(taint hits, real source spans -> kinds) for these rules, or None when a run timed
     out or failed (opengrep.OpengrepRunError).
     The files go in batches that fit on a command line (opengrep._batches), all within
@@ -977,7 +913,9 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
         for batch in opengrep._batches(files):
             left = deadline - time.monotonic()
             try:
-                out = opengrep._run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
+                out = (
+                    opengrep._run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
+                )
             except (subprocess.TimeoutExpired, opengrep.OpengrepRunError):
                 out = None
             if out is None:
@@ -1002,7 +940,9 @@ def _run_opengrep(binary: str, root: Path, files: list[str], text: str, timeout:
                 hits.append(_Hit(cls_id, at, at, ()))
             continue
         trace = r["extra"].get("dataflow_trace")
-        origin_loc, sink_loc, steps = opengrep.parse_trace(trace) if trace else (None, None, [])
+        origin_loc, sink_loc, steps = (
+            opengrep.parse_trace(trace, root, texts, spans) if trace else (None, None, [])
+        )
         if origin_loc is None or sink_loc is None:
             continue
         origin = _trace_span(root, origin_loc, texts, spans)
