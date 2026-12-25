@@ -33,7 +33,7 @@
     },
     "Entry": {
       "additionalProperties": false,
-      "description": "How an attacker reaches a finding's source, for a validator to drive it\n(rowan2.entries): the route or MCP tool that owns the source and the field the\ntainted value comes from. One per place the route is mounted.",
+      "description": "How an attacker reaches a finding's source, for a validator to drive it\n(rowan2.entries): the route, MCP tool, or in-process agent tool that owns the\nsource and the field the tainted value comes from. One per place the route is\nmounted.",
       "properties": {
         "field": {
           "anyOf": [
@@ -55,7 +55,8 @@
         "kind": {
           "enum": [
             "http",
-            "mcp"
+            "mcp",
+            "agent"
           ],
           "title": "Kind",
           "type": "string"
@@ -70,7 +71,7 @@
             }
           ],
           "default": null,
-          "description": "form, query, json, path, header or cookie; arguments for an MCP tool.",
+          "description": "form, query, json, path, header or cookie; arguments for an MCP or agent tool.",
           "title": "Location"
         },
         "methods": {
@@ -94,6 +95,14 @@
           "description": "HTTP: the full path, prefixes included, in the framework's own syntax.",
           "title": "Path"
         },
+        "required_fields": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "HTTP: required fields of a JSON body model (field name to simple type), when known.",
+          "title": "Required Fields",
+          "type": "object"
+        },
         "tool": {
           "anyOf": [
             {
@@ -104,7 +113,7 @@
             }
           ],
           "default": null,
-          "description": "MCP: the tool name the server serves.",
+          "description": "MCP or agent: the tool name the server or model sees.",
           "title": "Tool"
         }
       },

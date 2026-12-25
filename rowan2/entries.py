@@ -32,9 +32,10 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 from pathlib import Path
 
-from rowan2 import authz, opengrep
+from rowan2 import authz, opengrep, stores
 from rowan2.schema import Entry, Finding, FlowStep, SourceKind, StepKind
 
 # Attributes of a request object and where in the request each one reads.
@@ -59,8 +60,9 @@ FASTAPI_PARTS = {
 
 
 def attach(root: Path, findings: list[Finding]) -> list[Finding]:
-    """The findings, each http_input one inside a route and each tool_param one inside
-    an MCP tool given its entries."""
+    """The findings, each http_input one inside a route (with required_fields for
+    FastAPI body models) and each tool_param one inside an MCP or in-process agent tool
+    given its entries."""
     kinds = {f.source_kind for f in findings}
     if not kinds & {SourceKind.http_input, SourceKind.tool_param}:
         return findings
@@ -69,13 +71,21 @@ def attach(root: Path, findings: list[Finding]) -> list[Finding]:
         mounts.setdefault((rel, line), []).append((kind, method, path))
     trees: dict[str, ast.Module | None] = {}
     py_files = functools.cache(lambda: opengrep.sources(root, {"python"}))
+    file_index = functools.cache(lambda: _build_file_index(py_files()))
+    has_py_tool = any(
+        f.source_kind == SourceKind.tool_param and f.flow[0].file.endswith(".py") for f in findings
+    )
+    mcp_map = _mcp_registrations(root, py_files(), trees) if has_py_tool else {}
     out = []
     for f in findings:
         if f.source_kind == SourceKind.tool_param:
             source = f.flow[0]
             tree = _tree(root, trees, source.file)
+            fn = _enclosing_fn(tree, source.line)
             # The entry first: a dispatcher's branch is the one holding the use.
-            tool = _mcp_tool(tree, source.line, source.snippet.strip())
+            tool = _mcp_tool(
+                tree, fn, source.file, source.line, source.snippet.strip(), mcp_map
+            ) or (_agent_tool(tree, fn, source.snippet.strip()))
             update = {"flow": _at_parameter(tree, f.flow)}
             if tool:
                 update["entries"] = [tool]
@@ -92,13 +102,22 @@ def attach(root: Path, findings: list[Finding]) -> list[Finding]:
         fn, routes = found
         entries = set()
         for kind, method, path in routes:
-            field, location = _field(root, trees, py_files, fn, f.flow, kind, path)
+            field, location, required = _field(root, trees, file_index, fn, f.flow, kind, path)
             methods = tuple(m for m in method.split("/") if m and m != "ANY")
-            entries.add((kind, methods, path, field, location))
+            req_key = tuple(sorted(required.items()))
+            entries.add((kind, methods, path, field, location, req_key))
         made = [
-            Entry(kind="http", framework=k, methods=list(m), path=p, field=fld, location=loc)
-            for k, m, p, fld, loc in sorted(
-                entries, key=lambda e: (e[2], e[1], e[0], e[3] or "", e[4] or "")
+            Entry(
+                kind="http",
+                framework=k,
+                methods=list(m),
+                path=p,
+                field=fld,
+                location=loc,
+                required_fields=dict(req_key),
+            )
+            for k, m, p, fld, loc, req_key in sorted(
+                entries, key=lambda e: (e[2], e[1], e[0], e[3] or "", e[4] or "", e[5])
             )
         ]
         out.append(f.model_copy(update={"entries": made}))
@@ -125,22 +144,25 @@ def _handler(root: Path, trees: dict, mounts: dict, source: FlowStep):
 
 def _field(
     root: Path, trees: dict, py_files, fn, flow: list[FlowStep], kind: str, path: str
-) -> tuple[str | None, str | None]:
-    """(field, location) the flow takes its value from, either None when not shown."""
+) -> tuple[str | None, str | None, dict[str, str]]:
+    """(field, location, required_fields) the flow takes its value from."""
     source = flow[0]
     if kind == "fastapi":
         return _fastapi_param(
+            root,
+            trees,
+            py_files,
+            source.file,
             fn,
             source.snippet.strip(),
             path,
-            lambda ann: _is_model(root, trees, py_files, source.file, ann),
             {s.line for s in flow if s.file == source.file},
         )
     line_nodes = [n for n in ast.walk(fn) if getattr(n, "lineno", None) == source.line]
     for node in line_nodes:
         read = _request_read(node)
         if read:
-            return read
+            return read[0], read[1], {}
     for node in line_nodes:
         if (
             isinstance(node, ast.Assign)
@@ -152,12 +174,12 @@ def _field(
             if location:
                 later = {s.line for s in flow[1:] if s.file == source.file and s.line > source.line}
                 field = _first_read_on(fn, node.targets[0].id, later)
-                return field, location
+                return field, location, {}
     for node in line_nodes:
         location = _request_part(node)
         if location:
-            return None, location
-    return None, None
+            return None, location, {}
+    return None, None, {}
 
 
 def _request_read(node) -> tuple[str, str] | None:
@@ -224,10 +246,11 @@ def _first_read_on(fn, var: str, lines: set[int]) -> str | None:
 
 
 def _fastapi_param(
-    fn, name: str, path: str, is_model, lines: set[int]
-) -> tuple[str | None, str | None]:
-    """(field, location) for the handler parameter that is the source: the parameter
-    itself, or for a model-typed one the model field the flow reads on its lines."""
+    root: Path, trees: dict, py_files, file: str, fn, name: str, path: str, lines: set[int]
+) -> tuple[str | None, str | None, dict[str, str]]:
+    """(field, location, required_fields) for the handler parameter that is the source:
+    the parameter itself, or for a model-typed one the model field the flow reads on its
+    lines along with the model's required fields."""
     args = fn.args
     params = args.posonlyargs + args.args + args.kwonlyargs
     defaults = (
@@ -242,13 +265,19 @@ def _fastapi_param(
         if a.arg != name:
             continue
         if "{" + name + "}" in path or "{" + name + ":" in path:
-            return name, "path"
+            return name, "path", {}
         for marker in (*_markers(a.annotation), *_markers(defaults.get(name))):
             if marker in FASTAPI_PARTS:
-                return name, FASTAPI_PARTS[marker]
+                loc = FASTAPI_PARTS[marker]
+                required = (
+                    _model_required_fields(root, trees, py_files, file, a.annotation)
+                    if loc == "json" and _is_model(root, trees, py_files, file, a.annotation)
+                    else {}
+                )
+                return name, loc, required
         if {_name(n) for n in ast.walk(a.annotation or ast.Pass())} & REQUEST_OBJECTS:
-            return None, None  # the whole request: which part the flow reads is not shown here
-        if is_model(a.annotation):
+            return None, None, {}  # the whole request: which part the flow reads is not shown here
+        if _is_model(root, trees, py_files, file, a.annotation):
             # FastAPI reads a model-typed parameter as the whole JSON body: its keys are the
             # model's fields, so the field is the `name.attr` the flow reads (else unknown).
             reads = [
@@ -259,9 +288,10 @@ def _fastapi_param(
                 and n.value.id == name
                 and n.lineno in lines
             ]
-            return (min(reads)[2] if reads else None), "json"
-        return name, "query"  # FastAPI's default for a plain scalar parameter
-    return None, None
+            required = _model_required_fields(root, trees, py_files, file, a.annotation)
+            return (min(reads)[2] if reads else None), "json", required
+        return name, "query", {}  # FastAPI's default for a plain scalar parameter
+    return None, None, {}
 
 
 # Annotations FastAPI reads from the query (with Enum classes), and the wrappers around them.
@@ -302,29 +332,194 @@ def _name(node) -> str:
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
 
 
-def _is_enum(root: Path, trees: dict, py_files, file: str, cls: str) -> bool:
+def _build_file_index(files: list[str]) -> dict[str, list[str]]:
+    """Map module suffix paths (e.g. `pkg/models.py`, `pkg/__init__.py`) to repo paths."""
+    index: dict[str, list[str]] = {}
+    for rel in files:
+        norm = "/" + rel
+        parts = norm.split("/")
+        for i in range(1, len(parts)):
+            tail = "/".join(parts[i:])
+            index.setdefault(tail, []).append(rel)
+    return index
+
+
+def _import_files(root: Path, trees: dict, file_index, file: str, cls: str):
+    """(rel, tree, original_name) for files under root that import `cls` (possibly aliased
+    or via relative `from . import cls`) in `file`."""
+    tree = _tree(root, trees, file)
+    idx = file_index()
+    pkg_parts = Path(file).parent.parts
+    for node in getattr(tree, "body", []):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        matched = [a for a in node.names if (a.asname or a.name) == cls]
+        if not matched:
+            continue
+        orig = matched[0].name
+        mod_path = node.module or ""
+        if node.level:
+            up = node.level - 1
+            base_parts = pkg_parts[: max(0, len(pkg_parts) - up)] if up else pkg_parts
+            rel_mod = "/".join([*base_parts, *(mod_path.split(".") if mod_path else [])])
+            candidates = [rel_mod + ".py", rel_mod + "/__init__.py"] if rel_mod else ["__init__.py"]
+            if not mod_path:
+                sub = "/".join([*base_parts, orig])
+                candidates.extend([sub + ".py", sub + "/__init__.py"])
+        else:
+            tail = mod_path.replace(".", "/")
+            candidates = [f"{tail}.py", f"{tail}/__init__.py"]
+        seen_rels: set[str] = set()
+        for cand in candidates:
+            for rel in idx.get(cand, ()):
+                if rel not in seen_rels:
+                    seen_rels.add(rel)
+                    yield rel, _tree(root, trees, rel), orig
+
+
+def _import_trees(root: Path, trees: dict, file_index, file: str, cls: str):
+    """Trees of the files under root that `from module import cls` in `file` may name."""
+    yield from (tree for _, tree, _ in _import_files(root, trees, file_index, file, cls))
+
+
+def _is_enum(root: Path, trees: dict, file_index, file: str, cls: str) -> bool:
     """Whether class `cls`, defined in `file` or imported there from a module under root,
     has an Enum base."""
-    for tree in (_tree(root, trees, file), *_import_trees(root, trees, py_files, file, cls)):
+    candidates = [(_tree(root, trees, file), cls)] + [
+        (tree, orig) for _, tree, orig in _import_files(root, trees, file_index, file, cls)
+    ]
+    for tree, target in candidates:
         for node in getattr(tree, "body", []):
-            if isinstance(node, ast.ClassDef) and node.name == cls:
+            if isinstance(node, ast.ClassDef) and node.name == target:
                 return any(_name(b) in ENUM_BASES for b in node.bases)
     return False
 
 
-def _import_trees(root: Path, trees: dict, py_files, file: str, cls: str):
-    """Trees of the files under root that `from module import cls` in `file` may name."""
-    tree = _tree(root, trees, file)
-    for node in getattr(tree, "body", []):
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module
-            and any(a.name == cls for a in node.names)
-        ):
-            tail = node.module.replace(".", "/")
-            for rel in py_files():
-                if ("/" + rel).endswith((f"/{tail}.py", f"/{tail}/__init__.py")):
-                    yield _tree(root, trees, rel)
+_SIMPLE_TYPES = {
+    "str": "str",
+    "int": "int",
+    "float": "float",
+    "bool": "bool",
+    "bytes": "bytes",
+    "UUID": "uuid",
+    "date": "str",
+    "datetime": "str",
+    "time": "str",
+    "timedelta": "str",
+    "Decimal": "str",
+    "list": "list",
+    "List": "list",
+    "Sequence": "list",
+    "set": "list",
+    "Set": "list",
+    "tuple": "list",
+    "Tuple": "list",
+    "dict": "dict",
+    "Dict": "dict",
+    "Mapping": "dict",
+    "Any": "any",
+    "Literal": "str",
+}
+
+
+def _unwrap_model_name(annotation) -> str | None:
+    """The class name of a FastAPI body model annotation, unwrapping Annotated/Optional/| None."""
+    node = stores.unwrap_annotation(annotation)
+    name = _name(node)
+    return name if name and name not in SCALARS | WRAPPERS else None
+
+
+def _find_class(root: Path, trees: dict, file_index, file: str, cls: str):
+    """(rel, ClassDef) for `cls` defined in `file` or imported from another file under root."""
+    candidates = [
+        (file, _tree(root, trees, file), cls),
+        *_import_files(root, trees, file_index, file, cls),
+    ]
+    for rel, tree, target in candidates:
+        for node in getattr(tree, "body", []):
+            if isinstance(node, ast.ClassDef) and node.name == target:
+                return rel, node
+    return None
+
+
+def _is_field_required(value: ast.AST | None) -> bool:
+    """Whether an AnnAssign value marks the field required (no value, Field(...), or Field(default=...))."""
+    if value is None:
+        return True
+    if isinstance(value, ast.Call) and _name(value.func) == "Field":
+        for kw in value.keywords:
+            if kw.arg == "default_factory":
+                return False
+            if kw.arg == "default":
+                return isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis
+        if not value.args:
+            return True
+        return isinstance(value.args[0], ast.Constant) and value.args[0].value is Ellipsis
+    return False
+
+
+def _simple_type(root: Path, trees: dict, file_index, file: str, ann: ast.AST | None) -> str:
+    """Simple JSON schema-like type name for a required model field annotation."""
+    node = stores.unwrap_annotation(ann)
+    if isinstance(node, ast.Subscript):
+        head = _name(node.value)
+        return _SIMPLE_TYPES.get(head, "any")
+    name = _name(node)
+    if not name:
+        return "any"
+    if name in _SIMPLE_TYPES:
+        return _SIMPLE_TYPES[name]
+    if _is_enum(root, trees, file_index, file, name):
+        return "str"
+    return "object"
+
+
+def _model_required_fields(
+    root: Path, trees: dict, py_files, file: str, annotation
+) -> dict[str, str]:
+    """Required field names and simple types of a FastAPI JSON body model, walking
+    repo-defined base classes up to depth 4."""
+    cls_name = _unwrap_model_name(annotation)
+    if not cls_name:
+        return {}
+    found = _find_class(root, trees, py_files, file, cls_name)
+    if found is None:
+        return {}
+
+    def collect(
+        rel: str, cls_node: ast.ClassDef, depth: int, seen: set[tuple[str, str]]
+    ) -> dict[str, str | None]:
+        key = (rel, cls_node.name)
+        if depth > 4 or key in seen:
+            return {}
+        seen.add(key)
+        fields: dict[str, str | None] = {}
+        for base in cls_node.bases:
+            base_name = _name(base)
+            if not base_name or base_name in ("BaseModel", "object"):
+                continue
+            parent = _find_class(root, trees, py_files, rel, base_name)
+            if parent is not None:
+                fields.update(collect(parent[0], parent[1], depth + 1, seen))
+        for stmt in cls_node.body:
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                continue
+            fname = stmt.target.id
+            if fname.startswith("_") or fname == "model_config":
+                continue
+            if (
+                isinstance(stmt.annotation, ast.Subscript)
+                and _name(stmt.annotation.value) == "ClassVar"
+            ):
+                continue
+            if _is_field_required(stmt.value):
+                fields[fname] = _simple_type(root, trees, py_files, rel, stmt.annotation)
+            else:
+                fields[fname] = None  # subclass default overrides required parent field
+        return fields
+
+    raw = collect(found[0], found[1], 0, set())
+    return {k: v for k, v in sorted(raw.items()) if v is not None}
 
 
 def _tree(root: Path, trees: dict, rel: str):
@@ -349,10 +544,8 @@ def _markers(node) -> list[str]:
     return names
 
 
-def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
-    """The MCP tool whose argument the source line reads, as the server serves it: a
-    FastMCP `@x.tool(name=...)` function, or a branch of a low-level `@x.call_tool()`
-    dispatcher (`if name == X:` or `case X:`) whose X resolves to a string."""
+def _enclosing_fn(tree, line: int):
+    """The innermost FunctionDef / AsyncFunctionDef containing `line`, else None."""
     fn = None
     for node in ast.walk(tree) if tree is not None else []:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
@@ -360,6 +553,16 @@ def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
         ):
             if fn is None or node.lineno > fn.lineno:
                 fn = node
+    return fn
+
+
+def _mcp_tool(
+    tree, fn, rel: str, line: int, snippet: str, mcp_map: dict[tuple[str, int], str]
+) -> Entry | None:
+    """The MCP tool whose argument the source line reads, as the server serves it: a
+    FastMCP `@x.tool(name=...)` or indirect `x.tool(...)(fn)` / `x.add_tool(fn)`
+    function, or a branch of a low-level `@x.call_tool()` dispatcher (`if name == X:`
+    or `case X`) whose X resolves to a string."""
     if fn is None:
         return None
     params = [a.arg for a in fn.args.posonlyargs + fn.args.args]
@@ -369,8 +572,7 @@ def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
         target = call.func if call else deco
         receiver = target.value if isinstance(target, ast.Attribute) and attr == "tool" else None
         if isinstance(receiver, ast.Name) and receiver.id in _fastmcp_names(tree):
-            named = [k.value for k in (call.keywords if call else []) if k.arg == "name"]
-            name = named[0].value if named and isinstance(named[0], ast.Constant) else fn.name
+            name = stores.served_tool_name(call, fn.name)
             args = fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
             field = snippet if any(a.arg == snippet for a in args) else None
             return Entry(
@@ -382,7 +584,32 @@ def _mcp_tool(tree, line: int, snippet: str) -> Entry | None:
                 return None
             field = _arg_read(fn, params[1], line)
             return Entry(kind="mcp", framework="mcp", tool=name, field=field, location="arguments")
+    served = mcp_map.get((rel, fn.lineno))
+    if served is not None:
+        args = fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
+        field = snippet if any(a.arg == snippet for a in args) else None
+        return Entry(
+            kind="mcp", framework="fastmcp", tool=served, field=field, location="arguments"
+        )
     return None
+
+
+_MCP_SERVERS = [re.compile(r) for r in stores.DEFAULT_MCP_SERVERS]
+
+
+def _mcp_registrations(
+    root: Path, files: list[str], trees: dict[str, ast.Module | None]
+) -> dict[tuple[str, int], str]:
+    """Map `(rel, fn_lineno)` to served FastMCP tool name across the repo using the
+    shared `stores.scan_tool_registrations` helper, seeding `trees` so files are not
+    re-parsed later in `attach()`."""
+    if not files:
+        return {}
+    repo = stores._Repo(root, files)
+    for mod in repo.mods.values():
+        trees.setdefault(mod.rel, mod.tree)
+    mcp_names, _, _ = stores.scan_tool_registrations(repo, _MCP_SERVERS)
+    return mcp_names
 
 
 def _at_parameter(tree, flow: list[FlowStep]) -> list[FlowStep]:
@@ -414,6 +641,146 @@ def _at_parameter(tree, flow: list[FlowStep]) -> list[FlowStep]:
         note="the tool's parameter",
     )
     return [moved, source.model_copy(update={"kind": StepKind.propagate}), *flow[1:]]
+
+
+def _agent_tool(tree, fn, snippet: str) -> Entry | None:
+    """The in-process agent tool whose argument the source line reads: a `@tool`,
+    `@function_tool`, or `@agent.tool`/`@agent.tool_plain` function, a `Tool` /
+    `StructuredTool` / `FunctionTool` wrapper referencing it, or a module-level tool
+    registry dict mapping a string name to the function."""
+    if tree is None or fn is None:
+        return None
+    args = fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs
+    field = snippet if any(a.arg == snippet for a in args) else None
+
+    # Single pass: collect exact import origin per local symbol and wrapper calls.
+    origins: dict[str, str] = {}
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                origins[a.asname or a.name] = node.module
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+
+    def framework_from_origin(origin: str) -> str:
+        top = origin.split(".")[0]
+        if top in ("langchain", "langchain_core"):
+            return "langchain"
+        if top == "crewai":
+            return "crewai"
+        if top == "smolagents":
+            return "smolagents"
+        if top == "agents":
+            return "openai-agents"
+        if top == "pydantic_ai":
+            return "pydantic-ai"
+        return "agent"
+
+    def kw_str(call: ast.Call | None, *keys: str) -> str | None:
+        if call is None:
+            return None
+        for kw in call.keywords:
+            if (
+                kw.arg in keys
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                return kw.value.value
+        return None
+
+    for deco in fn.decorator_list:
+        call = deco if isinstance(deco, ast.Call) else None
+        target = call.func if call else deco
+        name = _name(target)
+        if name == "tool" and isinstance(target, ast.Name):
+            origin = origins.get(target.id, "")
+            if origin.split(".")[0] in ("fastmcp", "mcp"):
+                continue
+            served = kw_str(call, "name") or (
+                call.args[0].value
+                if call
+                and call.args
+                and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)
+                else fn.name
+            )
+            return Entry(
+                kind="agent",
+                framework=framework_from_origin(origin),
+                tool=served,
+                field=field,
+                location="arguments",
+            )
+        if name == "function_tool" and isinstance(target, ast.Name):
+            origin = origins.get(target.id, "")
+            served = kw_str(call, "name_override", "name") or fn.name
+            return Entry(
+                kind="agent",
+                framework=framework_from_origin(origin) if origin else "agent",
+                tool=served,
+                field=field,
+                location="arguments",
+            )
+        if isinstance(target, ast.Attribute) and name in ("tool", "tool_plain"):
+            is_pai = any(o.split(".")[0] == "pydantic_ai" for o in origins.values())
+            served = kw_str(call, "name") or fn.name
+            return Entry(
+                kind="agent",
+                framework="pydantic-ai" if is_pai else "agent",
+                tool=served,
+                field=field,
+                location="arguments",
+            )
+
+    wrapper_names = {"Tool", "StructuredTool", "FunctionTool", "from_function"}
+    for node in calls:
+        wname = _name(node.func)
+        if wname not in wrapper_names:
+            continue
+        recv = (
+            node.func.value.id
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+            else wname
+        )
+        origin = origins.get(recv, "")
+        if origin.split(".")[0] in ("fastmcp", "mcp"):
+            continue
+        refs = [
+            kw.value
+            for kw in node.keywords
+            if kw.arg in ("func", "coroutine", "fn", "on_invoke_tool")
+        ]
+        refs.extend(a for a in node.args[:2] if isinstance(a, ast.Name))
+        if any(isinstance(r, ast.Name) and r.id == fn.name for r in refs):
+            served = kw_str(node, "name") or fn.name
+            fw = framework_from_origin(origin)
+            return Entry(
+                kind="agent",
+                framework=fw,
+                tool=served,
+                field=field,
+                location="arguments",
+            )
+
+    for stmt in tree.body:
+        value = stmt.value if isinstance(stmt, ast.Assign | ast.AnnAssign) else None
+        if isinstance(value, ast.Dict):
+            for k, v in zip(value.keys, value.values, strict=True):
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and isinstance(v, ast.Name)
+                    and v.id == fn.name
+                ):
+                    return Entry(
+                        kind="agent",
+                        framework="agent",
+                        tool=k.value,
+                        field=field,
+                        location="arguments",
+                    )
+    return None
 
 
 def _fastmcp_names(tree) -> set[str]:

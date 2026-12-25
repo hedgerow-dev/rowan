@@ -573,3 +573,36 @@ def test_sarif_keeps_the_code_flow_of_an_exploit_confirmed_finding():
     (res,) = to_sarif(make_result([f]))["runs"][0]["results"]
     assert res["properties"]["evidence_tier"] == "exploit-confirmed"
     assert "codeFlows" in res
+
+
+def test_entry_supports_agent_kind_and_sorted_required_fields():
+    from rowan2.schema import Entry
+
+    http = Entry(
+        kind="http",
+        framework="fastapi",
+        methods=["POST"],
+        path="/update",
+        field="code",
+        location="json",
+        required_fields={"z_id": "uuid", "a_code": "str"},
+    )
+    dumped = http.model_dump(mode="json")
+    assert list(dumped["required_fields"].items()) == [("a_code", "str"), ("z_id", "uuid")]
+    copied = http.model_copy(update={"required_fields": {"z_id": "uuid", "a_code": "str"}})
+    assert list(copied.model_dump(mode="json")["required_fields"].items()) == [
+        ("a_code", "str"),
+        ("z_id", "uuid"),
+    ]
+
+    plain = Entry(kind="http", framework="flask", methods=["GET"], path="/x", location="query")
+    assert "required_fields" not in plain.model_dump(mode="json")
+
+    agent = Entry(
+        kind="agent", framework="langchain", tool="calc", field="expr", location="arguments"
+    )
+    assert agent.model_dump(mode="json")["kind"] == "agent"
+    assert "required_fields" not in agent.model_dump(mode="json")
+
+    doc = json.loads(to_canonical_json(make_result([make_finding(entries=[http, agent])])))
+    jsonschema.Draft202012Validator(export_schema.build_schema()).validate(doc)

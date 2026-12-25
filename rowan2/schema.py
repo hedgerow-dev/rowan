@@ -195,10 +195,11 @@ class Validation(_Frozen):
 
 class Entry(_Frozen):
     """How an attacker reaches a finding's source, for a validator to drive it
-    (rowan2.entries): the route or MCP tool that owns the source and the field the
-    tainted value comes from. One per place the route is mounted."""
+    (rowan2.entries): the route, MCP tool, or in-process agent tool that owns the
+    source and the field the tainted value comes from. One per place the route is
+    mounted."""
 
-    kind: Literal["http", "mcp"]
+    kind: Literal["http", "mcp", "agent"]
     framework: str
     methods: list[str] = Field(
         default_factory=list, description="HTTP: empty when the route's methods are not known."
@@ -207,14 +208,35 @@ class Entry(_Frozen):
         default=None,
         description="HTTP: the full path, prefixes included, in the framework's own syntax.",
     )
-    tool: str | None = Field(default=None, description="MCP: the tool name the server serves.")
+    tool: str | None = Field(
+        default=None, description="MCP or agent: the tool name the server or model sees."
+    )
     field: str | None = Field(
         default=None, description="The request field or tool argument, when the flow shows which."
     )
     location: str | None = Field(
         default=None,
-        description="form, query, json, path, header or cookie; arguments for an MCP tool.",
+        description="form, query, json, path, header or cookie; arguments for an MCP or agent tool.",
     )
+    required_fields: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP: required fields of a JSON body model (field name to simple type), when known.",
+    )
+
+    @model_validator(mode="after")
+    def _sort_required_fields(self):
+        if self.required_fields:
+            object.__setattr__(self, "required_fields", dict(sorted(self.required_fields.items())))
+        return self
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_required_fields(self, handler):
+        data = handler(self)
+        if not data.get("required_fields"):
+            data.pop("required_fields", None)
+        else:
+            data["required_fields"] = dict(sorted(data["required_fields"].items()))
+        return data
 
 
 class Finding(_Frozen):

@@ -249,6 +249,183 @@ def test_an_mcp_branch_whose_tool_name_cannot_be_resolved_gets_no_entry(tmp_path
     assert entries_of(tmp_path, f) == []
 
 
+def test_indirect_and_cross_module_mcp_registrations_get_entries(tmp_path):
+    write(
+        tmp_path,
+        {
+            "server.py": """\
+                from mcp.server.fastmcp import FastMCP
+                from tools import register_tools
+
+                mcp = FastMCP("app")
+
+                def export_one(path: str):
+                    return open(path).read()
+
+                def export_two(path: str):
+                    return open(path).read()
+
+                def added(path: str):
+                    return open(path).read()
+
+                mcp.tool()(export_one)
+                mcp.tool(name="custom_two")(export_two)
+                mcp.add_tool(added, name="added_tool")
+                register_tools(mcp)
+                """,
+            "tools.py": """\
+                def variant_export(path: str):
+                    return open(path).read()
+
+                def register_tools(mcp):
+                    mcp.tool(name="export_variant")(variant_export)
+                """,
+        },
+    )
+    cases = [
+        ("server.py", 6, "path", "export_one"),
+        ("server.py", 9, "path", "custom_two"),
+        ("server.py", 12, "path", "added_tool"),
+        ("tools.py", 1, "path", "export_variant"),
+    ]
+    for file, line, param, tool_name in cases:
+        f = finding((file, line, param), sink=(file, line + 1), kind=SourceKind.tool_param)
+        (entry,) = entries_of(tmp_path, f)
+        assert (entry["kind"], entry["framework"], entry["tool"], entry["field"]) == (
+            "mcp",
+            "fastmcp",
+            tool_name,
+            param,
+        )
+        assert entry["location"] == "arguments"
+
+
+def test_fastapi_body_model_lists_required_fields_with_simple_types(tmp_path):
+    write(
+        tmp_path,
+        {
+            "models.py": """\
+                from enum import Enum
+                from typing import Any, ClassVar, Optional
+                from uuid import UUID
+                from pydantic import BaseModel, Field
+
+                class Mode(str, Enum):
+                    fast = "fast"
+
+                class Nested(BaseModel):
+                    x: int
+
+                class BasePayload(BaseModel):
+                    tenant_id: UUID
+                    overridden: str
+
+                class UpdatePayload(BasePayload):
+                    code: str
+                    overridden: str = "safe"
+                    tags: list[str] = Field(...)
+                    meta: dict[str, Any] = Field()
+                    mode: Mode
+                    nested: Nested
+                    opt_a: Optional[str] = None
+                    opt_b: str = Field(default="hi")
+                    opt_c: list[str] = Field(default_factory=list)
+                    _private: str
+                    model_config: dict[str, Any]
+                    shared: ClassVar[str]
+                """,
+            "main.py": """\
+                from fastapi import FastAPI
+                from models import UpdatePayload
+                app = FastAPI()
+
+                @app.post("/update")
+                def update(body: UpdatePayload):
+                    return str(eval(body.code))
+                """,
+        },
+    )
+    (entry,) = entries_of(tmp_path, finding(("main.py", 6, "body"), sink=("main.py", 7)))
+    assert (entry["field"], entry["location"]) == ("code", "json")
+    assert entry["required_fields"] == {
+        "code": "str",
+        "meta": "dict",
+        "mode": "str",
+        "nested": "object",
+        "tags": "list",
+        "tenant_id": "uuid",
+    }
+    write(tmp_path, FLASK)
+    (flask_entry,) = entries_of(tmp_path, finding(("app.py", 8, "request.form")))
+    assert "required_fields" not in flask_entry
+
+
+def test_in_process_agent_tools_get_agent_entries(tmp_path):
+    write(
+        tmp_path,
+        {
+            "lc.py": """\
+                from langchain_core.tools import StructuredTool, tool
+
+                @tool("calc")
+                def compute(expr: str) -> str:
+                    return str(eval(expr))
+
+                def run_cmd(cmd: str) -> str:
+                    return cmd
+
+                runner = StructuredTool.from_function(func=run_cmd, name="runner")
+                """,
+            "crew.py": """\
+                from crewai import tool
+
+                @tool
+                def fetch(url: str) -> str:
+                    return url
+                """,
+            "oai.py": """\
+                from agents import function_tool
+
+                @function_tool(name_override="exec_sql")
+                def query(sql: str) -> str:
+                    return sql
+                """,
+            "pai.py": """\
+                from pydantic_ai import Agent
+                agent = Agent("openai:gpt-4o")
+
+                @agent.tool
+                def shell(cmd: str) -> str:
+                    return cmd
+                """,
+            "reg.py": """\
+                def run_query(sql: str) -> str:
+                    return sql
+
+                TOOLS = {"query_db": run_query}
+                """,
+        },
+    )
+    cases = [
+        ("lc.py", 4, "expr", "langchain", "calc"),
+        ("lc.py", 7, "cmd", "langchain", "runner"),
+        ("crew.py", 4, "url", "crewai", "fetch"),
+        ("oai.py", 4, "sql", "openai-agents", "exec_sql"),
+        ("pai.py", 5, "cmd", "pydantic-ai", "shell"),
+        ("reg.py", 1, "sql", "agent", "query_db"),
+    ]
+    for file, line, param, framework, tool_name in cases:
+        f = finding((file, line, param), sink=(file, line + 1), kind=SourceKind.tool_param)
+        (entry,) = entries_of(tmp_path, f)
+        assert (
+            entry["kind"],
+            entry["framework"],
+            entry["tool"],
+            entry["field"],
+            entry["location"],
+        ) == ("agent", framework, tool_name, param, "arguments"), file
+
+
 def test_only_a_fastmcp_tool_is_an_mcp_tool_and_its_source_is_the_named_parameter(tmp_path):
     write(
         tmp_path,
@@ -269,10 +446,121 @@ def test_only_a_fastmcp_tool_is_an_mcp_tool_and_its_source_is_the_named_paramete
         },
     )
     lc = finding(("tools.py", 6, "expr"), sink=("tools.py", 7), kind=SourceKind.tool_param)
-    assert entries_of(tmp_path, lc) == []  # a LangChain tool is not served over MCP
+    (lc_entry,) = entries_of(tmp_path, lc)
+    # A LangChain tool is an in-process agent tool, not served over MCP.
+    assert (lc_entry["kind"], lc_entry["framework"], lc_entry["tool"], lc_entry["field"]) == (
+        "agent",
+        "langchain",
+        "lc",
+        "expr",
+    )
     two = finding(("tools.py", 10, "b"), sink=("tools.py", 11), kind=SourceKind.tool_param)
     (entry,) = entries_of(tmp_path, two)
-    assert (entry["tool"], entry["field"]) == ("two", "b")
+    assert (entry["kind"], entry["tool"], entry["field"]) == ("mcp", "two", "b")
+
+
+def test_thermos_entries_edge_cases(tmp_path):
+    write(
+        tmp_path,
+        {
+            "nested.py": """\
+                from mcp.server.fastmcp import FastMCP
+
+                def register(server: FastMCP):
+                    @server.tool(name="nested_mcp")
+                    def inner(path: str):
+                        return open(path).read()
+
+                def direct_alias(path: str):
+                    return open(path).read()
+
+                srv = FastMCP("app")
+                srv.tool(direct_alias, name="custom_direct")
+                """,
+            "fake_mcp.py": """\
+                from fake import FastMCP
+                srv = FastMCP("fake")
+
+                def not_mcp(path: str):
+                    return open(path).read()
+
+                srv.tool()(not_mcp)
+                """,
+            "fw.py": """\
+                import langchain_core
+                from crewai import tool
+                from fastmcp.tools import Tool
+
+                @tool
+                def crew_fn(arg: str) -> str:
+                    return arg
+
+                def mcp_wrapped(arg: str) -> str:
+                    return arg
+
+                srv.add_tool(Tool.from_function(mcp_wrapped))
+                """,
+            "pkg/__init__.py": "",
+            "pkg/base.py": """\
+                from pydantic import BaseModel, Field
+
+                class BasePayload(BaseModel):
+                    org_id: str = Field(default=...)
+                """,
+            "pkg/models.py": """\
+                from typing import Annotated
+                from .base import BasePayload
+
+                class RealPayload(BasePayload):
+                    code: str
+                """,
+            "pkg/api.py": """\
+                from typing import Annotated
+                from fastapi import Body, FastAPI
+                from .models import RealPayload as Req
+
+                app = FastAPI()
+
+                @app.post("/run")
+                def run(body: Annotated[Req, Body()]):
+                    return str(eval(body.code))
+                """,
+        },
+    )
+    nested_f = finding(("nested.py", 5, "path"), sink=("nested.py", 6), kind=SourceKind.tool_param)
+    (e1,) = entries_of(tmp_path, nested_f)
+    assert (e1["kind"], e1["tool"]) == ("mcp", "nested_mcp")
+
+    alias_f = finding(("nested.py", 8, "path"), sink=("nested.py", 9), kind=SourceKind.tool_param)
+    (e2,) = entries_of(tmp_path, alias_f)
+    assert (e2["kind"], e2["tool"]) == ("mcp", "custom_direct")
+
+    fake_f = finding(
+        ("fake_mcp.py", 4, "path"), sink=("fake_mcp.py", 5), kind=SourceKind.tool_param
+    )
+    assert entries_of(tmp_path, fake_f) == []
+
+    crew_f = finding(("fw.py", 6, "arg"), sink=("fw.py", 7), kind=SourceKind.tool_param)
+    (e3,) = entries_of(tmp_path, crew_f)
+    assert (e3["kind"], e3["framework"]) == ("agent", "crewai")
+
+    mcp_wrap_f = finding(("fw.py", 9, "arg"), sink=("fw.py", 10), kind=SourceKind.tool_param)
+    assert entries_of(tmp_path, mcp_wrap_f) == []
+
+    req_f = finding(("pkg/api.py", 8, "body"), sink=("pkg/api.py", 9))
+    (e4,) = entries_of(tmp_path, req_f)
+    assert (e4["field"], e4["location"]) == ("body", "json")
+    assert e4["required_fields"] == {"code": "str", "org_id": "str"}
+
+    import ast
+
+    assert entries._unwrap_model_name(ast.parse("Annotated[()]", mode="eval").body) is None
+    assert (
+        entries._simple_type(
+            tmp_path, {}, lambda: {}, "pkg/api.py", ast.parse("Annotated[()]", mode="eval").body
+        )
+        == "any"
+    )
 
 
 def test_a_fastapi_request_object_is_not_a_body_model(tmp_path):
