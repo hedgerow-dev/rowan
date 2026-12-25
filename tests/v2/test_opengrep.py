@@ -739,3 +739,42 @@ def test_scan_repairs_parenthesized_step_and_keeps_unrelated_id(tmp_path):
     assert by_sink[11].id == fingerprint(
         by_sink[11].rule, by_sink[11].sink.file, by_sink[11].sink.snippet, by_sink[11].source_kind
     )
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_deeply_nested_python_pre_excluded_before_opengrep(tmp_path, monkeypatch):
+    import time
+
+    from rowan2.rules import load_rules
+
+    (tmp_path / "ok.py").write_text("x = (1 + 2)\n", encoding="utf-8")
+    parse_calls = 0
+    real_parse = opengrep.parse_python
+
+    def spy_parse(source, mode="exec"):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(source, mode)
+
+    monkeypatch.setattr(opengrep, "parse_python", spy_parse)
+    skip = opengrep.excluded(tmp_path, ["ok.py"])
+    assert skip == {}
+    assert parse_calls == 0
+
+    depth = opengrep.MAX_AST_DEPTH + 100
+    (tmp_path / "comment_syntax.py").write_text(
+        "# " + "(" * depth + "\nprint 1\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(opengrep, "parse_python", real_parse)
+    assert opengrep.excluded(tmp_path, ["comment_syntax.py"]) == {}
+
+    (tmp_path / "deep.py").write_text(
+        "x = " + "f(" * depth + "1" + ")" * depth + "\n", encoding="utf-8"
+    )
+    t0 = time.monotonic()
+    res = opengrep.scan(tmp_path, load_rules())
+    elapsed = time.monotonic() - t0
+    assert elapsed < 10
+    cov = res.coverage["python"]
+    assert "deep.py" in cov.failed_files
+    assert cov.files_parsed == 1

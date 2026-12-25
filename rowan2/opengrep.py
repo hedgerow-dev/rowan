@@ -196,9 +196,10 @@ def walk(target: Path, exts: tuple[str, ...]) -> list[str]:
 def excluded(root: Path, files: list[str]) -> dict[str, bool]:
     """The files of discover()'s list that no layer analyzes, each mapped to whether a
     resource bound is why: a minified bundle or a generated Go or Java file is not
-    source (False), a file over MAX_TARGET_BYTES is too large (True). The in-file scan lists
-    them as not analyzed; every other layer leaves them out (sources). This is the one
-    place that decides, so the layers cannot disagree about a file."""
+    source (False), a file over MAX_TARGET_BYTES or nested past MAX_AST_DEPTH is a
+    bound (True). The in-file scan lists them as not analyzed; every other layer
+    leaves them out (sources). This is the one place that decides, so the layers
+    cannot disagree about a file."""
     out = {}
     for rel in files:
         path = root / rel
@@ -208,7 +209,9 @@ def excluded(root: Path, files: list[str]) -> dict[str, bool]:
             or (rel.endswith(".java") and _generated_java(root, rel))
         ):
             out[rel] = False
-        elif path.stat().st_size > MAX_TARGET_BYTES:
+        elif path.stat().st_size > MAX_TARGET_BYTES or (
+            rel.endswith(".py") and _deep_python(path, root)
+        ):
             out[rel] = True
     return out
 
@@ -301,6 +304,44 @@ def _too_deep(tree: ast.AST) -> bool:
             return True
         stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
     return False
+
+
+_BRACKETS = re.compile(rb"[()\[\]{}]")
+
+
+def _is_depth_failure(data: bytes) -> bool:
+    """True only when parsing fails due to nesting depth, never for ordinary SyntaxError."""
+    try:
+        tree = ast.parse(data)
+    except SyntaxError:
+        tree = _parse_pep_758(data, "exec")
+        if tree is None:
+            return False
+    except (RecursionError, MemoryError):
+        return True
+    except ValueError:
+        return False
+    return _too_deep(tree)
+
+
+def _deep_python(path: Path, root: Path | None = None) -> bool:
+    """True when a Python file nests past MAX_AST_DEPTH and fails parsing for depth."""
+    data = read_source(path, root)
+    if data is None:
+        return False
+    if data.count(b"(") + data.count(b"[") + data.count(b"{") <= MAX_AST_DEPTH:
+        return False
+    depth = 0
+    deep = False
+    for m in _BRACKETS.finditer(data):
+        if m.group(0) in (b"(", b"[", b"{"):
+            depth += 1
+            if depth > MAX_AST_DEPTH:
+                deep = True
+                break
+        elif depth:
+            depth -= 1
+    return deep and _is_depth_failure(data)
 
 
 def _minified(path: Path) -> bool:
