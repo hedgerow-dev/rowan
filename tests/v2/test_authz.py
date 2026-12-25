@@ -3295,3 +3295,391 @@ def test_thermos_authz_and_idor_edge_cases(tmp_path):
     repo = authz._py_repo(tmp_path)
     assert repo.routers[("two_flask.py", "AppA.self._app")].deps
     assert not repo.routers[("two_flask.py", "AppB.self._app")].deps
+
+
+def test_collection_without_owner_filter_fastapi_flask_and_sql(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class Experiment:\n"
+        "    __tablename__ = 'experiments'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    tag = Column(String)\n"
+        "class Article:\n"
+        "    __tablename__ = 'articles'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    title = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "repo.py").write_text(
+        "from models import Experiment\n"
+        "def list_experiments(db, tag):\n"
+        "    return db.query(Experiment).filter_by(tag=tag).all()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from sqlalchemy import select\n"
+        "from models import Article, Experiment\n"
+        "import repo\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "def require_admin(user=Depends(get_current_user)):\n"
+        "    if user['role'] != 'admin': raise Exception('denied')\n"
+        "    return user\n"
+        "@app.get('/exp')\n"
+        "def list_by_tag(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    return db.query(Experiment).filter_by(tag=tag).all()\n"
+        "@app.get('/exp-select')\n"
+        "def list_by_select(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Experiment).where(Experiment.tag == tag)\n"
+        "    return db.scalars(stmt).all()\n"
+        "@app.get('/exp-repo')\n"
+        "def list_via_repo(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    return repo.list_experiments(db, tag)\n"
+        "@app.get('/exp-scoped')\n"
+        "def list_scoped(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Experiment).where(Experiment.tag == tag)\n"
+        "    stmt = stmt.where(Experiment.owner_id == user.id)\n"
+        "    return db.scalars(stmt).all()\n"
+        "@app.get('/exp-cond-scoped')\n"
+        "def list_cond_scoped(only_mine: bool, db=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Experiment)\n"
+        "    if only_mine:\n"
+        "        stmt = stmt.where(Experiment.owner_id == user.id)\n"
+        "    return db.scalars(stmt).all()\n"
+        "@app.get('/exp-admin')\n"
+        "def list_admin(tag: str, db=None, admin=Depends(require_admin)):\n"
+        "    return db.query(Experiment).filter_by(tag=tag).all()\n"
+        "@app.get('/exp-public')\n"
+        "def list_public(tag: str, db=None):\n"
+        "    return db.query(Experiment).filter_by(tag=tag).all()\n"
+        "@app.get('/articles')\n"
+        "def list_articles(db=None, user=Depends(get_current_user)):\n"
+        "    return db.query(Article).all()\n"
+        "@app.get('/exp-comp-safe')\n"
+        "def list_comp_safe(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    return [r for r in rows if r.owner_id == user.id]\n"
+        "@app.get('/exp-loop-safe')\n"
+        "def list_loop_safe(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    out = []\n"
+        "    for r in rows:\n"
+        "        if r.owner_id == user.id:\n"
+        "            out.append(r)\n"
+        "    return out\n"
+        "@app.get('/exp-count-only')\n"
+        "def list_count_only(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    return {'count': len(rows)}\n"
+        "@app.get('/exp-idor-dedup/{experiment_id}')\n"
+        "def idor_dedup(experiment_id: int, db=None, user=Depends(get_current_user)):\n"
+        "    return db.query(Experiment).filter_by(id=experiment_id).all()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "flask_sql.py").write_text(
+        "from flask import Flask, request\n"
+        "from flask_login import current_user, login_required\n"
+        "from models import Experiment\n"
+        "app = Flask(__name__)\n"
+        "SCHEMA = 'CREATE TABLE experiments (id INT, owner_id INT, tag TEXT, is_public INT); CREATE TABLE articles (id INT, title TEXT);'\n"
+        "@app.route('/flask-exp')\n"
+        "@login_required\n"
+        "def flask_list():\n"
+        "    tag = request.args.get('tag')\n"
+        "    return Experiment.query.filter_by(tag=tag).all()\n"
+        "@app.route('/sql-chain')\n"
+        "@login_required\n"
+        "def sql_chain(conn):\n"
+        "    return conn.execute('SELECT * FROM experiments WHERE tag = ?', ('a',)).fetchall()\n"
+        "@app.route('/sql-cursor')\n"
+        "@login_required\n"
+        "def sql_cursor(cur):\n"
+        "    sql = 'SELECT * FROM experiments WHERE tag = ?'\n"
+        "    cur.execute(sql, ('a',))\n"
+        "    return cur.fetchall()\n"
+        "@app.route('/sql-safe')\n"
+        "@login_required\n"
+        "def sql_safe(conn):\n"
+        "    return conn.execute('SELECT * FROM experiments WHERE owner_id = ?', (current_user.id,)).fetchall()\n"
+        "@app.route('/sql-public')\n"
+        "@login_required\n"
+        "def sql_public(conn):\n"
+        "    return conn.execute('SELECT * FROM experiments WHERE is_public = 1').fetchall()\n"
+        "@app.route('/sql-agg')\n"
+        "@login_required\n"
+        "def sql_agg(conn):\n"
+        "    return conn.execute('SELECT COUNT(*) FROM experiments').fetchall()\n"
+        "@app.route('/sql-articles')\n"
+        "@login_required\n"
+        "def sql_articles(conn):\n"
+        "    return conn.execute('SELECT * FROM articles').fetchall()\n",
+        encoding="utf-8",
+    )
+    findings = authz.scan_py(tmp_path)
+    coll = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.COLLECTION_RULE}
+    idor = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.IDOR_RULE}
+    # Expected collection findings:
+    assert ("api.py", 12) in coll  # list_by_tag
+    assert ("api.py", 16) in coll  # list_by_select
+    assert ("repo.py", 3) in coll  # list_via_repo
+    assert ("api.py", 30) in coll  # list_cond_scoped (not always scoped)
+    assert ("flask_sql.py", 10) in coll  # flask_list
+    assert ("flask_sql.py", 14) in coll  # sql_chain
+    assert ("flask_sql.py", 20) in coll  # sql_cursor
+    # Expected clean cases:
+    assert ("api.py", 24) not in coll  # list_scoped
+    assert ("api.py", 33) not in coll  # list_admin
+    assert ("api.py", 36) not in coll  # list_public
+    assert ("api.py", 39) not in coll  # list_articles
+    assert ("api.py", 42) not in coll  # list_comp_safe
+    assert ("api.py", 46) not in coll  # list_loop_safe
+    assert ("api.py", 54) not in coll  # list_count_only
+    # IDOR dedup: reported under IDOR_RULE, not duplicated under COLLECTION_RULE
+    assert ("api.py", 58) in idor
+    assert ("api.py", 58) not in coll
+    # Raw SQL clean cases:
+    assert ("flask_sql.py", 24) not in coll  # sql_safe
+    assert ("flask_sql.py", 28) not in coll  # sql_public
+    assert ("flask_sql.py", 32) not in coll  # sql_agg
+    assert ("flask_sql.py", 36) not in coll  # sql_articles
+    # Metadata check:
+    sample = next(f for f in findings if f.rule == authz.COLLECTION_RULE)
+    assert sample.cwe == "CWE-862"
+    assert sample.evidence_tier == EvidenceTier.pattern_only
+    assert sample.severity == Severity.medium
+
+
+def test_collection_without_owner_filter_django_fn_and_class_views(tmp_path):
+    views = """from django.contrib.auth.decorators import login_required
+from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
+from django.views.generic import ListView
+from rest_framework import generics, permissions
+from notes.models import Note
+
+@login_required
+def list_notes(request):
+    tag = request.GET.get("tag")
+    return Note.objects.filter(tag=tag)
+
+@login_required
+def list_my_notes(request):
+    return Note.objects.filter(owner=request.user)
+
+class OpenNoteList(LoginRequiredMixin, ListView):
+    model = Note
+
+class AdminNoteList(LoginRequiredMixin, PermissionRequiredMixin, ListView):
+    model = Note
+    permission_required = "notes.view_all"
+
+class ScopedNoteList(LoginRequiredMixin, ListView):
+    model = Note
+    def get_queryset(self):
+        return Note.objects.filter(owner=self.request.user)
+
+class OpenApiList(generics.ListAPIView):
+    queryset = Note.objects.all()
+    permission_classes = [permissions.IsAuthenticated]
+
+class DefaultApiList(generics.ListCreateAPIView):
+    queryset = Note.objects.all()
+
+class ScopedApiList(generics.ListAPIView):
+    queryset = Note.objects.all()
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return Note.objects.filter(owner=self.request.user)
+"""
+    urls = """from django.urls import path
+from notes import views
+urlpatterns = [
+    path("notes/", views.list_notes),
+    path("notes/mine/", views.list_my_notes),
+]
+"""
+    root = _django_app(tmp_path, views=views, urls=urls)
+    (root / "notes" / "settings.py").write_text(DRF_SETTINGS)
+    findings = authz.scan_py(root)
+    coll = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.COLLECTION_RULE}
+    assert ("notes/views.py", 10) in coll  # list_notes
+    assert ("notes/views.py", 17) in coll  # OpenNoteList
+    assert ("notes/views.py", 29) in coll  # OpenApiList
+    assert ("notes/views.py", 33) in coll  # DefaultApiList (DRF default login)
+    assert ("notes/views.py", 14) not in coll  # list_my_notes
+    assert ("notes/views.py", 20) not in coll  # AdminNoteList
+    assert ("notes/views.py", 24) not in coll  # ScopedNoteList
+    assert ("notes/views.py", 36) not in coll  # ScopedApiList
+
+
+def test_collection_thermos_15_regressions(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class Experiment:\n"
+        "    __tablename__ = 'experiments'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    tag = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        "import sqlalchemy as sa\n"
+        "from fastapi import FastAPI, Depends, HTTPException\n"
+        "from fastapi.responses import JSONResponse\n"
+        "from sqlalchemy import select\n"
+        "from models import Experiment\n"
+        "app = FastAPI()\n"
+        "SCHEMA = 'CREATE TABLE experiments (id INT, owner_id INT, tag TEXT); CREATE TABLE articles (id INT);'\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "def get_user_id(u): return u['id']\n"
+        "@app.get('/if-filter')\n"
+        "def if_filter(cond: bool, db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    if cond:\n"
+        "        rows = [r for r in rows if r.owner_id == user.id]\n"
+        "    return rows\n"
+        "@app.get('/if-else-branch')\n"
+        "def if_else_branch(cond: bool, db=None, user=Depends(get_current_user)):\n"
+        "    if cond:\n"
+        "        rows = db.query(Experiment).all()\n"
+        "    else:\n"
+        "        rows = db.query(Experiment).filter_by(owner_id=user.id).all()\n"
+        "    return rows\n"
+        "@app.get('/try-filter')\n"
+        "def try_filter(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    try:\n"
+        "        rows = [r for r in rows if r.owner_id == user.id]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return rows\n"
+        "@app.get('/match-filter')\n"
+        "def match_filter(mode: str, db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    match mode:\n"
+        "        case 'mine':\n"
+        "            rows = [r for r in rows if r.owner_id == user.id]\n"
+        "        case _:\n"
+        "            pass\n"
+        "    return rows\n"
+        "@app.get('/wrapped-json')\n"
+        "def wrapped_json(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    return JSONResponse(db.query(Experiment).filter_by(tag=tag).all())\n"
+        "@app.get('/dict-comp-safe')\n"
+        "def dict_comp_safe(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    return {'items': [r for r in rows if r.owner_id == user.id]}\n"
+        "@app.get('/principal-reassign')\n"
+        "def principal_reassign(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    owner = user.id\n"
+        "    owner = tag\n"
+        "    return db.query(Experiment).filter_by(owner_id=owner).all()\n"
+        "@app.get('/principal-helper-safe')\n"
+        "def principal_helper_safe(db=None, user=Depends(get_current_user)):\n"
+        "    uid = get_user_id(user)\n"
+        "    return db.query(Experiment).filter_by(owner_id=uid).all()\n"
+        "@app.get('/or-comp-bypass')\n"
+        "def or_comp_bypass(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    return [r for r in rows if r.is_active or r.owner_id == user.id]\n"
+        "@app.get('/loop-else-bypass')\n"
+        "def loop_else_bypass(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    out = []\n"
+        "    for r in rows:\n"
+        "        if r.owner_id == user.id:\n"
+        "            pass\n"
+        "        else:\n"
+        "            out.append(r)\n"
+        "    return out\n"
+        "@app.get('/loop-unrelated-append')\n"
+        "def loop_unrelated_append(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    audit = []\n"
+        "    for r in rows:\n"
+        "        audit.append('read')\n"
+        "    return audit\n"
+        "@app.get('/truthy-guard')\n"
+        "def truthy_guard(db=None, user=Depends(get_current_user)):\n"
+        "    rows = db.query(Experiment).all()\n"
+        "    if user and rows:\n"
+        "        return rows\n"
+        "    return []\n"
+        "@app.get('/multi-assign')\n"
+        "def multi_assign(db=None, user=Depends(get_current_user)):\n"
+        "    a = b = db.query(Experiment).all()\n"
+        "    return a\n"
+        "@app.get('/sql-augassign-safe')\n"
+        "def sql_augassign_safe(conn, user=Depends(get_current_user)):\n"
+        "    sql = 'SELECT * FROM experiments'\n"
+        "    sql += ' WHERE is_public = 1'\n"
+        "    return conn.execute(sql).fetchall()\n"
+        "@app.get('/cur-reassign-safe')\n"
+        "def cur_reassign_safe(cur, user=Depends(get_current_user)):\n"
+        "    cur.execute('SELECT * FROM experiments')\n"
+        "    cur = safe_cur()\n"
+        "    return cur.fetchall()\n"
+        "@app.get('/sa-select-and-list')\n"
+        "def sa_select_and_list(tag: str, db=None, user=Depends(get_current_user)):\n"
+        "    stmt = sa.select(Experiment).where(Experiment.tag == tag)\n"
+        "    res = db.execute(stmt).scalars()\n"
+        "    return res.all()\n"
+        "@app.get('/exec-select-fetchall')\n"
+        "def exec_select_fetchall(db=None, user=Depends(get_current_user)):\n"
+        "    return db.execute(select(Experiment)).fetchall()\n"
+        "@app.get('/list-query')\n"
+        "def list_query(db=None, user=Depends(get_current_user)):\n"
+        "    return list(db.query(Experiment))\n"
+        "@app.get('/idor-select-no-double/{experiment_id}')\n"
+        "def idor_select_no_double(experiment_id: int, db=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Experiment).where(Experiment.id == experiment_id)\n"
+        "    return db.scalars(stmt).all()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "views.py").write_text(
+        "from django.contrib.auth.decorators import login_required\n"
+        "from django.urls import path\n"
+        "from models import Experiment\n"
+        "@login_required\n"
+        "def dj_tag(request):\n"
+        "    return Experiment.objects.filter(tag=request.GET.get('tag'))\n"
+        "@login_required\n"
+        "def dj_all_then_scope(request):\n"
+        "    qs = Experiment.objects.all()\n"
+        "    qs = qs.filter(owner_id=request.user.id)\n"
+        "    return qs\n"
+        "urlpatterns = [\n"
+        "    path('t/', dj_tag),\n"
+        "    path('s/', dj_all_then_scope),\n"
+        "]\n",
+        encoding="utf-8",
+    )
+    findings = authz.scan_py(tmp_path)
+    coll = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.COLLECTION_RULE}
+    idor = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.IDOR_RULE}
+    # Expected FN fixes (must be reported):
+    assert ("api.py", 12) in coll  # if-filter
+    assert ("api.py", 19) in coll  # if-else-branch
+    assert ("api.py", 25) in coll  # try-filter
+    assert ("api.py", 33) in coll  # match-filter
+    assert ("api.py", 42) in coll  # wrapped-json
+    assert ("api.py", 51) in coll  # principal-reassign
+    assert ("api.py", 58) in coll  # or-comp-bypass
+    assert ("api.py", 62) in coll  # loop-else-bypass
+    assert ("api.py", 79) in coll  # truthy-guard
+    assert ("api.py", 85) in coll  # multi-assign
+    assert ("api.py", 101) in coll  # sa-select-and-list
+    assert ("api.py", 104) in coll  # exec-select-fetchall
+    assert ("api.py", 107) in coll  # list-query
+    assert ("views.py", 6) in coll  # Django request.GET not principal
+    # Expected FP fixes (must stay clean):
+    assert ("api.py", 45) not in coll  # dict-comp-safe
+    assert ("api.py", 54) not in coll  # principal-helper-safe
+    assert ("api.py", 72) not in coll  # loop-unrelated-append
+    assert ("api.py", 91) not in coll  # sql-augassign-safe
+    assert ("api.py", 96) not in coll  # cur-reassign-safe
+    assert ("views.py", 9) not in coll  # dj_all_then_scope
+    # IDOR/collection dedup on multi-line select():
+    assert ("api.py", 110) in idor
+    assert ("api.py", 111) not in coll

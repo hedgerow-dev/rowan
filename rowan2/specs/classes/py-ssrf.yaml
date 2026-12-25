@@ -258,6 +258,89 @@ sinks:
                 - pattern-not: urllib.request.urlopen(urllib.request.Request(...), ...)
             - pattern: urllib.request.Request($URL, ...)
             - pattern: urllib.request.Request(..., url=$URL, ...)
+            - pattern: urllib.request.urlretrieve($URL, ...)
+            - pattern: urllib.request.urlretrieve(..., url=$URL, ...)
+        - focus-metavariable: $URL
+
+  - id: urllib3-http-client
+    reason: >
+      urllib3.request and PoolManager/ProxyManager send requests to their URL
+      argument; ProxyManager, HTTPConnectionPool and HTTPSConnectionPool also
+      connect to their constructor URL or host argument. HTTPConnectionPool and
+      HTTPSConnectionPool .request/.urlopen take relative paths on a fixed host,
+      so only their constructor host argument is a sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: urllib3.request($METHOD, $URL, ...)
+            - pattern: urllib3.request(..., url=$URL, ...)
+            - pattern: urllib3.ProxyManager($URL, ...)
+            - pattern: urllib3.ProxyManager(..., proxy_url=$URL, ...)
+            - pattern: urllib3.HTTPConnectionPool($URL, ...)
+            - pattern: urllib3.HTTPConnectionPool(..., host=$URL, ...)
+            - pattern: urllib3.HTTPSConnectionPool($URL, ...)
+            - pattern: urllib3.HTTPSConnectionPool(..., host=$URL, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: urllib3.$CTOR(...).$REQ($METHOD, $URL, ...)
+                    - pattern: urllib3.$CTOR(...).$REQ(..., url=$URL, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $POOL = urllib3.$CTOR(...)
+                                ...
+                            - pattern-inside: |
+                                with urllib3.$CTOR(...) as $POOL:
+                                  ...
+                        - pattern-either:
+                            - pattern: $POOL.$REQ($METHOD, $URL, ...)
+                            - pattern: $POOL.$REQ(..., url=$URL, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    self.$ATTR = urllib3.$CTOR(...)
+                            - pattern-inside: |
+                                class $CLS(...):
+                                  ...
+                                  $ATTR = urllib3.$CTOR(...)
+                        - pattern-either:
+                            - pattern: self.$ATTR.$REQ($METHOD, $URL, ...)
+                            - pattern: self.$ATTR.$REQ(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $CTOR
+                    regex: ^(?:PoolManager|ProxyManager)$
+                - metavariable-regex:
+                    metavariable: $REQ
+                    regex: ^(?:request|urlopen)$
+        - focus-metavariable: $URL
+
+  - id: http-client-connection
+    reason: >
+      http.client.HTTPConnection/HTTPSConnection connect to their host
+      argument; aiohttp.request and httplib2.Http.request fetch their URL
+      argument.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: http.client.HTTPConnection($URL, ...)
+            - pattern: http.client.HTTPConnection(..., host=$URL, ...)
+            - pattern: http.client.HTTPSConnection($URL, ...)
+            - pattern: http.client.HTTPSConnection(..., host=$URL, ...)
+            - pattern: aiohttp.request($METHOD, $URL, ...)
+            - pattern: aiohttp.request(..., url=$URL, ...)
+            - pattern: httplib2.Http(...).request($URL, ...)
+            - pattern: httplib2.Http(...).request(..., uri=$URL, ...)
+            - patterns:
+                - pattern-inside: |
+                    $H = httplib2.Http(...)
+                    ...
+                - pattern-either:
+                    - pattern: $H.request($URL, ...)
+                    - pattern: $H.request(..., uri=$URL, ...)
         - focus-metavariable: $URL
 
   - id: mcp-client-transport
@@ -332,8 +415,10 @@ fixtures:
     - ssrf/client_on_self_probes
     - ssrf/http_mcp_transports.py
     - ssrf/http_base_url_proxy.py
+    - ssrf/tool_http_clients.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
+    - ssrf/safe_http_clients_fixed_host.py
     - ssrf/safe_tool_schema_fixed_url.py
     - ssrf/safe_fixed_host.py
     - ssrf/safe_fixed_host_constant.py

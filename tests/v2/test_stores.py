@@ -1112,3 +1112,52 @@ def test_scan_pairs_orm_write_with_raw_sql_read_and_skips_mismatched_table(tmp_p
     assert [
         (f.rule, f.sink.file, f.sink.line, f.severity, f.assumptions) for f in result.findings
     ] == [("py-command-injection.store", "app/worker.py", 5, Severity.critical, [])]
+
+
+@needs_engines
+def test_scan_pairs_orm_template_write_with_jinja_env_on_self(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "models.py").write_text(
+        "from sqlalchemy import Column, String\n"
+        "from sqlalchemy.orm import DeclarativeBase\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n"
+        "class Prompt(Base):\n"
+        "    __tablename__ = 'prompts'\n"
+        "    template = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "api.py").write_text(
+        "from flask import Flask, request\n"
+        "from app.models import Prompt\n\n"
+        "app = Flask(__name__)\n\n"
+        "@app.post('/prompts')\n"
+        "def create(session):\n"
+        "    session.add(Prompt(template=request.form['template']))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "service.py").write_text(
+        "from jinja2 import Environment\n"
+        "from jinja2.sandbox import SandboxedEnvironment\n"
+        "from app.models import Prompt\n\n"
+        "class PromptService:\n"
+        "    def __init__(self):\n"
+        "        self._jinja_env = Environment()\n"
+        "    def render_unsafe(self, session, pid):\n"
+        "        row = session.get(Prompt, pid)\n"
+        "        return self._jinja_env.from_string(row.template).render()\n\n"
+        "class SafePromptService:\n"
+        "    def __init__(self):\n"
+        "        self._jinja_env = SandboxedEnvironment()\n"
+        "    def render_safe(self, session, pid):\n"
+        "        row = session.get(Prompt, pid)\n"
+        "        return self._jinja_env.from_string(row.template).render()\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules())
+    ssti = [
+        (f.rule, f.sink.file, f.sink.line)
+        for f in result.findings
+        if f.rule.startswith("py-template-injection")
+    ]
+    assert ssti == [("py-template-injection.store", "app/service.py", 10)]

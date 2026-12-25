@@ -980,3 +980,244 @@ def test_calls_to_init_filters_unrelated_super_init(tmp_path):
     got = r.calls_to({target})
     r.close()
     assert {(e.caller, e.callee) for e in got} == {("m.Sub.__init__", "m.Base.__init__")}
+
+
+@needs_langserver
+def test_injected_callable_attributes_and_cache_updates(tmp_path):
+    """Issue #111: self.<attr>(...) resolves to callables injected through
+    the constructor (positional, keyword, bound method, default, subclass)
+    and updates cleanly across cached rescans without shadowing real methods."""
+    (tmp_path / "shell.py").write_text(
+        "import subprocess\n"
+        "def run_pos(cmd: str, cwd: str):\n"
+        "    return subprocess.run(cmd, shell=True, cwd=cwd)\n"
+        "def run_default(cmd: str, cwd: str):\n"
+        "    return subprocess.run(cmd, shell=True, cwd=cwd)\n"
+        "def run_alt(cmd: str, cwd: str):\n"
+        "    return subprocess.run(cmd, shell=True, cwd=cwd)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "handler.py").write_text(
+        "from typing import Callable\n"
+        "from shell import run_default\n"
+        "class GitHandler:\n"
+        "    def __init__(self, execute_shell_fn: Callable = run_default, cwd: str = '.'):\n"
+        "        self.execute = execute_shell_fn\n"
+        "        self.cwd = cwd\n"
+        "    def diff(self, path: str):\n"
+        "        return self.execute(f'git diff {path}', self.cwd)\n"
+        "class SubHandler(GitHandler):\n"
+        "    def status(self, path: str):\n"
+        "        return self.execute(f'git status {path}', self.cwd)\n"
+        "class ShadowHandler(GitHandler):\n"
+        "    def execute(self, cmd: str, cwd: str):\n"
+        "        return cmd\n"
+        "    def run(self, path: str):\n"
+        "        return self.execute(path, self.cwd)\n"
+        "class Unrelated:\n"
+        "    def __init__(self, fn):\n"
+        "        self.execute = fn\n"
+        "    def go(self, x: str):\n"
+        "        return self.execute(x)\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "app.py"
+    caller.write_text(
+        "from handler import GitHandler\n"
+        "from shell import run_pos\n"
+        "class Runner:\n"
+        "    def _exec_method(self, cmd: str, cwd: str):\n"
+        "        return cmd\n"
+        "    def make(self):\n"
+        "        a = GitHandler(run_pos, '/repo')\n"
+        "        b = GitHandler(execute_shell_fn=self._exec_method)\n"
+        "        return a, b\n",
+        encoding="utf-8",
+    )
+    edges = resolve_calls(tmp_path, cache=True)
+    by_caller = {}
+    for e in edges:
+        by_caller.setdefault(e.caller, set()).add((e.callee, e.how))
+    assert ("shell.run_default", "dispatch") in by_caller["handler.GitHandler.diff"]
+    assert ("shell.run_pos", "dispatch") in by_caller["handler.GitHandler.diff"]
+    assert ("app.Runner._exec_method", "dispatch") in by_caller["handler.GitHandler.diff"]
+    assert not any(how == "unresolved" for _, how in by_caller["handler.GitHandler.diff"])
+    assert ("shell.run_pos", "dispatch") in by_caller["handler.SubHandler.status"]
+    assert by_caller["handler.ShadowHandler.run"] == {
+        ("handler.ShadowHandler.execute", "type-resolved")
+    }
+    assert by_caller["handler.Unrelated.go"] == {(None, "unresolved")}
+
+    # Reverse lookup via calls_to finds self.execute(...) too.
+    r = resolve_py.Resolver(tmp_path, cache=True)
+    rev = r.calls_to({("shell.py", "shell.run_pos")})
+    r.close()
+    assert {e.caller for e in rev} >= {"handler.GitHandler.diff", "handler.SubHandler.status"}
+
+    # Updating the caller file invalidates the injected dispatch edges even with cache=True.
+    caller.write_text(
+        "from handler import GitHandler\n"
+        "from shell import run_alt\n"
+        "def make():\n"
+        "    return GitHandler(execute_shell_fn=run_alt)\n",
+        encoding="utf-8",
+    )
+    edges2 = resolve_calls(tmp_path, cache=True)
+    diff2 = {(e.callee, e.how) for e in edges2 if e.caller == "handler.GitHandler.diff"}
+    assert ("shell.run_alt", "dispatch") in diff2
+    assert ("shell.run_pos", "dispatch") not in diff2
+
+
+@needs_langserver
+def test_injected_callable_thermos_regressions(tmp_path):
+    """Regressions for Wave 10 thermos findings on #111: class refs are not
+    mapped to __call__, local lambdas do not collide with module functions,
+    try/except and match classes preserve enclosing_cls, kwonly/direct/*args
+    work, and subclass injected attrs survive a base method."""
+    (tmp_path / "mods.py").write_text(
+        "def helper(x):\n    return x\n"
+        "def direct_fn(x):\n    return x\n"
+        "def kw_fn(x):\n    return x\n"
+        "def after_star(x):\n    return x\n"
+        "def sub_fn(x):\n    return x\n"
+        "class CallableClass:\n"
+        "    def __call__(self, x):\n        return x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "handlers.py").write_text(
+        "from mods import direct_fn\n"
+        "class H:\n"
+        "    def __init__(self, fn=None, *, kw=None):\n"
+        "        local_h = lambda v: v\n"
+        "        self.local_attr = local_h\n"
+        "        self.direct_attr = direct_fn\n"
+        "        self.fn = fn\n"
+        "        self.kw = kw\n"
+        "    def run(self, x):\n"
+        "        return (self.local_attr(x), self.direct_attr(x), self.fn(x), self.kw(x))\n"
+        "class BaseMethod:\n"
+        "    def execute(self, x):\n        return x\n"
+        "class SubInjected(BaseMethod):\n"
+        "    def __init__(self, fn):\n"
+        "        self.execute = fn\n"
+        "    def go(self, x):\n"
+        "        return self.execute(x)\n"
+        "class StarH:\n"
+        "    def __init__(self, a, b):\n"
+        "        self.b = b\n"
+        "    def go(self, x):\n"
+        "        return self.b(x)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "callers.py").write_text(
+        "from handlers import H, StarH, SubInjected\n"
+        "from mods import CallableClass, after_star, kw_fn, sub_fn\n"
+        "def wire(items):\n"
+        "    H(CallableClass, kw=kw_fn)\n"
+        "    StarH(*items, after_star)\n"
+        "    SubInjected(sub_fn)\n"
+        "try:\n"
+        "    raise ImportError()\n"
+        "except ImportError:\n"
+        "    class TrySvc:\n"
+        "        def _exec_try(self, x):\n            return x\n"
+        "        def make(self):\n            return H(self._exec_try)\n"
+        "match 1:\n"
+        "    case 1:\n"
+        "        class MatchSvc:\n"
+        "            def _exec_match(self, x):\n                return x\n"
+        "            def make(self):\n                return H(self._exec_match)\n",
+        encoding="utf-8",
+    )
+    edges = resolve_calls(tmp_path, cache=False)
+    by_caller: dict[str, set[tuple[str | None, str]]] = {}
+    for e in edges:
+        by_caller.setdefault(e.caller, set()).add((e.callee, e.how))
+    h_run = by_caller["handlers.H.run"]
+    assert ("mods.direct_fn", "dispatch") in h_run
+    assert ("mods.kw_fn", "dispatch") in h_run
+    assert ("callers.TrySvc._exec_try", "dispatch") in h_run
+    assert ("callers.MatchSvc._exec_match", "dispatch") in h_run
+    assert not any(c == "mods.helper" for c, _ in h_run)
+    assert not any(c == "mods.CallableClass.__call__" for c, _ in h_run)
+    assert not any(c == "mods.after_star" for c, _ in by_caller["handlers.StarH.go"])
+    assert ("mods.sub_fn", "dispatch") in by_caller["handlers.SubInjected.go"]
+
+
+@needs_langserver
+def test_dynamic_instance_table_and_getattr_dispatch(tmp_path):
+    """Issue #95: self.commands[name](...) and getattr(obj, name)(...) dispatch
+    to repo methods cleanly without leaking to unknown receivers or private methods."""
+    (tmp_path / "ext.py").write_text(
+        "class Extension:\n"
+        "    def read_file(self, filename: str):\n"
+        "        return filename\n"
+        "    def _private(self, filename: str):\n"
+        "        return filename\n"
+        "class Dispatcher:\n"
+        "    def __init__(self):\n"
+        "        self.commands = {'read': self.local_cmd}\n"
+        "    def local_cmd(self, filename: str):\n"
+        "        return filename\n"
+        "    def run_table(self, name: str, args: dict):\n"
+        "        return self.commands[name](**args)\n"
+        "    def run_self_getattr(self, name: str, args: dict):\n"
+        "        fn = getattr(self, name)\n"
+        "        return fn(**args)\n"
+        "    def run_ext_getattr(self, ext: Extension, name: str, args: dict):\n"
+        "        return getattr(ext, name)(**args)\n"
+        "    def run_unknown_getattr(self, obj, name: str, args: dict):\n"
+        "        return getattr(obj, name)(**args)\n"
+        "    def run_static_private(self, ext: Extension, args: dict):\n"
+        "        return getattr(ext, '_private')(**args)\n",
+        encoding="utf-8",
+    )
+    edges = resolve_calls(tmp_path, cache=False)
+    by_caller: dict[str, set[tuple[str | None, str]]] = {}
+    for e in edges:
+        by_caller.setdefault(e.caller, set()).add((e.callee, e.how))
+    assert ("ext.Dispatcher.local_cmd", "dispatch") in by_caller["ext.Dispatcher.run_table"]
+    assert ("ext.Dispatcher.local_cmd", "dispatch") in by_caller["ext.Dispatcher.run_self_getattr"]
+    ext_dyn = by_caller["ext.Dispatcher.run_ext_getattr"]
+    assert ("ext.Extension.read_file", "dispatch") in ext_dyn
+    assert not any(c == "ext.Extension._private" for c, _ in ext_dyn)
+    assert by_caller["ext.Dispatcher.run_unknown_getattr"] == {
+        (None, "unresolved"),
+        ("builtins.getattr", "type-resolved"),
+    }
+    assert ("ext.Extension._private", "dispatch") in by_caller["ext.Dispatcher.run_static_private"]
+
+    # P1: calls_to() indexes dynamic dispatch even when injected_map is empty.
+    r = resolve_py.Resolver(tmp_path, cache=False)
+    rev_ext = r.calls_to({("ext.py", "ext.Extension.read_file")})
+    rev_local = r.calls_to({("ext.py", "ext.Dispatcher.local_cmd")})
+    r.close()
+    assert "ext.Dispatcher.run_ext_getattr" in {e.caller for e in rev_ext}
+    assert {"ext.Dispatcher.run_table", "ext.Dispatcher.run_self_getattr"} <= {
+        e.caller for e in rev_local
+    }
+
+    # P2: reassignment invalidates earlier getattr() bindings in source order.
+    rebind = tmp_path / "rebind.py"
+    rebind.write_text(
+        "class Target:\n"
+        "    def danger(self, x):\n        return x\n"
+        "    def safe(self, x):\n        return x\n"
+        "def other(x):\n    return x\n"
+        "def cleared(t: Target, name: str):\n"
+        "    fn = getattr(t, name)\n"
+        "    fn = other\n"
+        "    return fn('x')\n"
+        "def replaced(t: Target):\n"
+        "    fn = getattr(t, 'danger')\n"
+        "    fn = getattr(t, 'safe')\n"
+        "    return fn('x')\n",
+        encoding="utf-8",
+    )
+    redges = resolve_calls(tmp_path, cache=False)
+    by_r: dict[str, set[str | None]] = {}
+    for e in redges:
+        by_r.setdefault(e.caller, set()).add(e.callee)
+    assert "rebind.Target.danger" not in by_r["rebind.cleared"]
+    assert "rebind.Target.danger" not in by_r["rebind.replaced"]
+    assert "rebind.Target.safe" in by_r["rebind.replaced"]

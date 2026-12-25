@@ -48,9 +48,11 @@ sinks:
     reason: >
       Environment.from_string compiles template source. The receiver must be
       a jinja2 Environment (or NativeEnvironment) built in the same scope or
-      at module level, inline, or Flask's app.jinja_env, which is a plain
-      Environment. A SandboxedEnvironment does not match, by design (see the
-      header). `from_string` alone is too common a method name to trust.
+      at module level, inline, on `self` (in __init__, the class body, or a
+      base class in the same file when the subclass does not rebind it), or
+      Flask's app.jinja_env, which is a plain Environment. A
+      SandboxedEnvironment does not match, by design (see the header).
+      `from_string` alone is too common a method name to trust.
     opengrep:
       patterns:
         - pattern-either:
@@ -62,6 +64,50 @@ sinks:
                             ...
                         - pattern: $ENV.from_string($SOURCE, ...)
                     - pattern: $CLS(...).from_string($SOURCE, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLASS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    self.$ATTR = $CLS(...)
+                            - pattern-inside: |
+                                class $CLASS(...):
+                                  ...
+                                  $ATTR = $CLS(...)
+                            - patterns:
+                                - pattern-either:
+                                    - pattern-inside: |
+                                        class $BASE(...):
+                                          ...
+                                          def $INIT(...):
+                                            ...
+                                            self.$ATTR = $CLS(...)
+                                        ...
+                                        class $SUB(..., $BASE, ...):
+                                          ...
+                                    - pattern-inside: |
+                                        class $BASE(...):
+                                          ...
+                                          $ATTR = $CLS(...)
+                                        ...
+                                        class $SUB(..., $BASE, ...):
+                                          ...
+                                - pattern-inside: |
+                                    class $SUB(..., $BASE, ...):
+                                      ...
+                                - pattern-not-inside: |
+                                    class $SUB(..., $BASE, ...):
+                                      ...
+                                      def __init__(...):
+                                        ...
+                                        self.$ATTR = $OTHER
+                                - pattern-not-inside: |
+                                    class $SUB(..., $BASE, ...):
+                                      ...
+                                      $ATTR = $OTHER
+                        - pattern: self.$ATTR.from_string($SOURCE, ...)
                 - metavariable-pattern:
                     metavariable: $CLS
                     pattern-either:
@@ -130,6 +176,7 @@ fixtures:
   vulnerable:
     - ssti/http_flask_render_template_string.py
     - ssti/http_jinja2_environment.py
+    - ssti/http_jinja2_env_on_self.py
     - ssti/http_django_mako.py
     - ssti/tool_langchain_jinja2.py
     - ssti/llm_openai_jinja2.py

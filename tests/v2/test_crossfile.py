@@ -1225,3 +1225,248 @@ def test_three_deep_return_chain_is_followed(tmp_path):
         for f in res.findings
     )
     assert res.coverage["python"].bounds_hit == 0
+
+
+@needs_engines
+def test_multihop_async_sql_wrapper_from_mcp_tool(tmp_path):
+    """Issue #110: f-string SQL built from an MCP tool arg passing through
+    multiple async wrapper helpers reaches conn.execute / conn.fetch."""
+    (tmp_path / "db.py").write_text(
+        "async def _execute_query_async(conn, query: str):\n"
+        "    async with conn.cursor() as cur:\n"
+        "        await cur.execute(query)\n"
+        "    return await conn.fetch(query)\n\n"
+        "async def _execute_query_with_catalog_async(conn, catalog: str, query: str):\n"
+        "    return await _execute_query_async(conn, query)\n\n"
+        "async def get_table_comment_async(conn, db_name: str, table_name: str):\n"
+        "    q = f\"SELECT * FROM information_schema.tables WHERE TABLE_SCHEMA = '{db_name}' AND TABLE_NAME = '{table_name}'\"\n"
+        '    return await _execute_query_with_catalog_async(conn, "main", q)\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "server.py").write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "from db import get_table_comment_async\n\n"
+        'mcp = FastMCP("demo")\n\n'
+        "@mcp.tool()\n"
+        "async def get_table_comment(db_name: str, table_name: str, conn):\n"
+        "    return await get_table_comment_async(conn, db_name, table_name)\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    sinks = {
+        (f.rule, f.sink.file, f.sink.line)
+        for f in res.findings
+        if f.rule == "py-sql-injection.tool_param"
+    }
+    assert ("py-sql-injection.tool_param", "db.py", 3) in sinks
+    assert ("py-sql-injection.tool_param", "db.py", 4) in sinks
+
+
+@needs_engines
+def test_injected_callable_attribute_reaches_shell_sink(tmp_path):
+    """Issue #111: GitHandler stores an injected shell runner on self.execute
+    and forwards a Flask query parameter into subprocess.run(shell=True)."""
+    (tmp_path / "git_handler.py").write_text(
+        "from typing import Callable\n"
+        "class GitHandler:\n"
+        "    def __init__(self, execute_shell_fn: Callable, cwd: str):\n"
+        "        self.execute = execute_shell_fn\n"
+        "        self.cwd = cwd\n"
+        "    def diff(self, file_path: str):\n"
+        "        return self.execute(f'git diff {file_path}', self.cwd)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import subprocess\n"
+        "from flask import Flask, request\n"
+        "from git_handler import GitHandler\n"
+        "app = Flask(__name__)\n"
+        "class Service:\n"
+        "    def _execute_shell(self, cmd: str, cwd: str):\n"
+        "        return subprocess.run(cmd, shell=True, cwd=cwd)\n"
+        "    def run_diff(self, path: str):\n"
+        "        handler = GitHandler(execute_shell_fn=self._execute_shell, cwd='/repo')\n"
+        "        return handler.diff(path)\n"
+        "@app.get('/api/git/diff')\n"
+        "def get_diff():\n"
+        "    return Service().run_diff(request.args['path'])\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    matches = [
+        f
+        for f in res.findings
+        if f.rule == "py-command-injection.http_input"
+        and f.sink.file == "app.py"
+        and f.sink.line == 7
+    ]
+    assert matches, f"expected command injection at app.py:7, got {res.findings}"
+    assert any(a.kind == "dispatch-call" for f in matches for a in f.assumptions)
+
+
+@needs_engines
+@pytest.mark.parametrize("kind", ["abc", "protocol"])
+def test_wide_abstract_and_protocol_calls_count_in_bounds_hit(tmp_path, kind):
+    """Issue #21: abstract/Protocol calls past MAX_TARGETS count once in
+    bounds_hit with zero unresolved calls when their result reaches a sink."""
+    if kind == "abc":
+        header = (
+            "import os\nfrom abc import ABC, abstractmethod\n"
+            "from flask import Flask, request\napp = Flask(__name__)\n"
+            "class Base(ABC):\n"
+            "    @abstractmethod\n"
+            "    def run(self, x: str) -> str:\n        ...\n"
+            "    @abstractmethod\n"
+            "    def id(self) -> str:\n        ...\n"
+        )
+        sub_decl = "class Sub{i}(Base):"
+    else:
+        header = (
+            "import os\nfrom typing import Protocol\n"
+            "from flask import Flask, request\napp = Flask(__name__)\n"
+            "class Base(Protocol):\n"
+            "    def run(self, x: str) -> str:\n        ...\n"
+            "    def id(self) -> str:\n        ...\n"
+        )
+        sub_decl = "class Sub{i}:"
+    subs = "\n".join(
+        f"{sub_decl.format(i=i)}\n"
+        "    def run(self, x: str) -> str:\n        return x\n"
+        f"    def id(self) -> str:\n        return '{i}'\n"
+        for i in range(crossfile.MAX_TARGETS + 2)
+    )
+    (tmp_path / "app.py").write_text(
+        header
+        + subs
+        + "@app.get('/q')\n"
+        + "def handle(b: Base):\n"
+        + "    y = b.run(request.args['q'])\n"
+        + "    os.system(y)\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    cov = res.coverage["python"]
+    assert cov.bounds_hit == 1
+    assert cov.calls_unresolved == 0
+
+
+@needs_engines
+@pytest.mark.parametrize("n_llm", [3, 12])
+def test_wide_abstract_self_call_samples_source_bearing_overrides(tmp_path, n_llm):
+    """Issue #97: a self.submit_prompt() call past MAX_TARGETS still records
+    bounds_hit == 1 while sampling source-bearing overrides so llm_output
+    reaches exec()."""
+    (tmp_path / "base.py").write_text(
+        "from abc import ABC, abstractmethod\n"
+        "class VannaBase(ABC):\n"
+        "    @abstractmethod\n"
+        "    def submit_prompt(self, prompt: str) -> str:\n"
+        "        ...\n"
+        "    def generate_plotly_code(self, q: str) -> str:\n"
+        "        return self.submit_prompt(q)\n"
+        "    def ask(self, q: str):\n"
+        "        code = self.generate_plotly_code(q)\n"
+        "        exec(code)\n",
+        encoding="utf-8",
+    )
+    subs = ["import openai\nfrom base import VannaBase\n"]
+    for i in range(12):
+        if i < n_llm:
+            subs.append(
+                f"class LLM{i}(VannaBase):\n"
+                "    def submit_prompt(self, prompt: str) -> str:\n"
+                "        resp = openai.chat.completions.create(model='gpt-4o', messages=[{'role':'user','content':prompt}])\n"
+                "        return resp.choices[0].message.content\n"
+            )
+        else:
+            subs.append(
+                f"class Inert{i}(VannaBase):\n"
+                "    def submit_prompt(self, prompt: str) -> str:\n"
+                "        return 'fixed'\n"
+            )
+    (tmp_path / "llms.py").write_text("\n".join(subs), encoding="utf-8")
+    res = scan(tmp_path, load_rules(), cache=False)
+    assert any(
+        f.rule == "py-code-execution.llm_output" and f.sink.file == "base.py" and f.sink.line == 10
+        for f in res.findings
+    ), f"expected llm_output at base.py:10, got {res.findings}"
+    assert res.coverage["python"].bounds_hit == 1
+
+
+@needs_engines
+def test_dynamic_command_dispatch_reaches_path_traversal(tmp_path):
+    """Issue #95: HTTP command_args flowing through getattr(ext, cmd_name),
+    fn = getattr(self, cmd_name), and self.commands[cmd_name] reach open()."""
+    (tmp_path / "ext.py").write_text(
+        "import os\n"
+        "BASE = '/srv/work'\n"
+        "class Extension:\n"
+        "    def read_file(self, filename: str):\n"
+        "        return open(os.path.join(BASE, filename)).read()\n"
+        "class Runner:\n"
+        "    def __init__(self):\n"
+        "        self.commands = {'read': self.read_local}\n"
+        "    def read_local(self, filename: str):\n"
+        "        return open(os.path.join(BASE, filename)).read()\n"
+        "    def via_table(self, cmd: str, args: dict):\n"
+        "        return self.commands[cmd](**args)\n"
+        "    def via_self_getattr(self, cmd: str, args: dict):\n"
+        "        fn = getattr(self, cmd)\n"
+        "        return fn(**args)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask, request\n"
+        "from ext import Extension, Runner\n"
+        "app = Flask(__name__)\n"
+        "@app.post('/cmd/getattr')\n"
+        "def cmd_getattr():\n"
+        "    body = request.get_json()\n"
+        "    ext = Extension()\n"
+        "    return getattr(ext, body['command_name'])(**body['command_args'])\n"
+        "@app.post('/cmd/table')\n"
+        "def cmd_table():\n"
+        "    body = request.get_json()\n"
+        "    return Runner().via_table(body['command_name'], body['command_args'])\n"
+        "@app.post('/cmd/self')\n"
+        "def cmd_self():\n"
+        "    body = request.get_json()\n"
+        "    return Runner().via_self_getattr(body['command_name'], body['command_args'])\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    sinks = {
+        (f.rule, f.sink.file, f.sink.line)
+        for f in res.findings
+        if f.rule == "py-path-traversal.http_input"
+    }
+    assert ("py-path-traversal.http_input", "ext.py", 5) in sinks
+    assert ("py-path-traversal.http_input", "ext.py", 10) in sinks
+    assert any(a.kind == "dispatch-call" for f in res.findings for a in f.assumptions)
+
+
+@needs_engines
+def test_dynamic_getattr_reverse_source_reaches_sink_without_injected_map(tmp_path):
+    """Regression for Wave 11 P1: demand-driven calls_to() follows dynamic
+    getattr() into a source-bearing method even when injected_map is empty."""
+    (tmp_path / "ext.py").write_text(
+        "import openai\n"
+        "class Extension:\n"
+        "    def fetch_llm(self, prompt: str) -> str:\n"
+        "        resp = openai.chat.completions.create(model='gpt-4o', messages=[{'role':'user','content':prompt}])\n"
+        "        return resp.choices[0].message.content\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from ext import Extension\n"
+        "def run_cmd(name: str, prompt: str):\n"
+        "    ext = Extension()\n"
+        "    out = getattr(ext, name)(prompt)\n"
+        "    exec(out)\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    assert any(
+        f.rule == "py-code-execution.llm_output" and f.sink.file == "app.py" and f.sink.line == 5
+        for f in res.findings
+    ), f"expected llm_output at app.py:5, got {res.findings}"

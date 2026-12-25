@@ -840,3 +840,40 @@ def test_object_literal_thermos_regressions(tmp_path):
     iife = next(r for r in tables["helpers.js"]["fn_fields"] if r[0] == "helpers.iifeShadow")
     opts_row = next(p for p in iife[2] if p[0] == "opts")
     assert ["safe", ["b"]] in opts_row[5]
+
+
+@needs_engines
+@pytest.mark.parametrize("kind", ["interface", "abstract"])
+def test_wide_interface_and_abstract_calls_count_in_bounds_hit(tmp_path, kind):
+    """Issue #21: TS interface and abstract class calls past MAX_TARGETS count
+    once in bounds_hit with zero unresolved calls when their result reaches a sink."""
+    count = crossfile.MAX_TARGETS + 2
+    if kind == "interface":
+        base = "interface Base { run(x: string): string; }\n"
+        subs = "\n".join(
+            f"class Sub{i} implements Base {{ run(x: string): string {{ return x; }} }}"
+            for i in range(count)
+        )
+    else:
+        base = "abstract class Base { abstract run(x: string): string; }\n"
+        subs = "\n".join(
+            f"class Sub{i} extends Base {{ run(x: string): string {{ return x; }} }}"
+            for i in range(count)
+        )
+    (tmp_path / "app.ts").write_text(
+        "import express from 'express';\n"
+        "import { execSync } from 'child_process';\n"
+        "const app = express();\n"
+        + base
+        + subs
+        + "\napp.get('/q', (req, res) => {\n"
+        + "  const b: Base = new Sub0();\n"
+        + "  const y = b.run(req.query.q as string);\n"
+        + "  execSync(y);\n"
+        + "});\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    cov = res.coverage["typescript"]
+    assert cov.bounds_hit == 1
+    assert cov.calls_unresolved == 0

@@ -4,6 +4,7 @@ import express from "express";
 const BASE = process.env.API_BASE ?? "";
 const PORT = process.env.PORT || 3001;
 const SCHEME = "https:";
+const FIXED_NO_SLASH = "https://api.example.com";
 const app = express();
 
 app.get("/fetch", async (req, res) => {
@@ -24,5 +25,6 @@ app.get("/fetch", async (req, res) => {
   await fetch(`http://${process.env.HOST}/api/${x}`); // expect: http_input
   await fetch(`http://localhost:${process.env.PORT || 3001}@${x}/api`); // expect: http_input
   await fetch(`http://a:b:${process.env.PORT}/api/${x}`); // expect: http_input
+  await fetch(`${FIXED_NO_SLASH}${x}`); // expect: http_input
   res.send("ok");
 });

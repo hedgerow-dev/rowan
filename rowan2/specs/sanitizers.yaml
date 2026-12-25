@@ -20,7 +20,7 @@ sanitizers:
 
   - id: py-constant-map-lookup
     language: python
-    clears: [code, sql, config, regex]
+    clears: [code, sql, config, regex, cypher]
     reason: >
       Looking input up in a module-level dict literal with an UPPER_CASE
       name, such as SORT_COLUMNS[request.args["sort"]], returns one of the
@@ -97,7 +97,7 @@ sanitizers:
 
   - id: py-hash-hexdigest
     language: python
-    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher]
     reason: >
       A hash's hexdigest(), as in a stored file named by the sha256 of its
       content, is only the characters 0-9 and a-f, so it cannot carry a path
@@ -132,6 +132,18 @@ sanitizers:
                   metavariable: $S
                   regex: ^["']?https?://[^/?#"'@]+[/?#]
 
+  - id: py-cypher-numeric-cast
+    language: python
+    clears: [cypher]
+    reason: >
+      int(), float() and bool() return a numeric or boolean scalar, which
+      carries no Cypher syntax or quotes when interpolated into a query.
+    opengrep:
+      pattern-either:
+        - pattern: int(...)
+        - pattern: float(...)
+        - pattern: bool(...)
+
   - id: py-url-fixed-host-fstring
     language: python
     clears: [ssrf]
@@ -140,7 +152,8 @@ sanitizers:
       a literal scheme and host, or with a constant holding them, followed by
       /, ? or #, so input placed later lands in the path or query of a fixed
       host. The constant may carry a path prefix after its host, as API base
-      URLs such as "https://api.example.com/v4" usually do.
+      URLs such as "https://api.example.com/v4" usually do, or already end in
+      /, ? or # (such as a fixed reader prefix "https://r.jina.ai/").
     opengrep:
       pattern-either:
         - pattern-regex: \bf["']https?://[^/?#"'@{]+[/?#][^"'\n]*["']
@@ -154,6 +167,16 @@ sanitizers:
                   - metavariable-regex:
                       metavariable: $S
                       regex: ^["']?https?://[^/?#"'@]+(/[^"'?#]*)?$
+        - patterns:
+            - pattern: f"{$B}..."
+            - pattern-regex: \bf["']\{[A-Za-z_][\w.]*\}[^"'\n]*["']
+            - metavariable-pattern:
+                metavariable: $B
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?https?://[^/?#"'@\s\\]+[/?#]
 
   - id: py-sqlalchemy-statement
     language: python
@@ -397,11 +420,24 @@ sanitizers:
       lands in the path or query of a fixed host. An optional port read
       from a port-named process.env.* variable (with an optional numeric
       fallback via || or ??) before the /, ? or # separator keeps the host
-      fixed. A literal whose host part or port is otherwise dynamic (such
-      as `${base}/users/${id}` or `http://localhost:${port}/users/${id}`)
+      fixed. A constant prefix that already includes /, ? or # after the
+      host (such as "https://r.jina.ai/") also keeps the host fixed. A
+      literal whose host part or port is otherwise dynamic (such as
+      `${base}/users/${id}` or `http://localhost:${port}/users/${id}`)
       is not cleared, since the target may be chosen by the input.
     opengrep:
-      pattern-regex: '`https?://(?:[^/?#`"''@$\s:\\]+|\[[0-9a-fA-F:]+\])(?::(?:\d+|\$\{\s*process\.env\.(?:[A-Z0-9_]*_)?PORT(?:_[A-Z0-9_]*)?(?:\s*(?:\|\||\?\?)\s*(?:\d+|[''"]\d+[''"]))?\s*\}))?[/?#][^`]*`'
+      pattern-either:
+        - pattern-regex: '`https?://(?:[^/?#`"''@$\s:\\]+|\[[0-9a-fA-F:]+\])(?::(?:\d+|\$\{\s*process\.env\.(?:[A-Z0-9_]*_)?PORT(?:_[A-Z0-9_]*)?(?:\s*(?:\|\||\?\?)\s*(?:\d+|[''"]\d+[''"]))?\s*\}))?[/?#][^`]*`'
+        - patterns:
+            - pattern: '`${$B}...`'
+            - pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}[^`]*`'
+            - metavariable-pattern:
+                metavariable: $B
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?https?://[^/?#"'@\s\\]+[/?#]
 
   - id: ts-url-path-components
     language: typescript

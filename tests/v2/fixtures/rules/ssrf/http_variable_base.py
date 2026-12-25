@@ -9,6 +9,8 @@ app = Flask(__name__)
 BASE = os.environ["API_BASE"]
 PORT = os.environ.get("PORT", "3001")
 SCHEME = "https:"
+FIXED_NO_SLASH = "https://api.example.com"
+BACKSLASH_BASE = "https://api.example.com\\/"
 
 
 @app.route("/fetch")
@@ -30,4 +32,6 @@ def fetch():
     requests.get(f"http://localhost:{x}/api/tasks")  # expect: http_input
     requests.get(f"http://localhost:{PORT}{x}")  # expect: http_input
     requests.get(f"http://localhost:{PORT}//{x}")  # expect: http_input
+    requests.get(f"{FIXED_NO_SLASH}{x}")  # expect: http_input
+    requests.get(f"{BACKSLASH_BASE}{x}")  # expect: http_input
     return requests.get("{}{}".format(BASE, x)).text  # expect: http_input

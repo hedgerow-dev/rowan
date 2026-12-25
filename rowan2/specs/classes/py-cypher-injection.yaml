@@ -1,0 +1,123 @@
+# Python Cypher injection for graph databases (Neo4j, FalkorDB, RedisGraph,
+# Memgraph, GQLAlchemy, py2neo, LangChain/LlamaIndex graph stores). Formatting
+# untrusted input or LLM-extracted entity fields into a Cypher query string lets
+# an attacker inject MATCH/CREATE/DELETE/CALL clauses. Parameterized queries
+# (passing values via params= / parameters_= / keyword arguments) keep the
+# query string constant and are safe.
+
+id: py-cypher-injection
+language: python
+cwe: CWE-943
+base_severity: high
+sink_class: cypher
+source_kinds: [http_input, tool_param, llm_output, store]
+message: >
+  Untrusted input is built into a Cypher graph query. Pass values as query
+  parameters (params= or keyword arguments) instead of formatting them into the
+  query string.
+
+sinks:
+  - id: cypher-query
+    reason: >
+      Graph clients (FalkorDB, RedisGraph, Memgraph, GQLAlchemy, Neo4j driver,
+      py2neo, LangChain/LlamaIndex graph stores) execute their query string
+      argument as Cypher. Gated on a graph-database import in the file and
+      constrained to graph/session-like receivers so unrelated .query() and
+      .run() calls (such as es.query, df.query, subprocess.run, or client.run)
+      do not fire.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import neo4j
+                ...
+            - pattern-inside: |
+                from neo4j import $NAME
+                ...
+            - pattern-inside: |
+                from neo4j.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                import falkordb
+                ...
+            - pattern-inside: |
+                from falkordb import $NAME
+                ...
+            - pattern-inside: |
+                from falkordb.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                import redisgraph
+                ...
+            - pattern-inside: |
+                from redisgraph import $NAME
+                ...
+            - pattern-inside: |
+                from redisgraph.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                import gqlalchemy
+                ...
+            - pattern-inside: |
+                from gqlalchemy import $NAME
+                ...
+            - pattern-inside: |
+                import py2neo
+                ...
+            - pattern-inside: |
+                from py2neo import $NAME
+                ...
+            - pattern-inside: |
+                import memgraph
+                ...
+            - pattern-inside: |
+                from memgraph import $NAME
+                ...
+            - pattern-inside: |
+                from langchain_neo4j import $NAME
+                ...
+            - pattern-inside: |
+                from langchain_neo4j.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from langchain_community.graphs import $NAME
+                ...
+            - pattern-inside: |
+                from langchain_community.graphs.$SUB import $NAME
+                ...
+            - pattern-inside: |
+                from llama_index.graph_stores import $NAME
+                ...
+            - pattern-inside: |
+                from llama_index.graph_stores.$SUB import $NAME
+                ...
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $G.query($QUERY, ...)
+                    - pattern: $G.query(..., q=$QUERY, ...)
+                    - pattern: $G.query(..., query=$QUERY, ...)
+                    - pattern: $G.ro_query($QUERY, ...)
+                    - pattern: $G.ro_query(..., q=$QUERY, ...)
+                    - pattern: $G.ro_query(..., query=$QUERY, ...)
+                    - pattern: $G.structured_query($QUERY, ...)
+                    - pattern: $G.structured_query(..., query=$QUERY, ...)
+                    - pattern: $G.execute_query($QUERY, ...)
+                    - pattern: $G.execute_query(..., query_=$QUERY, ...)
+                - metavariable-regex:
+                    metavariable: $G
+                    regex: (?i)^(.*[._])?(g|graph|db|conn|connection|driver|session|sess|tx|txn|transaction|neo4j|falkor|falkordb|memgraph|redisgraph|cypher|kg|knowledge_?graph|graph_?db|graph_?store|graph_?client|graph_?adapter|falkor_?db)$
+            - patterns:
+                - pattern-either:
+                    - pattern: $S.run($QUERY, ...)
+                    - pattern: $S.run(..., query=$QUERY, ...)
+                - metavariable-regex:
+                    metavariable: $S
+                    regex: (?i)^(.*[._])?(session|sess|tx|txn|transaction|graph|neo4j|falkor|memgraph|cypher|graph_?db|graph_?store|graph_?client|graph_?adapter|driver)$
+        - focus-metavariable: $QUERY
+
+fixtures:
+  vulnerable:
+    - cypher/llm_falkordb_cypher.py
+  safe:
+    - cypher/safe_cypher_parameterized.py

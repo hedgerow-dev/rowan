@@ -212,14 +212,14 @@ def test_install_engine_failure_is_one_line_and_exit_2(monkeypatch):
 
 @needs_opengrep
 def test_unmodelled_packages_in_text_and_sarif(tmp_path):
-    (tmp_path / "app.py").write_text("import sanic\nimport fastapi\n")
-    (tmp_path / "worker.py").write_text("from sanic import Sanic\n")
+    (tmp_path / "app.py").write_text("import pyramid\nimport fastapi\n")
+    (tmp_path / "worker.py").write_text("from pyramid.config import Configurator\n")
     text = _run("scan", str(tmp_path), "-f", "text")
     assert text.exit_code == 0, text.stderr
-    assert "    unmodelled packages: sanic (2 files)\n" in text.stdout
+    assert "    unmodelled packages: pyramid (2 files)\n" in text.stdout
     sarif = _run("scan", str(tmp_path), "-f", "sarif")
     coverage = json.loads(sarif.stdout)["runs"][0]["properties"]["coverage"]
-    assert coverage["python"]["unmodelled_packages"] == {"sanic": 2}
+    assert coverage["python"]["unmodelled_packages"] == {"pyramid": 2}
 
 
 @needs_opengrep

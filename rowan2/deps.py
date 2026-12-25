@@ -415,10 +415,11 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
     git and URL specs), which a lockfile lists under another name or not at all, and, as
     missing, a Python dependency with an environment marker, which uv leaves out when
     requires-python rules it out, and a Python dependency that is no registry range (a
-    PEP 508 URL, or a Poetry one that is optional or from a path, git or a URL,
-    _poetry_unregistered). Only a _PLAIN_RANGE range is compared with the locked
-    versions, and it is a mismatch only when none of them is in it. pdm.lock is not
-    compared: v1 does not parse it. Files are read through v1, with its file safety
+    PEP 508 URL, or a Poetry one from a path, git or a URL, _poetry_spec_flags).
+    Poetry optional dependencies are compared against poetry.lock (which locks them)
+    and skipped against other lockfiles. Only a _PLAIN_RANGE range is compared with the
+    locked versions, and it is a mismatch only when none of them is in it. pdm.lock is
+    not compared: v1 does not parse it. Files are read through v1, with its file safety
     (no symlinks or special files, a size cap), and only those discover() listed."""
     present = set(files)
     findings = []
@@ -434,8 +435,15 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
             if versions:
                 locks[lock] = versions
         reported, declared = set(), {}
-        unregistered = (
-            _poetry_unregistered(root, rel) if locks and here.name == "pyproject.toml" else set()
+        poetry_locks = {
+            lock: versions
+            for lock, versions in locks.items()
+            if PurePosixPath(lock).name == "poetry.lock"
+        }
+        non_registry, optional = (
+            _poetry_spec_flags(root, rel)
+            if locks and here.name == "pyproject.toml"
+            else (set(), set())
         )
         for dep in _packages(sca, root / rel) if locks else []:
             name, spec = str(dep.get("name", "")), str(dep.get("version", "*"))
@@ -443,10 +451,13 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
             if key in reported or (ecosystem == "npm" and re.search(r"[:/]", spec)):
                 continue
             if ecosystem == "PyPI" and (
-                key in unregistered or re.match(r"(\[[^\]]*\])?\s*@", spec)
+                key in non_registry or re.match(r"(\[[^\]]*\])?\s*@", spec)
             ):
                 continue
-            missing = [lock for lock, versions in locks.items() if key not in versions]
+            dep_locks = poetry_locks if ecosystem == "PyPI" and key in optional else locks
+            if not dep_locks:
+                continue
+            missing = [lock for lock, versions in dep_locks.items() if key not in versions]
             if missing:
                 if ecosystem == "PyPI" and ";" in spec:
                     continue
@@ -461,7 +472,7 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
                 wanted = re.sub(r"^\s*\[[^\]]*\]", "", wanted).strip().strip("()")  # no extras
                 outside = [
                     (lock, versions[key])
-                    for lock, versions in locks.items()
+                    for lock, versions in dep_locks.items()
                     if _PLAIN_RANGE.match(wanted)
                     and all(range_could_include(wanted, v) is False for v in versions[key])
                 ]
@@ -494,24 +505,41 @@ def _lock_drift(sca: SCAPass, root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
-def _poetry_unregistered(root: Path, rel: str) -> set[str]:
-    """The normalized names in a pyproject.toml's tool.poetry.dependencies that are
-    optional or come from a path, git or a URL: a lockfile lists them under their
-    source, or not at all."""
+def _poetry_spec_flags(root: Path, rel: str) -> tuple[set[str], set[str]]:
+    """Normalized names in a pyproject.toml's tool.poetry.dependencies split into
+    (non_registry, optional): non_registry covers path, git or URL specs (always
+    skipped, even when also optional); optional covers registry specs whose
+    entries all have optional = true and that are not also required in
+    project.dependencies (compared against poetry.lock only)."""
     raw = opengrep.read_source(root / rel, root) or b""
     try:
         data = tomllib.loads(raw.decode("utf-8", errors="replace"))
     except (tomllib.TOMLDecodeError, RecursionError):
-        return set()
+        return set(), set()
+    project = data.get("project")
+    project_raw = project.get("dependencies", []) if isinstance(project, dict) else []
+    project_deps = {
+        normalize_name(m.group(1))
+        for dep in (project_raw if isinstance(project_raw, list) else [])
+        if isinstance(dep, str) and (m := re.match(r"^([a-zA-Z0-9_.-]+)", dep))
+    }
     tool = data.get("tool")
     poetry = tool.get("poetry") if isinstance(tool, dict) else None
     table = poetry.get("dependencies") if isinstance(poetry, dict) else None
-    out = set()
+    non_registry: set[str] = set()
+    optional: set[str] = set()
     for name, spec in table.items() if isinstance(table, dict) else ():
-        for one in spec if isinstance(spec, list) else [spec]:
-            if isinstance(one, dict) and (one.get("optional") or {"path", "git", "url"} & set(one)):
-                out.add(normalize_name(name))
-    return out
+        key = normalize_name(name)
+        items = spec if isinstance(spec, list) else [spec]
+        if any(isinstance(one, dict) and ({"path", "git", "url"} & set(one)) for one in items):
+            non_registry.add(key)
+        elif (
+            items
+            and key not in project_deps
+            and all(isinstance(one, dict) and one.get("optional") is True for one in items)
+        ):
+            optional.add(key)
+    return non_registry, optional
 
 
 def _aliases(meta: dict) -> list[str]:

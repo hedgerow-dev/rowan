@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -241,4 +242,185 @@ func kept_cmd_helper_recovered_panic(name string) error {
 	}
 	exec.Command("sh", "-c", "ls "+name) // sink: "ls "+name
 	return nil
+}
+
+func assertURLSafe(rawURL string) (*url.URL, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", err
+	}
+	if !helperHosts[u.Hostname()] {
+		return nil, "", errors.New("blocked host")
+	}
+	return u, "1.2.3.4", nil
+}
+
+func assertURLSafeTwo(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if !helperHosts[u.Hostname()] {
+		return "", errors.New("blocked host")
+	}
+	return "1.2.3.4", nil
+}
+
+func assertURLSoft(rawURL string) (*url.URL, string, error) {
+	if rawURL == "" {
+		return nil, "", nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", err
+	}
+	if !helperHosts[u.Hostname()] {
+		return nil, "", errors.New("blocked host")
+	}
+	return u, "1.2.3.4", nil
+}
+
+func assertURLSentinel(rawURL string) (*url.URL, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", errLoose
+	}
+	if !helperHosts[u.Hostname()] {
+		return nil, "", errLoose
+	}
+	return u, "1.2.3.4", nil
+}
+
+func assertURLReassignedErr(rawURL string) (*url.URL, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		err = nil
+		return nil, "", err
+	}
+	if !helperHosts[u.Hostname()] {
+		return nil, "", errors.New("blocked host")
+	}
+	return u, "1.2.3.4", nil
+}
+
+func checkBoolErr(name string) (bool, error) {
+	if !helperNameRE.MatchString(name) {
+		return false, errors.New("bad name")
+	}
+	return true, nil
+}
+
+func guarded_ssrf_helper_three_return_assign(rawURL string) {
+	_, _, err := assertURLSafe(rawURL)
+	if err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func guarded_ssrf_helper_three_return_if_init(rawURL string) error {
+	if _, _, err := assertURLSafe(rawURL); err != nil {
+		return err
+	}
+	http.Get(rawURL) // sink: rawURL
+	return nil
+}
+
+func guarded_ssrf_helper_two_return(rawURL string) {
+	_, err := assertURLSafeTwo(rawURL)
+	if err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_three_return_soft(rawURL string) {
+	if _, _, err := assertURLSoft(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_three_return_sentinel(rawURL string) {
+	if _, _, err := assertURLSentinel(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_three_return_reassigned_err(rawURL string) {
+	if _, _, err := assertURLReassignedErr(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_three_return_wrong_slot(rawURL string) {
+	parsed, _, _ := assertURLSafe(rawURL)
+	if parsed == nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_cmd_helper_two_return_bool_slot(name string) {
+	ok, _ := checkBoolErr(name)
+	if !ok {
+		return
+	}
+	exec.Command("sh", "-c", "ls "+name) // sink: "ls "+name
+}
+
+func assertURLSameLineReset(rawURL string) (*url.URL, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil { err = nil
+		return nil, "", err
+	}
+	if !helperHosts[u.Hostname()] {
+		return nil, "", errors.New("blocked host")
+	}
+	return u, "1.2.3.4", nil
+}
+
+func checkSingleErrWrap(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	if !helperHosts[u.Hostname()] {
+		return errors.New("blocked host")
+	}
+	return nil
+}
+
+func checkSingleErrSameLineReset(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil { err = nil
+		return err
+	}
+	if !helperHosts[u.Hostname()] {
+		return errors.New("blocked host")
+	}
+	return nil
+}
+
+func guarded_ssrf_helper_single_err_wrap(rawURL string) {
+	if err := checkSingleErrWrap(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_three_return_same_line_reset(rawURL string) {
+	if _, _, err := assertURLSameLineReset(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
+}
+
+func kept_ssrf_helper_single_err_same_line_reset(rawURL string) {
+	if err := checkSingleErrSameLineReset(rawURL); err != nil {
+		return
+	}
+	http.Get(rawURL) // sink: rawURL
 }

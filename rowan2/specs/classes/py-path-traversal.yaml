@@ -226,6 +226,110 @@ sinks:
               - pattern: quart.request
         - focus-metavariable: $PATH
 
+  - id: python-multipart-keep-filename
+    reason: >
+      python-multipart writes uploaded file bytes directly to
+      UPLOAD_DIR/<client filename> when UPLOAD_KEEP_FILENAME is True and
+      UPLOAD_DIR is set, allowing traversal before on_file runs.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $CFG = {..., "UPLOAD_DIR": $DIR, ..., "UPLOAD_KEEP_FILENAME": True, ...}
+                        ...
+                    - pattern-inside: |
+                        $CFG = {..., "UPLOAD_KEEP_FILENAME": True, ..., "UPLOAD_DIR": $DIR, ...}
+                        ...
+                    - patterns:
+                        - pattern-inside: |
+                            $CFG["UPLOAD_KEEP_FILENAME"] = True
+                            ...
+                        - pattern-inside: |
+                            $CFG["UPLOAD_DIR"] = $DIR
+                            ...
+                - pattern-not-inside: |
+                    $CFG = {..., "UPLOAD_KEEP_FILENAME": False, ...}
+                    ...
+                - pattern-not-inside: |
+                    $CFG["UPLOAD_KEEP_FILENAME"] = False
+                    ...
+                - pattern-not-inside: |
+                    $CFG = {..., "UPLOAD_DIR": None, ...}
+                    ...
+                - pattern-not-inside: |
+                    $CFG["UPLOAD_DIR"] = None
+                    ...
+                - pattern-not-inside: |
+                    $CFG["UPLOAD_DIR"] = ""
+                    ...
+                - pattern-not-inside: |
+                    $CFG["UPLOAD_DIR"] = False
+                    ...
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR(..., config=$CFG, ...)
+                                ...
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR(..., $CFG)
+                                ...
+                        - metavariable-regex:
+                            metavariable: $CTOR
+                            regex: ^(?:create_form_parser|FormParser)$
+                        - pattern: $PARSER.write($DATA)
+                    - pattern: $M.parse_form($HEADERS, $DATA, ..., config=$CFG, ...)
+                    - pattern: $M.parse_form(..., input_stream=$DATA, ..., config=$CFG, ...)
+            - patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR(..., config={..., "UPLOAD_DIR": $DIR, ..., "UPLOAD_KEEP_FILENAME": True, ...}, ...)
+                                ...
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR(..., config={..., "UPLOAD_KEEP_FILENAME": True, ..., "UPLOAD_DIR": $DIR, ...}, ...)
+                                ...
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR($A, $B, $C, $D, {..., "UPLOAD_DIR": $DIR, ..., "UPLOAD_KEEP_FILENAME": True, ...})
+                                ...
+                            - pattern-inside: |
+                                $PARSER = $M.$CTOR($A, $B, $C, $D, {..., "UPLOAD_KEEP_FILENAME": True, ..., "UPLOAD_DIR": $DIR, ...})
+                                ...
+                        - metavariable-regex:
+                            metavariable: $CTOR
+                            regex: ^(?:create_form_parser|FormParser)$
+                        - pattern: $PARSER.write($DATA)
+                    - pattern: '$M.parse_form($HEADERS, $DATA, ..., config={..., "UPLOAD_DIR": $DIR, ..., "UPLOAD_KEEP_FILENAME": True, ...}, ...)'
+                    - pattern: '$M.parse_form($HEADERS, $DATA, ..., config={..., "UPLOAD_KEEP_FILENAME": True, ..., "UPLOAD_DIR": $DIR, ...}, ...)'
+                    - pattern: '$M.parse_form(..., input_stream=$DATA, ..., config={..., "UPLOAD_DIR": $DIR, ..., "UPLOAD_KEEP_FILENAME": True, ...}, ...)'
+                    - pattern: '$M.parse_form(..., input_stream=$DATA, ..., config={..., "UPLOAD_KEEP_FILENAME": True, ..., "UPLOAD_DIR": $DIR, ...}, ...)'
+        - metavariable-pattern:
+            metavariable: $DIR
+            patterns:
+              - pattern-not: "None"
+              - pattern-not: "False"
+              - pattern-not: "0"
+              - pattern-not: '""'
+              - pattern-not: "''"
+              - pattern-not: 'b""'
+              - pattern-not: "b''"
+        - pattern-not-inside: |
+            $DIR = None
+            ...
+        - pattern-not-inside: |
+            $DIR = ""
+            ...
+        - pattern-not-inside: |
+            $DIR = False
+            ...
+        - metavariable-regex:
+            metavariable: $M
+            regex: ^(?:multipart|python_multipart)(?:\.multipart)?$
+        - focus-metavariable: $DATA
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -246,8 +350,10 @@ fixtures:
     - path/http_flask_request_helper.py
     - path/http_flask_upload_save.py
     - path/http_quart_upload.py
+    - path/http_python_multipart_upload.py
   safe:
     - path/safe_secure_filename.py
+    - path/safe_python_multipart_upload.py
     - path/safe_basename.py
     - path/safe_constant_path.py
     - path/safe_gitpython_repo_path.py

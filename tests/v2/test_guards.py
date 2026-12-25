@@ -2411,3 +2411,115 @@ def test_ts_nested_conditional_resolve_depth_cap(tmp_path):
         FlowStep(file="deep.js", line=6, snippet="resolved", kind=StepKind.sink),
     ]
     assert not guarded(repo, flow, "CWE-22", foreign)
+
+
+def test_denylist_url_validator_does_not_suppress_ssrf(tmp_path):
+    """Issue #100: a hand-rolled denylist URL validator (urlparse host check)
+    must not suppress requests.get(url) as guarded SSRF."""
+    (tmp_path / "validator.py").write_text(
+        "from urllib.parse import urlparse\n"
+        "def validate_url(url: str) -> bool:\n"
+        "    parsed = urlparse(url)\n"
+        "    if parsed.scheme not in ('http', 'https'):\n"
+        "        return False\n"
+        "    if not parsed.hostname or parsed.hostname in ('localhost', '127.0.0.1'):\n"
+        "        return False\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import requests\n"
+        "from validator import validate_url\n"
+        "def safe_get(url: str):\n"
+        "    if not validate_url(url):\n"
+        "        raise ValueError('blocked')\n"
+        "    return requests.get(url)\n",
+        encoding="utf-8",
+    )
+    repo = Repo(tmp_path)
+    flow = [
+        FlowStep(file="app.py", line=3, snippet="url", kind=StepKind.source),
+        FlowStep(file="app.py", line=6, snippet="url", kind=StepKind.sink),
+    ]
+    assert not guarded(repo, flow, "CWE-918")
+
+
+def test_go_three_return_assert_url_safe_scan(tmp_path):
+    """Issue #11: a Go helper returning (u, ip, error) suppresses SSRF only
+    when every non-error return passes a closed-shape check and callers check
+    the error slot."""
+    (tmp_path / "netguard.go").write_text(
+        "package netguard\n\n"
+        'import (\n\t"errors"\n\t"net"\n\t"net/http"\n\t"net/url"\n)\n\n'
+        'var allowedHosts = map[string]bool{"api.example": true}\n\n'
+        "func AssertURLSafe(rawURL string) (*url.URL, net.IP, error) {\n"
+        "\tu, err := url.Parse(rawURL)\n"
+        "\tif err != nil {\n"
+        "\t\treturn nil, nil, err\n"
+        "\t}\n"
+        "\tif !allowedHosts[u.Hostname()] {\n"
+        '\t\treturn nil, nil, errors.New("blocked")\n'
+        "\t}\n"
+        "\treturn u, net.IP{}, nil\n"
+        "}\n\n"
+        "func AssertURLUnchecked(rawURL string) (*url.URL, net.IP, error) {\n"
+        "\treturn nil, nil, nil\n"
+        "}\n\n"
+        "func fetchSafe(w http.ResponseWriter, r *http.Request) {\n"
+        '\trawURL := r.URL.Query().Get("url")\n'
+        "\tif _, _, err := AssertURLSafe(rawURL); err != nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\thttp.Get(rawURL)\n"
+        "}\n\n"
+        "func fetchOpen(w http.ResponseWriter, r *http.Request) {\n"
+        '\trawURL := r.URL.Query().Get("url")\n'
+        "\tif _, _, err := AssertURLUnchecked(rawURL); err != nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\thttp.Get(rawURL)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    found = scan(tmp_path, load_rules(), cache=False).findings
+    assert sorted({(f.sink.file, f.sink.line) for f in found}) == [("netguard.go", 40)]
+
+
+def test_go_explain_near_misses_survives_helper_call_check(tmp_path):
+    """Regression for Wave 10 P1: _ir_near_misses helper callback accepts the
+    arity argument so unrelated near-miss diagnostics are not swallowed."""
+    (tmp_path / "check.go").write_text(
+        "package check\n\n"
+        'import (\n\t"net/http"\n\t"regexp"\n)\n\n'
+        'var hostRE = regexp.MustCompile("example.com")\n\n'
+        "func validate(raw string) error {\n"
+        "\treturn nil\n"
+        "}\n\n"
+        "func fetch(w http.ResponseWriter, r *http.Request) {\n"
+        '\traw := r.URL.Query().Get("url")\n'
+        "\tif err := validate(raw); err != nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\tif !hostRE.MatchString(raw) {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\thttp.Get(raw)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    from rowan2.guards import explain_near_misses
+
+    finding = Finding(
+        rule="go-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="check.go", line=15, snippet="raw", kind=StepKind.source),
+            FlowStep(file="check.go", line=22, snippet="raw", kind=StepKind.sink),
+        ],
+        message="ssrf",
+    )
+    misses = explain_near_misses(tmp_path, finding)
+    assert any(m["kind"] == "unanchored-regex" and m["line"] == 19 for m in misses), misses

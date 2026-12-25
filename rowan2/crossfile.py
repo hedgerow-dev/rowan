@@ -373,6 +373,9 @@ _SYNTAX = {
             "$N.get(...)(..., $A, ...)",
             "$N.$T[$I](..., $A, ...)",
             "$N.$T.get(...)(..., $A, ...)",
+            # through `getattr(obj, name)(...)`
+            "$N(..., ...)(..., $A, ...)",
+            "$N(..., ...)(..., $K=$A, ...)",
         ),
         calls=("$N(...)", "$O.$N(...)"),
         ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
@@ -766,6 +769,12 @@ def _index(root: Path, rel: str) -> _File:
                 table = _table_of(f)
                 if table:  # `T[k](...)` or `T.get(k)(...)`: named by T's first part
                     token = table[0]
+                elif (
+                    isinstance(f, ast.Call)
+                    and isinstance(f.func, ast.Name)
+                    and f.func.id == "getattr"
+                ):
+                    token = "getattr"  # noqa: S105
             positional = node.args
             target = run_target(node)
             if target is not None:
@@ -2616,6 +2625,7 @@ class _Walk:
         self.sources: set[tuple] = set()
         self.unresolved: set[tuple] = set()
         self.bounded: set[tuple] = set()
+        self._source_func_kinds: dict[tuple[str, str], set[SourceKind]] | None = None
         self.round = 0
         # class id -> file -> (line, col) of the calls whose arguments are its only
         # sinks, or None for the class sink patterns as they are (dep_flows)
@@ -3195,6 +3205,16 @@ class _Walk:
                 groups.append(({name}, near))
         return [names for names, _ in groups]
 
+    def _source_funcs(self) -> dict[tuple[str, str], set[SourceKind]]:
+        if self._source_func_kinds is None:
+            mapping: dict[tuple[str, str], set[SourceKind]] = {}
+            for (path, start, _), skinds in self.kinds.items():
+                q = self.file(path).enclosing(start)
+                if q:
+                    mapping.setdefault((path, q), set()).update(skinds)
+            self._source_func_kinds = mapping
+        return self._source_func_kinds
+
     def step(self, frontier: list[tuple]) -> None:
         # What to ask: the arguments, and the return values of the callees of the results.
         args: dict[tuple, list[tuple]] = {}  # (cls, file, start, end) -> [arg node]
@@ -3221,7 +3241,24 @@ class _Walk:
             guessed = {e.callee for e in near if e.how in ("name-match", "override")}
             if len(guessed) > MAX_TARGETS:
                 self.bounded.add(("", "wide call", path, *call.key))
-                continue
+                if call.receiver in ("self", "this"):
+                    wanted_kinds = set(self.classes[cls].source_kinds)
+                    sfuncs = self._source_funcs()
+                    near = sorted(
+                        (
+                            e
+                            for e in near
+                            if e.how == "override"
+                            and e.callee_file
+                            and e.callee
+                            and (sfuncs.get((e.callee_file, e.callee), set()) & wanted_kinds)
+                        ),
+                        key=lambda e: (e.callee_file or "", e.callee_line or 0, e.callee or ""),
+                    )[:MAX_TARGETS]
+                else:
+                    continue
+                if not near:
+                    continue
             for e in near:
                 if e.how == "unresolved":
                     self.unresolved.add((e.file, e.line, e.col))

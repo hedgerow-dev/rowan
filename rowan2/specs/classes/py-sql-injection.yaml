@@ -31,9 +31,25 @@ sinks:
             - pattern: $DB.execute($SQL, ...)
             - pattern: $DB.executemany($SQL, ...)
             - pattern: $DB.executescript($SQL)
+            - pattern: $DB.exec($SQL, ...)
+            - pattern: $DB.exec(..., statement=$SQL, ...)
+            - pattern: $DB.fetch($SQL, ...)
+            - pattern: $DB.fetch(..., query=$SQL, ...)
+            - pattern: $DB.fetchrow($SQL, ...)
+            - pattern: $DB.fetchrow(..., query=$SQL, ...)
+            - pattern: $DB.fetchval($SQL, ...)
+            - pattern: $DB.fetchval(..., query=$SQL, ...)
+            - pattern: $DB.fetch_all($SQL, ...)
+            - pattern: $DB.fetch_all(..., query=$SQL, ...)
+            - pattern: $DB.fetch_one($SQL, ...)
+            - pattern: $DB.fetch_one(..., query=$SQL, ...)
+            - pattern: $DB.fetch_val($SQL, ...)
+            - pattern: $DB.fetch_val(..., query=$SQL, ...)
+            - pattern: $DB.copy_from_query($SQL, ...)
+            - pattern: $DB.copy_from_query(..., query=$SQL, ...)
         - metavariable-regex:
             metavariable: $DB
-            regex: (?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|engine|session|sess|tx|txn|transaction)|.*\.cursor\(\))$
+            regex: (?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|db_?pool|conn_?pool|pg_?pool|engine|session|sess|tx|txn|transaction)|.*\.cursor\(\))$
         - pattern-not: $DB.$M(<... sqlalchemy.text(...) ...>, ...)
         - pattern-not-inside: |
             $SQL = <... sqlalchemy.text(...) ...>
@@ -107,6 +123,7 @@ fixtures:
     - sql/llm_openai_agents_sql.py
     - sql/http_sqlalchemy_built_text.py
     - sql/http_fastapi_body_model.py
+    - sql/tool_async_db_queries.py
   safe:
     - sql/safe_parameterized.py
     - sql/safe_constant_query.py

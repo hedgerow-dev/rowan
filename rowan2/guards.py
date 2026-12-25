@@ -4455,7 +4455,14 @@ class _Foreign:
             return {f: None for f in files}
 
     def helper(
-        self, file: str, call: dict, i: int, cwe: str, nil: bool, direct: bool = True
+        self,
+        file: str,
+        call: dict,
+        i: int,
+        cwe: str,
+        nil: bool,
+        direct: bool = True,
+        arity: int = 1,
     ) -> tuple[str, frozenset[int]] | None:
         """(kind, base_param_indices) for the function that `call` in `file` resolves
         to when it checks its i-th parameter before returning true (nil when `nil`),
@@ -4465,7 +4472,7 @@ class _Foreign:
         if len(found) != 1 or found[0].how != "type-resolved" or not found[0].callee_file:
             return None
         edge = found[0]
-        key = (edge.callee_file, edge.callee_line, i, cwe, nil, direct)
+        key = (edge.callee_file, edge.callee_line, i, cwe, nil, direct, arity)
         if key not in self.helpers:
             self.helpers[key] = None
             if edge.callee_file.endswith(_TS_EXTS) and (
@@ -4480,7 +4487,7 @@ class _Foreign:
             with contextlib.suppress(KeyError, IndexError, TypeError, ValueError, RecursionError):
                 if len(funcs) == 1:
                     lang = facts["lang"]
-                    self.helpers[key] = _ir_helper(funcs[0], i, cwe, nil, lang, direct)
+                    self.helpers[key] = _ir_helper(funcs[0], i, cwe, nil, lang, direct, arity=arity)
         return self.helpers[key]
 
 
@@ -4609,8 +4616,8 @@ def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) 
         return False
     tainted = _ir_flow_tainted(flow, sink.file)
 
-    def helper(call: dict, i: int, nil: bool, direct: bool):
-        return foreign.helper(sink.file, call, i, cwe, nil, direct)
+    def helper(call: dict, i: int, nil: bool, direct: bool, arity: int = 1):
+        return foreign.helper(sink.file, call, i, cwe, nil, direct, arity=arity)
 
     if cwe != "CWE-22":
         return bool(
@@ -4658,8 +4665,8 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
             ):
                 return "http-options"
 
-    def helper(call: dict, i: int, nil: bool, direct: bool):
-        return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct)
+    def helper(call: dict, i: int, nil: bool, direct: bool, arity: int = 1):
+        return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct, arity=arity)
 
     direct = _ir_sink_direct(flow[-1].snippet, var)
     return _ir_guard(
@@ -4667,8 +4674,38 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
     )
 
 
+def _ir_return_is_non_nil_err(func: dict, ret: dict) -> bool:
+    """True when `ret` returns an error variable proven non-nil by an enclosing `if`."""
+    err_var = ret.get("err_var")
+    if not err_var:
+        return False
+    line = ret["line"]
+    for stmt in _ir_enclosing_ifs(func["body"], line):
+        if line <= stmt["line"]:
+            continue
+        if ({"var": err_var, "nil": True}, False) not in _ir_facts(stmt["test"], True):
+            continue
+        init_stores = sum(
+            1 for a in stmt.get("init", ()) for t in a.get("targets", ()) if t == err_var
+        )
+        same_line_stores = sum(
+            1 for n, sl, _ in func["stores"] if n == err_var and sl == stmt["line"]
+        )
+        if same_line_stores > init_stores:
+            continue
+        if not _ir_reassigned(func, err_var, stmt["line"], line):
+            return True
+    return False
+
+
 def _ir_helper(
-    func: dict, i: int, cwe: str, nil: bool, lang: str, direct: bool = True
+    func: dict,
+    i: int,
+    cwe: str,
+    nil: bool,
+    lang: str,
+    direct: bool = True,
+    arity: int = 1,
 ) -> tuple[str, frozenset[int]] | None:
     """_returns_checked on the neutral form: ("helper", base_params) when every return
     of a value that may pass (true, or nil when `nil`) is a closed-shape check on the
@@ -4676,6 +4713,11 @@ def _ir_helper(
     A wrapped function fails, as does a form that does not hold every return the
     function has, and a return that shares a line with another statement, which
     the line-based checks cannot tell apart from it."""
+    if arity > 1:
+        if not nil or not func.get("error_return") or func.get("result_count") != arity:
+            return None
+    elif func.get("result_count") not in (None, 1):
+        return None
     params = func.get("params") or []
     if func.get("wrapped") or i >= len(params) or params[i] is None:
         return None
@@ -4691,7 +4733,15 @@ def _ir_helper(
             stack += [(s, (*above, id(stmt))) for s in block]
     if not returns or len(returns) != func.get("returns"):
         return None
-    passing = [(r, above) for r, above in returns if r["ret"] != ("error" if nil else "false")]
+    passing = [
+        (r, above)
+        for r, above in returns
+        if not (
+            (r["ret"] == "error" or (nil and _ir_return_is_non_nil_err(func, r)))
+            if nil
+            else r["ret"] == "false"
+        )
+    ]
     if not passing:
         return None
     base_params: set[int] = set()
@@ -4832,7 +4882,7 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
         sink_line,
         finding.cwe,
         facts["lang"],
-        lambda call, i, nil, direct: None,
+        lambda call, i, nil, direct, arity=1: None,
         direct=_ir_sink_direct(snippet, var),
         tainted=tainted,
     )
@@ -5486,7 +5536,7 @@ def _ir_call(test: dict, ctx: _IrCtx) -> str | None:
     for i, arg in enumerate(args):
         if not _ir_tested(arg, ctx):
             continue
-        res = ctx.helper(call, i, test.get("nil", False), ctx.direct)
+        res = ctx.helper(call, i, test.get("nil", False), ctx.direct, test.get("arity", 1))
         if not res:
             continue
         _, base_params = res
@@ -5524,8 +5574,11 @@ def _ir_var(test: dict, ctx: _IrCtx) -> str | None:
         return None
     value = last["value"] or {}
     if "call" in value:
-        # Go's `err := check(x)`: the test says whether the call returned nil.
-        call = {"call": value["call"], "nil": test["nil"]}
+        # Go's `err := check(x)` or `_, _, err := check(x)`: the test says whether
+        # the call's error slot returned nil.
+        if value.get("nil_only") and not test["nil"]:
+            return None
+        call = {"call": value["call"], "nil": test["nil"], "arity": value.get("arity", 1)}
         value = {"slot": value["slot"], "nil": test["nil"], "test": call}
     if "test" not in value or last["targets"].index(name) != value["slot"]:
         return None
@@ -5910,6 +5963,19 @@ class _GoFile:
             elif kind == "goto_statement":
                 opaque = True
             stack += [(c, nested) for c in node.children]
+        result = fn.child_by_field_name("result")
+        result_count, error_return = 0, False
+        if result is not None:
+            if result.type != "parameter_list":
+                result_count = 1
+                error_return = _gtext(result) == "error"
+            else:
+                decls = [p for p in _named(result) if p.type == "parameter_declaration"]
+                result_count = sum(max(1, len(p.children_by_field_name("name"))) for p in decls)
+                if decls:
+                    last_type = decls[-1].child_by_field_name("type")
+                    error_return = last_type is not None and _gtext(last_type) == "error"
+        self._result_info = (result_count, error_return)
         return {
             "start": fn.start_point[0] + 1,
             "end": fn.end_point[0] + 1,
@@ -5919,6 +5985,8 @@ class _GoFile:
             "body": [] if opaque else self._block(body, scope),
             "params": positional,
             "returns": returns,
+            "result_count": result_count,
+            "error_return": error_return,
             # A deferred call can change a named result after `return false`, or
             # recover from the panic a check exits with and return nil.
             "wrapped": deferred
@@ -5979,15 +6047,26 @@ class _GoFile:
             out["assigns"] = self._assigns(node, scope)
         elif kind == "return_statement":
             values = [v for e in _named(node) for v in _named(e)]
-            ret, test = "other", None
+            result_count, error_return = self._result_info
+            ret, test, err_var = "other", None, None
             if len(values) == 1:
-                value = values[0]
-                test = self._cond(value, scope)
-                if value.type in ("false", "nil"):
-                    ret = value.type
-                elif value.type == "call_expression" and _go_qual(value) in _GO_ERRORS:
+                test = self._cond(values[0], scope)
+                if values[0].type == "false":
+                    ret = "false"
+            if values and (
+                len(values) == 1
+                or (result_count >= 2 and error_return and len(values) == result_count)
+            ):
+                last = values[-1]
+                if last.type == "nil":
+                    ret = "nil"
+                elif last.type == "call_expression" and _go_qual(last) in _GO_ERRORS:
                     ret = "error"
+                elif error_return and len(values) == result_count and last.type == "identifier":
+                    err_var = _gtext(last)
             out.update(kind="return", ret=ret, test=test)
+            if err_var is not None:
+                out["err_var"] = err_var
         return out
 
     @staticmethod
@@ -6060,6 +6139,10 @@ class _GoFile:
         test = self._cond(node, scope) if count == 1 else None
         if test and "call" in test:
             return {"slot": 0, "call": test["call"]}
+        if count >= 2 and node.type == "call_expression":
+            call = self._call(node)
+            if call is not None:
+                return {"slot": count - 1, "call": call["call"], "nil_only": True, "arity": count}
         return {"slot": 0, "nil": False, "test": test} if test else None
 
     def _cond(self, node, scope) -> dict | None:

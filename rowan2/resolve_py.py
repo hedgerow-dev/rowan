@@ -201,8 +201,21 @@ class _Source:
         self.has_star_import: bool = False
         self.module_bound: frozenset[str] = frozenset()
         self.dynamic_base_classes: set[str] = set()
+        # class qualname -> attr name -> [(pos_index_excl_self_or_None_for_kwonly, param_name, default_dotted)]
+        self.injected_params: dict[
+            str, dict[str, list[tuple[int | None, str, list[str] | None]]]
+        ] = {}
+        # class qualname -> attr name -> [direct_non_param_dotted]
+        self.direct_attrs: dict[str, dict[str, list[list[str]]]] = {}
+        # class qualname -> attr name -> [callable_dotted] for instance/class dispatch dicts
+        self.instance_tables: dict[str, dict[str, list[list[str]]]] = {}
+        # (callee_dotted, pos_args_dotted, kw_args_dotted, enclosing_class_qual_or_None)
+        self.ctor_calls: list[
+            tuple[list[str], list[list[str] | None], dict[str, list[str]], str | None]
+        ] = []
         if self.tree is not None:
             self._walk(self.tree.body, "")
+            self._collect_ctor_calls(self.tree.body, None)
             self._registrations(self.tree.body)
             self.module_bound = frozenset(_scope_bound(self.tree.body) & _BUILTIN_CALLEES.keys())
 
@@ -289,6 +302,8 @@ class _Source:
                         if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
                     }
                     self.classes[q] = ([b for b in bases if b], methods)
+                    self._collect_injected_params(q, node)
+                    self._collect_instance_tables(q, node)
                 self._walk(node.body, q + ".")
             elif (
                 isinstance(node, ast.Assign)
@@ -347,12 +362,181 @@ class _Source:
                         top = a.name.split(".")[0]
                         self._bind(prefix, top, ("module", top))
             else:  # compound statements: if/for/while/with/try/match bodies
-                inner: list[ast.stmt] = []
-                for fld in ("body", "orelse", "finalbody"):
-                    inner += [s for s in getattr(node, fld, []) if isinstance(s, ast.stmt)]
-                for sub in getattr(node, "handlers", []) + getattr(node, "cases", []):
-                    inner += sub.body
-                self._walk(inner, prefix)
+                self._walk(_compound_body(node), prefix)
+
+    def _collect_injected_params(self, qual: str, cls_node: ast.ClassDef) -> None:
+        init_fn = next(
+            (s for s in cls_node.body if isinstance(s, ast.FunctionDef) and s.name == "__init__"),
+            None,
+        )
+        if init_fn is None:
+            return
+        args = init_fn.args
+        positional = [*args.posonlyargs, *args.args]
+        defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+        param_info: dict[str, tuple[int | None, list[str] | None]] = {}
+        # Exclude leading `self` parameter (index 0)
+        for idx, (arg, default) in enumerate(zip(positional[1:], defaults[1:], strict=True)):
+            param_info[arg.arg] = (idx, _dotted(default) if default is not None else None)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+            param_info[arg.arg] = (None, _dotted(default) if default is not None else None)
+        local_bound = _scope_bound(init_fn.body)
+        found: dict[str, list[tuple[int | None, str, list[str] | None]]] = {}
+        direct: dict[str, list[list[str]]] = {}
+        stack: list[ast.stmt] = list(init_fn.body)
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            target = None
+            value = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Attribute)
+            ):
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Attribute):
+                target, value = stmt.target, stmt.value
+            if (
+                target is not None
+                and value is not None
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+                and isinstance(value, (ast.Name, ast.Attribute))
+            ):
+                if isinstance(value, ast.Name) and value.id in param_info:
+                    pos_idx, default_dotted = param_info[value.id]
+                    entry = (pos_idx, value.id, default_dotted)
+                    bucket = found.setdefault(target.attr, [])
+                    if entry not in bucket:
+                        bucket.append(entry)
+                elif not (isinstance(value, ast.Name) and value.id in local_bound):
+                    direct_dotted = _dotted(value)
+                    if direct_dotted is not None:
+                        dbucket = direct.setdefault(target.attr, [])
+                        if direct_dotted not in dbucket:
+                            dbucket.append(direct_dotted)
+                continue
+            stack.extend(_compound_body(stmt))
+        if found:
+            self.injected_params[qual] = found
+        if direct:
+            self.direct_attrs[qual] = direct
+
+    def _collect_instance_tables(self, qual: str, cls_node: ast.ClassDef) -> None:
+        tables: dict[str, list[list[str]]] = {}
+
+        def add_val(attr: str, val: ast.expr | None) -> None:
+            if val is None:
+                return
+            d = _dotted(val)
+            if d is None:
+                return
+            bucket = tables.setdefault(attr, [])
+            if d not in bucket:
+                bucket.append(d)
+
+        def add_dict(attr: str, dnode: ast.Dict) -> None:
+            for v in dnode.values:
+                add_val(attr, v)
+
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                t = stmt.targets[0]
+                if isinstance(t, ast.Name) and isinstance(stmt.value, ast.Dict):
+                    add_dict(t.id, stmt.value)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and isinstance(stmt.value, ast.Dict)
+            ):
+                add_dict(stmt.target.id, stmt.value)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                stack: list[ast.stmt] = list(stmt.body)
+                while stack:
+                    inner = stack.pop()
+                    if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    target = None
+                    value = None
+                    if isinstance(inner, ast.Assign) and len(inner.targets) == 1:
+                        target, value = inner.targets[0], inner.value
+                    elif isinstance(inner, ast.AnnAssign):
+                        target, value = inner.target, inner.value
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in ("self", "cls")
+                        and isinstance(value, ast.Dict)
+                    ):
+                        add_dict(target.attr, value)
+                        continue
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Attribute)
+                        and isinstance(target.value.value, ast.Name)
+                        and target.value.value.id in ("self", "cls")
+                    ):
+                        add_val(target.value.attr, value)
+                        continue
+                    stack.extend(_compound_body(inner))
+        if tables:
+            self.instance_tables[qual] = tables
+
+    def _collect_ctor_calls(
+        self, stmts: list[ast.stmt], enclosing_cls: str | None, prefix: str = ""
+    ) -> None:
+        def visit_expr(node: ast.AST, cls_q: str | None) -> None:
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, ast.Call):
+                callee = _dotted(node.func)
+                if callee is not None:
+                    pos_args: list[list[str] | None] = []
+                    saw_star = False
+                    for a in node.args:
+                        if isinstance(a, ast.Starred):
+                            saw_star = True
+                        pos_args.append(None if saw_star else _dotted(a))
+                    kw_args = {
+                        k.arg: d
+                        for k in node.keywords
+                        if k.arg and (d := _dotted(k.value)) is not None
+                    }
+                    if any(a is not None for a in pos_args) or kw_args:
+                        self.ctor_calls.append((callee, pos_args, kw_args, cls_q))
+            for child in ast.iter_child_nodes(node):
+                visit_expr(child, cls_q)
+
+        for node in stmts:
+            if isinstance(node, ast.ClassDef):
+                q = prefix + node.name
+                for dec in node.decorator_list:
+                    visit_expr(dec, enclosing_cls)
+                for base in node.bases:
+                    visit_expr(base, enclosing_cls)
+                self._collect_ctor_calls(node.body, q, q + ".")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                q = prefix + node.name
+                for dec in node.decorator_list:
+                    visit_expr(dec, enclosing_cls)
+                for default in (*node.args.defaults, *node.args.kw_defaults):
+                    if default is not None:
+                        visit_expr(default, enclosing_cls)
+                self._collect_ctor_calls(node.body, enclosing_cls, q + ".")
+            else:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.stmt):
+                        self._collect_ctor_calls([child], enclosing_cls, prefix)
+                    elif isinstance(child, (ast.ExceptHandler, ast.match_case)):
+                        for sub in ast.iter_child_nodes(child):
+                            if isinstance(sub, ast.stmt):
+                                self._collect_ctor_calls([sub], enclosing_cls, prefix)
+                            else:
+                                visit_expr(sub, enclosing_cls)
+                    else:
+                        visit_expr(child, enclosing_cls)
 
     def _import_base(self, node: ast.ImportFrom) -> str:
         if not node.level:
@@ -388,6 +572,106 @@ class _Site:
     dispatch: bool  # a method call on an object (`x.m()`), not on super() and not `m()`
     table: list[str] | None = None  # the dict called through: `T` in T[k](), T.get(k)()
     shadowed: bool = False  # bare builtin name shadowed in an enclosing scope
+    getattr_obj: tuple[list[str], str | None] | None = None  # (obj dotted, static attr or None)
+    getattr_class: list[str] | None = None  # inferred class dotted name for local/param obj
+
+
+def _getattr_of(node: ast.expr) -> tuple[list[str], str | None] | None:
+    """`(obj_dotted, static_attr_or_None)` for `getattr(obj, name[, default])`."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) in (2, 3)
+    ):
+        return None
+    target = node.args[0]
+    obj = _dotted(target.func) if isinstance(target, ast.Call) else _dotted(target)
+    if obj is None:
+        return None
+    attr_node = node.args[1]
+    static = (
+        attr_node.value
+        if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str)
+        else None
+    )
+    return obj, static
+
+
+def _local_assigned(body: list[ast.stmt], extract):
+    """Map names assigned in `body` (source order, outside nested defs) via `extract`;
+    reassignment to a non-matching value or non-simple target invalidates the name."""
+    out: dict = {}
+    todo: list[ast.stmt] = list(reversed(body))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                val = extract(node.value)
+                if val is not None:
+                    out[node.targets[0].id] = val
+                else:
+                    out.pop(node.targets[0].id, None)
+            else:
+                for target in node.targets:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name):
+                            out.pop(sub.id, None)
+            continue
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.value is not None:
+                val = extract(node.value)
+                if val is not None:
+                    out[node.target.id] = val
+                else:
+                    out.pop(node.target.id, None)
+            continue
+        todo.extend(reversed(_compound_body(node)))
+    return out
+
+
+def _local_getattrs(body: list[ast.stmt]) -> dict[str, tuple[list[str], str | None]]:
+    """Names a function assigns from `getattr(obj, name)` outside nested defs."""
+    return _local_assigned(body, _getattr_of)
+
+
+def _local_var_types(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, list[str]]:
+    """Simple local/param name -> class dotted name from annotations or `x = Cls(...)`.
+    Drops names assigned conflicting types."""
+    out: dict[str, list[str] | None] = {}
+
+    def record(name: str, cls_d: list[str] | None) -> None:
+        if cls_d is None:
+            return
+        if name in out and out[name] != cls_d:
+            out[name] = None
+        elif name not in out:
+            out[name] = cls_d
+
+    for p in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        if p.annotation is not None:
+            record(p.arg, _dotted(_unsubscript(p.annotation)))
+    todo: list[ast.stmt] = list(node.body)
+    while todo:
+        stmt = todo.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.annotation is not None:
+                record(stmt.target.id, _dotted(_unsubscript(stmt.annotation)))
+            if isinstance(stmt.value, ast.Call):
+                record(stmt.target.id, _dotted(stmt.value.func))
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+        ):
+            record(stmt.targets[0].id, _dotted(stmt.value.func))
+        todo.extend(_compound_body(stmt))
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def _table_of(node: ast.expr) -> list[str] | None:
@@ -399,28 +683,23 @@ def _table_of(node: ast.expr) -> list[str] | None:
     return None
 
 
+def _compound_body(node: ast.stmt) -> list[ast.stmt]:
+    """Direct child statements of a compound statement (if/for/while/with/try/match)."""
+    inner: list[ast.stmt] = []
+    for fld in ("body", "orelse", "finalbody"):
+        children = getattr(node, fld, None)
+        if isinstance(children, list):
+            inner.extend(s for s in children if isinstance(s, ast.stmt))
+    for sub in getattr(node, "handlers", ()):
+        inner.extend(sub.body)
+    for sub in getattr(node, "cases", ()):
+        inner.extend(sub.body)
+    return inner
+
+
 def _local_tables(body: list[ast.stmt]) -> dict[str, list[str]]:
     """Names a function assigns from a dict lookup, `fn = T.get(k)`, outside nested defs."""
-    out: dict[str, list[str]] = {}
-    todo: list[ast.stmt] = list(body)
-    while todo:
-        node = todo.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            t, table = node.targets[0], _table_of(node.value)
-            if isinstance(t, ast.Name) and table:
-                out[t.id] = table
-            continue
-        for fld in ("body", "orelse", "finalbody"):
-            children = getattr(node, fld, None)
-            if isinstance(children, list):
-                todo.extend(children)
-        for sub in getattr(node, "handlers", ()):
-            todo.extend(sub.body)
-        for sub in getattr(node, "cases", ()):
-            todo.extend(sub.body)
-    return out
+    return _local_assigned(body, _table_of)
 
 
 def _scope_bound(body: list[ast.stmt]) -> set[str]:
@@ -470,6 +749,8 @@ class _Sites(ast.NodeVisitor):
         self.caller_stack: list[str] = []  # qualified name of each enclosing function
         self.out: list[_Site] = []
         self.locals: list[dict[str, list[str]]] = []  # each function's _local_tables
+        self.local_getattrs: list[dict[str, tuple[list[str], str | None]]] = []
+        self.local_types: list[dict[str, list[str]]] = []
         self.bound_stack: list[frozenset[str]] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -479,7 +760,9 @@ class _Sites(ast.NodeVisitor):
                 self.visit(n)
         parent_bound = self.bound_stack[-1] if self.bound_stack else frozenset()
         self.bound_stack.append(parent_bound | _func_bound(node))
+        self.local_types.append(_local_var_types(node))
         self._body(node.name, True, node.body)
+        self.local_types.pop()
         self.bound_stack.pop()
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
@@ -511,7 +794,9 @@ class _Sites(ast.NodeVisitor):
                         self.visit(n)
                 self.bound_stack.pop()
                 self.bound_stack.append(outer | _func_bound(s))
+                self.local_types.append(_local_var_types(s))
                 self._body(s.name, True, s.body)
+                self.local_types.pop()
                 self.bound_stack.pop()
             else:
                 self.bound_stack.append(outer | cls_bound)
@@ -523,11 +808,13 @@ class _Sites(ast.NodeVisitor):
         self.stack.append((name, is_function))
         if is_function:
             self.locals.append(_local_tables(body))
+            self.local_getattrs.append(_local_getattrs(body))
             self.caller_stack.append(_qualify(self.src.module, ".".join(n for n, _ in self.stack)))
         for s in body:
             self.visit(s)
         if is_function:
             self.caller_stack.pop()
+            self.local_getattrs.pop()
             self.locals.pop()
         self.stack.pop()
 
@@ -552,8 +839,14 @@ class _Sites(ast.NodeVisitor):
             site.shadowed = shadowed
             if isinstance(f, ast.Name):
                 site.table = self.locals[-1].get(f.id) if self.locals else None
+                site.getattr_obj = (
+                    self.local_getattrs[-1].get(f.id) if self.local_getattrs else None
+                )
             else:
                 site.table = _table_of(f)
+                site.getattr_obj = _getattr_of(f)
+            if site.getattr_obj is not None and len(site.getattr_obj[0]) == 1 and self.local_types:
+                site.getattr_class = self.local_types[-1].get(site.getattr_obj[0][0])
             self.out.append(site)
             target = run_target(node)
             if target is not None:  # the callable it calls, as if called right there
@@ -1175,6 +1468,7 @@ class Resolver:
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
         self.extra: dict[int, list[CallEdge]] = {}  # site index -> its override edges
         self.classes: _Classes | None = None  # built when asked
+        self._injected_indexed: bool = False
         self.skipped: set[int] = set()  # asked for past SITE_LIMIT
         self.failed: set[int] = set()  # asked for when the server failed
         self.lsp: _Lsp | None = None
@@ -1228,6 +1522,7 @@ class Resolver:
         may land on one is asked about: a call written with its name, or with a name an
         import or an `x = y` makes stand for it (the names _named lets through)."""
         self._index()
+        self._index_injected()
         names = {n for _, qualname in funcs for n in _def_names(qualname)}
         target_classes: set[_Class] = set()
         for f, q in funcs:
@@ -1252,6 +1547,7 @@ class Resolver:
         import or an `x = y` makes stand for it, in a file where keep(file, name)
         holds. All are asked at once, as calls_to asks."""
         self._index()
+        self._index_injected()
         return self._ask(
             i
             for name in names
@@ -1261,8 +1557,10 @@ class Resolver:
 
     def edges(self) -> list[CallEdge]:
         """Every edge resolved so far."""
-        every = [*self.done.values(), *self.extra.values()]
-        return sorted((e for found in every for e in found), key=_order)
+        out: list[CallEdge] = []
+        for i, found in self.done.items():
+            out.extend(_merge_extra(found, self.extra.get(i, [])))
+        return sorted(out, key=_order)
 
     def unresolved(self) -> int:
         """The calls asked about but never resolved: past SITE_LIMIT, or when the server
@@ -1308,6 +1606,25 @@ class Resolver:
             except OSError:  # an unreadable library or config file: run without the cache
                 self.saved = None
 
+    def _index_injected(self) -> None:
+        if self._injected_indexed:
+            return
+        self._injected_indexed = True
+        self.classes = self.classes or _Classes(self.repo)
+        seen: dict[str, set[int]] = {}
+        for i, site in enumerate(self.repo.sites):
+            extra_targets = (
+                list(self.classes._injected_targets(site)) if self.classes.injected_map else []
+            )
+            extra_targets.extend(self.classes._dynamic_dispatch_targets(site))
+            for _, (_, qual, _) in extra_targets:
+                for name in _def_names(qual):
+                    if name not in seen:
+                        seen[name] = set(self.by_name.get(name, ()))
+                    if i not in seen[name]:
+                        seen[name].add(i)
+                        self.by_name.setdefault(name, []).append(i)
+
     def _ask(self, indexes) -> list[CallEdge]:
         wanted = sorted(set(indexes))
         new = [i for i in wanted if i not in self.done]
@@ -1342,8 +1659,13 @@ class Resolver:
         for i in wanted:
             if i in self.done and i not in self.extra:
                 self.classes = self.classes or _Classes(self.repo)
-                self.extra[i] = self.classes.overrides(self.repo.sites[i], self.done[i])
-        return [e for i in wanted for e in self.done.get(i, []) + self.extra.get(i, [])]
+                site = self.repo.sites[i]
+                self.extra[i] = self.classes.overrides(site, self.done[i]) + self.classes.injected(
+                    site, self.done[i]
+                )
+        return [
+            e for i in wanted for e in _merge_extra(self.done.get(i, []), self.extra.get(i, []))
+        ]
 
     def _read_cache(self) -> None:
         """Take the cached edges of every file whose own and imported code is unchanged."""
@@ -1578,6 +1900,168 @@ class _Classes:
             for cls, have in methods.items() if len(wanted) > 1 else ():
                 if wanted <= have and cls not in self.children.get(proto, []):
                     self.children.setdefault(proto, []).append(cls)
+        self.injected_map: dict[tuple[_Source, str, str], list[tuple[_Source, tuple]]] = {}
+        self._build_injected()
+
+    def _lookup_method(self, cls: _Class, method: str) -> tuple[_Source, tuple] | None:
+        for owner_src, owner_q in [cls, *self._closure(cls, self.parents)]:
+            line = owner_src.classes[owner_q][1].get(method)
+            if line is not None:
+                return owner_src, ("def", f"{owner_q}.{method}", line)
+        return None
+
+    def _resolve_callable(
+        self, caller_src: _Source, dotted: list[str], caller_cls: str | None
+    ) -> tuple[_Source, tuple] | None:
+        if len(dotted) == 2 and dotted[0] in ("self", "cls") and caller_cls is not None:
+            if caller_cls in caller_src.classes:
+                return self._lookup_method((caller_src, caller_cls), dotted[1])
+            return None
+        hit = self.repo.name_match(caller_src, dotted, loose=True)
+        if hit is not None:
+            target_src, (_, qual, _) = hit
+            if qual.endswith(".__init__") or qual in target_src.classes:
+                return None  # a class reference is not an instance callable
+            return hit
+        if len(dotted) >= 2:
+            cls = self._base(caller_src, dotted[:-1])
+            if cls is not None:
+                return self._lookup_method(cls, dotted[-1])
+        return None
+
+    def _add_injected(
+        self, key: tuple[_Source, str, str], target: tuple[_Source, tuple] | None
+    ) -> None:
+        if target is None:
+            return
+        bucket = self.injected_map.setdefault(key, [])
+        if target not in bucket and len(bucket) < MAX_TABLE:
+            bucket.append(target)
+
+    def _build_injected(self) -> None:
+        for src in self.repo.files.values():
+            for cls_q, attrs in src.direct_attrs.items():
+                for attr, dotteds in attrs.items():
+                    key = (src, cls_q, attr)
+                    for direct_dotted in dotteds:
+                        self._add_injected(key, self._resolve_callable(src, direct_dotted, cls_q))
+            for cls_q, attrs in src.injected_params.items():
+                for attr, specs in attrs.items():
+                    key = (src, cls_q, attr)
+                    for _, _, default_dotted in specs:
+                        if default_dotted is not None:
+                            self._add_injected(
+                                key, self._resolve_callable(src, default_dotted, None)
+                            )
+        for caller_src in self.repo.files.values():
+            for callee_dotted, pos_args, kw_args, caller_cls in caller_src.ctor_calls:
+                cls = self._base(caller_src, callee_dotted)
+                if cls is None:
+                    continue
+                init_cls = next(
+                    (
+                        c
+                        for c in [cls, *self._closure(cls, self.parents)]
+                        if "__init__" in c[0].classes[c[1]][1]
+                    ),
+                    None,
+                )
+                if init_cls is None:
+                    continue
+                init_src, init_q = init_cls
+                attrs = init_src.injected_params.get(init_q)
+                if not attrs:
+                    continue
+                for attr, specs in attrs.items():
+                    key = (init_src, init_q, attr)
+                    for pos_idx, pname, _ in specs:
+                        arg_dotted = kw_args.get(pname)
+                        if arg_dotted is None and pos_idx is not None and pos_idx < len(pos_args):
+                            arg_dotted = pos_args[pos_idx]
+                        if arg_dotted is not None:
+                            self._add_injected(
+                                key, self._resolve_callable(caller_src, arg_dotted, caller_cls)
+                            )
+
+    @staticmethod
+    def _own_class(site: _Site) -> _Class | None:
+        caller = site.caller[len(site.src.module) + 1 :] if site.src.module else site.caller
+        own_cls = caller.rpartition(".")[0]
+        return (site.src, own_cls) if own_cls in site.src.classes else None
+
+    def _injected_targets(self, site: _Site) -> list[tuple[_Source, tuple]]:
+        if not site.dispatch or not site.names or len(site.names) != 2:
+            return []
+        if site.names[0] != "self":
+            return []
+        attr = site.names[1]
+        own = self._own_class(site)
+        if own is None:
+            return []
+        targets: list[tuple[_Source, tuple]] = []
+        for c_src, c_q in [own, *self._closure(own, self.parents)]:
+            if attr in c_src.classes[c_q][1]:
+                break  # real method shadows injected attrs at or above this class
+            for target in self.injected_map.get((c_src, c_q, attr), ()):
+                if target not in targets and len(targets) < MAX_TABLE:
+                    targets.append(target)
+        return targets
+
+    def _dynamic_dispatch_targets(self, site: _Site) -> list[tuple[_Source, tuple]]:
+        targets: list[tuple[_Source, tuple]] = []
+
+        def add(t: tuple[_Source, tuple] | None) -> None:
+            if t is not None and t not in targets and len(targets) < MAX_TABLE:
+                targets.append(t)
+
+        own = self._own_class(site)
+
+        # Instance/class attribute dispatch tables: self.commands[name](...)
+        if site.table and len(site.table) == 2 and site.table[0] in ("self", "cls") and own:
+            attr = site.table[1]
+            for c_src, c_q in [own, *self._closure(own, self.parents)]:
+                for val in c_src.instance_tables.get(c_q, {}).get(attr, ()):
+                    add(self._resolve_callable(c_src, val, c_q))
+
+        # Dynamic getattr(obj, name)(...) or fn = getattr(obj, name); fn(...)
+        if site.getattr_obj is not None:
+            obj_dotted, static_attr = site.getattr_obj
+            obj_cls: _Class | None = None
+            if obj_dotted in (["self"], ["cls"]):
+                obj_cls = own
+            elif len(obj_dotted) == 1 and site.getattr_class is not None:
+                obj_cls = self._base(site.src, site.getattr_class)
+            else:
+                obj_cls = self._base(site.src, obj_dotted)
+            if obj_cls is not None:
+                if static_attr is not None:
+                    add(self._lookup_method(obj_cls, static_attr))
+                else:
+                    seen_methods: set[str] = set()
+                    for c_src, c_q in [obj_cls, *self._closure(obj_cls, self.parents)]:
+                        for mname, mline in c_src.classes[c_q][1].items():
+                            if mname.startswith("_") or mname in seen_methods:
+                                continue
+                            seen_methods.add(mname)
+                            add((c_src, ("def", f"{c_q}.{mname}", mline)))
+        return targets
+
+    def injected(self, site: _Site, edges: list[CallEdge]) -> list[CallEdge]:
+        """Dispatch edges for `self.<attr>(...)` stored from constructor arguments,
+        instance/class dispatch tables, and `getattr(obj, name)(...)` calls."""
+        if not edges:
+            return []
+        targets: list[tuple[_Source, tuple]] = []
+        for t in (*self._injected_targets(site), *self._dynamic_dispatch_targets(site)):
+            if t not in targets and len(targets) < MAX_TABLE:
+                targets.append(t)
+        if not targets:
+            return []
+        at = (site.caller, self.repo.rel(site.src), site.line, site.col)
+        return [
+            CallEdge(*at, _qualify(t_src.module, qual), self.repo.rel(t_src), ln, "dispatch")
+            for t_src, (_, qual, ln) in targets
+        ]
 
     def _is_protocol(self, src: _Source, q: str) -> bool:
         for names in src.classes[q][0]:
@@ -1653,17 +2137,31 @@ class _Classes:
         return out
 
 
+def _merge_extra(done_edges: list[CallEdge], extra_edges: list[CallEdge]) -> list[CallEdge]:
+    if any(e.how == "dispatch" for e in extra_edges):
+        return [e for e in done_edges if e.how != "unresolved"] + extra_edges
+    return done_edges + extra_edges
+
+
 def _with_overrides(repo: _Repo, edges: list[CallEdge]) -> list[CallEdge]:
-    """Every call's edges plus its override edges, for a whole-repo run."""
+    """Every call's edges plus its override and injected callable edges, for a whole-repo run."""
     classes = _Classes(repo)
-    sites = {(repo.rel(s.src), s.line, s.col): s for s in repo.sites}
+    sites: dict[tuple, _Site] = {}
+    for s in repo.sites:
+        key = (repo.rel(s.src), s.line, s.col)
+        if key not in sites or (s.getattr_obj is not None or s.table is not None):
+            sites[key] = s
     by_site: dict[tuple, list[CallEdge]] = {}
     for e in edges:
         by_site.setdefault((e.file, e.line, e.col), []).append(e)
-    out = list(edges)
+    out: list[CallEdge] = []
     for at, found in by_site.items():
         if at in sites:
-            out += classes.overrides(sites[at], found)
+            site = sites[at]
+            extra = classes.overrides(site, found) + classes.injected(site, found)
+            out.extend(_merge_extra(found, extra))
+        else:
+            out.extend(found)
     return sorted(out, key=_order)
 
 

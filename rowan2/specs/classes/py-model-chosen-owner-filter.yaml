@@ -1,0 +1,141 @@
+# Model-chosen ownership filter (CWE-639). In agent and LLM-backed apps, an
+# ownership filter such as `filter_by(owner_id=picked["owner_id"])` or
+# `where(Note.tenant_id == user_id)` must come from the authenticated caller,
+# never from a model reply or tool parameter.
+
+id: py-model-chosen-owner-filter
+language: python
+cwe: CWE-639
+base_severity: high
+sink_class: owner-filter
+source_kinds: [llm_output, tool_param]
+message: >
+  A model reply or tool argument controls an ownership filter (such as
+  owner_id, user_id, or tenant_id) in a database read. Derive the ownership
+  filter from the authenticated caller instead of letting the model choose it.
+
+sinks:
+  - id: orm-owner-kwarg-filter
+    reason: >
+      ORM keyword filters, Django Q() expressions, and Django object lookups
+      whose keyword name is an ownership field (with optional relation path or
+      Django lookup suffixes such as __exact or __in) let the model pick whose
+      records are returned. Boolean fields such as is_user or has_owner are
+      excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $Q.filter_by(..., $OWNER=$VAL, ...)
+            - pattern: $Q.filter(..., $OWNER=$VAL, ...)
+            - pattern: $Q.exclude(..., $OWNER=$VAL, ...)
+            - pattern: $M.objects.get(..., $OWNER=$VAL, ...)
+            - pattern: django.shortcuts.get_object_or_404($M, ..., $OWNER=$VAL, ...)
+            - pattern: django.shortcuts.get_list_or_404($M, ..., $OWNER=$VAL, ...)
+            - pattern: django.db.models.Q(..., $OWNER=$VAL, ...)
+        - metavariable-regex:
+            metavariable: $OWNER
+            regex: (?i)^(?:[a-z0-9_]+__)*(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?(?:__(?:exact|iexact|in|id|pk|uuid))?$
+        - focus-metavariable: $VAL
+
+  - id: orm-owner-column-comparison
+    reason: >
+      SQLAlchemy and SQLModel filter/where comparisons on an ownership column
+      (equality or .in_, directly or inside and_/or_/col) let the model choose
+      which owner's rows are returned. Model receivers must start with an
+      uppercase letter to avoid unrelated objects.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $Q.filter(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: $Q.filter(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: $Q.where(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: $Q.where(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: $Q.filter(..., $MODEL.$OWNER.in_($VAL), ...)
+                - pattern: $Q.where(..., $MODEL.$OWNER.in_($VAL), ...)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^(?:[A-Za-z_]\w*\.)*[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $OWNER
+                regex: (?i)^(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?$
+            - focus-metavariable: $VAL
+        - patterns:
+            - pattern-either:
+                - pattern-inside: $Q.filter(...)
+                - pattern-inside: $Q.where(...)
+            - pattern-either:
+                - pattern: sqlalchemy.and_(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: sqlalchemy.and_(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: sqlalchemy.and_(..., $MODEL.$OWNER.in_($VAL), ...)
+                - pattern: sqlalchemy.or_(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: sqlalchemy.or_(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: sqlalchemy.or_(..., $MODEL.$OWNER.in_($VAL), ...)
+                - pattern: sqlmodel.and_(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: sqlmodel.and_(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: sqlmodel.and_(..., $MODEL.$OWNER.in_($VAL), ...)
+                - pattern: sqlmodel.or_(..., $MODEL.$OWNER == $VAL, ...)
+                - pattern: sqlmodel.or_(..., $VAL == $MODEL.$OWNER, ...)
+                - pattern: sqlmodel.or_(..., $MODEL.$OWNER.in_($VAL), ...)
+                - pattern: sqlmodel.col($MODEL.$OWNER) == $VAL
+                - pattern: $VAL == sqlmodel.col($MODEL.$OWNER)
+                - pattern: sqlmodel.col($MODEL.$OWNER).in_($VAL)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^(?:[A-Za-z_]\w*\.)*[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $OWNER
+                regex: (?i)^(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?$
+            - focus-metavariable: $VAL
+
+  - id: orm-owner-table-c-comparison
+    reason: >
+      SQLAlchemy Core table expressions (`table.c.owner_id == val` or
+      `table.c["owner_id"] == val` inside .where() or .filter(), directly or
+      inside and_/or_) let the model select another user's rows.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $Q.where(..., $TBL.c.$OWNER == $VAL, ...)
+                - pattern: $Q.where(..., $VAL == $TBL.c.$OWNER, ...)
+                - pattern: $Q.where(..., $TBL.c.$OWNER.in_($VAL), ...)
+                - pattern: $Q.filter(..., $TBL.c.$OWNER == $VAL, ...)
+                - pattern: $Q.filter(..., $VAL == $TBL.c.$OWNER, ...)
+                - pattern: $Q.filter(..., $TBL.c.$OWNER.in_($VAL), ...)
+            - metavariable-regex:
+                metavariable: $OWNER
+                regex: (?i)^(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?$
+            - focus-metavariable: $VAL
+        - patterns:
+            - pattern-either:
+                - pattern-inside: $Q.where(...)
+                - pattern-inside: $Q.filter(...)
+            - pattern-either:
+                - pattern: sqlalchemy.and_(..., $TBL.c.$OWNER == $VAL, ...)
+                - pattern: sqlalchemy.and_(..., $VAL == $TBL.c.$OWNER, ...)
+                - pattern: sqlalchemy.and_(..., $TBL.c.$OWNER.in_($VAL), ...)
+                - pattern: sqlalchemy.or_(..., $TBL.c.$OWNER == $VAL, ...)
+                - pattern: sqlalchemy.or_(..., $VAL == $TBL.c.$OWNER, ...)
+                - pattern: sqlalchemy.or_(..., $TBL.c.$OWNER.in_($VAL), ...)
+            - metavariable-regex:
+                metavariable: $OWNER
+                regex: (?i)^(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?$
+            - focus-metavariable: $VAL
+        - patterns:
+            - pattern-either:
+                - pattern: $Q.where(..., $TBL.c["$OWNER"] == $VAL, ...)
+                - pattern: $Q.where(..., $VAL == $TBL.c["$OWNER"], ...)
+                - pattern: $Q.filter(..., $TBL.c["$OWNER"] == $VAL, ...)
+                - pattern: $Q.filter(..., $VAL == $TBL.c["$OWNER"], ...)
+            - metavariable-regex:
+                metavariable: $OWNER
+                regex: (?i)^(?!(?:is|has)_(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)$)(?:[a-z0-9]+_)*(?:owner|user|account|author|creator|created_by|tenant|org|organization|workspace|team|member)(?:_id|_uuid|_pk)?$
+            - focus-metavariable: $VAL
+
+fixtures:
+  vulnerable:
+    - owner_filter/llm_owner_filter.py
+    - owner_filter/tool_owner_filter.py
+  safe:
+    - owner_filter/safe_caller_owner_filter.py

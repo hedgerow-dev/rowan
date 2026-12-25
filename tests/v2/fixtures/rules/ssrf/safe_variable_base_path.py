@@ -9,6 +9,7 @@ from flask import Flask, request
 app = Flask(__name__)
 BASE = os.environ["API_BASE"]
 PORT = os.environ.get("PORT", "3001")
+JINA_PREFIX = "https://r.jina.ai/"
 
 
 class Client:
@@ -28,4 +29,5 @@ def item():
     requests.get("{}/v1/items/{}".format(BASE, x))
     requests.get("%s/v1/items/%s" % (BASE, x))
     requests.get(f"http://localhost:{PORT}/api/{x}")
+    requests.get(f"{JINA_PREFIX}{x}")
     return requests.get(f"{BASE}?q={x}").text

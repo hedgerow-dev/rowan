@@ -981,8 +981,10 @@ _PY_SOURCE_HINTS: dict[SourceKind, tuple[frozenset[str], re.Pattern[bytes]]] = {
         ),
     ),
     SourceKind.weak_random: (
-        frozenset({"py-weak-random"}),
-        re.compile(rb"\b(?:random|uuid)\b"),
+        frozenset({"py-weak-random", "py-unkeyed-hash-derivation"}),
+        re.compile(
+            rb"\b(?:random|uuid|hashlib|md5|sha1|sha224|sha256|sha384|sha512|blake2b|blake2s)\b"
+        ),
     ),
     SourceKind.exception: (
         frozenset({"py-broad-exception"}),
@@ -1050,10 +1052,17 @@ _PY_SOURCE_HINTS: dict[SourceKind, tuple[frozenset[str], re.Pattern[bytes]]] = {
                 "py-chainlit-on-message",
                 "py-drf-request",
                 "py-django-request-body",
+                "py-python-multipart-on-file",
+                "py-aiohttp-web-request",
+                "py-tornado-request-handler",
+                "py-sanic-request",
+                "py-bottle-request",
+                "py-litestar-request",
+                "py-falcon-request",
             }
         ),
         re.compile(
-            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
+            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer|multipart|python_multipart|create_form_parser|parse_form|FormParser|aiohttp|tornado|sanic|bottle|litestar|falcon)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
         ),
     ),
 }

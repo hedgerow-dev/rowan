@@ -115,6 +115,12 @@ fixtures:
     - command/http_fastapi_annotated_params.py
     - command/http_drf_views.py
     - command/http_django_body_meta.py
+    - command/http_aiohttp_web.py
+    - command/http_tornado_handler.py
+    - command/http_sanic_request.py
+    - command/http_bottle_request.py
+    - command/http_litestar_request.py
+    - command/http_falcon_request.py
     - command/http_gradio_handlers.py
     - command/http_gradio_state_param.py
     - command/http_streamlit_widgets.py
@@ -159,6 +165,7 @@ fixtures:
     - command/safe_unrelated_receivers.py
     - command/safe_fastapi_typed_params.py
     - command/safe_unrelated_data_body.py
+    - command/safe_other_web_frameworks_unrelated.py
     - command/safe_gradio_unwired.py
     - command/safe_click_not_gradio.py
     - command/safe_streamlit_fixed_choice.py

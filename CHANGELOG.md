@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+- **Wave 12 P3 authz and Python web framework sources (`#45`, `#81`)**.
+  Added `py-collection-without-owner-filter` (`CWE-862`) in `rowan2/authz.py`
+  for login-only routes returning rows of owned models without a caller-derived
+  filter, covering SQLAlchemy/Flask/Django ORM chains, multi-line query
+  builders, raw SQL and cursor fetches, helper calls, and Django/DRF list views
+  (`ListView`, `ListAPIView`, `ListCreateAPIView`) with branch-safe state
+  merging and `IDOR_RULE` deduplication. Added the
+  `py-model-chosen-owner-filter` (`CWE-639`) taint class for `llm_output` and
+  `tool_param` values flowing into ownership keyword filters, Django `Q()`,
+  SQLAlchemy/SQLModel column comparisons, and Core `table.c` expressions. Added
+  six import-qualified or base-class-constrained Python `http_input` sources for
+  `aiohttp.web`, `tornado`, `sanic`, `bottle`, `litestar` (excluding injected
+  `dependencies={...}` parameters), and `falcon`, synced with
+  `_PY_SOURCE_HINTS` and updated `unmodelled_packages` tests to use `pyramid`
+  (`#45`).
+
+- **Wave 11 P2/P3 recall and precision (`#87`, `#95`, `#97`, `#98`, `#113`)**.
+  Added unkeyed `hashlib` derivation detection and helper-returned predictable
+  secret tracking (`#87`), keeping CSPRNG inputs (with reassignment checks) and
+  `metadata.get("session_id")` wrappers clean. Added dynamic Python dispatch for
+  `self.commands[name](**args)` and `getattr(obj, name)(**args)` including
+  reverse `calls_to()` indexing and reassignment invalidation (`#95`). Added
+  deterministic sampling of up to `MAX_TARGETS` source-bearing `override` edges
+  on wide `self`/`this` calls while keeping `bounds_hit` (`#97`). Extended
+  fixed-host URL prefix sanitizers to constants that already carry a trailing
+  separator (`https://r.jina.ai/`) while rejecting backslashes and whitespace
+  (`#98`). Added the Python Cypher injection class (`py-cypher-injection`,
+  `CWE-943`) with shared graph-import gating, narrowed receivers, and numeric
+  cast sanitizers (`#113`).
+
+- **Wave 10 P2 guards, injected callables, and SCA drift (`#11`, `#21`, `#23`, `#111`)**.
+  Added Go multi-return error guard helpers (such as `(u, ip, error)`) with
+  strict last-slot `error` verification and proven non-nil `if err != nil`
+  return tracking including same-line `err = nil` rejection (`#11`). Added
+  regression tests confirming Python `ABC`/`Protocol` and TypeScript
+  `interface`/`abstract` calls past `MAX_TARGETS` count once in `bounds_hit`
+  (`#21`). Enabled drift checking for Poetry `optional = true` registry
+  dependencies against `poetry.lock` while skipping `path`/`git`/`url`,
+  `uv.lock`-only optional entries, mixed lists, non-bool flags, and required
+  PEP 621 deps (`#23`). Resolved Python constructor-injected callable
+  attributes (`self.execute = fn`) as fresh `dispatch` edges without cache
+  staleness (`#111`).
+
+- **Wave 9 P2 recall and precision (`#48`, `#94`, `#100`, `#101`, `#110`, `#112`)**.
+  Tightened `py-langchain-invoke` with import-resolved `$CTOR` checks, scoped
+  LCEL pipe matching, separated local vs `self.$ATTR` arms, and `boto3` Lambda
+  client exclusions (`#48`). Extended Jinja2 `Environment.from_string` tracking
+  to `self.$ATTR`, class bodies, and subclasses whose `__init__` does not
+  rebind the attribute (`#94`). Added a regression test confirming denylist URL
+  validators do not suppress SSRF (`#100`). Added `urllib.request.urlretrieve`,
+  `urllib3`, `http.client`, `aiohttp.request`, and `httplib2` SSRF sinks with
+  constructor-only checks for fixed-host connection pools (`#101`). Extended
+  Python SQL sinks to async `exec`, `fetch*`, and `copy_from_query` methods with
+  keyword query args (`#110`). Added `python-multipart` `on_file` callback
+  sources (keyword, positional, `FormParser`, and method callbacks) and
+  `UPLOAD_KEEP_FILENAME` traversal sinks guarding falsy dirs, rebinding, and
+  sequential parser reuse (`#112`).
+
 - **JS/TS object-literal field sensitivity and conditional path guards**.
   Cross-file TS/JS analysis now tracks object-literal property spans and
   per-function field reads/mutations so unrelated tainted fields (such as `model`

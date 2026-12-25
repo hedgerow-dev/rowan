@@ -688,13 +688,13 @@ def test_a_caret_on_a_bare_zero_major_allows_any_zero_minor(tmp_path, osv):
     assert _drift(tmp_path, manifest, _uv_lock(("pkg", "0.5.0")), "poetry.lock") == []
 
 
-def test_url_path_git_and_optional_dependencies_are_not_compared(tmp_path, osv):
+def test_url_path_git_dependencies_are_skipped_while_poetry_optional_is_checked(tmp_path, osv):
     manifest = (
         '[project]\nname = "app"\nversion = "0.1.0"\n'
         'dependencies = ["direct @ https://example.test/direct-1.0.tar.gz"]\n\n'
         "[tool.poetry.dependencies]\n"
         'python = "^3.10"\n'
-        'extra = { version = "^1.0", optional = true }\n'
+        'extra_local = { path = "../extra", optional = true }\n'
         'local = { path = "../local" }\n'
         'fork = { git = "https://example.test/fork.git", rev = "main" }\n'
         'wheel = { url = "https://example.test/wheel-1.0.whl" }\n'
@@ -703,6 +703,57 @@ def test_url_path_git_and_optional_dependencies_are_not_compared(tmp_path, osv):
     lock = _uv_lock(("click", "7.1.2"))
     found = _drift(tmp_path, manifest, lock, "poetry.lock")
     assert [f.rule for f in found] == ["dep-pypi-lock-mismatch.click"]
+
+
+def test_poetry_optional_dependency_drift_against_poetry_lock(tmp_path, osv):
+    """Issue #23: Poetry locks optional registry deps, so drift in poetry.lock
+    is reported, while uv.lock skips Poetry optional entries."""
+    manifest = (
+        "[tool.poetry.dependencies]\n"
+        'python = "^3.10"\n'
+        'extra = { version = "^1.0", optional = true }\n'
+    )
+    for sub in ("missing", "stale", "ok", "uv"):
+        (tmp_path / sub).mkdir()
+    (missing,) = _drift(tmp_path / "missing", manifest, _uv_lock(("other", "1.0.0")), "poetry.lock")
+    assert missing.rule == "dep-pypi-unlocked.extra"
+
+    (stale,) = _drift(tmp_path / "stale", manifest, _uv_lock(("extra", "2.0.0")), "poetry.lock")
+    assert stale.rule == "dep-pypi-lock-mismatch.extra"
+
+    assert _drift(tmp_path / "ok", manifest, _uv_lock(("extra", "1.2.3")), "poetry.lock") == []
+    assert _drift(tmp_path / "uv", manifest, _uv_lock(("other", "1.0.0")), "uv.lock") == []
+
+    # Dual lockfiles: PEP 621 required dep, mixed list-of-tables, and non-bool
+    # optional="false" remain checked against uv.lock as well as poetry.lock.
+    dual = tmp_path / "dual"
+    dual.mkdir()
+    dual_manifest = (
+        '[project]\nname = "app"\nversion = "0.1.0"\n'
+        'dependencies = ["req>=1.0"]\n\n'
+        "[tool.poetry.dependencies]\n"
+        'python = "^3.10"\n'
+        'req = { version = "^1.0", optional = true }\n'
+        'mixed = [{ version = "^1.0", optional = true }, { version = "^2.0" }]\n'
+        'strbool = { version = "^1.0", optional = "false" }\n'
+        'opt = { version = "^1.0", optional = true }\n'
+    )
+    (dual / "pyproject.toml").write_text(dual_manifest)
+    (dual / "poetry.lock").write_text(
+        _uv_lock(("req", "1.1.0"), ("mixed", "1.1.0"), ("strbool", "1.1.0"), ("opt", "1.1.0"))
+    )
+    (dual / "uv.lock").write_text(_uv_lock(("other", "1.0.0")))
+    from rowan2.deps import _lock_drift
+    from rowan2.sca import SCAPass
+
+    dual_found = _lock_drift(
+        SCAPass(scan_root=dual), dual, ["pyproject.toml", "poetry.lock", "uv.lock"]
+    )
+    assert sorted(f.rule for f in dual_found) == [
+        "dep-pypi-unlocked.mixed",
+        "dep-pypi-unlocked.req",
+        "dep-pypi-unlocked.strbool",
+    ]
 
 
 def test_a_drift_finding_id_does_not_depend_on_its_line(tmp_path, osv):
@@ -965,14 +1016,14 @@ def test_an_advisory_newer_than_the_pack_says_so(tmp_path, osv, published, said)
 
 
 def _unmodelled_repo(root):
-    """sanic is the one third-party package no spec models: fastapi and aiohttp are,
+    """pyramid is the one third-party package no spec models: fastapi and aiohttp are,
     os is the standard library, typing_extensions is allow-listed, and app.helpers and
     the relative import are the repo's own."""
     (root / "app").mkdir()
     (root / "app" / "__init__.py").write_text("")
-    (root / "app" / "helpers.py").write_text("import os\nimport sanic\n")
+    (root / "app" / "helpers.py").write_text("import os\nimport pyramid\n")
     (root / "app" / "main.py").write_text(
-        "import aiohttp\nfrom fastapi import FastAPI\nfrom sanic import Sanic\n"
+        "import aiohttp\nfrom fastapi import FastAPI\nfrom pyramid.config import Configurator\n"
         "from typing_extensions import Self\nfrom app import helpers\nfrom . import helpers\n"
         "import tool\n"
     )
@@ -982,16 +1033,16 @@ def _unmodelled_repo(root):
 def test_unmodelled_packages_lists_third_party_imports_no_spec_names(tmp_path):
     _unmodelled_repo(tmp_path)
     files = ["app/__init__.py", "app/helpers.py", "app/main.py", "tool.py"]
-    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 2}
+    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"pyramid": 2}
 
 
 def test_unmodelled_packages_scan_root_that_is_a_package(tmp_path):
     # The scan root's own __init__.py does not make its modules third-party.
     (tmp_path / "__init__.py").write_text("")
     (tmp_path / "helper.py").write_text("x = 1\n")
-    (tmp_path / "main.py").write_text("import helper\nimport sanic\n")
+    (tmp_path / "main.py").write_text("import helper\nimport pyramid\n")
     files = ["__init__.py", "helper.py", "main.py"]
-    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"sanic": 1}
+    assert deps.unmodelled_packages(tmp_path, files, load_rules()) == {"pyramid": 1}
 
 
 # A made-up Go advisory: OSV's Go records name the vulnerable functions per package.

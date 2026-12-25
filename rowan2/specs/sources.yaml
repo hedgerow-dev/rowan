@@ -27,6 +27,121 @@ sources:
         - pattern: uuid.uuid3(...)
         - pattern: uuid.uuid5(...)
 
+  - id: py-unkeyed-hash-derivation
+    kind: weak_random
+    language: python
+    reason: >
+      An unkeyed hash over deterministic inputs (such as username, email or
+      timestamp) produces a predictable secret, whereas hashing a CSPRNG output
+      (secrets, os.urandom, uuid.uuid4, random.SystemRandom) is standard token
+      storage. Reassigning the variable after the CSPRNG call cancels the
+      exemption.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: hashlib.$H($DATA, ...)
+            - metavariable-regex:
+                metavariable: $H
+                regex: ^(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|blake2b|blake2s)$
+            - pattern-not: hashlib.$H(<... secrets.$S(...) ...>, ...)
+            - pattern-not: hashlib.$H(<... os.urandom(...) ...>, ...)
+            - pattern-not: hashlib.$H(<... uuid.uuid4(...) ...>, ...)
+            - pattern-not: hashlib.$H(<... random.SystemRandom(...) ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... secrets.$S(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... secrets.$S(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.$H(<... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... os.urandom(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... os.urandom(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.$H(<... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... uuid.uuid4(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... uuid.uuid4(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.$H(<... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... random.SystemRandom(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... random.SystemRandom(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.$H(<... $RAW ...>, ...)
+        - patterns:
+            - pattern: hashlib.new($ALG, $DATA, ...)
+            - pattern-not: hashlib.new($ALG, <... secrets.$S(...) ...>, ...)
+            - pattern-not: hashlib.new($ALG, <... os.urandom(...) ...>, ...)
+            - pattern-not: hashlib.new($ALG, <... uuid.uuid4(...) ...>, ...)
+            - pattern-not: hashlib.new($ALG, <... random.SystemRandom(...) ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... secrets.$S(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... secrets.$S(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.new($ALG, <... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... os.urandom(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... os.urandom(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.new($ALG, <... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... uuid.uuid4(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... uuid.uuid4(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.new($ALG, <... $RAW ...>, ...)
+            - pattern-not-inside:
+                patterns:
+                  - pattern-inside: |
+                      $RAW = <... random.SystemRandom(...) ...>
+                      ...
+                  - pattern-not-inside: |
+                      $RAW = <... random.SystemRandom(...) ...>
+                      ...
+                      $RAW = $OTHER
+                      ...
+                  - pattern: hashlib.new($ALG, <... $RAW ...>, ...)
+
   - id: py-broad-exception
     kind: exception
     language: python
@@ -218,6 +333,9 @@ sources:
                     @$APP.api_route(...)
                     async def $HANDLER(..., $PARAM: bytes, ...):
                       ...
+            - metavariable-regex:
+                metavariable: $APP
+                regex: ^(?!litestar$)
             - pattern: $PARAM
         - patterns:
             - pattern-either:
@@ -380,6 +498,9 @@ sources:
                 @$APP.api_route(...)
                 async def $HANDLER(..., $PARAM: Annotated[$X, Security(...)], ...):
                   ...
+            - metavariable-regex:
+                metavariable: $APP
+                regex: ^(?!litestar$)
             - pattern: $PARAM
 
   - id: py-starlette-request
@@ -631,21 +752,268 @@ sources:
     kind: llm_output
     language: python
     reason: >
-      LangChain chat models and chains return the model's reply from invoke
-      and ainvoke. The receiver name must look like a model or chain, because
-      boto3's Lambda client also has an `.invoke`.
+      LangChain and LangGraph chat models, chains and runnables return the
+      model's reply from invoke and ainvoke. Receivers constructed from a known
+      LangChain/LangGraph class or an LCEL pipe expression (in a file that
+      imports LangChain/LangGraph model, prompt, runnable, parser or chain
+      modules) match under any name; otherwise the receiver name must end in a
+      model word (excluding boto3 Lambda clients) so model_registry,
+      chat_client, self.agent_queue and model_lambda do not match.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern-inside: |
+                        $LLM = $CTOR(...)
+                        ...
+                    - pattern-either:
+                        - pattern: $LLM.invoke(...)
+                        - pattern: $LLM.ainvoke(...)
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            class $CLASS(...):
+                              ...
+                              def $INIT(...):
+                                ...
+                                self.$ATTR = $CTOR(...)
+                        - pattern-inside: |
+                            class $CLASS(...):
+                              ...
+                              $ATTR = $CTOR(...)
+                    - pattern-either:
+                        - pattern: self.$ATTR.invoke(...)
+                        - pattern: self.$ATTR.ainvoke(...)
+                - pattern: $CTOR(...).invoke(...)
+                - pattern: $CTOR(...).ainvoke(...)
+            - metavariable-pattern:
+                metavariable: $CTOR
+                pattern-either:
+                  - pattern: langchain_openai.$C
+                  - pattern: langchain_anthropic.$C
+                  - pattern: langchain_google_genai.$C
+                  - pattern: langchain_google_vertexai.$C
+                  - pattern: langchain_ollama.$C
+                  - pattern: langchain_aws.$C
+                  - pattern: langchain_groq.$C
+                  - pattern: langchain_mistralai.$C
+                  - pattern: langchain_cohere.$C
+                  - pattern: langchain_fireworks.$C
+                  - pattern: langchain_together.$C
+                  - pattern: langchain_deepseek.$C
+                  - pattern: langchain_huggingface.$C
+                  - pattern: langchain_community.chat_models.$C
+                  - pattern: langchain_community.llms.$C
+                  - pattern: langchain.chat_models.$C
+                  - pattern: langchain.chat_models.init_chat_model
+                  - pattern: langchain.agents.$C
+                  - pattern: langchain.chains.$C
+                  - pattern: langchain_core.runnables.$C
+                  - pattern: langgraph.prebuilt.$C
+                  - pattern: langgraph.graph.$C
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            import $PKG
+                            ...
+                        - pattern-inside: |
+                            from $PKG import $IMP
+                            ...
+                        - pattern-inside: |
+                            from $PKG.$SUB import $IMP
+                            ...
+                        - pattern-inside: |
+                            from $PKG.$SUB.$SUB2 import $IMP
+                            ...
+                    - metavariable-regex:
+                        metavariable: $PKG
+                        regex: ^(?:langchain_(?:openai|anthropic|google_genai|google_vertexai|ollama|aws|groq|mistralai|cohere|fireworks|together|deepseek|huggingface|community)|langchain|langgraph)$
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            from langchain_core.$LCSUB import $IMP
+                            ...
+                        - pattern-inside: |
+                            from langchain_core.$LCSUB.$SUB2 import $IMP
+                            ...
+                    - metavariable-regex:
+                        metavariable: $LCSUB
+                        regex: ^(?:prompts|runnables|output_parsers|language_models)$
+            - pattern-either:
+                - patterns:
+                    - pattern-inside: |
+                        $LLM = $A | $B
+                        ...
+                    - pattern-either:
+                        - pattern: $LLM.invoke(...)
+                        - pattern: $LLM.ainvoke(...)
+                - patterns:
+                    - pattern-inside: |
+                        class $CLASS(...):
+                          ...
+                          def __init__(...):
+                            ...
+                            self.$ATTR = $A | $B
+                    - pattern-either:
+                        - pattern: self.$ATTR.invoke(...)
+                        - pattern: self.$ATTR.ainvoke(...)
+                - pattern: ($A | $B).invoke(...)
+                - pattern: ($A | $B).ainvoke(...)
+        - patterns:
+            - pattern-either:
+                - pattern: $LLM.invoke(...)
+                - pattern: $LLM.ainvoke(...)
+            # End-anchored so names like model_registry, chat_client, agent_queue
+            # and model_lambda do not match, while self.llm, qa_chain and
+            # notesAgent still do.
+            - metavariable-regex:
+                metavariable: $LLM
+                regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:llm|model|chat|chain|agent|gpt|claude))|.*[a-z0-9](?:Agent|Chain|Chat|Claude|GPT|Gpt|LLM|Llm|Model))$
+            - pattern-not-inside: |
+                $LLM = boto3.client("lambda", ...)
+                ...
+            - pattern-not-inside: |
+                $LLM = boto3.client(..., service_name="lambda", ...)
+                ...
+            - pattern-not-inside: |
+                $LLM = $SESS.client("lambda", ...)
+                ...
+            - pattern-not-inside: |
+                $LLM = $SESS.client(..., service_name="lambda", ...)
+                ...
+            - pattern-not-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $LLM = boto3.client("lambda", ...)
+            - pattern-not-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $LLM = boto3.client(..., service_name="lambda", ...)
+            - pattern-not-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $LLM = $SESS.client("lambda", ...)
+            - pattern-not-inside: |
+                class $CLASS(...):
+                  ...
+                  def $INIT(...):
+                    ...
+                    $LLM = $SESS.client(..., service_name="lambda", ...)
+
+  - id: py-python-multipart-on-file
+    kind: http_input
+    language: python
+    reason: >
+      python-multipart's create_form_parser, parse_form and FormParser pass a
+      File object to the on_file callback whose file_name and field_name come
+      from the client's multipart Content-Disposition header.
     opengrep:
       patterns:
         - pattern-either:
-            - pattern: $LLM.invoke(...)
-            - pattern: $LLM.ainvoke(...)
-        # Opengrep matches a metavariable-regex from the start of the text, so a bare
-        # word list only fits a receiver that begins with the word. The word must start
-        # a name part: the very start, after punctuation (self.llm, qa_chain), or a
-        # camelCase hump (notesAgent).
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $M.$FN(..., on_file=$CB, ...)
+                        ...
+                    - pattern-inside: |
+                        def $CB($FILE, ...):
+                          ...
+                        ...
+                        $M.$FN(..., on_file=$CB, ...)
+                    - pattern-inside: |
+                        async def $CB($FILE, ...):
+                          ...
+                        ...
+                        $M.$FN(..., on_file=$CB, ...)
+                - metavariable-regex:
+                    metavariable: $FN
+                    regex: ^(?:create_form_parser|parse_form|FormParser)$
+            - pattern-inside: |
+                $M.create_form_parser($H, $OF, $CB, ...)
+                ...
+            - pattern-inside: |
+                $M.parse_form($H, $IN, $OF, $CB, ...)
+                ...
+            - pattern-inside: |
+                $M.FormParser($CT, $OF, $CB, ...)
+                ...
+            - pattern-inside: |
+                def $CB($FILE, ...):
+                  ...
+                ...
+                $M.create_form_parser($H, $OF, $CB, ...)
+            - pattern-inside: |
+                def $CB($FILE, ...):
+                  ...
+                ...
+                $M.parse_form($H, $IN, $OF, $CB, ...)
+            - pattern-inside: |
+                def $CB($FILE, ...):
+                  ...
+                ...
+                $M.FormParser($CT, $OF, $CB, ...)
+            - pattern-inside: |
+                async def $CB($FILE, ...):
+                  ...
+                ...
+                $M.create_form_parser($H, $OF, $CB, ...)
+            - pattern-inside: |
+                async def $CB($FILE, ...):
+                  ...
+                ...
+                $M.parse_form($H, $IN, $OF, $CB, ...)
+            - pattern-inside: |
+                async def $CB($FILE, ...):
+                  ...
+                ...
+                $M.FormParser($CT, $OF, $CB, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        class $CLS(...):
+                          ...
+                          def $CB(self, $FILE, ...):
+                            ...
+                          ...
+                          $M.$FN(..., on_file=self.$CB, ...)
+                    - pattern-inside: |
+                        class $CLS(...):
+                          ...
+                          async def $CB(self, $FILE, ...):
+                            ...
+                          ...
+                          $M.$FN(..., on_file=self.$CB, ...)
+                - metavariable-regex:
+                    metavariable: $FN
+                    regex: ^(?:create_form_parser|parse_form|FormParser)$
         - metavariable-regex:
-            metavariable: $LLM
-            regex: ^(?:(?i:(?:.*[^a-z0-9])?(?:llm|model|chat|chain|agent|gpt|claude))|.*[a-z0-9](?:Agent|Chain|Chat|Claude|GPT|Gpt|LLM|Llm|Model))
+            metavariable: $M
+            regex: ^(?:multipart|python_multipart)(?:\.multipart)?$
+        - pattern-either:
+            - pattern-inside: |
+                def $CB($FILE, ...):
+                  ...
+            - pattern-inside: |
+                async def $CB($FILE, ...):
+                  ...
+            - pattern-inside: |
+                def $CB(self, $FILE, ...):
+                  ...
+            - pattern-inside: |
+                async def $CB(self, $FILE, ...):
+                  ...
+        - pattern-either:
+            - pattern: $FILE.file_name
+            - pattern: $FILE.field_name
 
   - id: py-flask-request-body
     kind: http_input
@@ -2919,3 +3287,381 @@ sources:
                 - pattern: $REQ.headers
                 - pattern: $REQ.META
                 - pattern: $REQ.COOKIES
+
+  - id: py-aiohttp-web-request
+    kind: http_input
+    language: python
+    reason: >
+      aiohttp.web request handlers receive a Request (or BaseRequest) carrying
+      query parameters, match_info, headers, cookies, and awaited body readers
+      (json, post, text, read, multipart, content.read). Class-based views
+      subclass aiohttp.web.View and read self.request. Patterns require an
+      aiohttp.web type annotation, aiohttp.web.View base class, or a handler
+      decorated by a local aiohttp.web.RouteTableDef, so aiohttp.ClientSession
+      and unrelated Request types do not match.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: aiohttp.web.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: aiohttp.web.Request, ...):
+                      ...
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: aiohttp.web.BaseRequest, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: aiohttp.web.BaseRequest, ...):
+                      ...
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: aiohttp.web_request.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: aiohttp.web_request.Request, ...):
+                      ...
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: aiohttp.web_request.BaseRequest, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: aiohttp.web_request.BaseRequest, ...):
+                      ...
+            - pattern-either:
+                - pattern: $REQ.query
+                - pattern: $REQ.rel_url.query
+                - pattern: $REQ.match_info
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.json(...)
+                - pattern: $REQ.post()
+                - pattern: $REQ.text()
+                - pattern: $REQ.read()
+                - pattern: $REQ.multipart()
+                - pattern: $REQ.content.read(...)
+        - patterns:
+            - pattern-inside: |
+                class $CLS(..., aiohttp.web.View, ...):
+                  ...
+            - pattern-either:
+                - pattern: self.request.query
+                - pattern: self.request.rel_url.query
+                - pattern: self.request.match_info
+                - pattern: self.request.headers
+                - pattern: self.request.cookies
+                - pattern: self.request.json(...)
+                - pattern: self.request.post()
+                - pattern: self.request.text()
+                - pattern: self.request.read()
+                - pattern: self.request.multipart()
+                - pattern: self.request.content.read(...)
+        - patterns:
+            - pattern-inside: |
+                $ROUTES = aiohttp.web.RouteTableDef()
+                ...
+            - pattern-either:
+                - pattern-inside: |
+                    @$ROUTES.$METHOD(...)
+                    async def $FUNC($REQ, ...):
+                      ...
+                - pattern-inside: |
+                    @$ROUTES.$METHOD(...)
+                    def $FUNC($REQ, ...):
+                      ...
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|route)$
+            - metavariable-regex:
+                metavariable: $REQ
+                regex: ^(?!self$|cls$)[A-Za-z_]\w*$
+            - pattern-either:
+                - pattern: $REQ.query
+                - pattern: $REQ.rel_url.query
+                - pattern: $REQ.match_info
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.json(...)
+                - pattern: $REQ.post()
+                - pattern: $REQ.text()
+                - pattern: $REQ.read()
+                - pattern: $REQ.multipart()
+                - pattern: $REQ.content.read(...)
+
+  - id: py-tornado-request-handler
+    kind: http_input
+    language: python
+    reason: >
+      Tornado web handlers subclass tornado.web.RequestHandler and read input
+      through self.get_argument*, self.get_cookie, self.request.*, and
+      self.path_args / self.path_kwargs. Constraining to the RequestHandler
+      base class keeps unrelated RequestHandler classes out.
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            class $CLS(..., tornado.web.RequestHandler, ...):
+              ...
+        - pattern-either:
+            - pattern: self.get_argument(...)
+            - pattern: self.get_arguments(...)
+            - pattern: self.get_query_argument(...)
+            - pattern: self.get_query_arguments(...)
+            - pattern: self.get_body_argument(...)
+            - pattern: self.get_body_arguments(...)
+            - pattern: self.get_cookie(...)
+            - pattern: self.request.body
+            - pattern: self.request.arguments
+            - pattern: self.request.query_arguments
+            - pattern: self.request.body_arguments
+            - pattern: self.request.headers
+            - pattern: self.request.cookies
+            - pattern: self.request.files
+            - pattern: self.request.query
+            - pattern: self.request.uri
+            - pattern: self.path_args
+            - pattern: self.path_kwargs
+
+  - id: py-sanic-request
+    kind: http_input
+    language: python
+    reason: >
+      Sanic handlers receive a Request carrying args, form, json, body, files,
+      headers, cookies, query_args, query_string, and match_info. Patterns
+      require a sanic.Request annotation, a handler decorated by a local
+      sanic.Sanic or sanic.Blueprint instance, or a sanic.views.HTTPMethodView
+      subclass method.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: sanic.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: sanic.Request, ...):
+                      ...
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: sanic.request.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: sanic.request.Request, ...):
+                      ...
+            - pattern-either:
+                - pattern: $REQ.args
+                - pattern: $REQ.form
+                - pattern: $REQ.json
+                - pattern: $REQ.body
+                - pattern: $REQ.files
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.query_args
+                - pattern: $REQ.query_string
+                - pattern: $REQ.match_info
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    $APP = sanic.Sanic(...)
+                    ...
+                - pattern-inside: |
+                    $APP = sanic.Blueprint(...)
+                    ...
+            - pattern-either:
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    async def $FUNC($REQ, ...):
+                      ...
+                - pattern-inside: |
+                    @$APP.$METHOD(...)
+                    def $FUNC($REQ, ...):
+                      ...
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|route)$
+            - metavariable-regex:
+                metavariable: $REQ
+                regex: ^(?!self$|cls$)[A-Za-z_]\w*$
+            - pattern-either:
+                - pattern: $REQ.args
+                - pattern: $REQ.form
+                - pattern: $REQ.json
+                - pattern: $REQ.body
+                - pattern: $REQ.files
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.query_args
+                - pattern: $REQ.query_string
+                - pattern: $REQ.match_info
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    class $CLS(..., sanic.views.HTTPMethodView, ...):
+                      ...
+                      def $METHOD(self, $REQ, ...):
+                        ...
+                - pattern-inside: |
+                    class $CLS(..., sanic.views.HTTPMethodView, ...):
+                      ...
+                      async def $METHOD(self, $REQ, ...):
+                        ...
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|head|options)$
+            - pattern-either:
+                - pattern: $REQ.args
+                - pattern: $REQ.form
+                - pattern: $REQ.json
+                - pattern: $REQ.body
+                - pattern: $REQ.files
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.query_args
+                - pattern: $REQ.query_string
+                - pattern: $REQ.match_info
+
+  - id: py-bottle-request
+    kind: http_input
+    language: python
+    reason: >
+      Bottle exposes the active request through the module-level bottle.request
+      proxy. Import-qualified like py-flask-request so unrelated request
+      variables do not match.
+    opengrep:
+      pattern-either:
+        - pattern: bottle.request.query
+        - pattern: bottle.request.forms
+        - pattern: bottle.request.params
+        - pattern: bottle.request.json
+        - pattern: bottle.request.body
+        - pattern: bottle.request.files
+        - pattern: bottle.request.headers
+        - pattern: bottle.request.cookies
+        - pattern: bottle.request.GET
+        - pattern: bottle.request.POST
+
+  - id: py-litestar-request
+    kind: http_input
+    language: python
+    reason: >
+      Litestar route handlers receive a litestar.Request object or typed string
+      and bytes path/query parameters on @litestar.get/post/put/patch/delete/route
+      handlers. Constraining to litestar.Request or the litestar decorator keeps
+      unrelated handlers out.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: litestar.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: litestar.Request, ...):
+                      ...
+                - pattern-inside: |
+                    def $FUNC(..., $REQ: litestar.connection.Request, ...):
+                      ...
+                - pattern-inside: |
+                    async def $FUNC(..., $REQ: litestar.connection.Request, ...):
+                      ...
+            - pattern-either:
+                - pattern: $REQ.query_params
+                - pattern: $REQ.path_params
+                - pattern: $REQ.headers
+                - pattern: $REQ.cookies
+                - pattern: $REQ.json()
+                - pattern: $REQ.form()
+                - pattern: $REQ.body()
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    @litestar.$METHOD(...)
+                    def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @litestar.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: str, ...):
+                      ...
+                - pattern-inside: |
+                    @litestar.$METHOD(...)
+                    def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - pattern-inside: |
+                    @litestar.$METHOD(...)
+                    async def $HANDLER(..., $PARAM: bytes, ...):
+                      ...
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            @litestar.$METHOD(...)
+                            def $HANDLER(..., $PARAM: $TYPE, ...):
+                              ...
+                        - pattern-inside: |
+                            @litestar.$METHOD(...)
+                            async def $HANDLER(..., $PARAM: $TYPE, ...):
+                              ...
+                    - metavariable-pattern:
+                        metavariable: $TYPE
+                        patterns:
+                          - pattern-either:
+                              - pattern: Optional[$T]
+                              - pattern: Union[$T, None]
+                              - pattern: Union[None, $T]
+                              - pattern: $T | None
+                              - pattern: None | $T
+                              - pattern: list[$T]
+                              - pattern: List[$T]
+                          - metavariable-regex:
+                              metavariable: $T
+                              regex: ^(str|bytes)$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|route)$
+            - pattern-not-inside:
+                patterns:
+                  - pattern-either:
+                      - pattern-inside: |
+                          @litestar.$METHOD(..., dependencies={..., $KEY: $V, ...}, ...)
+                          def $HANDLER(..., $PARAM: $DT, ...):
+                            ...
+                      - pattern-inside: |
+                          @litestar.$METHOD(..., dependencies={..., $KEY: $V, ...}, ...)
+                          async def $HANDLER(..., $PARAM: $DT, ...):
+                            ...
+                  - metavariable-comparison:
+                      comparison: str($KEY) == str($PARAM)
+                  - pattern: $PARAM
+            - pattern: $PARAM
+
+  - id: py-falcon-request
+    kind: http_input
+    language: python
+    reason: >
+      Falcon WSGI and ASGI responders receive a falcon.Request or
+      falcon.asgi.Request carrying params, media, headers, cookies, streams,
+      and query_string. Annotation-constrained so unrelated Request types do
+      not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                def $FUNC(..., $REQ: falcon.Request, ...):
+                  ...
+            - pattern-inside: |
+                async def $FUNC(..., $REQ: falcon.Request, ...):
+                  ...
+            - pattern-inside: |
+                def $FUNC(..., $REQ: falcon.asgi.Request, ...):
+                  ...
+            - pattern-inside: |
+                async def $FUNC(..., $REQ: falcon.asgi.Request, ...):
+                  ...
+        - pattern-either:
+            - pattern: $REQ.params
+            - pattern: $REQ.get_param(...)
+            - pattern: $REQ.get_param_as_list(...)
+            - pattern: $REQ.media
+            - pattern: $REQ.get_media(...)
+            - pattern: $REQ.headers
+            - pattern: $REQ.get_header(...)
+            - pattern: $REQ.cookies
+            - pattern: $REQ.bounded_stream
+            - pattern: $REQ.stream
+            - pattern: $REQ.query_string

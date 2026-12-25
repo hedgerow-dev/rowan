@@ -626,6 +626,8 @@ DRF_VIEWS = frozenset(
         "DestroyAPIView", "RetrieveModelMixin", "UpdateModelMixin", "DestroyModelMixin",
     ]
 )  # fmt: skip
+DRF_LIST_VIEWS = frozenset(["ListAPIView", "ListCreateAPIView"])
+DJANGO_LIST = DRF_LIST_VIEWS | {"ListView"}
 DJANGO_SINGLE = DRF_VIEWS | {"DetailView", "UpdateView", "DeleteView"}
 DJANGO_LOGIN = frozenset(["LoginRequiredMixin"])
 DJANGO_GATES = frozenset(["PermissionRequiredMixin", "UserPassesTestMixin"])
@@ -799,6 +801,7 @@ def scan_py(root: Path) -> list[Finding]:
     repo.models = _py_owned(repo.model_info)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
+    collection_seen: set[tuple[str, int]] = set()
     app_roots = {k for k, r in repo.routers.items() if r.is_app}
     apps_by_kind: dict[str, list[tuple[str, str]]] = {}
     for k in app_roots:
@@ -839,9 +842,21 @@ def scan_py(root: Path) -> list[Finding]:
                 if (f.sink.file, f.sink.line) not in idor_seen:
                     idor_seen.add((f.sink.file, f.sink.line))
                     findings.append(f)
+            for f in _py_collection_reads(
+                repo, rel, fn, deco, method, prefix + path, deps + extra, idor_seen
+            ):
+                pos = (f.sink.file, f.sink.line)
+                if pos not in idor_seen and pos not in collection_seen:
+                    collection_seen.add(pos)
+                    findings.append(f)
     for f in _py_django_class_views(repo):
-        if (f.sink.file, f.sink.line) not in idor_seen:
-            idor_seen.add((f.sink.file, f.sink.line))
+        pos = (f.sink.file, f.sink.line)
+        if f.rule == COLLECTION_RULE:
+            if pos not in idor_seen and pos not in collection_seen:
+                collection_seen.add(pos)
+                findings.append(f)
+        elif pos not in idor_seen:
+            idor_seen.add(pos)
             findings.append(f)
     # A handler is open only if every place it is mounted leaves it open within its app.
     open_seen: set[tuple[str, int]] = set()
@@ -2602,6 +2617,30 @@ def _py_field_default(value):
 
 
 IDOR_RULE = "py-object-without-owner-check"
+COLLECTION_RULE = "py-collection-without-owner-filter"
+_SQL_AGGREGATE = re.compile(
+    r"(?i)^\s*SELECT\s+(?:DISTINCT\s+)?(?:COUNT|SUM|AVG|MIN|MAX)\s*\(|^\s*SELECT\s+EXISTS\s*\("
+)
+COLLECTION_TERMINALS = frozenset(
+    ["all", "fetchall", "fetchmany", "scalars", "values", "values_list"]
+)
+DJANGO_COLLECTION_METHODS = frozenset(
+    ["all", "filter", "exclude", "order_by", "values", "values_list"]
+)
+SINGLE_OR_MUTATION_CALLS = frozenset(
+    [
+        "get", "get_or_404", "first", "first_or_404", "one", "one_or_none",
+        "scalar", "scalar_one", "scalar_one_or_none", "get_one", "get_object_or_404",
+        "fetchone", "count", "exists", "delete", "update", "bulk_update", "bulk_delete",
+        "insert", "create", "add", "add_all", "merge",
+    ]
+)  # fmt: skip
+QUERY_CHAIN_METHODS = frozenset(
+    [
+        "filter", "filter_by", "where", "exclude", "order_by", "limit", "offset",
+        "options", "join", "outerjoin", "distinct",
+    ]
+)  # fmt: skip
 # A request value picks a record when it is a path variable or a parameter named for an id.
 ID_NAME = re.compile(r"^(id|pk|uuid|key|slug)$|_(id|uuid|key|pk)$")
 BODY_ID_KEY = re.compile(
@@ -2628,6 +2667,11 @@ LOOKUPS = frozenset(
         "get_object_or_404", "fetchone", "fetchall", "fetchmany",
     ]
 )  # fmt: skip
+_NON_PRINCIPAL_CALLS = (
+    LOOKUPS
+    | COLLECTION_TERMINALS
+    | frozenset(["get", "args", "form", "json", "get_json", "execute", "exec"])
+)
 # A raw SQL read fixed to public rows (`AND state = 'released'`, `AND is_public = 1`):
 # like a model without an owner, a published record is not another user's.
 PUBLIC_ROWS = re.compile(
@@ -2655,34 +2699,52 @@ class _Lookup:
     file: str
     line: int
     snippet: str
+    origin_line: int | None = None
 
 
-def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Finding]:
-    """The record lookups of one route that a request value keys and that the caller's
-    identity never scopes (docs/v2/idor.md)."""
+def _py_route_auth_state(
+    repo: _PyRepo, rel, fn, deco, ctx_deps, *, django_user_only: bool = False
+) -> tuple[bool, set[str], list]:
+    """Return `(is_login_only, principals, non_dep_params)` for a route handler."""
     deps = ctx_deps + [(rel, d) for d in _py_dep_list(deco)] + _py_param_deps(repo, rel, fn)
     deps += [
         (rel, d) for d in fn.decorator_list if d is not deco and _py_route(repo, rel, d) is None
     ]
     gated, login = _py_follow(repo, deps, 0, set())
     if gated or login is None or _py_calls_gate(repo, rel, fn, 0, set(), roles_only=True):
-        return []
-    # FastAPI writes `{name:converter}`, Flask `<converter:name>`.
-    variables = {v.split(":")[0] for v in re.findall(r"\{([^}]+)\}", path)}
-    variables |= {v.split(":")[-1] for v in re.findall(r"<([^>]+)>", path)}
-    ids, principals = set(), set(FLASK_PRINCIPALS)
+        return False, set(), []
+    principals = set(FLASK_PRINCIPALS)
     params = _py_params(fn)
     if _py_name(deco.func) in DJANGO_ROUTES and params:
-        # A Django view's request carries the caller: what a helper makes of it is theirs.
-        principals.add(params[0][0].arg)
-    model_params: set[str] = set()
+        # For IDOR, the full request carries the caller; for collection reads, only
+        # request.user is the caller so request.GET/POST never act as principals.
+        req_arg = params[0][0].arg
+        principals.add(f"{req_arg}.user" if django_user_only else req_arg)
+    non_dep_params = []
     for arg, default in params:
         dep = _py_depends(default) if default is not None else None
         ann_deps = _py_annotation_deps(repo, rel, arg.annotation)
         if dep is not None or ann_deps:
             if _py_follow(repo, [(rel, dep)] if dep is not None else ann_deps, 0, set())[1]:
                 principals.add(arg.arg)
-        elif arg.arg in variables or ID_NAME.search(arg.arg):
+        else:
+            non_dep_params.append((arg, default))
+    return True, principals, non_dep_params
+
+
+def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Finding]:
+    """The record lookups of one route that a request value keys and that the caller's
+    identity never scopes (docs/v2/idor.md)."""
+    login_only, principals, non_dep_params = _py_route_auth_state(repo, rel, fn, deco, ctx_deps)
+    if not login_only:
+        return []
+    # FastAPI writes `{name:converter}`, Flask `<converter:name>`.
+    variables = {v.split(":")[0] for v in re.findall(r"\{([^}]+)\}", path)}
+    variables |= {v.split(":")[-1] for v in re.findall(r"<([^>]+)>", path)}
+    ids = set()
+    model_params: set[str] = set()
+    for arg, _ in non_dep_params:
+        if arg.arg in variables or ID_NAME.search(arg.arg):
             ids.add(arg.arg)
         elif (
             arg.arg not in ("self", "cls", "db", "session", "conn", "request")
@@ -2721,17 +2783,25 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
     return [_idor_finding(source, look, message) for look in open_]
 
 
-def _idor_finding(source: FlowStep, look: _Lookup, message: str) -> Finding:
+def _owner_finding(
+    rule: str,
+    cwe: str,
+    source: FlowStep,
+    look: _Lookup,
+    message: str,
+    sink_note: str,
+    assumption_detail: str,
+) -> Finding:
     sink = FlowStep(
         file=look.file,
         line=look.line,
         snippet=look.snippet,
         kind=StepKind.sink,
-        note="record looked up by that value, with no owner filter or check",
+        note=sink_note,
     )
     return Finding(
-        rule=IDOR_RULE,
-        cwe="CWE-639",
+        rule=rule,
+        cwe=cwe,
         base_severity=Severity.high,
         evidence_tier=EvidenceTier.pattern_only,
         source_kind=SourceKind.http_input,
@@ -2741,21 +2811,887 @@ def _idor_finding(source: FlowStep, look: _Lookup, message: str) -> Finding:
                 kind="owner-check-not-found",
                 file=look.file,
                 line=look.line,
-                detail="no value of the logged-in user filters this lookup or is "
-                "compared with the record it returns; a check made elsewhere "
-                "(row policy, middleware, a call not followed) is not seen",
+                detail=assumption_detail,
             )
         ],
         message=message,
     )
 
 
+def _idor_finding(source: FlowStep, look: _Lookup, message: str) -> Finding:
+    return _owner_finding(
+        IDOR_RULE,
+        "CWE-639",
+        source,
+        look,
+        message,
+        "record looked up by that value, with no owner filter or check",
+        "no value of the logged-in user filters this lookup or is "
+        "compared with the record it returns; a check made elsewhere "
+        "(row policy, middleware, a call not followed) is not seen",
+    )
+
+
+def _collection_finding(source: FlowStep, look: _Lookup, message: str) -> Finding:
+    return _owner_finding(
+        COLLECTION_RULE,
+        "CWE-862",
+        source,
+        look,
+        message,
+        "collection read with no owner filter derived from the caller",
+        "no value of the logged-in user filters this collection read; "
+        "a check made elsewhere (row policy, middleware, a call not followed) is not seen",
+    )
+
+
+def _py_collection_reads(
+    repo: _PyRepo,
+    rel,
+    fn,
+    deco,
+    method,
+    path,
+    ctx_deps,
+    idor_seen: set[tuple[str, int]] = frozenset(),
+) -> list[Finding]:
+    """Collection/list reads of owned models returned by a login-only route with no
+    caller-derived filter."""
+    login_only, principals, _ = _py_route_auth_state(
+        repo, rel, fn, deco, ctx_deps, django_user_only=True
+    )
+    if not login_only:
+        return []
+    open_ = [
+        look
+        for look in _py_collection_lookups(repo, rel, fn, principals, 0)
+        if (look.file, look.line) not in idor_seen
+        and (look.origin_line is None or (look.file, look.origin_line) not in idor_seen)
+    ]
+    if not open_:
+        return []
+    source = FlowStep(
+        file=rel,
+        line=fn.lineno,
+        snippet=repo.lines[rel][fn.lineno - 1].strip(),
+        kind=StepKind.source,
+        note="login-only route returns rows of an owned model",
+    )
+    message = (
+        f"{method} {path}: any logged-in user can list another user's records. "
+        f"{fn.name} returns rows of an owned model without filtering by the caller."
+    )
+    return [_collection_finding(source, look, message) for look in open_]
+
+
+def _raw_sql_select_unscoped(repo: _PyRepo, sql_text: str) -> bool:
+    if not sql_text or PUBLIC_ROWS.search(sql_text) or _SQL_AGGREGATE.search(sql_text):
+        return False
+    selected = stores._sql_select(sql_text)
+    return selected is not None and selected[0] in repo.tables
+
+
+def _resolve_sql_arg(expr, sql_vars: dict[str, str]) -> str:
+    if isinstance(expr, ast.Name):
+        return sql_vars.get(expr.id, "")
+    return _py_str(expr)
+
+
+def _chain_root_info(expr) -> tuple[ast.AST, list[str]]:
+    """Return `(root_node, attr_names_from_root_to_outer)` for a call/attribute chain."""
+    attrs: list[str] = []
+    cur = expr
+    while True:
+        if isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute):
+                attrs.append(cur.func.attr)
+                cur = cur.func.value
+                continue
+            break
+        if isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+            continue
+        break
+    attrs.reverse()
+    return cur, attrs
+
+
+def _has_owned_model(repo: _PyRepo, node, models: frozenset) -> bool:
+    return any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node))
+
+
+def _is_django_objects_chain(expr, repo: _PyRepo, models: frozenset) -> bool:
+    root, attrs = _chain_root_info(expr)
+    return (
+        isinstance(root, ast.Name)
+        and root.id in repo.models | models
+        and bool(attrs)
+        and attrs[0] == "objects"
+    )
+
+
+def _is_orm_query_start(expr, repo: _PyRepo, models: frozenset) -> tuple[bool, bool]:
+    """Return `(is_query_start, is_django_qs)` for `db.query(M)...`, `self.db.query(M)...`,
+    `M.query...`, `M.objects...`, `select(M)...`, or `sa.select(M)...`."""
+    if not isinstance(expr, ast.Call | ast.Attribute):
+        return False, False
+    outer_name = _py_name(expr.func) if isinstance(expr, ast.Call) else expr.attr
+    if outer_name in SINGLE_OR_MUTATION_CALLS:
+        return False, False
+    root, attrs = _chain_root_info(expr)
+    if isinstance(root, ast.Name) and root.id in repo.models | models:
+        if attrs and attrs[0] == "objects":
+            return True, True
+        if outer_name in COLLECTION_TERMINALS:
+            return False, False
+        if attrs and attrs[0] == "query":
+            return True, False
+    if outer_name in COLLECTION_TERMINALS:
+        return False, False
+    if isinstance(root, ast.Call) and _py_name(root.func) == "select":
+        if _has_owned_model(repo, root, models):
+            return True, False
+    if isinstance(root, ast.Name) and "select" in attrs:
+        # Module-qualified `sa.select(Experiment).where(...)`.
+        cur = expr
+        while isinstance(cur, ast.Call):
+            if _py_name(cur.func) == "select" and _has_owned_model(repo, cur, models):
+                return True, False
+            cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+    if "query" in attrs and _has_owned_model(repo, expr, models):
+        cur = expr
+        while isinstance(cur, ast.Call | ast.Attribute):
+            if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                if cur.func.attr == "query" and _has_owned_model(repo, cur, models):
+                    return True, False
+                cur = cur.func.value
+            elif isinstance(cur, ast.Attribute):
+                if cur.attr == "query":
+                    return True, False
+                cur = cur.value
+            else:
+                break
+    return False, False
+
+
+def _is_query_refinement(
+    expr, query_vars: dict[str, tuple[int, bool, bool]]
+) -> tuple[str, bool] | None:
+    """If `expr` refines a tracked query variable (`q.filter(...)`), return `(var, is_django_qs)`."""
+    if not isinstance(expr, ast.Call):
+        return None
+    root, attrs = _chain_root_info(expr)
+    if not (isinstance(root, ast.Name) and root.id in query_vars and attrs):
+        return None
+    is_dj = query_vars[root.id][2]
+    if is_dj:
+        allowed = QUERY_CHAIN_METHODS | DJANGO_COLLECTION_METHODS
+        return (root.id, True) if all(a in allowed for a in attrs) else None
+    if all(a in QUERY_CHAIN_METHODS for a in attrs):
+        return root.id, False
+    return None
+
+
+def _is_ownership_filter_test(expr, principals: set[str]) -> bool:
+    """Whether `expr` enforces a caller-derived ownership condition on every path:
+    no top-level `or` arm that lacks a principal (e.g. `r.is_active or r.owner_id == user.id`)."""
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return all(_is_ownership_filter_test(v, principals) for v in expr.values)
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        return any(_is_ownership_filter_test(v, principals) for v in expr.values)
+    if isinstance(expr, ast.Compare):
+        return _uses(expr, principals)
+    if isinstance(expr, ast.Call):
+        return _uses(expr, principals)
+    return False
+
+
+def _is_ownership_guard_expr(expr, var: str, principals: set[str]) -> bool:
+    """Whether `expr` actually compares or checks `var` against caller identity,
+    rejecting bare truthiness (`if user and rows:`) or `if not rows or not user.is_active:`."""
+    others = principals - {var}
+    if isinstance(expr, ast.Compare):
+        return _uses(expr, {var}) and _uses(expr, others)
+    if isinstance(expr, ast.Call):
+        cname = _py_name(expr.func)
+        if PREDICATE & set(_words(cname)) or PRIV_CALL.search(cname):
+            return _uses(expr, {var}) and _uses(expr, others)
+        return False
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        return any(_is_ownership_guard_expr(v, var, principals) for v in expr.values)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return _is_ownership_guard_expr(expr.operand, var, principals)
+    return False
+
+
+def _is_simple_principal_expr(value, principals: set[str]) -> bool:
+    """Whether `value` derives a single caller-identity value (not a dict/list/comprehension/ifexp)."""
+    if isinstance(value, ast.Name):
+        return value.id in principals
+    if isinstance(value, ast.Attribute):
+        return _is_principal_node(value, principals) or _is_simple_principal_expr(
+            value.value, principals
+        )
+    if isinstance(value, ast.Subscript):
+        return _is_simple_principal_expr(value.value, principals)
+    if isinstance(value, ast.Call):
+        cname = _py_name(value.func)
+        if cname in _NON_PRINCIPAL_CALLS:
+            return False
+        if isinstance(value.func, ast.Attribute) and isinstance(value.func.value, ast.Name):
+            if value.func.value.id == "request" and cname != "user":
+                return False
+        all_inputs = list(value.args) + [k.value for k in value.keywords]
+        if isinstance(value.func, ast.Attribute) and _is_simple_principal_expr(
+            value.func.value, principals
+        ):
+            return not all_inputs or all(
+                _is_simple_principal_expr(a, principals) or isinstance(a, ast.Constant)
+                for a in all_inputs
+            )
+        return bool(all_inputs) and any(
+            _is_simple_principal_expr(a, principals) for a in all_inputs
+        )
+    return False
+
+
+def _filters_by_principal(expr, principals: set[str]) -> bool:
+    """Whether `expr` filters rows by a caller principal (comprehension `if` or `filter(...)`)."""
+    if isinstance(expr, ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp):
+        for gen in expr.generators:
+            if any(_is_ownership_filter_test(if_clause, principals) for if_clause in gen.ifs):
+                return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "filter"
+        and expr.args
+        and _uses(expr.args[0], principals)
+    ):
+        return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in ("list", "tuple", "set")
+        and expr.args
+    ):
+        return _filters_by_principal(expr.args[0], principals)
+    return False
+
+
+def _target_names(target) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Tuple | ast.List):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
+
+
+def _dedup_lookups(lookups: list[_Lookup]) -> list[_Lookup]:
+    seen: set[tuple[str, int]] = set()
+    out: list[_Lookup] = []
+    for look in lookups:
+        key = (look.file, look.line)
+        if key not in seen:
+            seen.add(key)
+            out.append(look)
+    return out
+
+
+def _always_in_branch(node, expr, parents: dict, related: set) -> bool:
+    """Like `_always`, but only treats an enclosing `if` as always-executed if its test
+    checks an ownership filter (not a user preference flag like `user.prefers_mine_only`)."""
+    for b in ast.walk(expr):
+        if isinstance(b, ast.BoolOp) and isinstance(b.op, ast.And):
+            if not all(_uses(v, related) for v in b.values):
+                return False
+    child, up = node, parents.get(id(node))
+    while up is not None:
+        if isinstance(up, ast.For | ast.AsyncFor) and child is not up.iter:
+            return False
+        if isinstance(up, ast.While) and child is not up.test:
+            return False
+        if isinstance(up, ast.If) and child is not up.test:
+            return False
+        child, up = up, parents.get(id(up))
+    return True
+
+
+@dataclass
+class _CollState:
+    sql_vars: dict[str, str]
+    # var -> (origin_line, is_scoped, is_django_qs)
+    query_vars: dict[str, tuple[int, bool, bool]]
+    # var -> (exec_line, is_scoped)
+    cursor_vars: dict[str, tuple[int, bool]]
+    row_vars: dict[str, list[_Lookup]]
+    principals: set[str]
+
+    def copy(self) -> _CollState:
+        return _CollState(
+            sql_vars=dict(self.sql_vars),
+            query_vars=dict(self.query_vars),
+            cursor_vars={k: v for k, v in self.cursor_vars.items()},
+            row_vars={k: list(v) for k, v in self.row_vars.items()},
+            principals=set(self.principals),
+        )
+
+    def invalidate(self, name: str) -> None:
+        self.sql_vars.pop(name, None)
+        self.query_vars.pop(name, None)
+        self.cursor_vars.pop(name, None)
+        self.row_vars.pop(name, None)
+        self.principals.discard(name)
+
+
+def _merge_coll_states(states: list[_CollState]) -> _CollState:
+    if not states:
+        return _CollState({}, {}, {}, {}, set())
+    if len(states) == 1:
+        return states[0].copy()
+    principals = set.intersection(*(s.principals for s in states))
+    sql_vars = {
+        k: v for k, v in states[0].sql_vars.items() if all(s.sql_vars.get(k) == v for s in states)
+    }
+    query_vars: dict[str, tuple[int, bool, bool]] = {}
+    for k in {k for s in states for k in s.query_vars}:
+        entries = [s.query_vars[k] for s in states if k in s.query_vars]
+        orig_line = entries[0][0]
+        is_scoped = len(entries) == len(states) and all(e[1] for e in entries)
+        is_dj = any(e[2] for e in entries)
+        query_vars[k] = (orig_line, is_scoped, is_dj)
+    cursor_vars: dict[str, tuple[int, bool]] = {}
+    for k in {k for s in states for k in s.cursor_vars}:
+        entries = [s.cursor_vars[k] for s in states if k in s.cursor_vars]
+        exec_line = entries[0][0]
+        is_scoped = len(entries) == len(states) and all(e[1] for e in entries)
+        cursor_vars[k] = (exec_line, is_scoped)
+    row_vars: dict[str, list[_Lookup]] = {}
+    for k in {k for s in states for k in s.row_vars}:
+        merged = _dedup_lookups([lk for s in states for lk in s.row_vars.get(k, ())])
+        if merged:
+            row_vars[k] = merged
+    return _CollState(sql_vars, query_vars, cursor_vars, row_vars, principals)
+
+
+def _py_collection_lookups(
+    repo: _PyRepo,
+    rel: str,
+    fn,
+    principals: set[str],
+    depth: int,
+    models: frozenset = frozenset(),
+) -> list[_Lookup]:
+    """Unscoped collection/list reads returned by `fn` (or helpers it calls)."""
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
+
+    def lookup(lineno: int, origin_line: int | None = None) -> _Lookup:
+        return _Lookup(rel, lineno, repo.lines[rel][lineno - 1].strip(), origin_line=origin_line)
+
+    def query_var_lookup(var: str, lineno: int, state: _CollState) -> list[_Lookup]:
+        orig_line, is_scoped, _ = state.query_vars[var]
+        return [] if is_scoped else [lookup(lineno, origin_line=orig_line)]
+
+    def collection_lookups_for(expr, state: _CollState) -> list[_Lookup]:
+        if not isinstance(expr, ast.Call):
+            return []
+        outer = _py_name(expr.func)
+        # 1. Helper call returning an unscoped collection.
+        if (
+            depth < MAX_HELPER_DEPTH
+            and outer not in COLLECTION_TERMINALS | SINGLE_OR_MUTATION_CALLS | {"execute", "exec"}
+        ):
+            found = _py_method_candidates(repo, rel, expr, fn, list(repo.iter_funcs(outer)))
+            if found:
+                got: list[_Lookup] = []
+                for f_rel, f in found:
+                    params = [a.arg for a, _ in _py_params(f)]
+                    if params[:1] in (["self"], ["cls"]) and isinstance(expr.func, ast.Attribute):
+                        params = params[1:]
+                    bound = {params[i]: a for i, a in enumerate(expr.args) if i < len(params)}
+                    bound |= {k.arg: k.value for k in expr.keywords if k.arg in params}
+                    f_principals = {
+                        p for p, a in bound.items() if _uses(a, state.principals)
+                    } | FLASK_PRINCIPALS
+                    f_models = frozenset(
+                        p
+                        for p, a in bound.items()
+                        if isinstance(a, ast.Name) and a.id in repo.models | models
+                    )
+                    inner = _py_collection_lookups(
+                        repo, f_rel, f, f_principals, depth + 1, f_models
+                    )
+                    if f_models and inner:
+                        got.append(lookup(expr.lineno))
+                    else:
+                        got.extend(inner)
+                if got:
+                    return _dedup_lookups(got)
+
+        if _uses(expr, state.principals):
+            return []
+
+        # 2. Inline raw SQL / ORM execute / cursor fetch.
+        if outer in ("fetchall", "fetchmany") and isinstance(expr.func, ast.Attribute):
+            recv = expr.func.value
+            if isinstance(recv, ast.Name) and recv.id in state.cursor_vars:
+                return [] if state.cursor_vars[recv.id][1] else [lookup(expr.lineno)]
+            if (
+                isinstance(recv, ast.Call)
+                and _py_name(recv.func) in ("execute", "exec")
+                and recv.args
+            ):
+                arg0 = recv.args[0]
+                if isinstance(arg0, ast.Name) and arg0.id in state.query_vars:
+                    return query_var_lookup(arg0.id, expr.lineno, state)
+                if isinstance(arg0, ast.Call) and _is_orm_query_start(arg0, repo, models)[0]:
+                    return [lookup(expr.lineno)]
+                if _raw_sql_select_unscoped(repo, _resolve_sql_arg(arg0, state.sql_vars)):
+                    return [lookup(expr.lineno)]
+                return []
+        if outer == "list" and len(expr.args) == 1:
+            arg0 = expr.args[0]
+            if isinstance(arg0, ast.Name):
+                if arg0.id in state.cursor_vars and not state.cursor_vars[arg0.id][1]:
+                    return [lookup(expr.lineno)]
+                if arg0.id in state.query_vars and not state.query_vars[arg0.id][1]:
+                    return query_var_lookup(arg0.id, expr.lineno, state)
+                return []
+            if isinstance(arg0, ast.Call):
+                if _is_orm_query_start(arg0, repo, models)[0]:
+                    return [lookup(expr.lineno)]
+                inner = collection_lookups_for(arg0, state)
+                if inner:
+                    return inner
+        if outer == "execute" and expr.args:
+            arg0 = expr.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in state.query_vars:
+                return query_var_lookup(arg0.id, expr.lineno, state)
+            if isinstance(arg0, ast.Call) and _is_orm_query_start(arg0, repo, models)[0]:
+                return [lookup(expr.lineno)]
+            if _raw_sql_select_unscoped(repo, _resolve_sql_arg(arg0, state.sql_vars)):
+                return [lookup(expr.lineno)]
+
+        # 3. Execution of a tracked query builder variable or chained `.scalars()`.
+        if outer == "scalars" and isinstance(expr.func, ast.Attribute) and not expr.args:
+            recv = expr.func.value
+            if (
+                isinstance(recv, ast.Call)
+                and _py_name(recv.func) in ("execute", "exec")
+                and recv.args
+            ):
+                arg0 = recv.args[0]
+                if isinstance(arg0, ast.Name) and arg0.id in state.query_vars:
+                    return query_var_lookup(arg0.id, expr.lineno, state)
+                if isinstance(arg0, ast.Call) and _is_orm_query_start(arg0, repo, models)[0]:
+                    return [lookup(expr.lineno)]
+        if outer == "all" and isinstance(expr.func, ast.Attribute):
+            recv = expr.func.value
+            if isinstance(recv, ast.Name) and recv.id in state.query_vars:
+                return query_var_lookup(recv.id, expr.lineno, state)
+            if (
+                isinstance(recv, ast.Call)
+                and _py_name(recv.func) in ("scalars", "exec", "execute")
+                and recv.args
+                and isinstance(recv.args[0], ast.Name)
+                and recv.args[0].id in state.query_vars
+            ):
+                return query_var_lookup(recv.args[0].id, expr.lineno, state)
+            if (
+                isinstance(recv, ast.Call)
+                and _py_name(recv.func) == "scalars"
+                and isinstance(recv.func, ast.Attribute)
+                and isinstance(recv.func.value, ast.Call)
+                and _py_name(recv.func.value.func) in ("execute", "exec")
+                and recv.func.value.args
+                and isinstance(recv.func.value.args[0], ast.Name)
+                and recv.func.value.args[0].id in state.query_vars
+            ):
+                return query_var_lookup(recv.func.value.args[0].id, expr.lineno, state)
+        if outer == "scalars" and expr.args:
+            arg0 = expr.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in state.query_vars:
+                return query_var_lookup(arg0.id, expr.lineno, state)
+            if isinstance(arg0, ast.Call) and _is_orm_query_start(arg0, repo, models)[0]:
+                return [lookup(expr.lineno)]
+
+        # 4. Inline ORM collection call.
+        if outer in COLLECTION_TERMINALS and _has_owned_model(repo, expr, models):
+            root, attrs = _chain_root_info(expr)
+            if any(a in SINGLE_OR_MUTATION_CALLS for a in attrs):
+                return []
+            if (
+                isinstance(root, ast.Name)
+                and root.id in repo.models | models
+                and attrs
+                and attrs[0] in ("query", "objects")
+            ) or _has_orm_query_in_chain(expr, repo, models):
+                return [lookup(expr.lineno)]
+        if outer in DJANGO_COLLECTION_METHODS and _is_django_objects_chain(expr, repo, models):
+            _, attrs = _chain_root_info(expr)
+            if not any(a in SINGLE_OR_MUTATION_CALLS for a in attrs):
+                return [lookup(expr.lineno)]
+        return []
+
+    def _has_orm_query_in_chain(expr, repo_: _PyRepo, models_: frozenset) -> bool:
+        for n in ast.walk(expr):
+            if isinstance(n, ast.Call) and _has_owned_model(repo_, n, models_):
+                if _py_name(n.func) == "select":
+                    return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == "query":
+                    return True
+        return False
+
+    def collect_return_lookups(expr, state: _CollState) -> list[_Lookup]:
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "len":
+            return []
+        if _filters_by_principal(expr, state.principals):
+            return []
+        if isinstance(expr, ast.Call):
+            direct = collection_lookups_for(expr, state)
+            if direct:
+                return direct
+            out: list[_Lookup] = []
+            for arg in expr.args:
+                out.extend(collect_return_lookups(arg, state))
+            for kw in expr.keywords:
+                out.extend(collect_return_lookups(kw.value, state))
+            return out
+        if isinstance(expr, ast.Name):
+            if expr.id in state.row_vars:
+                return list(state.row_vars[expr.id])
+            if expr.id in state.query_vars:
+                orig_line, is_scoped, is_dj = state.query_vars[expr.id]
+                if is_dj and not is_scoped:
+                    return [lookup(orig_line, origin_line=orig_line)]
+            return []
+        if isinstance(expr, ast.Dict):
+            out = []
+            for v in expr.values:
+                if v is not None:
+                    out.extend(collect_return_lookups(v, state))
+            return out
+        if isinstance(expr, ast.List | ast.Tuple | ast.Set):
+            out = []
+            for elt in expr.elts:
+                out.extend(collect_return_lookups(elt, state))
+            return out
+        out = []
+        for child in ast.iter_child_nodes(expr):
+            out.extend(collect_return_lookups(child, state))
+        return out
+
+    def handle_execute(
+        stmt: ast.stmt, call: ast.Call, assign_target: str | None, state: _CollState
+    ) -> None:
+        if not (isinstance(call.func, ast.Attribute) and call.func.attr == "execute" and call.args):
+            return
+        cur_name = call.func.value.id if isinstance(call.func.value, ast.Name) else None
+        sql_text = _resolve_sql_arg(call.args[0], state.sql_vars)
+        if _raw_sql_select_unscoped(repo, sql_text):
+            related = state.principals | ({cur_name} if cur_name else set())
+            scoped = _uses(call, state.principals) and _always_in_branch(
+                stmt, call, parents, related
+            )
+            if cur_name:
+                state.cursor_vars[cur_name] = (call.lineno, scoped)
+            if assign_target:
+                state.cursor_vars[assign_target] = (call.lineno, scoped)
+        else:
+            if cur_name:
+                state.cursor_vars.pop(cur_name, None)
+            if assign_target:
+                state.cursor_vars.pop(assign_target, None)
+
+    def assign_var(stmt: ast.stmt, name: str, value: ast.AST, state: _CollState) -> None:
+        if _is_simple_principal_expr(value, state.principals):
+            state.principals.add(name)
+        else:
+            state.principals.discard(name)
+
+        sql_lit = _py_str(value)
+        if sql_lit:
+            state.sql_vars[name] = sql_lit
+        else:
+            state.sql_vars.pop(name, None)
+
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "execute"
+        ):
+            handle_execute(stmt, value, name, state)
+        elif (
+            isinstance(value, ast.Call)
+            and _py_name(value.func) == "scalars"
+            and isinstance(value.func, ast.Attribute)
+            and isinstance(value.func.value, ast.Call)
+            and _py_name(value.func.value.func) in ("execute", "exec")
+            and value.func.value.args
+        ):
+            state.cursor_vars.pop(name, None)
+            arg0 = value.func.value.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in state.query_vars:
+                state.query_vars[name] = state.query_vars[arg0.id]
+                state.row_vars.pop(name, None)
+                return
+            is_qs, is_dj = _is_orm_query_start(arg0, repo, models)
+            if is_qs:
+                scoped = _uses(arg0, state.principals) and _always_in_branch(
+                    stmt, arg0, parents, state.principals | {name}
+                )
+                state.query_vars[name] = (stmt.lineno, scoped, is_dj)
+                state.row_vars.pop(name, None)
+                return
+        else:
+            state.cursor_vars.pop(name, None)
+
+        refined = _is_query_refinement(value, state.query_vars)
+        if refined is not None:
+            q_var, is_dj = refined
+            orig_line, prev_scoped, _ = state.query_vars[q_var]
+            now_scoped = prev_scoped or (
+                _uses(value, state.principals)
+                and _always_in_branch(stmt, value, parents, state.principals | {name, q_var})
+            )
+            state.query_vars[name] = (orig_line, now_scoped, is_dj)
+            state.row_vars.pop(name, None)
+            return
+        is_qstart, is_dj = _is_orm_query_start(value, repo, models)
+        if is_qstart:
+            scoped = _uses(value, state.principals) and _always_in_branch(
+                stmt, value, parents, state.principals | {name}
+            )
+            state.query_vars[name] = (stmt.lineno, scoped, is_dj)
+            state.row_vars.pop(name, None)
+            return
+        state.query_vars.pop(name, None)
+
+        direct = collection_lookups_for(value, state)
+        if direct:
+            state.row_vars[name] = direct
+        elif _filters_by_principal(value, state.principals):
+            state.row_vars.pop(name, None)
+        else:
+            ref_names = {
+                n.id for n in ast.walk(value) if isinstance(n, ast.Name) and n.id in state.row_vars
+            }
+            if ref_names:
+                state.row_vars[name] = _dedup_lookups(
+                    [lk for rn in sorted(ref_names) for lk in state.row_vars[rn]]
+                )
+            else:
+                state.row_vars.pop(name, None)
+
+    def step_stmts(
+        stmts: list[ast.stmt], state: _CollState
+    ) -> tuple[list[_Lookup], bool, _CollState]:
+        found_returns: list[_Lookup] = []
+        cur = state.copy()
+        for stmt in stmts:
+            if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                continue
+            if isinstance(stmt, ast.Return):
+                if stmt.value is not None:
+                    found_returns.extend(collect_return_lookups(stmt.value, cur))
+                return found_returns, True, cur
+            if isinstance(stmt, ast.Raise):
+                return found_returns, True, cur
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                if _py_name(stmt.value.func).startswith("abort"):
+                    return found_returns, True, cur
+                handle_execute(stmt, stmt.value, None, cur)
+                for var in list(cur.row_vars):
+                    if _is_ownership_guard_expr(stmt.value, var, cur.principals):
+                        cur.row_vars.pop(var, None)
+                continue
+            if isinstance(stmt, ast.Assert):
+                for var in list(cur.row_vars):
+                    if _is_ownership_guard_expr(stmt.test, var, cur.principals):
+                        cur.row_vars.pop(var, None)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                for name in _target_names(stmt.target):
+                    cur.invalidate(name)
+                continue
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_var(stmt, tgt.id, stmt.value, cur)
+                    else:
+                        for name in _target_names(tgt):
+                            cur.invalidate(name)
+                continue
+            if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                if isinstance(stmt.target, ast.Name):
+                    assign_var(stmt, stmt.target.id, stmt.value, cur)
+                else:
+                    for name in _target_names(stmt.target):
+                        cur.invalidate(name)
+                continue
+            if isinstance(stmt, ast.If):
+                body_ret, body_exit, body_st = step_stmts(stmt.body, cur.copy())
+                else_ret, else_exit, else_st = step_stmts(stmt.orelse, cur.copy())
+                found_returns.extend(body_ret)
+                found_returns.extend(else_ret)
+                if body_exit and else_exit:
+                    return found_returns, True, cur
+                live = []
+                if not body_exit:
+                    live.append(body_st)
+                if not else_exit:
+                    live.append(else_st)
+                cur = _merge_coll_states(live)
+                if body_exit and not else_exit:
+                    # `if not (rows check): raise` guards the fallthrough path.
+                    for var in list(cur.row_vars):
+                        if _is_ownership_guard_expr(stmt.test, var, cur.principals):
+                            cur.row_vars.pop(var, None)
+                continue
+            if isinstance(stmt, ast.For | ast.AsyncFor):
+                src_lookups: list[_Lookup] = []
+                if isinstance(stmt.iter, ast.Name):
+                    if stmt.iter.id in cur.row_vars:
+                        src_lookups = list(cur.row_vars[stmt.iter.id])
+                    elif stmt.iter.id in cur.query_vars:
+                        orig_line, is_scoped, is_dj = cur.query_vars[stmt.iter.id]
+                        if is_dj and not is_scoped:
+                            src_lookups = [lookup(orig_line, origin_line=orig_line)]
+                elif isinstance(stmt.iter, ast.Call):
+                    src_lookups = collection_lookups_for(stmt.iter, cur)
+                loop_targets = set(_target_names(stmt.target))
+                loop_in = cur.copy()
+                if src_lookups:
+                    for sub in _walk_fn_body(stmt.body):
+                        if (
+                            isinstance(sub, ast.Expr)
+                            and isinstance(sub.value, ast.Call)
+                            and isinstance(sub.value.func, ast.Attribute)
+                            and sub.value.func.attr == "append"
+                            and isinstance(sub.value.func.value, ast.Name)
+                            and sub.value.args
+                            and _uses(sub.value.args[0], loop_targets)
+                        ):
+                            dst = sub.value.func.value.id
+                            guarded = False
+                            cur_child = sub
+                            cur_up = parents.get(id(sub))
+                            while cur_up is not None and cur_up is not stmt:
+                                if (
+                                    isinstance(cur_up, ast.If)
+                                    and cur_child in cur_up.body
+                                    and _is_ownership_filter_test(cur_up.test, cur.principals)
+                                ):
+                                    guarded = True
+                                    break
+                                cur_child = cur_up
+                                cur_up = parents.get(id(cur_up))
+                            if not guarded:
+                                loop_in.row_vars.setdefault(dst, []).extend(src_lookups)
+                body_ret, body_exit, body_st = step_stmts(stmt.body, loop_in)
+                else_ret, else_exit, else_st = step_stmts(stmt.orelse, cur.copy())
+                found_returns.extend(body_ret)
+                found_returns.extend(else_ret)
+                live = [cur]
+                if not body_exit:
+                    live.append(body_st)
+                if not else_exit:
+                    live.append(else_st)
+                # Preserve appended row_vars from the loop body even when iterating an unscoped list.
+                merged = _merge_coll_states(live)
+                for k, v in loop_in.row_vars.items():
+                    if k not in cur.row_vars:
+                        merged.row_vars[k] = _dedup_lookups(merged.row_vars.get(k, []) + v)
+                cur = merged
+                continue
+            if isinstance(stmt, ast.While):
+                body_ret, body_exit, body_st = step_stmts(stmt.body, cur.copy())
+                else_ret, else_exit, else_st = step_stmts(stmt.orelse, cur.copy())
+                found_returns.extend(body_ret)
+                found_returns.extend(else_ret)
+                live = [cur]
+                if not body_exit:
+                    live.append(body_st)
+                if not else_exit:
+                    live.append(else_st)
+                cur = _merge_coll_states(live)
+                continue
+            if isinstance(stmt, ast.Try):
+                body_ret, body_exit, body_st = step_stmts(stmt.body, cur.copy())
+                found_returns.extend(body_ret)
+                live = []
+                if not body_exit:
+                    if stmt.orelse:
+                        or_ret, or_exit, or_st = step_stmts(stmt.orelse, body_st.copy())
+                        found_returns.extend(or_ret)
+                        if not or_exit:
+                            live.append(or_st)
+                    else:
+                        live.append(body_st)
+                for h in stmt.handlers:
+                    h_ret, h_exit, h_st = step_stmts(h.body, cur.copy())
+                    found_returns.extend(h_ret)
+                    if not h_exit:
+                        live.append(h_st)
+                if stmt.finalbody:
+                    base = _merge_coll_states(live) if live else cur.copy()
+                    f_ret, f_exit, f_st = step_stmts(stmt.finalbody, base)
+                    found_returns.extend(f_ret)
+                    if f_exit or not live:
+                        return found_returns, True, f_st
+                    cur = f_st
+                elif not live:
+                    return found_returns, True, cur
+                else:
+                    cur = _merge_coll_states(live)
+                continue
+            if isinstance(stmt, ast.With | ast.AsyncWith):
+                w_ret, w_exit, w_st = step_stmts(stmt.body, cur.copy())
+                found_returns.extend(w_ret)
+                if w_exit:
+                    return found_returns, True, w_st
+                cur = w_st
+                continue
+            if isinstance(stmt, ast.Match):
+                live = []
+                has_wildcard = False
+                for case in stmt.cases:
+                    if (
+                        isinstance(case.pattern, ast.MatchAs)
+                        and case.pattern.pattern is None
+                        and case.guard is None
+                    ):
+                        has_wildcard = True
+                    c_ret, c_exit, c_st = step_stmts(case.body, cur.copy())
+                    found_returns.extend(c_ret)
+                    if not c_exit:
+                        live.append(c_st)
+                if not has_wildcard:
+                    live.append(cur.copy())
+                if not live:
+                    return found_returns, True, cur
+                cur = _merge_coll_states(live)
+                continue
+        return found_returns, False, cur
+
+    init = _CollState({}, {}, {}, {}, set(principals))
+    rets, _, _ = step_stmts(fn.body, init)
+    return _dedup_lookups(rets)
+
+
 def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
     """IDOR in Django's single-object generic views (DetailView, UpdateView,
-    DeleteView) and DRF's (ModelViewSet, Retrieve...APIView): the view looks up the URL's
-    pk in its `model` or `queryset` itself, so it is reported when that names an owned
-    model, the view requires a login (LoginRequiredMixin, a login_required class
-    decorator, IsAuthenticated in permission_classes or in REST_FRAMEWORK's
+    DeleteView) and DRF's (ModelViewSet, Retrieve...APIView), plus unscoped
+    collection reads in list views (ListView, ListAPIView, ListCreateAPIView):
+    the view is reported when `model` or `queryset` names an owned model, the
+    view requires a login (LoginRequiredMixin, a login_required class decorator,
+    IsAuthenticated in permission_classes or in REST_FRAMEWORK's
     DEFAULT_PERMISSION_CLASSES), no other permission class or permission mixin is on
     it, and neither get_queryset nor get_object (its own or a base's) reads
     `request.user`. Bases are followed by name."""
@@ -2776,7 +3712,9 @@ def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
                 continue
             chain = _py_class_chain(repo, rel, cls)
             names = {_py_name(b) for _, c in chain for b in c.bases}
-            if not names & DJANGO_SINGLE:
+            is_single = bool(names & DJANGO_SINGLE)
+            is_list = bool(names & DJANGO_LIST)
+            if not is_single and not is_list:
                 continue
             attrs = {}  # first definition along the chain wins, as in Python
             methods = {}
@@ -2799,27 +3737,46 @@ def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
                 names & DJANGO_LOGIN
                 or perm_names & DRF_LOGIN
                 or any(PY_LOGIN.search(_py_name(d)) for _, c in chain for d in c.decorator_list)
-                or (not perms and names & DRF_VIEWS and default_login)
+                or (not perms and names & (DRF_VIEWS | DRF_LIST_VIEWS) and default_login)
             )
             if not login:
                 continue
-            if any(_reads_request_user(m) for k, m in methods.items() if k in SCOPING):
-                continue
-            s_rel, s_item = source
-            look = _Lookup(s_rel, s_item.lineno, repo.lines[s_rel][s_item.lineno - 1].strip())
-            step = FlowStep(
-                file=rel,
-                line=cls.lineno,
-                snippet=repo.lines[rel][cls.lineno - 1].strip(),
-                kind=StepKind.source,
-                note="the URL's pk picks the record this view shows or changes",
-            )
-            message = (
-                f"{cls.name}: any logged-in user can reach another user's record. The view "
-                "looks it up by the pk in the URL, and neither get_queryset nor get_object "
-                "limits it to the caller's records."
-            )
-            out.append(_idor_finding(step, look, message))
+            if is_single and not any(
+                _reads_request_user(m) for k, m in methods.items() if k in SCOPING
+            ):
+                s_rel, s_item = source
+                look = _Lookup(s_rel, s_item.lineno, repo.lines[s_rel][s_item.lineno - 1].strip())
+                step = FlowStep(
+                    file=rel,
+                    line=cls.lineno,
+                    snippet=repo.lines[rel][cls.lineno - 1].strip(),
+                    kind=StepKind.source,
+                    note="the URL's pk picks the record this view shows or changes",
+                )
+                message = (
+                    f"{cls.name}: any logged-in user can reach another user's record. The view "
+                    "looks it up by the pk in the URL, and neither get_queryset nor get_object "
+                    "limits it to the caller's records."
+                )
+                out.append(_idor_finding(step, look, message))
+            if is_list and not (
+                "get_queryset" in methods and _reads_request_user(methods["get_queryset"])
+            ):
+                s_rel, s_item = source
+                look = _Lookup(s_rel, s_item.lineno, repo.lines[s_rel][s_item.lineno - 1].strip())
+                step = FlowStep(
+                    file=rel,
+                    line=cls.lineno,
+                    snippet=repo.lines[rel][cls.lineno - 1].strip(),
+                    kind=StepKind.source,
+                    note="login-only list view returns rows of an owned model",
+                )
+                message = (
+                    f"{cls.name}: any logged-in user can list another user's records. The view "
+                    "returns rows of an owned model, and get_queryset does not limit them to "
+                    "the caller's records."
+                )
+                out.append(_collection_finding(step, look, message))
     return out
 
 
