@@ -76,58 +76,108 @@ def _group_findings(findings: list[Finding]) -> list[list[Finding]]:
     return list(grouped.values())
 
 
+def _render_group(group: list[Finding], rep: Finding) -> list[str]:
+    out = []
+    where = f"{rep.sink.file}:{rep.sink.line}"
+    source = (
+        SOURCE_WORDS.get(rep.source_kind.value, rep.source_kind.value) if rep.source_kind else ""
+    )
+    head = f"{rep.severity.value.upper():8}  {where}  {rep.rule}"
+    out.append(f"{head}, from {source}" if source else head)
+    out.extend(
+        textwrap.wrap(_one_line(rep.message), 86, initial_indent="  ", subsequent_indent="  ")
+    )
+    if len(group) > 1:
+        labels: list[str] = []
+        seen: set[str] = set()
+        for f in group:
+            items = (
+                [_entry_label(e) for e in f.entries]
+                if f.entries
+                else [f"{f.flow[0].file}:{f.flow[0].line}"]
+            )
+            for label in items:
+                if label not in seen:
+                    seen.add(label)
+                    labels.append(label)
+        shown = labels[:8]
+        if len(labels) > 8:
+            shown.append(f"and {len(labels) - 8} more")
+        out.extend(
+            textwrap.wrap(
+                f"Reached from {len(group)} paths: {', '.join(shown)}",
+                86,
+                initial_indent="  ",
+                subsequent_indent="    ",
+            )
+        )
+    if rep.in_unshipped_code and all(f.in_unshipped_code for f in group):
+        out.append("  Rated low at most: the flow is only test, example, script or docs code.")
+    if rep.assumptions:
+        n = len(rep.assumptions)
+        out.append(
+            f"  Rowan assumed {n} thing{'s' if n > 1 else ''} here; the JSON report lists them."
+        )
+    out.append("")
+    return out
+
+
 def _text(result: ScanResult, note: str | None = None) -> str:
     """The report for people: each finding with what is wrong and how to fix it, what
     was read, and a plain verdict last."""
     lines = []
     groups = _group_findings(result.findings)
     reps = [max(group, key=lambda f: f.severity.rank) for group in groups]
-    for group, rep in zip(groups, reps, strict=True):
-        where = f"{rep.sink.file}:{rep.sink.line}"
+    pairs = list(zip(groups, reps, strict=True))
+    error_pairs = [
+        (g, r)
+        for g, r in pairs
+        if r.rule == "py-error-exposure" or r.rule.startswith("py-error-exposure.")
+    ]
+    if len(error_pairs) > 3:
+        regular_pairs = [
+            (g, r)
+            for g, r in pairs
+            if not (r.rule == "py-error-exposure" or r.rule.startswith("py-error-exposure."))
+        ]
+        for group, rep in regular_pairs:
+            lines.extend(_render_group(group, rep))
+        top_rep = max(error_pairs, key=lambda p: p[1].severity.rank)[1]
         source = (
-            SOURCE_WORDS.get(rep.source_kind.value, rep.source_kind.value)
-            if rep.source_kind
+            SOURCE_WORDS.get(top_rep.source_kind.value, top_rep.source_kind.value)
+            if top_rep.source_kind
             else ""
         )
-        head = f"{rep.severity.value.upper():8}  {where}  {rep.rule}"
+        n_locs = len(error_pairs)
+        files = {r.sink.file for _, r in error_pairs}
+        head = (
+            f"{top_rep.severity.value.upper():8}  {n_locs} locations across {len(files)} "
+            f"file{'s' if len(files) != 1 else ''}  {top_rep.rule}"
+        )
         lines.append(f"{head}, from {source}" if source else head)
         lines.extend(
-            textwrap.wrap(_one_line(rep.message), 86, initial_indent="  ", subsequent_indent="  ")
-        )
-        if len(group) > 1:
-            labels: list[str] = []
-            seen: set[str] = set()
-            for f in group:
-                items = (
-                    [_entry_label(e) for e in f.entries]
-                    if f.entries
-                    else [f"{f.flow[0].file}:{f.flow[0].line}"]
-                )
-                for label in items:
-                    if label not in seen:
-                        seen.add(label)
-                        labels.append(label)
-            shown = labels[:8]
-            if len(labels) > 8:
-                shown.append(f"and {len(labels) - 8} more")
-            lines.extend(
-                textwrap.wrap(
-                    f"Reached from {len(group)} paths: {', '.join(shown)}",
-                    86,
-                    initial_indent="  ",
-                    subsequent_indent="    ",
-                )
+            textwrap.wrap(
+                _one_line(top_rep.message), 86, initial_indent="  ", subsequent_indent="  "
             )
-        if rep.in_unshipped_code and all(f.in_unshipped_code for f in group):
+        )
+        examples = ", ".join(f"{r.sink.file}:{r.sink.line}" for _, r in error_pairs[:5])
+        suffix = f" (and {n_locs - 5} more; see JSON report)" if n_locs > 5 else ""
+        lines.extend(
+            textwrap.wrap(
+                f"Examples: {examples}{suffix}",
+                86,
+                initial_indent="  ",
+                subsequent_indent="    ",
+            )
+        )
+        if all(f.in_unshipped_code for g, _ in error_pairs for f in g):
             lines.append(
                 "  Rated low at most: the flow is only test, example, script or docs code."
             )
-        if rep.assumptions:
-            n = len(rep.assumptions)
-            lines.append(
-                f"  Rowan assumed {n} thing{'s' if n > 1 else ''} here; the JSON report lists them."
-            )
         lines.append("")
+    else:
+        for group, rep in pairs:
+            lines.extend(_render_group(group, rep))
     lines.append("Coverage:")
     for lang, cov in result.coverage.items():
         if not (cov.files_parsed or cov.files_failed or cov.failed_files):

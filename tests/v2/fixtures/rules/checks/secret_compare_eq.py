@@ -35,3 +35,7 @@ def bearer_ok(headers: dict) -> bool:
 
 def basic_ok(header: str, encoded: str) -> bool:
     return header != "Basic " + encoded  # expect: check
+
+
+def auth_header_eq(expected: str) -> bool:
+    return request.headers.get("Authorization") == expected  # expect: check

@@ -71,8 +71,104 @@ sinks:
             jose.jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
         - focus-metavariable: $T
 
+  - id: manual-jwt-decode
+    reason: >
+      Splitting a token on ".", base64url-decoding the payload and calling
+      json.loads reads the claims without verifying any signature. Functions
+      that also verify the token with hmac.compare_digest or
+      secrets.compare_digest on parts derived from the token, or a verified
+      jwt.decode, are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  $PARTS = $T.split(".")
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  $PARTS = $T.split(".")
+                  ...
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  $H, $P, $S = $T.split(".")
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  $H, $P, $S = $T.split(".")
+                  ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              <... hmac.compare_digest(<... $PARTS[...] ...>, ...) ...>
+              ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              <... hmac.compare_digest(..., <... $PARTS[...] ...>) ...>
+              ...
+        - pattern-not-inside: |
+            async def $F(...):
+              ...
+              <... hmac.compare_digest(<... $PARTS[...] ...>, ...) ...>
+              ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              <... secrets.compare_digest(<... $PARTS[...] ...>, ...) ...>
+              ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              <... hmac.compare_digest($S, ...) ...>
+              ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              <... secrets.compare_digest($S, ...) ...>
+              ...
+        - pattern-not-inside: |
+            def $F(...):
+              ...
+              jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
+              ...
+        - pattern-not-inside: |
+            async def $F(...):
+              ...
+              jwt.decode($T, $KEY, ..., algorithms=$ALG, ...)
+              ...
+        - pattern-either:
+            - patterns:
+                - pattern: json.loads(<... base64.urlsafe_b64decode($DATA) ...>, ...)
+                - focus-metavariable: $DATA
+            - patterns:
+                - pattern: json.loads(<... base64.b64decode($DATA) ...>, ...)
+                - focus-metavariable: $DATA
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $RAW = base64.urlsafe_b64decode(...)
+                        ...
+                    - pattern-inside: |
+                        $RAW = base64.b64decode(...)
+                        ...
+                - pattern-either:
+                    - pattern: json.loads(<... $RAW ...>, ...)
+                    - patterns:
+                        - pattern-inside: |
+                            $TEXT = $RAW.decode(...)
+                            ...
+                        - pattern: json.loads(<... $TEXT ...>, ...)
+                - focus-metavariable: $RAW
+
 fixtures:
   vulnerable:
     - crypto/jwt_unverified.py
+    - crypto/jwt_manual_decode.py
   safe:
     - crypto/safe_jwt.py
+    - crypto/safe_jwt_manual_decode.py

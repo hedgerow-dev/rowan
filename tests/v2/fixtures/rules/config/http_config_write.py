@@ -62,3 +62,12 @@ def set_env_from_model():
     change = EnvChange(**request.get_json()).model_dump()
     os.environ[change["name"]] = change["value"]  # expect: http_input
     return "ok"
+
+
+@app.route("/admin/db-setting", methods=["POST"])
+def set_db_setting():
+    from .models import AppSetting
+
+    body = request.get_json()
+    AppSetting.objects.update_or_create(key=body["key"], value=body["value"])  # expect: http_input
+    return "ok"

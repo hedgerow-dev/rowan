@@ -23,3 +23,17 @@ def items(access_token: str = Query(...)):  # expect: check
     if not access_token:
         return {"ok": False}
     return {"ok": access_token != ""}
+
+
+@app.get("/stream")
+def stream():
+    hdr = request.headers.get("Authorization")
+    tok = request.args.get("token")  # expect: check
+    return {"ok": bool(hdr or tok)}
+
+
+@api.get("/async-stream")
+async def async_stream(request):
+    hdr = request.headers.get("authorization")
+    tok = request.query_params.get("token")  # expect: check
+    return {"ok": bool(hdr or tok)}

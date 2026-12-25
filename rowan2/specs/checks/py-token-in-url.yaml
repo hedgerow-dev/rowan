@@ -6,9 +6,10 @@
 # Matched: Flask request.args, Django request.GET and Starlette or FastAPI
 # request.query_params read by a credential's name (access_token, api_key,
 # auth_token, session_id, jwt, id_token), and a FastAPI parameter of that name
-# declared with Query(). Not matched: a bare `token` or `code`, which is how
-# password-reset and email-verification links and OAuth callbacks work: a one-time
-# value made for the URL.
+# declared with Query(). Also matched: a bare "token" query parameter when the
+# same function reads an Authorization header (header-or-query fallback). Not
+# matched: a bare "token" or "code" with no Authorization header read (one-time
+# reset/verification links and OAuth callbacks).
 
 id: py-token-in-url
 language: python
@@ -23,22 +24,75 @@ message: >
   history and Referer headers. Accept it in a header (Authorization: Bearer ...) or
   the request body instead, and rotate any that were sent this way.
 opengrep:
-  patterns:
-    - pattern-either:
-        - pattern: request.args.get($NAME, ...)
-        - pattern: request.args[$NAME]
-        - pattern: request.GET.get($NAME, ...)
-        - pattern: request.GET[$NAME]
-        - pattern: $REQ.query_params.get($NAME, ...)
-        - pattern: $REQ.query_params[$NAME]
-        - patterns:
-            - pattern: |
-                def $F(..., $NAME: $T = Query(...), ...):
-                    ...
-            - focus-metavariable: $NAME
-    - metavariable-regex:
-        metavariable: $NAME
-        regex: (?i)^["']?(access_?token|api_?key|apikey|auth_?token|bearer|jwt|id_?token|session(_?id|_?token)?|sid)["']?$
+  pattern-either:
+    - patterns:
+        - pattern-either:
+            - pattern: request.args.get($NAME, ...)
+            - pattern: request.args[$NAME]
+            - pattern: request.GET.get($NAME, ...)
+            - pattern: request.GET[$NAME]
+            - pattern: $REQ.query_params.get($NAME, ...)
+            - pattern: $REQ.query_params[$NAME]
+            - patterns:
+                - pattern: |
+                    def $F(..., $NAME: $T = Query(...), ...):
+                        ...
+                - focus-metavariable: $NAME
+        - metavariable-regex:
+            metavariable: $NAME
+            regex: (?i)^["']?(access_?token|api_?key|apikey|auth_?token|bearer|jwt|id_?token|session(_?id|_?token)?|sid)["']?$
+    - patterns:
+        - pattern-either:
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  <... $REQ.headers.get($HDR, ...) ...>
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  <... $REQ.headers.get($HDR, ...) ...>
+                  ...
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  <... $REQ.headers[$HDR] ...>
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  <... $REQ.headers[$HDR] ...>
+                  ...
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  <... $REQ.META.get("HTTP_AUTHORIZATION", ...) ...>
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  <... $REQ.META.get("HTTP_AUTHORIZATION", ...) ...>
+                  ...
+            - pattern-inside: |
+                def $F(...):
+                  ...
+                  <... $REQ.META["HTTP_AUTHORIZATION"] ...>
+                  ...
+            - pattern-inside: |
+                async def $F(...):
+                  ...
+                  <... $REQ.META["HTTP_AUTHORIZATION"] ...>
+                  ...
+        - metavariable-regex:
+            metavariable: $HDR
+            regex: (?i)^["']?authorization["']?$
+        - pattern-either:
+            - pattern: request.args.get("token", ...)
+            - pattern: request.args["token"]
+            - pattern: request.GET.get("token", ...)
+            - pattern: request.GET["token"]
+            - pattern: $REQ.query_params.get("token", ...)
+            - pattern: $REQ.query_params["token"]
 
 fixtures:
   vulnerable:

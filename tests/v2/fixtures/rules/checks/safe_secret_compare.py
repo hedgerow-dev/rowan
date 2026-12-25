@@ -45,3 +45,7 @@ def scheme_is_bearer(header: str) -> bool:
 
 def heading(title: str, name: str) -> bool:
     return title == f"Report {name}"
+
+
+def header_prefix_check() -> bool:
+    return request.headers.get("Authorization", "").startswith("Bearer ")

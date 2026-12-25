@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **JS/TS object-literal field sensitivity and conditional path guards**.
+  Cross-file TS/JS analysis now tracks object-literal property spans and
+  per-function field reads/mutations so unrelated tainted fields (such as `model`
+  next to `cwd`) do not smear across object arguments or return objects, while
+  staying conservative on spreads, computed keys, getters, mutations, aliasing,
+  and cross-argument calls. Path guards now recognize conditional
+  `path.resolve`/`path.normalize` expressions (when both arms collapse and are
+  non-bare-root) and single-variable object returns (`{ valid: true, resolved }`).
+
+- **Recall, stores, and CLI grouping (`#75`, `#78`, `#82`, `#96`, `#102`)**.
+  Added `module-dict` and `local-file` second-order stores with forward scope
+  walking and `+` read/write modes. Added GitPython argument-injection and
+  repo-path rules, plus `#82` rule coverage (case-insensitive SVG/XHTML XSS,
+  `**dict` and factory XXE, manual JWT decode, anchored header `==` checks,
+  bare `token` query params with auth headers, plain HTTP LLM POST endpoints,
+  and Django settings table updates). Collapsed `> 3` `py-error-exposure` groups
+  into one summary block in text output (JSON and SARIF unchanged).
+
 - **Performance and peak memory (`#62`, `#148`)**. `authz.py` now streams AST
   indexing with a bounded LRU tree cache instead of holding every file tree in RAM.
   `resolve_py.py` skips LSP calls for unshadowed Python builtins and ignores

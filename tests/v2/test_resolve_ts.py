@@ -442,3 +442,15 @@ def test_timeout_survives_eperm_from_killpg(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "killpg", killpg)
     with pytest.raises(resolve_ts.ResolverError, match="no answer"):
         resolve_ts._run({})
+
+
+def test_ts_rows_rejects_malformed_tables():
+    assert resolve_ts._ts_rows({"objects": [], "fn_fields": []})
+    assert not resolve_ts._ts_rows({})
+    assert not resolve_ts._ts_rows({"objects": [[1, 2, [["k", 1, "bad"]]]], "fn_fields": []})
+    assert not resolve_ts._ts_rows(
+        {"objects": [], "fn_fields": [["q", [], [["p", 1, [], True, [], []]], []]]}
+    )
+    assert not resolve_ts._ts_rows(
+        {"objects": [], "fn_fields": [["q", [], [], [[1, 2, "x", [], [["v", [1]]]]]]]}
+    )

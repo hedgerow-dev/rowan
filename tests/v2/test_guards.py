@@ -2294,3 +2294,120 @@ def test_wave5_thermos_security_regressions(tmp_path):
     ts_kept, ts_supp = filter_guarded(tmp_path, ts_vulns)
     assert ts_supp == []
     assert [f.sink.line for f in ts_kept] == [7, 12, 18, 24]
+
+
+def test_ts_conditional_path_resolve_result_object(tmp_path):
+    (tmp_path / "helpers.js").write_text(
+        'const path = require("path");\n'
+        "function validateOk(projectRoot, targetPath) {\n"
+        "  const resolved = path.isAbsolute(targetPath)\n"
+        "    ? path.resolve(targetPath)\n"
+        "    : path.resolve(projectRoot, targetPath);\n"
+        "  const normalizedRoot = path.resolve(projectRoot) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        '    return { valid: false, error: "outside" };\n'
+        "  }\n"
+        "  return { valid: true, resolved };\n"
+        "}\n"
+        "function validateMissingResolve(projectRoot, targetPath) {\n"
+        "  const resolved = path.isAbsolute(targetPath)\n"
+        "    ? targetPath\n"
+        "    : path.resolve(projectRoot, targetPath);\n"
+        "  const normalizedRoot = path.resolve(projectRoot) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        '    return { valid: false, error: "outside" };\n'
+        "  }\n"
+        "  return { valid: true, resolved };\n"
+        "}\n"
+        "function validateBareRoot(projectRoot, targetPath) {\n"
+        "  const resolved = path.isAbsolute(targetPath)\n"
+        '    ? path.resolve("/")\n'
+        "    : path.resolve(projectRoot, targetPath);\n"
+        "  const normalizedRoot = path.resolve(projectRoot) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        '    return { valid: false, error: "outside" };\n'
+        "  }\n"
+        "  return { valid: true, resolved };\n"
+        "}\n"
+        "function validateNoGuard(projectRoot, targetPath) {\n"
+        "  const resolved = path.isAbsolute(targetPath)\n"
+        "    ? path.resolve(targetPath)\n"
+        "    : path.resolve(projectRoot, targetPath);\n"
+        "  return { valid: true, resolved };\n"
+        "}\n"
+        "function validateBadErrorReturn(projectRoot, targetPath) {\n"
+        "  const resolved = path.isAbsolute(targetPath)\n"
+        "    ? path.resolve(targetPath)\n"
+        "    : path.resolve(projectRoot, targetPath);\n"
+        "  const normalizedRoot = path.resolve(projectRoot) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) {\n"
+        "    return { valid: false, resolved: targetPath };\n"
+        "  }\n"
+        "  return { valid: true, resolved };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    def make_flow(src_line, src_snip, mid_line, ret_line, ret_snip):
+        return [
+            FlowStep(file="helpers.js", line=src_line, snippet=src_snip, kind=StepKind.source),
+            FlowStep(file="helpers.js", line=mid_line, snippet="resolved", kind=StepKind.propagate),
+            FlowStep(file="helpers.js", line=ret_line, snippet=ret_snip, kind=StepKind.sink),
+        ]
+
+    from rowan2.guards import _Foreign, guarded
+
+    repo = Repo(tmp_path)
+    foreign = _Foreign(tmp_path, [], [])
+    foreign.ensure(["helpers.js"])
+
+    assert guarded(
+        repo, make_flow(2, "targetPath", 3, 10, "{ valid: true, resolved }"), "CWE-22", foreign
+    )
+    assert guarded(repo, make_flow(2, "targetPath", 3, 10, "resolved"), "CWE-22", foreign)
+    assert not guarded(
+        repo, make_flow(2, "projectRoot", 3, 10, "{ valid: true, resolved }"), "CWE-22", foreign
+    )
+    assert not guarded(
+        repo, make_flow(12, "targetPath", 13, 20, "{ valid: true, resolved }"), "CWE-22", foreign
+    )
+    assert not guarded(
+        repo, make_flow(22, "targetPath", 23, 30, "{ valid: true, resolved }"), "CWE-22", foreign
+    )
+    assert not guarded(
+        repo, make_flow(32, "targetPath", 33, 36, "{ valid: true, resolved }"), "CWE-22", foreign
+    )
+    assert not guarded(
+        repo,
+        make_flow(38, "targetPath", 39, 44, "{ valid: false, resolved: targetPath }"),
+        "CWE-22",
+        foreign,
+    )
+
+
+def test_ts_nested_conditional_resolve_depth_cap(tmp_path):
+    # Past depth 8, conditional collapse must fail closed (not treated as abs).
+    expr = "path.resolve(root, p)"
+    for i in range(10):
+        expr = f"c{i} ? path.resolve(p) : ({expr})"
+    (tmp_path / "deep.js").write_text(
+        'const path = require("path");\n'
+        "function deepCheck(root, p) {\n"
+        f"  const resolved = {expr};\n"
+        "  const normalizedRoot = path.resolve(root) + path.sep;\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return { valid: false };\n"
+        "  return { valid: true, resolved };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    from rowan2.guards import _Foreign, guarded
+
+    repo = Repo(tmp_path)
+    foreign = _Foreign(tmp_path, [], [])
+    foreign.ensure(["deep.js"])
+    flow = [
+        FlowStep(file="deep.js", line=2, snippet="p", kind=StepKind.source),
+        FlowStep(file="deep.js", line=3, snippet="resolved", kind=StepKind.propagate),
+        FlowStep(file="deep.js", line=6, snippet="resolved", kind=StepKind.sink),
+    ]
+    assert not guarded(repo, flow, "CWE-22", foreign)

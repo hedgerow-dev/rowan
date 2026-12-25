@@ -57,7 +57,7 @@ def _expected(case: str) -> set[tuple[str, int, str]]:
 
 def test_every_store_kind_has_a_vulnerable_and_a_safe_case():
     kinds = {c.split("_")[0] for c in CASES}
-    assert kinds == {"orm", "vector", "graph", "queue", "mcp", "cache", "sql"}
+    assert kinds == {"orm", "vector", "graph", "queue", "mcp", "cache", "sql", "file"}
     for case in CASES:
         assert _expected(case) or case.endswith("_safe"), case
 
@@ -372,10 +372,12 @@ def test_cache_indexes_typed_receivers_and_ignores_plain_dicts(tmp_path):
     assert [w.key for w in writes] == [
         stores.Key("cache", "app.state.session_cache", frozenset({"blob"})),
         stores.Key("cache", "django.core.cache.cache", frozenset({"token"})),
+        stores.Key("dict_cache", "app.state.plain_dict", frozenset({"blob"})),
     ]
     assert [r.key for r in reads] == [
         stores.Key("cache", "app.state.session_cache", frozenset({"blob"})),
         stores.Key("cache", "django.core.cache.cache", frozenset({"token"})),
+        stores.Key("dict_cache", "app.state.plain_dict", frozenset({"blob"})),
     ]
 
 
@@ -979,6 +981,99 @@ def test_sqlmodel_table_requires_sqlmodel_base_and_inherits_annotations(tmp_path
     sql_r = {r.key.scope: r.key for r in reads if r.key.kind == "sql"}
     assert stores.match(orm_w[0], sql_r["job"]) == "exact"
     assert stores.match(orm_w[0], sql_r["faketable"]) is None
+
+
+def test_module_dict_cache_respects_shadowing_and_update(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app.py": (
+                "PARKED = {}\n"
+                "READ_ONLY = {'a': 'b'}\n\n"
+                "def put(k, v):\n"
+                "    PARKED[k] = v\n"
+                "    PARKED.update({'x': v})\n\n"
+                "def get_shadowed(k):\n"
+                "    PARKED = {}\n"
+                "    return PARKED.get(k)\n\n"
+                "def get_real(k):\n"
+                "    return PARKED.get(k), READ_ONLY.get(k)\n"
+            )
+        },
+    )
+    assert [(w.line, w.key.scope, w.shape) for w in writes] == [
+        (5, "app.PARKED", "item"),
+        (6, "app.PARKED", "dict"),
+    ]
+    assert [(r.line, r.key.scope, r.shape) for r in reads] == [(13, "app.PARKED", "call")]
+
+
+def test_file_store_pairs_exact_and_dir_join_paths(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app.py": (
+                "from pathlib import Path\n"
+                "UPLOAD = Path('/srv/uploads')\n"
+                "CACHE = '/srv/cache.txt'\n\n"
+                "def save_upload(name, data):\n"
+                "    (UPLOAD / name).write_text(data)\n\n"
+                "def read_upload(name):\n"
+                "    return (UPLOAD / name).read_text()\n\n"
+                "def save_cache(data):\n"
+                "    with open(CACHE, 'w') as f:\n"
+                "        f.write(data)\n\n"
+                "def read_cache():\n"
+                "    with open(CACHE) as f:\n"
+                "        return f.read()\n"
+            )
+        },
+    )
+    assert {(w.key.kind, w.key.scope, w.key.names) for w in writes} == {
+        ("file", "dir:/srv/uploads", None),
+        ("file", "file:/srv/cache.txt", frozenset({"*"})),
+    }
+    assert {(r.key.kind, r.key.scope, r.key.names) for r in reads} == {
+        ("file", "dir:/srv/uploads", None),
+        ("file", "file:/srv/cache.txt", frozenset({"*"})),
+    }
+
+
+def test_file_store_forward_order_shadowing_modes_and_middle_segments(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app.py": (
+                "import os, pickle\n"
+                "from pathlib import Path\n"
+                "CACHE = '/srv/real.txt'\n\n"
+                "def shadowed(CACHE, data):\n"
+                "    Path(CACHE).write_text(data)\n\n"
+                "def multi_seg(data):\n"
+                "    p1 = os.path.join('/srv', 'uploads', 'out.txt')\n"
+                "    p2 = os.path.join('/srv', 'private', 'out.txt')\n"
+                "    Path(p1).write_text(data)\n"
+                "    return Path(p2).read_text()\n\n"
+                "def rw_plus(data):\n"
+                "    with open(CACHE, 'r+') as f:\n"
+                "        f.write(data)\n"
+                "        return f.read()\n\n"
+                "def pkl(data):\n"
+                "    with open('/srv/p.pkl', 'wb') as f:\n"
+                "        pickle.dump(data, f)\n"
+                "    with open('/srv/p.pkl', 'rb') as f:\n"
+                "        return pickle.load(f)\n"
+            )
+        },
+    )
+    w_keys = {(w.key.scope, w.key.names) for w in writes}
+    r_keys = {(r.key.scope, r.key.names) for r in reads}
+    assert ("dir:/srv/uploads", frozenset({"out.txt"})) in w_keys
+    assert ("dir:/srv/private", frozenset({"out.txt"})) not in w_keys
+    assert ("file:/srv/real.txt", frozenset({"*"})) in w_keys
+    assert ("file:/srv/real.txt", frozenset({"*"})) in r_keys
+    assert ("file:/srv/p.pkl", frozenset({"*"})) in w_keys
+    assert ("file:/srv/p.pkl", frozenset({"*"})) in r_keys
 
 
 @needs_engines

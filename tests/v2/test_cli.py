@@ -503,3 +503,61 @@ def test_text_mixed_severity_and_unshipped_group():
     assert "HIGH      app.py:10" in text
     assert "only test, example, script or docs code" not in text
     assert "1 problem found (1 high; 2 paths total)." in text
+
+
+def _make_error_exposure(sink_file: str, sink_line: int):
+    from rowan2.schema import EvidenceTier, Finding, FlowStep, Severity, SourceKind, StepKind
+
+    return Finding(
+        id=f"err-{sink_file}-{sink_line}",
+        rule="py-error-exposure.exception",
+        cwe="CWE-209",
+        source_kind=SourceKind.exception,
+        base_severity=Severity.low,
+        severity=Severity.low,
+        evidence_tier=EvidenceTier.taint_flow,
+        message="Exception details sent to the client.",
+        flow=[
+            FlowStep(
+                file=sink_file, line=max(1, sink_line - 1), snippet="exc", kind=StepKind.source
+            ),
+            FlowStep(file=sink_file, line=sink_line, snippet="str(exc)", kind=StepKind.sink),
+        ],
+    )
+
+
+def test_text_keeps_three_or_fewer_error_exposure_findings_individual():
+    from rowan2 import cli
+    from rowan2.schema import ScanResult, hash_inputs
+
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={},
+        findings=[_make_error_exposure(f"f{i}.py", i + 2) for i in range(3)],
+    )
+    text = cli._text(result)
+    assert "f0.py:2" in text and "f1.py:3" in text and "f2.py:4" in text
+    assert "locations across" not in text
+
+
+def test_text_collapses_more_than_three_error_exposure_findings_after_regular():
+    from rowan2 import cli
+    from rowan2.schema import ScanResult, Severity, hash_inputs
+
+    errs = [_make_error_exposure(f"api_{i % 3}.py", 10 + i) for i in range(10)]
+    cmd = _make_finding("cmd.py", 9, "py-command-injection.http_input", Severity.high, "r.py", 1)
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={},
+        findings=[*errs, cmd],
+    )
+    text = cli._text(result)
+    assert text.index("cmd.py:9") < text.index("10 locations across 3 files")
+    assert "api_0.py:10" in text and "api_1.py:11" in text
+    assert "and 5 more; see JSON report" in " ".join(text.split())
+    assert "11 problems found (1 high, 10 low)." in text
+    assert len(json.loads(cli._render(result, "json"))["findings"]) == 11

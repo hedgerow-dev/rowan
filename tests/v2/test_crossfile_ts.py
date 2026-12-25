@@ -523,3 +523,320 @@ def test_cross_file_callback_inside_array_foreach_and_three_file_chain(tmp_path)
     flows = [_files(f) for f in result.findings if f.rule == "ts-command-injection.http_input"]
     assert ["app.ts", "shell.ts"] in flows
     assert ["app.ts", "mid.ts", "shell.ts"] in flows
+
+
+@needs_engines
+def test_object_literal_arg_field_sensitivity(tmp_path):
+    """Unrelated tainted fields in JS/TS object literals must not smear into other
+    fields, while tainted fields, spreads, computed keys, getters, mutations,
+    closures, and cross-arg side effects stay reported."""
+    (tmp_path / "helpers.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        "function mapOpts(o) {\n"
+        "  return { a: o.flag };\n"
+        "}\n"
+        "function mutateOpts(o) {\n"
+        "  o.cwd = o.model;\n"
+        "}\n"
+        "function getPath(p) {\n"
+        "  return p;\n"
+        "}\n"
+        "function spawnSafe(options = {}) {\n"
+        "  const { cwd, sessionId, model } = options;\n"
+        "  const dir = path.join(cwd, sessionId);\n"
+        "  fs.mkdirSync(dir, { recursive: true });\n"
+        "  console.log(model);\n"
+        "}\n"
+        "function spawnWithReadHelper(options = {}) {\n"
+        "  mapOpts(options);\n"
+        "  fs.mkdirSync(options.cwd, { recursive: true });\n"
+        "}\n"
+        "function spawnDirectProp(options = {}) {\n"
+        "  fs.mkdirSync(options.cwd, { recursive: true });\n"
+        "  console.log(options.model);\n"
+        "}\n"
+        "function spawnMutated(options = {}) {\n"
+        "  options.cwd = options.model;\n"
+        "  fs.mkdirSync(options.cwd, { recursive: true });\n"
+        "}\n"
+        "function spawnPassedMutated(options = {}) {\n"
+        "  mutateOpts(options);\n"
+        "  fs.mkdirSync(options.cwd, { recursive: true });\n"
+        "}\n"
+        "function spawnRest(options = {}) {\n"
+        "  const { cwd, ...rest } = options;\n"
+        "  fs.mkdirSync(cwd, { recursive: true });\n"
+        "  console.log(rest);\n"
+        "}\n"
+        "function spawnReassignedLocal(options = {}) {\n"
+        "  let { cwd, model } = options;\n"
+        "  cwd = model;\n"
+        "  fs.mkdirSync(cwd, { recursive: true });\n"
+        "}\n"
+        "function spawnClosureSmuggle(options = {}) {\n"
+        "  const { cwd, model } = options;\n"
+        "  let dir = cwd;\n"
+        "  const inner = () => {\n"
+        "    dir = model;\n"
+        "  };\n"
+        "  inner();\n"
+        "  fs.mkdirSync(dir, { recursive: true });\n"
+        "}\n"
+        "function spawnCrossArg(options = {}) {\n"
+        "  const { cwd, model } = options;\n"
+        "  mutateInto(cwd, model);\n"
+        "  fs.mkdirSync(cwd, { recursive: true });\n"
+        "}\n"
+        "function spawnProtoKey(options = {}) {\n"
+        "  fs.mkdirSync(options.toString, { recursive: true });\n"
+        "}\n"
+        "module.exports = {\n"
+        "  getPath, spawnSafe, spawnWithReadHelper, spawnDirectProp, spawnMutated,\n"
+        "  spawnPassedMutated, spawnRest, spawnReassignedLocal, spawnClosureSmuggle,\n"
+        "  spawnCrossArg, spawnProtoKey,\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text(
+        'const express = require("express");\n'
+        "const {\n"
+        "  getPath, spawnSafe, spawnWithReadHelper, spawnDirectProp, spawnMutated,\n"
+        "  spawnPassedMutated, spawnRest, spawnReassignedLocal, spawnClosureSmuggle,\n"
+        "  spawnCrossArg, spawnProtoKey,\n"
+        '} = require("./helpers");\n'
+        "const app = express();\n"
+        'const PROJECT = "/srv/projects";\n'
+        'app.post("/safe-unrelated", (req, res) => {\n'
+        '  spawnSafe({ cwd: PROJECT, sessionId: "fixed", model: req.body.model });\n'
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/safe-single-local", (req, res) => {\n'
+        '  const opts = { cwd: PROJECT, sessionId: "fixed", model: req.body.model };\n'
+        "  spawnSafe(opts);\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/safe-absent-key", (req, res) => {\n'
+        "  spawnDirectProp({ model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/safe-read-helper", (req, res) => {\n'
+        "  spawnWithReadHelper({ cwd: PROJECT, model: req.body.model, flag: true });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-cwd", (req, res) => {\n'
+        '  spawnSafe({ cwd: req.body.cwd, sessionId: "fixed", model: "x" });\n'
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-two-repo-calls", (req, res) => {\n'
+        "  const p = getPath(req.query.x);\n"
+        '  spawnDirectProp({ cwd: p, model: "x" });\n'
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-session", (req, res) => {\n'
+        '  spawnSafe({ cwd: PROJECT, sessionId: req.body.sid, model: "x" });\n'
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-spread", (req, res) => {\n'
+        "  spawnSafe({ cwd: PROJECT, ...req.body });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-computed", (req, res) => {\n'
+        "  const k = req.body.k;\n"
+        "  spawnDirectProp({ cwd: PROJECT, [k]: req.body.v });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-getter", (req, res) => {\n'
+        "  spawnDirectProp({ get cwd() { return req.body.x; } });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-mutated", (req, res) => {\n'
+        "  spawnMutated({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-passed-mutated", (req, res) => {\n'
+        "  spawnPassedMutated({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-rest", (req, res) => {\n'
+        "  spawnRest({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-reassigned-local", (req, res) => {\n'
+        "  spawnReassignedLocal({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-closure", (req, res) => {\n'
+        "  spawnClosureSmuggle({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-cross-arg", (req, res) => {\n'
+        "  spawnCrossArg({ cwd: PROJECT, model: req.body.model });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-proto", (req, res) => {\n'
+        "  spawnProtoKey({ toString: req.body.x });\n"
+        '  res.send("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    # Every safe route must produce zero flows into helpers.js.
+    for safe_line in (10, 14, 15, 19, 23):
+        assert not any(
+            f.flow[0].file == "app.js" and f.flow[0].line in (safe_line - 1, safe_line)
+            for f in res.findings
+        ), f"unexpected flow from safe line {safe_line}: {res.findings}"
+    # Every vulnerable / bypass route must still reach its sink in helpers.js.
+    # Routes start at lines 26, 30, 35, 39, 43, 48, 52, 56, 60, 64, 68, 72, 76.
+    src_lines = {f.flow[0].line for f in res.findings if f.flow[0].file == "app.js"}
+    for label, expected_line in [
+        ("bad-cwd", 27),
+        ("bad-two-repo-calls", 31),
+        ("bad-session", 36),
+        ("bad-spread", 40),
+        ("bad-mutated", 53),
+        ("bad-passed-mutated", 57),
+        ("bad-rest", 61),
+        ("bad-reassigned-local", 65),
+        ("bad-closure", 69),
+        ("bad-cross-arg", 73),
+        ("bad-proto", 77),
+    ]:
+        assert expected_line in src_lines, f"missing {label} (line {expected_line}) in {src_lines}"
+    # Computed keys and getters are excluded from table["objects"] so field_values
+    # falls back conservatively to None (whole-object taint).
+    _, tables = resolve_ts.resolve_calls(tmp_path, cache=False)
+    raw = (tmp_path / "app.js").read_bytes()
+    obj_snippets = [raw[s:e] for s, e, _ in tables["app.js"]["objects"]]
+    assert not any(b"[k]:" in snip for snip in obj_snippets)
+    assert not any(b"get cwd(" in snip for snip in obj_snippets)
+
+
+@needs_engines
+def test_object_literal_return_field_sensitivity(tmp_path):
+    """Returning { modifiedCommand, tempDir } where only modifiedCommand is tainted
+    must not smear into callers reading tempDir via property access or destructuring."""
+    (tmp_path / "images.js").write_text(
+        'const path = require("path");\n'
+        "async function handleImages(command, cwd) {\n"
+        '  const tempDir = path.join(cwd, "tmp");\n'
+        "  return { modifiedCommand: command, tempDir };\n"
+        "}\n"
+        "module.exports = { handleImages };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text(
+        'const fs = require("fs");\n'
+        'const express = require("express");\n'
+        'const { handleImages } = require("./images");\n'
+        "const app = express();\n"
+        'const BASE = "/srv/base";\n'
+        'app.post("/safe-prop", async (req, res) => {\n'
+        "  const result = await handleImages(req.body.command, BASE);\n"
+        "  fs.rmSync(result.tempDir, { recursive: true });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/safe-destr", async (req, res) => {\n'
+        "  const { tempDir: safeDir } = await handleImages(req.body.command, BASE);\n"
+        "  fs.rmSync(safeDir, { recursive: true });\n"
+        '  res.send("ok");\n'
+        "});\n"
+        'app.post("/bad-cwd", async (req, res) => {\n'
+        '  const { tempDir: badDir } = await handleImages("hi", req.body.cwd);\n'
+        "  fs.rmSync(badDir, { recursive: true });\n"
+        '  res.send("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    got = _got(res)
+    assert ("app.js", 8, "http_input") not in got
+    assert ("app.js", 13, "http_input") not in got
+    assert ("app.js", 18, "http_input") in got
+
+
+@needs_engines
+def test_object_literal_thermos_regressions(tmp_path):
+    """Regressions for Wave 8 thermos findings: nested mutations/aliasing,
+    template quotes, nested destructuring defaults, shared destr decls,
+    setTimeout/IIFE/method-shadow callback smuggling, and non-literal returns."""
+    (tmp_path / "helpers.js").write_text(
+        'const fs = require("fs");\n'
+        "function mutChain(opts) {\n"
+        "  opts.a.push(opts.b);\n"
+        "  fs.mkdirSync(opts.a, { recursive: true });\n"
+        "}\n"
+        "function mutAssign(opts) {\n"
+        "  Object.assign(opts.a, opts.b);\n"
+        "  fs.mkdirSync(opts.a, { recursive: true });\n"
+        "}\n"
+        "function mutAlias(opts) {\n"
+        "  const alias = opts.a;\n"
+        "  alias.cmd = opts.b;\n"
+        "  fs.mkdirSync(opts.a.cmd, { recursive: true });\n"
+        "}\n"
+        "function tplQuote(opts) {\n"
+        "  const msg = `can't ${opts.a}: ${opts}'`;\n"
+        "  fs.mkdirSync(msg, { recursive: true });\n"
+        "}\n"
+        "function nestedDefault(opts) {\n"
+        "  const { a: { b = opts.c } = {} } = opts;\n"
+        "  fs.mkdirSync(b, { recursive: true });\n"
+        "}\n"
+        "function sharedDestr(opts) {\n"
+        "  const { x } = someHelper(opts.b);\n"
+        "  fs.mkdirSync(x || opts.a, { recursive: true });\n"
+        "}\n"
+        "function timerSmuggle(opts) {\n"
+        "  let dir = opts.a;\n"
+        "  setTimeout((v) => { dir = v; }, 0, opts.b);\n"
+        "  fs.mkdirSync(dir, { recursive: true });\n"
+        "}\n"
+        "function iifeShadow(opts) {\n"
+        "  ((safe) => { fs.mkdirSync(safe, { recursive: true }); })(opts.b);\n"
+        "}\n"
+        "function nonLiteralRet(command, cwd) {\n"
+        "  const obj = makeObj(command, cwd);\n"
+        "  return obj;\n"
+        "}\n"
+        "module.exports = {\n"
+        "  mutChain, mutAssign, mutAlias, tplQuote, nestedDefault,\n"
+        "  sharedDestr, timerSmuggle, iifeShadow, nonLiteralRet,\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text(
+        'const fs = require("fs");\n'
+        'const express = require("express");\n'
+        "const {\n"
+        "  mutChain, mutAssign, mutAlias, tplQuote, nestedDefault,\n"
+        "  sharedDestr, timerSmuggle, iifeShadow, nonLiteralRet,\n"
+        '} = require("./helpers");\n'
+        "const app = express();\n"
+        'const SAFE = "/srv/safe";\n'
+        'app.post("/chain", (req, res) => { mutChain({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/assign", (req, res) => { mutAssign({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/alias", (req, res) => { mutAlias({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/tpl", (req, res) => { tplQuote({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/def", (req, res) => { nestedDefault({ a: {}, c: req.body.c }); res.end(); });\n'
+        'app.post("/destr", (req, res) => { sharedDestr({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/timer", (req, res) => { timerSmuggle({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/iife", (req, res) => { iifeShadow({ a: SAFE, b: req.body.b }); res.end(); });\n'
+        'app.post("/ret", (req, res) => {\n'
+        "  const out = nonLiteralRet(req.body.cmd, SAFE);\n"
+        "  fs.mkdirSync(out.tempDir, { recursive: true });\n"
+        "  res.end();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    src_lines = {f.flow[0].line for f in res.findings if f.flow[0].file == "app.js"}
+    for line in (9, 10, 11, 12, 13, 14, 15, 18):
+        assert line in src_lines, f"missing regression flow from app.js:{line}, got {src_lines}"
+    # Verify IIFE parameter binding maps `safe` to field `b` in fn_fields directly
+    # (Opengrep itself does not trace taint across inline IIFE calls in Round 0).
+    _, tables = resolve_ts.resolve_calls(tmp_path, cache=False)
+    iife = next(r for r in tables["helpers.js"]["fn_fields"] if r[0] == "helpers.iifeShadow")
+    opts_row = next(p for p in iife[2] if p[0] == "opts")
+    assert ["safe", ["b"]] in opts_row[5]

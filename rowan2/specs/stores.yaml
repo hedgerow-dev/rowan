@@ -203,3 +203,26 @@ stores:
       executes: [execute]
       fetch_one: [fetchone]
       fetch_many: [fetchall, fetchmany]
+
+  - id: module-dict
+    kind: dict_cache
+    reason: >
+      A module-level dict written in one handler (D[k] = v, setdefault,
+      update) and read in another (D[k], get, pop) carries tainted values
+      between requests inside the same process. Read-only module dicts are
+      ignored.
+    shapes:
+      writes: [setdefault, update]
+      reads: [get, pop]
+
+  - id: local-file
+    kind: file
+    reason: >
+      Tainted text or bytes written to a file (open write/append, json.dump,
+      pickle.dump, Path.write_text/write_bytes) and later read back from the
+      same file or directory join (open read, json.load, Path.read_text/read_bytes)
+      carry second-order taint across handlers.
+    shapes:
+      opens: [open, builtins.open, io.open]
+      writes: [write, writelines, write_text, write_bytes]
+      reads: [read, readline, readlines, read_text, read_bytes]

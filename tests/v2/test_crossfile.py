@@ -1099,14 +1099,11 @@ def test_round0_sink_routing_skips_classes_and_files_without_sinks(tmp_path, mon
         encoding="utf-8",
     )
     (tmp_path / "helper.py").write_text(
-        "import subprocess\n"
-        "def run_cmd(cmd):\n"
-        "    return subprocess.run(cmd, shell=True)\n",
+        "import subprocess\ndef run_cmd(cmd):\n    return subprocess.run(cmd, shell=True)\n",
         encoding="utf-8",
     )
     (tmp_path / "clean.py").write_text(
-        "def add(a, b):\n"
-        "    return a + b\n",
+        "def add(a, b):\n    return a + b\n",
         encoding="utf-8",
     )
 
@@ -1121,11 +1118,12 @@ def test_round0_sink_routing_skips_classes_and_files_without_sinks(tmp_path, mon
     res = scan_mod.scan(tmp_path, load_rules(), cache=False)
     assert any(f.rule == "py-command-injection.http_input" for f in res.findings)
     assert any(any(rid.startswith("xf-has-sink.") for rid in rids) for _, rids in seen_rules)
-    round0_taint_ids = [
-        rid for _, rids in seen_rules for rid in rids if rid.startswith("xf-sink-")
-    ]
+    round0_taint_ids = [rid for _, rids in seen_rules for rid in rids if rid.startswith("xf-sink-")]
     assert round0_taint_ids
-    assert all("py-xxe" not in rid and "py-sql-injection" not in rid and "py-nosql-injection" not in rid for rid in round0_taint_ids)
+    assert all(
+        "py-xxe" not in rid and "py-sql-injection" not in rid and "py-nosql-injection" not in rid
+        for rid in round0_taint_ids
+    )
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
@@ -1143,15 +1141,11 @@ def test_step_omits_src_rule_for_files_without_real_sources(tmp_path, monkeypatc
         encoding="utf-8",
     )
     (tmp_path / "b.py").write_text(
-        "from c import run_cmd\n"
-        "def relay(val):\n"
-        "    return run_cmd(val)\n",
+        "from c import run_cmd\ndef relay(val):\n    return run_cmd(val)\n",
         encoding="utf-8",
     )
     (tmp_path / "c.py").write_text(
-        "import subprocess\n"
-        "def run_cmd(cmd):\n"
-        "    return subprocess.run(cmd, shell=True)\n",
+        "import subprocess\ndef run_cmd(cmd):\n    return subprocess.run(cmd, shell=True)\n",
         encoding="utf-8",
     )
 
@@ -1173,9 +1167,7 @@ def test_step_omits_src_rule_for_files_without_real_sources(tmp_path, monkeypatc
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_cross_file_python_nested_callback_in_unresolved_runner(tmp_path):
     (tmp_path / "worker.py").write_text(
-        "import subprocess\n\n"
-        "def run_cmd(cmd: str):\n"
-        "    return subprocess.run(cmd, shell=True)\n",
+        "import subprocess\n\ndef run_cmd(cmd: str):\n    return subprocess.run(cmd, shell=True)\n",
         encoding="utf-8",
     )
     (tmp_path / "app.py").write_text(
@@ -1197,3 +1189,39 @@ def test_cross_file_python_nested_callback_in_unresolved_runner(tmp_path):
         and f.sink.line == 4
         for f in res.findings
     )
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_three_deep_return_chain_is_followed(tmp_path):
+    (tmp_path / "client.py").write_text(
+        'import flask\n\ndef fetch_reply():\n    return flask.request.args["q"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "chat.py").write_text(
+        "from client import fetch_reply\n\ndef chat():\n    return fetch_reply()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "agent.py").write_text(
+        "from chat import chat\n\ndef run_agent():\n    return chat()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "view.py").write_text(
+        "import os\n"
+        "import flask\n"
+        "from agent import run_agent\n\n"
+        "app = flask.Flask(__name__)\n\n"
+        '@app.get("/ask")\n'
+        "def ask():\n"
+        "    out = run_agent()\n"
+        "    os.system(out)\n"
+        '    return "ok"\n',
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules(), cache=False)
+    assert any(
+        f.rule == "py-command-injection.http_input"
+        and f.sink.file == "view.py"
+        and f.sink.line == 10
+        for f in res.findings
+    )
+    assert res.coverage["python"].bounds_hit == 0

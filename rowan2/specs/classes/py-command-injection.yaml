@@ -65,6 +65,43 @@ sinks:
             regex: ^["']-[a-z]*c["']$
         - focus-metavariable: $CMD
 
+  - id: gitpython-arg-injection
+    reason: >
+      GitPython's repo.git.<cmd>(...) and git.Git(...).<cmd>(...) pass each
+      positional argument straight to git, so a value starting with "-" is
+      parsed as a git option (e.g. --upload-pack, --ext-diff, or --output).
+      Arguments placed after the "--" option terminator are treated as
+      pathspecs instead of options.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import git
+                ...
+            - pattern-inside: |
+                from git import $NAME
+                ...
+        - pattern-either:
+            - patterns:
+                - pattern: $REPO.git.$CMD(..., $ARG, ...)
+                - pattern-not: $REPO.git.$CMD(..., "--", $ARG, ...)
+                - pattern-not: $REPO.git.$CMD(..., "--", ..., $ARG, ...)
+            - patterns:
+                - pattern: git.Git(...).$CMD(..., $ARG, ...)
+                - pattern-not: git.Git(...).$CMD(..., "--", $ARG, ...)
+                - pattern-not: git.Git(...).$CMD(..., "--", ..., $ARG, ...)
+            - patterns:
+                - pattern-inside: |
+                    $G = git.Git(...)
+                    ...
+                - pattern: $G.$CMD(..., $ARG, ...)
+                - pattern-not: $G.$CMD(..., "--", $ARG, ...)
+                - pattern-not: $G.$CMD(..., "--", ..., $ARG, ...)
+        - metavariable-regex:
+            metavariable: $CMD
+            regex: ^(?!(clear_cache|update_environment)$)[a-zA-Z_]\w*$
+        - focus-metavariable: $ARG
+
 # Paths are relative to rules2/fixtures. A vulnerable fixture marks each
 # expected sink line with `# expect: <source_kind>`. Pending cases are known
 # misses, run as strict expected failures so a fix shows up.
@@ -74,6 +111,7 @@ fixtures:
     - command/http_flask_os_system.py
     - command/http_fastapi_shell_true.py
     - command/http_django_popen.py
+    - command/http_gitpython_arg_injection.py
     - command/http_fastapi_annotated_params.py
     - command/http_drf_views.py
     - command/http_django_body_meta.py
@@ -117,6 +155,7 @@ fixtures:
     - command/safe_shlex_quote.py
     - command/safe_list_form.py
     - command/safe_constant_command.py
+    - command/safe_gitpython_arg_injection.py
     - command/safe_unrelated_receivers.py
     - command/safe_fastapi_typed_params.py
     - command/safe_unrelated_data_body.py

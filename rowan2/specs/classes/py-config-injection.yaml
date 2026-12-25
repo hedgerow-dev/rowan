@@ -64,6 +64,30 @@ sinks:
             regex: (?i)^([\w.]*\.)?_?(settings|config|cfg|conf)$
         - focus-metavariable: $KEY
 
+  - id: settings-table-write
+    reason: >
+      A row of a Settings-like database model keyed by a name from input
+      lets the caller overwrite arbitrary application settings stored in the
+      database.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $MODEL(..., $K=$KEY, ...)
+            - patterns:
+                - pattern: $MODEL.objects.$M(..., $K=$KEY, ...)
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(create|update|update_or_create|get_or_create)$
+            - pattern: $MODEL.objects.filter(..., $K=$KEY, ...).update(...)
+            - pattern: $S.query($MODEL).filter_by(..., $K=$KEY, ...).update(...)
+        - metavariable-regex:
+            metavariable: $MODEL
+            regex: ^([\w.]*\.)?(App|System|Site|Global|User|Org|Tenant)?Settings?$
+        - metavariable-regex:
+            metavariable: $K
+            regex: ^(key|name|setting_key|config_key)$
+        - focus-metavariable: $KEY
+
 fixtures:
   vulnerable:
     - config/http_config_write.py

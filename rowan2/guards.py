@@ -4583,7 +4583,7 @@ def _ir_returns_absolute(func: dict, var: str, step: FlowStep) -> bool:
         if text != var:
             return False
     elif ret.get("ret_obj_vars") == [var]:
-        if ret_text is None or text != ret_text:
+        if text != var and (ret_text is None or text != ret_text):
             return False
     else:
         return False

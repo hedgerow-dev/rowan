@@ -77,6 +77,24 @@ sinks:
             - pattern: os.unlink($PATH, ...)
         - focus-metavariable: $PATH
 
+  - id: gitpython-repo-path
+    reason: >
+      GitPython's Repo, Repo.init, Repo.clone_from and Git open, create or
+      run git in the filesystem path they are given, so untrusted input can
+      target arbitrary directories on the host.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: git.Repo.init($PATH, ...)
+            - pattern: git.Repo.init(..., path=$PATH, ...)
+            - pattern: git.Repo($PATH, ...)
+            - pattern: git.Repo(..., path=$PATH, ...)
+            - pattern: git.Repo.clone_from($URL, $PATH, ...)
+            - pattern: git.Repo.clone_from(..., to_path=$PATH, ...)
+            - pattern: git.Git($PATH, ...)
+            - pattern: git.Git(..., working_dir=$PATH, ...)
+        - focus-metavariable: $PATH
+
   - id: shutil-file-ops
     reason: >
       The shutil copy, move, delete and unpack helpers take a source and a
@@ -217,6 +235,7 @@ fixtures:
     - path/http_django_shutil.py
     - path/http_streamlit_splitext_root.py
     - path/tool_langchain_files.py
+    - path/tool_gitpython_repo_path.py
     - path/tool_basetool_extract.py
     - path/llm_openai_write_file.py
     - path/tool_mcp_server_files.py
@@ -231,6 +250,7 @@ fixtures:
     - path/safe_secure_filename.py
     - path/safe_basename.py
     - path/safe_constant_path.py
+    - path/safe_gitpython_repo_path.py
     - path/safe_pathlib_containment.py
     - path/safe_flask_send_from_directory.py
     - path/safe_tool_injected_context.py

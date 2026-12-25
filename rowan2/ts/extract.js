@@ -660,7 +660,7 @@ function guardFile(sf) {
     return null;
   }
 
-  function value(e, scope) {
+  function value(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
     if (ts.isIdentifier(e)) return { copy: e.text };
@@ -691,6 +691,23 @@ function guardFile(sf) {
     }
     const baseSep = baseSepInfo(e, scope);
     if (baseSep !== null) return { base_sep: baseSep };
+    if (ts.isConditionalExpression(e)) {
+      if (depth >= 8) return null;
+      const t = value(e.whenTrue, scope, depth + 1);
+      const f = value(e.whenFalse, scope, depth + 1);
+      if (t?.collapse && f?.collapse) {
+        const out = {
+          collapse: true,
+          of: t.of !== null && t.of === f.of ? t.of : null,
+        };
+        if (t.abs && f.abs) {
+          out.abs = true;
+          out.reads = identReads(e);
+        }
+        return out;
+      }
+      return null;
+    }
     if (ts.isObjectLiteralExpression(e)) return { obj: httpObjInfo(e) };
     const url = urlOf(e);
     if (url !== null) return { url };
@@ -1171,6 +1188,665 @@ const MODEL_CALLS = new Set([
 ]);
 const modelCalls = []; // {table, node, off}: the calls the tools table describes (Agent tools)
 
+function unwrapParens(expr) {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  return expr;
+}
+
+function stripAwait(expr) {
+  expr = unwrapParens(expr);
+  while (ts.isAwaitExpression(expr)) expr = unwrapParens(expr.expression);
+  return expr;
+}
+
+const IDENT_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const PROTO_KEYS = new Set([
+  "__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty",
+  "isPrototypeOf", "propertyIsEnumerable", "toLocaleString",
+  "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+]);
+const safeFieldKey = (k) => k !== null && IDENT_KEY.test(k) && !PROTO_KEYS.has(k);
+const MUTATING_METHODS = new Set(["push", "unshift", "splice", "add", "set", "fill", "copyWithin"]);
+const SAFE_CROSS_ARG_FUNCS = new Set([
+  "String", "Number", "Boolean", "parseInt", "parseFloat",
+  "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
+  "Array.isArray",
+  "Object.keys", "Object.values", "Object.entries", "Object.freeze", "Object.assign",
+]);
+const SAFE_CROSS_ARG_PREFIXES = ["console.", "path.", "Math.", "JSON.", "fs.", "fsPromises.", "Buffer.", "Promise."];
+function isSafeCrossArgCall(e, sf) {
+  const txt = e.expression.getText(sf).replace(/\s+/g, "");
+  if (SAFE_CROSS_ARG_FUNCS.has(txt)) return true;
+  return SAFE_CROSS_ARG_PREFIXES.some((p) => txt.startsWith(p));
+}
+
+// Per-file object-literal field spans and per-function field-sensitivity facts.
+function collectObjectFields(sf, off, fnNodes, callKeys, table) {
+  const objSpans = new Map(); // ObjectLiteralExpression -> [startByte, endByte]
+  const objBySpan = new Map(); // `${s}:${e}` -> entries
+
+  function recordObj(node) {
+    const entries = [];
+    const seen = new Set();
+    for (const p of node.properties) {
+      if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return;
+      if (p.name && ts.isComputedPropertyName(p.name)) return;
+      const k = propertyName(p.name);
+      if (!safeFieldKey(k) || seen.has(k)) return;
+      seen.add(k);
+      const val = unwrapParens(ts.isPropertyAssignment(p) ? p.initializer : p.name);
+      entries.push([k, off.byte(val.getStart(sf)), off.byte(val.getEnd())]);
+    }
+    const span = [off.byte(node.getStart(sf)), off.byte(node.getEnd())];
+    objSpans.set(node, span);
+    const key = `${span[0]}:${span[1]}`;
+    if (!objBySpan.has(key)) {
+      objBySpan.set(key, entries);
+      table.objects.push([span[0], span[1], entries]);
+    }
+    let outer = node;
+    while (outer.parent && ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    if (outer !== node) {
+      const ospan = [off.byte(outer.getStart(sf)), off.byte(outer.getEnd())];
+      const okey = `${ospan[0]}:${ospan[1]}`;
+      if (!objBySpan.has(okey)) {
+        objBySpan.set(okey, entries);
+        table.objects.push([ospan[0], ospan[1], entries]);
+      }
+    }
+  }
+
+  function scanObjects(node) {
+    if (ts.isTypeNode(node)) return;
+    if (ts.isObjectLiteralExpression(node)) recordObj(node);
+    node.forEachChild(scanObjects);
+  }
+  sf.forEachChild(scanObjects);
+
+  function isSkippedIdent(n) {
+    const p = n.parent;
+    if (!p) return true;
+    if (ts.isPropertyAccessExpression(p) && p.name === n) return true;
+    if (ts.isPropertyAssignment(p) && p.name === n) return true;
+    if (
+      (ts.isMethodDeclaration(p) || ts.isMethodSignature(p) ||
+        ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) ||
+        ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) &&
+      p.name === n
+    ) return true;
+    if (ts.isBindingElement(p) && p.propertyName === n) return true;
+    if (ts.isVariableDeclaration(p) && p.name === n) return true;
+    if (ts.isParameter(p) && p.name === n) return true;
+    if ((ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name === n) return true;
+    if (ts.isLabeledStatement(p) && p.label === n) return true;
+    if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === n) return true;
+    if (ts.isImportClause(p) || ts.isImportSpecifier(p) || ts.isNamespaceImport(p) || ts.isExportSpecifier(p)) return true;
+    return false;
+  }
+
+  function isDestructuringWrite(expr) {
+    let cur = expr;
+    while (cur.parent) {
+      const p = cur.parent;
+      if (ts.isParenthesizedExpression(p)) { cur = p; continue; }
+      if (ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p)) { cur = p; continue; }
+      if (ts.isPropertyAssignment(p) && p.initializer === cur) { cur = p; continue; }
+      if (ts.isShorthandPropertyAssignment(p) && p.name === cur) { cur = p; continue; }
+      if (ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) { cur = p; continue; }
+      if (isAssignment(p) && unwrapParens(p.left) === cur) return true;
+      if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === cur) return true;
+      return false;
+    }
+    return false;
+  }
+
+  function isWriteTarget(node) {
+    let cur = node;
+    while (cur.parent && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+    const p = cur.parent;
+    if (!p) return false;
+    if (isAssignment(p) && unwrapParens(p.left) === cur) return true;
+    if (
+      (ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) &&
+      [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(p.operator)
+    ) return true;
+    if (ts.isDeleteExpression(p)) return true;
+    if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === cur) return true;
+    return isDestructuringWrite(cur);
+  }
+
+  function isPureTest(cur) {
+    let node = cur;
+    let sawTestOp = false;
+    while (node.parent) {
+      const p = node.parent;
+      if (ts.isParenthesizedExpression(p)) { node = p; continue; }
+      if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) {
+        sawTestOp = true; node = p; continue;
+      }
+      if (ts.isTypeOfExpression(p)) return true;
+      if (ts.isBinaryExpression(p)) {
+        const op = p.operatorToken.kind;
+        if (
+          [
+            ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
+            ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken,
+          ].includes(op)
+        ) {
+          const other = unwrapParens(p.left === node ? p.right : p.left);
+          if (other.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(other) && other.text === "undefined")) {
+            return true;
+          }
+          return false;
+        }
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+          node = p; continue;
+        }
+        return false;
+      }
+      if (ts.isConditionalExpression(p) && p.condition === node) return true;
+      if ((ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === node) return true;
+      return sawTestOp;
+    }
+    return false;
+  }
+
+  function outerParens(node) {
+    let cur = node;
+    while (cur.parent && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+    return cur;
+  }
+
+  function destrPatternInfo(pattern) {
+    const seeds = [];
+    for (const el of pattern.elements) {
+      if (el.dotDotDotToken) return null;
+      const pname = el.propertyName;
+      if (pname && ts.isComputedPropertyName(pname)) return null;
+      const key = pname ? propertyName(pname) : (ts.isIdentifier(el.name) ? el.name.text : null);
+      if (!safeFieldKey(key)) return null;
+      for (const bn of bindingNames(el.name)) seeds.push([bn, key]);
+    }
+    return seeds;
+  }
+
+  function hasComputedBinding(pattern) {
+    if (!ts.isObjectBindingPattern(pattern) && !ts.isArrayBindingPattern(pattern)) return false;
+    for (const el of pattern.elements) {
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) return true;
+      if (hasComputedBinding(el.name)) return true;
+    }
+    return false;
+  }
+
+  function destrDefaultEdges(pattern, out) {
+    if (!ts.isObjectBindingPattern(pattern) && !ts.isArrayBindingPattern(pattern)) return;
+    for (const el of pattern.elements) {
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.initializer) {
+        const targets = bindingNames(el.name);
+        if (targets.length) out.push({ targets, rhsNodes: [el.initializer] });
+      }
+      destrDefaultEdges(el.name, out);
+    }
+  }
+
+  function readIdents(node, excludeName = null) {
+    const out = new Set();
+    const walk = (n) => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n)) {
+        if (n.text !== excludeName && !isSkippedIdent(n)) out.add(n.text);
+        return;
+      }
+      n.forEachChild(walk);
+    };
+    walk(node);
+    return out;
+  }
+
+  function nodeContainsSpan(node, s, e) {
+    return off.byte(node.getStart(sf)) <= s && e <= off.byte(node.getEnd());
+  }
+
+  for (const [fn, qualname] of fnNodes) {
+    const body = fn.body;
+    if (body === undefined) continue;
+    let bail = false;
+    const declCount = new Map();
+    const writes = new Set();
+    const occsByName = new Map(); // name -> [{node, nested}]
+
+    const bumpDecl = (name) => declCount.set(name, (declCount.get(name) ?? 0) + 1);
+    const paramNames = new Set();
+    const plainParams = [];
+    for (const p of fn.parameters) {
+      if (ts.isIdentifier(p.name) && p.name.text === "this") continue;
+      for (const n of bindingNames(p.name)) {
+        paramNames.add(n);
+        bumpDecl(n);
+      }
+      if (ts.isIdentifier(p.name) && !p.dotDotDotToken) plainParams.push(p.name.text);
+    }
+
+    const walkBody = (n, nested) => {
+      if (bail || ts.isTypeNode(n)) return;
+      if (ts.isWithStatement(n)) { bail = true; return; }
+      if (ts.isCallExpression(n) && ts.isIdentifier(unwrapParens(n.expression)) && unwrapParens(n.expression).text === "eval") {
+        bail = true; return;
+      }
+      if (ts.isIdentifier(n) && n.text === "arguments" && !isSkippedIdent(n)) {
+        bail = true; return;
+      }
+      if (isFunctionLike(n)) {
+        if (n.name !== undefined && ts.isIdentifier(n.name)) bumpDecl(n.name.text);
+        for (const p of n.parameters) {
+          bindingNames(p.name).forEach(bumpDecl);
+          if (p.initializer !== undefined) walkBody(p.initializer, true);
+          for (const dec of ts.canHaveDecorators(p) ? (ts.getDecorators(p) ?? []) : []) {
+            walkBody(dec, true);
+          }
+        }
+        if (n.body !== undefined) n.body.forEachChild((c) => walkBody(c, true));
+        return;
+      }
+      if (ts.isVariableDeclaration(n)) bindingNames(n.name).forEach(bumpDecl);
+      else if (ts.isCatchClause(n) && n.variableDeclaration) bindingNames(n.variableDeclaration.name).forEach(bumpDecl);
+      else if ((ts.isClassDeclaration(n) || ts.isClassExpression(n)) && n.name) {
+        bumpDecl(n.name.text);
+        n.forEachChild((c) => walkBody(c, true));
+        return;
+      }
+      else if (isAssignment(n)) targetNames(n.left).forEach((x) => writes.add(x));
+      else if (
+        (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+        [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(n.operator)
+      ) {
+        targetNames(n.operand).forEach((x) => writes.add(x));
+      } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        targetNames(n.initializer).forEach((x) => writes.add(x));
+      }
+      if (ts.isIdentifier(n) && !isSkippedIdent(n)) {
+        if (!occsByName.has(n.text)) occsByName.set(n.text, []);
+        occsByName.get(n.text).push({ node: n, nested });
+      }
+      n.forEachChild((c) => walkBody(c, nested));
+    };
+    for (const p of fn.parameters) {
+      if (p.initializer !== undefined) walkBody(p.initializer, false);
+      for (const dec of ts.canHaveDecorators(p) ? (ts.getDecorators(p) ?? []) : []) {
+        walkBody(dec, false);
+      }
+    }
+    body.forEachChild((c) => walkBody(c, false));
+    if (bail) continue;
+
+    // Collect top-level (non-nested) single-use object locals, call locals, and destructured calls.
+    const singleObjRows = [];
+    const callLocals = []; // {name, callSpan, decl}
+    const directDestrCalls = []; // {callSpan, decl, seeds}
+
+    const scanDecls = (n) => {
+      if (ts.isTypeNode(n) || isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+      if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
+        const initRaw = unwrapParens(n.initializer);
+        if (ts.isIdentifier(n.name)) {
+          const name = n.name.text;
+          if (!paramNames.has(name) && declCount.get(name) === 1 && !writes.has(name)) {
+            if (objSpans.has(initRaw)) {
+              const occs = occsByName.get(name) ?? [];
+              if (occs.length === 1 && !occs[0].nested) {
+                const cur = outerParens(occs[0].node);
+                const up = cur.parent;
+                const ok =
+                  !isWriteTarget(cur) &&
+                  !(up && ts.isPropertyAccessExpression(up) && up.expression === cur) &&
+                  !(up && ts.isElementAccessExpression(up) && up.expression === cur) &&
+                  !(up && (ts.isShorthandPropertyAssignment(up) || ts.isSpreadAssignment(up) || ts.isSpreadElement(up)));
+                if (ok) {
+                  const [os, oe] = objSpans.get(initRaw);
+                  singleObjRows.push([off.byte(occs[0].node.getStart(sf)), off.byte(occs[0].node.getEnd()), os, oe]);
+                }
+              }
+            } else {
+              const stripped = stripAwait(initRaw);
+              if (ts.isCallExpression(stripped) || ts.isNewExpression(stripped)) {
+                callLocals.push({
+                  name,
+                  callSpan: [off.byte(stripped.getStart(sf)), off.byte(stripped.getEnd())],
+                  decl: n,
+                });
+              }
+            }
+          }
+        } else if (ts.isObjectBindingPattern(n.name)) {
+          const stripped = stripAwait(initRaw);
+          if (ts.isCallExpression(stripped) || ts.isNewExpression(stripped)) {
+            const seeds = hasComputedBinding(n.name) ? null : destrPatternInfo(n.name);
+            if (seeds && seeds.length) {
+              directDestrCalls.push({
+                callSpan: [off.byte(stripped.getStart(sf)), off.byte(stripped.getEnd())],
+                decl: n,
+                seeds,
+              });
+            }
+          }
+        }
+      }
+      n.forEachChild(scanDecls);
+    };
+    body.forEachChild(scanDecls);
+
+    // Analyze usage of one tracked object variable (`param` or `call_local`).
+    function analyzeTracked(name) {
+      let mutated = declCount.get(name) > 1 || writes.has(name);
+      let path2Clean = !mutated;
+      const propSinks = [];
+      const passedTo = [];
+      const seeds = [];
+      const destrDecls = new Set();
+
+      for (const { node: occ } of occsByName.get(name) ?? []) {
+        const cur = outerParens(occ);
+        const up = cur.parent;
+        if (!up) { mutated = true; path2Clean = false; continue; }
+
+        // Case 1: static property read
+        let key = null;
+        if (ts.isPropertyAccessExpression(up) && up.expression === cur) {
+          key = safeFieldKey(up.name.text) ? up.name.text : null;
+        } else if (
+          ts.isElementAccessExpression(up) && up.expression === cur &&
+          (ts.isStringLiteral(unwrapParens(up.argumentExpression)) || ts.isNoSubstitutionTemplateLiteral(unwrapParens(up.argumentExpression)))
+        ) {
+          const k = unwrapParens(up.argumentExpression).text;
+          key = safeFieldKey(k) ? k : null;
+        }
+        if (key !== null) {
+          // Walk outer access chain to reject writes, nested calls, Object.assign, or mutated aliases.
+          let top = up;
+          let bad = isWriteTarget(top);
+          while (!bad && top.parent) {
+            const tp = top.parent;
+            if (ts.isParenthesizedExpression(tp)) { top = tp; continue; }
+            if (ts.isCallExpression(tp) && tp.expression === top) { bad = true; break; }
+            if ((ts.isPropertyAccessExpression(tp) || ts.isElementAccessExpression(tp)) && tp.expression === top) {
+              if (isWriteTarget(tp)) { bad = true; break; }
+              top = tp;
+              continue;
+            }
+            if (
+              top === up &&
+              ts.isCallExpression(tp) &&
+              ts.isPropertyAccessExpression(unwrapParens(tp.expression)) &&
+              unwrapParens(tp.expression).name.text === "assign" &&
+              ts.isIdentifier(unwrapParens(unwrapParens(tp.expression).expression)) &&
+              unwrapParens(unwrapParens(tp.expression).expression).text === "Object" &&
+              tp.arguments[0] === top
+            ) { bad = true; break; }
+            if (
+              top === up &&
+              ts.isVariableDeclaration(tp) &&
+              ts.isIdentifier(tp.name) &&
+              writes.has(tp.name.text)
+            ) { bad = true; break; }
+            break;
+          }
+          if (bad) { mutated = true; path2Clean = false; continue; }
+          propSinks.push([off.byte(up.getStart(sf)), off.byte(up.getEnd()), key]);
+          continue;
+        }
+
+        // Case 2: object destructuring
+        if (ts.isVariableDeclaration(up) && up.initializer === cur && ts.isObjectBindingPattern(up.name)) {
+          const localSeeds = hasComputedBinding(up.name) ? null : destrPatternInfo(up.name);
+          if (!localSeeds) {
+            path2Clean = false;
+          } else {
+            seeds.push(...localSeeds);
+            destrDecls.add(up);
+          }
+          continue;
+        }
+
+        // Case 3: pure read-only test
+        if (isPureTest(cur)) continue;
+
+        // Case 4: direct positional call argument
+        if ((ts.isCallExpression(up) || ts.isNewExpression(up)) && callKeys.has(up)) {
+          const args = up.arguments ?? [];
+          const idx = args.indexOf(cur);
+          if (idx >= 0 && !args.slice(0, idx + 1).some((a) => ts.isSpreadElement(a))) {
+            const [line, col] = callKeys.get(up);
+            passedTo.push([line, col, idx]);
+            path2Clean = false;
+            continue;
+          }
+        }
+
+        // Case 5: anything else
+        mutated = true;
+        path2Clean = false;
+      }
+
+      return { mutated, passedTo, path2Clean, propSinks, seeds, destrDecls };
+    }
+
+    const paramInfos = plainParams.map((name) => ({ name, info: analyzeTracked(name) }));
+    const localInfos = callLocals.map((cl) => ({ ...cl, info: analyzeTracked(cl.name) }));
+
+    const needGraph =
+      paramInfos.some((p) => p.info.path2Clean && (p.info.propSinks.length || p.info.seeds.length)) ||
+      localInfos.some((l) => l.info.path2Clean && (l.info.propSinks.length || l.info.seeds.length)) ||
+      directDestrCalls.length > 0;
+
+    let rawEdges = []; // {targets, rhsNodes, declNode?}
+    const nestedFnParams = new Map(); // name -> params[] ({names, rest})
+    const dupNestedFns = new Set();
+    const escapedNestedFns = new Set();
+    const recordNestedFn = (name, fnLike) => {
+      if (nestedFnParams.has(name)) {
+        dupNestedFns.add(name);
+        escapedNestedFns.add(name);
+      }
+      nestedFnParams.set(
+        name,
+        fnLike.parameters.map((p) => ({ names: bindingNames(p.name), rest: !!p.dotDotDotToken })),
+      );
+    };
+    const bindCallToParams = (params, args) => {
+      const hasSpread = args.some((a) => ts.isSpreadElement(a));
+      if (hasSpread) {
+        const allTargets = params.flatMap((p) => p.names);
+        if (allTargets.length && args.length) rawEdges.push({ targets: allTargets, rhsNodes: args });
+        return;
+      }
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i];
+        if (!p.names.length) continue;
+        if (p.rest) {
+          const restArgs = args.slice(i);
+          if (restArgs.length) rawEdges.push({ targets: p.names, rhsNodes: restArgs });
+        } else if (i < args.length) {
+          rawEdges.push({ targets: p.names, rhsNodes: [args[i]] });
+        }
+      }
+    };
+
+    if (needGraph) {
+      const nestedFnCalls = []; // {name, args}
+      const collectNested = (n) => {
+        if (ts.isTypeNode(n)) return;
+        if (ts.isFunctionDeclaration(n) && n.name) {
+          recordNestedFn(n.name.text, n);
+        } else if (ts.isMethodDeclaration(n) && n.name && ts.isIdentifier(n.name)) {
+          recordNestedFn(n.name.text, n);
+        } else if (
+          (ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) &&
+          n.name && ts.isIdentifier(n.name) && n.initializer
+        ) {
+          const init = unwrapParens(n.initializer);
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            recordNestedFn(n.name.text, init);
+          }
+        }
+        n.forEachChild(collectNested);
+      };
+      body.forEachChild(collectNested);
+
+      const walkGraph = (n) => {
+        if (ts.isTypeNode(n)) return;
+        if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
+          const targets = bindingNames(n.name);
+          if (targets.length) rawEdges.push({ targets, rhsNodes: [n.initializer], declNode: n });
+          destrDefaultEdges(n.name, rawEdges);
+        } else if (isAssignment(n)) {
+          const targets = targetNames(n.left);
+          if (targets.length) rawEdges.push({ targets, rhsNodes: [n.right] });
+        } else if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+          const targets = ts.isVariableDeclarationList(n.initializer)
+            ? n.initializer.declarations.flatMap((d) => bindingNames(d.name))
+            : targetNames(n.initializer);
+          if (targets.length) rawEdges.push({ targets, rhsNodes: [n.expression] });
+        } else if (ts.isCallExpression(n)) {
+          const callee = unwrapParens(n.expression);
+          const args = n.arguments ?? [];
+          if (ts.isIdentifier(callee) && nestedFnParams.has(callee.text)) {
+            nestedFnCalls.push({ name: callee.text, args });
+          } else if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
+            const params = callee.parameters.map((p) => ({ names: bindingNames(p.name), rest: !!p.dotDotDotToken }));
+            bindCallToParams(params, args);
+          }
+          if (ts.isPropertyAccessExpression(callee)) {
+            const method = callee.name.text;
+            const recv = callee.expression;
+            if (MUTATING_METHODS.has(method)) {
+              const targets = targetNames(recv);
+              if (targets.length && args.length) rawEdges.push({ targets, rhsNodes: args });
+            }
+            if (ts.isIdentifier(unwrapParens(recv)) && unwrapParens(recv).text === "Object" && method === "assign" && args.length >= 2) {
+              const targets = targetNames(args[0]);
+              if (targets.length) rawEdges.push({ targets, rhsNodes: args.slice(1) });
+            }
+            for (let i = 0; i < args.length; i++) {
+              const ua = unwrapParens(args[i]);
+              if (ts.isArrowFunction(ua) || ts.isFunctionExpression(ua)) {
+                const targets = ua.parameters.flatMap((p) => bindingNames(p.name));
+                const rhs = [recv, ...args.filter((_, j) => j !== i)];
+                if (targets.length) rawEdges.push({ targets, rhsNodes: rhs });
+              }
+            }
+          } else {
+            for (let i = 0; i < args.length; i++) {
+              const ua = unwrapParens(args[i]);
+              if (ts.isArrowFunction(ua) || ts.isFunctionExpression(ua)) {
+                const targets = ua.parameters.flatMap((p) => bindingNames(p.name));
+                const rhs = args.filter((_, j) => j !== i);
+                if (targets.length && rhs.length) rawEdges.push({ targets, rhsNodes: rhs });
+              }
+            }
+          }
+          if (args.length >= 2 && !isSafeCrossArgCall(n, sf)) {
+            for (let i = 0; i < args.length; i++) {
+              const ua = unwrapParens(args[i]);
+              if (ts.isIdentifier(ua)) {
+                rawEdges.push({ targets: [ua.text], rhsNodes: args.filter((_, j) => j !== i) });
+              }
+            }
+          }
+        }
+        if (ts.isIdentifier(n) && nestedFnParams.has(n.text) && !isSkippedIdent(n)) {
+          const p = n.parent;
+          const isDirectCallee = p && ts.isCallExpression(p) && unwrapParens(p.expression) === n;
+          if (!isDirectCallee) escapedNestedFns.add(n.text);
+        }
+        n.forEachChild(walkGraph);
+      };
+      body.forEachChild(walkGraph);
+
+      for (const { name, args } of nestedFnCalls) {
+        if (dupNestedFns.has(name)) continue;
+        bindCallToParams(nestedFnParams.get(name), args);
+      }
+    }
+
+    function solveVarFields(excludeName, propSinks, seeds, ownDestrDecls) {
+      const varFields = new Map();
+      const add = (v, f) => {
+        if (!varFields.has(v)) varFields.set(v, new Set());
+        if (!varFields.get(v).has(f)) { varFields.get(v).add(f); return true; }
+        return false;
+      };
+      const allReadFields = new Set();
+      for (const [v, k] of seeds) { add(v, k); allReadFields.add(k); }
+      for (const [, , k] of propSinks) allReadFields.add(k);
+
+      const solvedEdges = [];
+      for (const e of rawEdges) {
+        if (e.declNode && ownDestrDecls.has(e.declNode)) continue;
+        const reads = new Set();
+        for (const r of e.rhsNodes) {
+          for (const id of readIdents(r, excludeName)) {
+            reads.add(id);
+          }
+          for (const [ps, pe, k] of propSinks) {
+            if (nodeContainsSpan(r, ps, pe)) {
+              for (const t of e.targets) add(t, k);
+            }
+          }
+        }
+        solvedEdges.push({ targets: e.targets, reads });
+      }
+      for (const gname of escapedNestedFns) {
+        for (const p of nestedFnParams.get(gname) ?? []) {
+          for (const t of p.names) for (const f of allReadFields) add(t, f);
+        }
+      }
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const e of solvedEdges) {
+          for (const r of e.reads) {
+            const fs = varFields.get(r);
+            if (!fs) continue;
+            for (const f of fs) {
+              for (const t of e.targets) if (add(t, f)) changed = true;
+            }
+          }
+        }
+      }
+      return [...varFields.entries()]
+        .map(([v, fs]) => [v, [...fs].sort()])
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    }
+
+    const paramsRows = [];
+    for (const { name, info } of paramInfos) {
+      if (!info.mutated || info.path2Clean) {
+        const vf = info.path2Clean ? solveVarFields(name, info.propSinks, info.seeds, info.destrDecls) : [];
+        if (info.propSinks.length || info.passedTo.length || vf.length || !info.mutated) {
+          paramsRows.push([name, info.mutated, info.passedTo, info.path2Clean, info.propSinks, vf]);
+        }
+      }
+    }
+    const callResultRows = [];
+    for (const { name, callSpan, info } of localInfos) {
+      if (info.path2Clean && (info.propSinks.length || info.seeds.length)) {
+        const vf = solveVarFields(name, info.propSinks, info.seeds, info.destrDecls);
+        callResultRows.push([callSpan[0], callSpan[1], name, info.propSinks, vf]);
+      }
+    }
+    for (const { callSpan, decl, seeds } of directDestrCalls) {
+      const vf = solveVarFields(null, [], seeds, new Set([decl]));
+      if (vf.length) callResultRows.push([callSpan[0], callSpan[1], "", [], vf]);
+    }
+    if (singleObjRows.length || paramsRows.length || callResultRows.length) {
+      table.fn_fields.push([qualname, singleObjRows, paramsRows, callResultRows]);
+    }
+  }
+}
+
 for (const rel of input.files) {
   const sf = program.getSourceFile(path.join(root, rel));
   if (sf === undefined) continue;
@@ -1178,7 +1854,10 @@ for (const rel of input.files) {
   const module = moduleName(rel);
   const table = {
     file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [], stores: [], tools: [],
+    objects: [], fn_fields: [],
   };
+  const fnNodes = [];
+  const callKeys = new Map();
   const used = new Set(); // qualnames in this file
   files.push(table);
   tableOf.set(rel, table);
@@ -1207,6 +1886,7 @@ for (const rel of input.files) {
     }
     table.funcs.push([qualname, name, line, cls, params]);
     table.spans.push([off.byte(node.getStart(sf)), off.byte(node.getEnd()), qualname]);
+    fnNodes.push([node, qualname]);
     const entry = { file: rel, qualname, line };
     declared.set(node, entry);
     if (functionName(node) !== null) {
@@ -1321,6 +2001,7 @@ for (const rel of input.files) {
     else key = off.lineCol(callee.getStart(sf));
     const tokenText = token === null ? null : token.text;
     if (MODEL_CALLS.has(tokenText)) modelCalls.push({ table, node, off });
+    callKeys.set(node, key);
     table.calls.push([
       off.byte(node.getStart(sf)), off.byte(node.getEnd()), key[0], key[1], tokenText, receiver, args, star,
     ]);
@@ -1359,6 +2040,7 @@ for (const rel of input.files) {
   }
 
   sf.forEachChild((c) => visit(c, []));
+  collectObjectFields(sf, off, fnNodes, callKeys, table);
 }
 
 // ---------------------------------------------------------------------------

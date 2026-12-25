@@ -70,3 +70,10 @@ def update_from_dump(settings, settings_in):
     data = settings_in.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(settings, field, value)
+
+
+def set_fixed_db_setting(request):
+    from .models import AppSetting, User
+
+    AppSetting.objects.update_or_create(key="site_title", value=request.form["value"])
+    User.objects.create(name=request.form["name"])

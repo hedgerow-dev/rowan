@@ -40,7 +40,7 @@ EXTRACTOR = TS_DIR / "extract.js"
 TYPESCRIPT = TS_DIR / "vendor" / "typescript.js"
 LANGUAGES = {"typescript", "javascript"}
 TIMEOUT = 900  # seconds for one extractor run; a repo past this is reported, not waited on
-CACHE_FORMAT = 2
+CACHE_FORMAT = 3
 
 
 class ResolverError(RuntimeError):
@@ -174,7 +174,7 @@ def _extract(root: Path, files: list[str]) -> tuple[list[CallEdge], dict[str, di
     out = json.loads(_run(request))
     edges = _edges(out["edges"], set(files))
     tables = {t["file"]: t for t in out["files"]}
-    if not _well_formed(tables, set(files)):
+    if not _well_formed(tables, set(files)) or not all(_ts_rows(t) for t in tables.values()):
         raise ValueError("malformed tables")
     return edges, tables, _deps(root, files, out["touched"], out["listed"])
 
@@ -214,6 +214,28 @@ _SHAPES = {  # table -> the type of each field in one row
 _TOOL = (str, int, int, str, str, str, str)  # one tool of a "tools" row
 
 
+def _is_prop_sinks(rows) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(r, list)
+        and len(r) == 3
+        and type(r[0]) is int
+        and type(r[1]) is int
+        and isinstance(r[2], str)
+        for r in rows
+    )
+
+
+def _is_var_fields(rows) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(r, list)
+        and len(r) == 2
+        and isinstance(r[0], str)
+        and isinstance(r[1], list)
+        and all(isinstance(f, str) for f in r[1])
+        for r in rows
+    )
+
+
 def _well_formed(tables: dict, files: set[str]) -> bool:
     """Whether every table has the rows rowan2.crossfile._index_ts reads."""
     for rel, table in tables.items():
@@ -248,6 +270,76 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
                     for t in row[4]
                 ):
                     return False
+    return True
+
+
+def _ts_rows(table: dict) -> bool:
+    """Validate the TypeScript/JavaScript-only `objects` and `fn_fields` tables."""
+    objects = table.get("objects")
+    fn_fields = table.get("fn_fields")
+    if not isinstance(objects, list) or not isinstance(fn_fields, list):
+        return False
+    for row in objects:
+        if not (
+            isinstance(row, list)
+            and len(row) == 3
+            and type(row[0]) is int
+            and type(row[1]) is int
+            and isinstance(row[2], list)
+            and all(
+                isinstance(e, list)
+                and len(e) == 3
+                and isinstance(e[0], str)
+                and type(e[1]) is int
+                and type(e[2]) is int
+                for e in row[2]
+            )
+        ):
+            return False
+    for row in fn_fields:
+        if not (isinstance(row, list) and len(row) == 4 and isinstance(row[0], str)):
+            return False
+        if not (
+            isinstance(row[1], list)
+            and all(
+                isinstance(s, list) and len(s) == 4 and all(type(x) is int for x in s)
+                for s in row[1]
+            )
+        ):
+            return False
+        if not (
+            isinstance(row[2], list)
+            and all(
+                isinstance(p, list)
+                and len(p) == 6
+                and isinstance(p[0], str)
+                and type(p[1]) is bool
+                and isinstance(p[2], list)
+                and all(
+                    isinstance(c, list) and len(c) == 3 and all(type(x) is int for x in c)
+                    for c in p[2]
+                )
+                and type(p[3]) is bool
+                and _is_prop_sinks(p[4])
+                and _is_var_fields(p[5])
+                for p in row[2]
+            )
+        ):
+            return False
+        if not (
+            isinstance(row[3], list)
+            and all(
+                isinstance(r, list)
+                and len(r) == 5
+                and type(r[0]) is int
+                and type(r[1]) is int
+                and isinstance(r[2], str)
+                and _is_prop_sinks(r[3])
+                and _is_var_fields(r[4])
+                for r in row[3]
+            )
+        ):
+            return False
     return True
 
 
@@ -372,7 +464,11 @@ def _load(store: Path, env: dict, files: set[str]) -> tuple[list[CallEdge], dict
     rows, tables, deps = data.get("edges"), data.get("tables"), data.get("deps")
     if not (isinstance(rows, list) and isinstance(tables, dict) and isinstance(deps, dict)):
         return None
-    if _current(deps) != deps or not _well_formed(tables, files):
+    if (
+        _current(deps) != deps
+        or not _well_formed(tables, files)
+        or not all(_ts_rows(t) for t in tables.values())
+    ):
         return None
     try:
         return _edges(rows, files), tables, deps

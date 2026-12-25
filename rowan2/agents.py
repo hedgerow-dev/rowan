@@ -103,6 +103,7 @@ _ENTRY = {
     "generate_content",
     "generate_content_stream",
     "converse",
+    "post",
     "converse_stream",
     "invoke_model",
     "invoke_model_with_response_stream",
@@ -258,8 +259,14 @@ class _Index:
         around = [
             (end - start, node)
             for start, end, node in self.tables(mod).calls
-            if start <= at < end and _tail(node) in _ENTRY
+            if start < at < end and _tail(node) in _ENTRY
         ]
+        if not around:
+            around = [
+                (end - start, node)
+                for start, end, node in self.tables(mod).calls
+                if start <= at < end and _tail(node) in _ENTRY
+            ]
         return min(around, key=lambda x: x[0])[1] if around else None
 
     def scope(self, mod: _Module, node: ast.AST) -> str | None:

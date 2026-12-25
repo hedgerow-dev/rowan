@@ -78,6 +78,15 @@ ROLES = {
         "fetch_one",  # cursor methods returning one row: fetchone
         "fetch_many",  # cursor methods returning a list of rows: fetchall, fetchmany
     },
+    "dict_cache": {
+        "writes",  # dict write methods: setdefault, update
+        "reads",  # dict read methods: get, pop
+    },
+    "file": {
+        "opens",  # file open calls: open, io.open
+        "writes",  # file write methods: write, writelines, write_text, write_bytes
+        "reads",  # file read methods: read, readline, readlines, read_text, read_bytes
+    },
 }
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "stores.yaml"
@@ -88,7 +97,18 @@ class Store(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]
-    kind: Literal["orm", "vector", "graph_state", "queue", "mcp_tool", "cache", "http_route", "sql"]
+    kind: Literal[
+        "orm",
+        "vector",
+        "graph_state",
+        "queue",
+        "mcp_tool",
+        "cache",
+        "http_route",
+        "sql",
+        "dict_cache",
+        "file",
+    ]
     reason: Annotated[str, Field(min_length=1)]
     shapes: dict[str, list[str]]
 
@@ -1635,6 +1655,421 @@ class _Indexer:
                     f = mod.string(k)
                     names = frozenset({f"{h}:{f}"}) if (h is not None and f is not None) else None
                     self.write(mod, v, Key("cache", scope, names), store, "dict")
+
+    # -- dict_cache -----------------------------------------------------------
+
+    @staticmethod
+    def _single_assign(stmt: ast.AST) -> tuple[ast.AST, ast.expr] | None:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            return stmt.targets[0], stmt.value
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            return stmt.target, stmt.value
+        return None
+
+    def _dict_cache(self, store: Store) -> None:
+        """Module-level dict bindings written in one function and read in another."""
+        s = {role: set(names) for role, names in store.shapes.items()}
+        local: dict[str, dict[str, str]] = {m.name: {} for m in self.repo.mods.values()}
+        shared: dict[str, str] = {}
+
+        def is_dict_init(value: ast.AST) -> bool:
+            if isinstance(value, ast.Dict):
+                return True
+            return (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "dict"
+            )
+
+        for mod in self.repo.mods.values():
+            for stmt in mod.tree.body:
+                pair = self._single_assign(stmt)
+                if pair and isinstance(pair[0], ast.Name) and is_dict_init(pair[1]):
+                    scope = f"{mod.name}.{pair[0].id}"
+                    local[mod.name][pair[0].id] = scope
+                    shared[scope] = scope
+
+        if not shared:
+            return
+
+        def shadowed_in(func: ast.AST) -> frozenset[str]:
+            globals_: set[str] = set()
+            bound: set[str] = {
+                p.arg
+                for p in [
+                    *func.args.posonlyargs,
+                    *func.args.args,
+                    *func.args.kwonlyargs,
+                    *(a for a in (func.args.vararg, func.args.kwarg) if a is not None),
+                ]
+            }
+            for node in _walk_scope_nodes(func):
+                if isinstance(node, ast.Global):
+                    globals_.update(node.names)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    bound.add(node.id)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    bound |= {(a.asname or a.name).split(".")[0] for a in node.names}
+            return frozenset(bound - globals_)
+
+        def dict_scope(mod: _Module, expr: ast.AST, shadow: frozenset[str]) -> str | None:
+            if isinstance(expr, ast.Name):
+                if expr.id in shadow:
+                    return None
+                if expr.id in local[mod.name]:
+                    return local[mod.name][expr.id]
+            qual = self.repo.canonical(self.repo.qualify(mod, expr))
+            return shared.get(qual) if qual else None
+
+        written_scopes: set[str] = set()
+        pending_writes: list[tuple] = []
+        pending_reads: list[tuple] = []
+
+        for mod in self.repo.mods.values():
+            for func, _ in _functions(mod.tree):
+                shadow = shadowed_in(func)
+                for node in _walk_scope_nodes(func):
+                    if (
+                        isinstance(node, ast.AugAssign)
+                        and isinstance(node.op, ast.BitOr)
+                        and (scope := dict_scope(mod, node.target, shadow))
+                    ):
+                        written_scopes.add(scope)
+                        pending_writes.append(
+                            (mod, node.value, Key("dict_cache", scope, None), "arg", "update#0")
+                        )
+                    elif (
+                        isinstance(node, ast.Assign)
+                        and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Subscript)
+                    ):
+                        sub = node.targets[0]
+                        if scope := dict_scope(mod, sub.value, shadow):
+                            k = mod.string(sub.slice)
+                            key = Key(
+                                "dict_cache", scope, frozenset({k}) if k is not None else None
+                            )
+                            written_scopes.add(scope)
+                            pending_writes.append((mod, node.value, key, "item", ""))
+                    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                        if scope := dict_scope(mod, node.value, shadow):
+                            k = mod.string(node.slice)
+                            key = Key(
+                                "dict_cache", scope, frozenset({k}) if k is not None else None
+                            )
+                            pending_reads.append(
+                                (mod, node, key, "item", _dotted(node.value) or "")
+                            )
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                        method = node.func.attr
+                        scope = dict_scope(mod, node.func.value, shadow)
+                        if not scope:
+                            continue
+                        kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                        if method == "setdefault" and method in s["writes"]:
+                            k = mod.string(kws.get("key") or (node.args[0] if node.args else None))
+                            key = Key(
+                                "dict_cache", scope, frozenset({k}) if k is not None else None
+                            )
+                            val = kws.get("default") or (
+                                node.args[1] if len(node.args) >= 2 else None
+                            )
+                            if val is not None:
+                                written_scopes.add(scope)
+                                pending_writes.append((mod, val, key, "arg", "setdefault#1"))
+                        elif method == "update" and method in s["writes"]:
+                            if node.args and isinstance(node.args[0], ast.Dict):
+                                d = node.args[0]
+                                for k_node, v_node in zip(d.keys, d.values, strict=True):
+                                    if k_node is not None:
+                                        k = mod.string(k_node)
+                                        key = Key(
+                                            "dict_cache",
+                                            scope,
+                                            frozenset({k}) if k is not None else None,
+                                        )
+                                        written_scopes.add(scope)
+                                        pending_writes.append((mod, v_node, key, "dict", ""))
+                                    else:
+                                        written_scopes.add(scope)
+                                        pending_writes.append(
+                                            (
+                                                mod,
+                                                v_node,
+                                                Key("dict_cache", scope, None),
+                                                "arg",
+                                                "update#0",
+                                            )
+                                        )
+                            elif node.args:
+                                written_scopes.add(scope)
+                                pending_writes.append(
+                                    (
+                                        mod,
+                                        node.args[0],
+                                        Key("dict_cache", scope, None),
+                                        "arg",
+                                        "update#0",
+                                    )
+                                )
+                            for kw in node.keywords:
+                                written_scopes.add(scope)
+                                if kw.arg:
+                                    key = Key("dict_cache", scope, frozenset({kw.arg}))
+                                    pending_writes.append((mod, kw.value, key, "kwarg", kw.arg))
+                                else:
+                                    pending_writes.append(
+                                        (
+                                            mod,
+                                            kw.value,
+                                            Key("dict_cache", scope, None),
+                                            "arg",
+                                            "update#0",
+                                        )
+                                    )
+                        elif method in s["reads"]:
+                            k = mod.string(kws.get("key") or (node.args[0] if node.args else None))
+                            key = Key(
+                                "dict_cache", scope, frozenset({k}) if k is not None else None
+                            )
+                            pending_reads.append((mod, node, key, "call", method))
+
+        for mod, node, key, shape, name in pending_writes:
+            self.write(mod, node, key, store, shape, name)
+        for mod, node, key, shape, name in pending_reads:
+            if key.scope in written_scopes:
+                self.read(mod, node, key, store, shape, name)
+
+    # -- file -----------------------------------------------------------------
+
+    def _file(self, store: Store) -> None:
+        """Files written to a path or directory and read back from a matching path."""
+        s = {role: set(names) for role, names in store.shapes.items()}
+        write_methods = s["writes"]
+        read_methods = s["reads"]
+        path_consts: dict[str, dict[str, str]] = {m.name: {} for m in self.repo.mods.values()}
+        shared_paths: dict[str, str] = {}
+        join_callees = frozenset({"os.path.join", "posixpath.join", "ntpath.join"})
+
+        def unwrap_path(expr: ast.AST) -> ast.AST:
+            while isinstance(expr, ast.Call):
+                cname = _dotted(expr.func) or ""
+                tail = cname.rsplit(".", 1)[-1]
+                if tail == "resolve" and isinstance(expr.func, ast.Attribute) and not expr.args:
+                    expr = expr.func.value
+                elif (
+                    tail in ("Path", "PurePath", "str")
+                    and len(expr.args) == 1
+                    and not expr.keywords
+                ):
+                    expr = expr.args[0]
+                else:
+                    break
+            return expr
+
+        def const_path_str(
+            mod: _Module, expr: ast.AST, shadow: frozenset[str] = frozenset()
+        ) -> str | None:
+            inner = unwrap_path(expr)
+            if (val := mod.string(inner)) is not None:
+                return val
+            if isinstance(inner, ast.Name):
+                if inner.id in shadow:
+                    return None
+                if inner.id in path_consts[mod.name]:
+                    return path_consts[mod.name][inner.id]
+            qual = self.repo.canonical(self.repo.qualify(mod, inner))
+            return shared_paths.get(qual) if qual else None
+
+        for mod in self.repo.mods.values():
+            for stmt in mod.tree.body:
+                pair = self._single_assign(stmt)
+                if pair and isinstance(pair[0], ast.Name):
+                    val = mod.string(unwrap_path(pair[1]))
+                    if val is not None:
+                        path_consts[mod.name][pair[0].id] = val
+                        shared_paths[f"{mod.name}.{pair[0].id}"] = val
+
+        def path_key(
+            mod: _Module,
+            expr: ast.AST,
+            local_keys: dict[str, Key],
+            shadow: frozenset[str],
+        ) -> Key | None:
+            inner = unwrap_path(expr)
+            if isinstance(inner, ast.Name) and inner.id in local_keys:
+                return local_keys[inner.id]
+            if (val := const_path_str(mod, inner, shadow)) is not None:
+                return Key("file", f"file:{val.rstrip('/')}", frozenset({"*"}))
+            base: ast.AST | None = None
+            mids: list[ast.AST] = []
+            child: ast.AST | None = None
+            if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Div):
+                base, child = inner.left, inner.right
+            elif isinstance(inner, ast.Call):
+                qual_fn = self.repo.qualify(mod, inner.func) or _dotted(inner.func) or ""
+                tail = qual_fn.rsplit(".", 1)[-1]
+                if (qual_fn in join_callees or tail in ("Path", "PurePath")) and len(
+                    inner.args
+                ) >= 2:
+                    base, mids, child = inner.args[0], list(inner.args[1:-1]), inner.args[-1]
+            if base is None or child is None:
+                return None
+            base_val = const_path_str(mod, base, shadow)
+            if base_val is not None:
+                scope = f"dir:{base_val.rstrip('/')}"
+            else:
+                if isinstance(unwrap_path(base), ast.Name) and unwrap_path(base).id in shadow:
+                    return None
+                qual = self.repo.canonical(self.repo.qualify(mod, unwrap_path(base)))
+                if not qual:
+                    return None
+                scope = f"dir:{qual}"
+            for seg in mids:
+                seg_val = const_path_str(mod, seg, shadow)
+                if seg_val is None:
+                    return Key("file", scope, None)
+                scope = f"{scope}/{seg_val.strip('/')}"
+            child_val = const_path_str(mod, child, shadow)
+            names = frozenset({child_val}) if child_val is not None else None
+            return Key("file", scope, names)
+
+        def is_open_call(mod: _Module, node: ast.AST) -> tuple[ast.expr, bool, bool] | None:
+            if not isinstance(node, ast.Call):
+                return None
+            cname = self.repo.qualify(mod, node.func) or _dotted(node.func) or ""
+            if cname not in s["opens"]:
+                return None
+            kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            path_arg = kws.get("file") or (node.args[0] if node.args else None)
+            if path_arg is None:
+                return None
+            mode_expr = kws.get("mode") or (node.args[1] if len(node.args) >= 2 else None)
+            mode = mod.string(mode_expr) if mode_expr is not None else "r"
+            if mode is None:
+                return None
+            is_write = any(ch in mode for ch in ("w", "a", "x", "+"))
+            is_read = "r" in mode or "+" in mode
+            return path_arg, is_write, is_read
+
+        def shadowed_in(func: ast.AST) -> frozenset[str]:
+            globals_: set[str] = set()
+            bound: set[str] = {
+                p.arg
+                for p in [
+                    *func.args.posonlyargs,
+                    *func.args.args,
+                    *func.args.kwonlyargs,
+                    *(a for a in (func.args.vararg, func.args.kwarg) if a is not None),
+                ]
+            }
+            for node in _walk_scope_nodes(func):
+                if isinstance(node, ast.Global):
+                    globals_.update(node.names)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    bound.add(node.id)
+            return frozenset(bound - globals_)
+
+        written_scopes: set[str] = set()
+        pending_writes: list[tuple] = []
+        pending_reads: list[tuple] = []
+
+        for mod in self.repo.mods.values():
+            for func, _ in _functions(mod.tree):
+                shadow = shadowed_in(func)
+                local_keys: dict[str, Key] = {}
+                writers: dict[str, Key] = {}
+                readers: dict[str, Key] = {}
+                for node in _walk_scope_nodes(func):
+                    if isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
+                        name = node.optional_vars.id
+                        local_keys.pop(name, None)
+                        writers.pop(name, None)
+                        readers.pop(name, None)
+                        if opened := is_open_call(mod, node.context_expr):
+                            key = path_key(mod, opened[0], local_keys, shadow)
+                            if key is not None:
+                                if opened[1]:
+                                    writers[name] = key
+                                if opened[2]:
+                                    readers[name] = key
+                        continue
+                    pair = self._single_assign(node)
+                    if pair and isinstance(pair[0], ast.Name):
+                        name, value = pair[0].id, pair[1]
+                        local_keys.pop(name, None)
+                        writers.pop(name, None)
+                        readers.pop(name, None)
+                        if opened := is_open_call(mod, value):
+                            key = path_key(mod, opened[0], local_keys, shadow)
+                            if key is not None:
+                                if opened[1]:
+                                    writers[name] = key
+                                if opened[2]:
+                                    readers[name] = key
+                        elif (key := path_key(mod, value, local_keys, shadow)) is not None:
+                            local_keys[name] = key
+                        continue
+                    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                        continue
+                    attr = node.func.attr
+                    recv = node.func.value
+                    kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                    if (
+                        isinstance(recv, ast.Name)
+                        and recv.id in writers
+                        and attr in write_methods
+                        and attr not in ("write_text", "write_bytes")
+                        and node.args
+                    ):
+                        key = writers[recv.id]
+                        written_scopes.add(key.scope)
+                        pending_writes.append((mod, node.args[0], key, "arg", f"{attr}#0"))
+                    elif (
+                        isinstance(recv, ast.Name)
+                        and recv.id in readers
+                        and attr in read_methods
+                        and attr not in ("read_text", "read_bytes")
+                    ):
+                        pending_reads.append((mod, node, readers[recv.id], "call", attr))
+                    elif attr in ("write_text", "write_bytes") and attr in write_methods:
+                        key = path_key(mod, recv, local_keys, shadow)
+                        val = kws.get("data") or (node.args[0] if node.args else None)
+                        if key is not None and val is not None:
+                            written_scopes.add(key.scope)
+                            pending_writes.append((mod, val, key, "arg", f"{attr}#0"))
+                    elif attr in ("read_text", "read_bytes") and attr in read_methods:
+                        key = path_key(mod, recv, local_keys, shadow)
+                        if key is not None:
+                            pending_reads.append((mod, node, key, "call", attr))
+                    elif attr == "dump":
+                        qual = self.repo.qualify(mod, node.func) or ""
+                        fp_arg = kws.get("fp") or (node.args[1] if len(node.args) >= 2 else None)
+                        obj_arg = kws.get("obj") or (node.args[0] if node.args else None)
+                        if (
+                            qual in ("pickle.dump", "json.dump")
+                            and isinstance(fp_arg, ast.Name)
+                            and obj_arg is not None
+                            and fp_arg.id in writers
+                        ):
+                            key = writers[fp_arg.id]
+                            written_scopes.add(key.scope)
+                            pending_writes.append((mod, obj_arg, key, "arg", "dump#0"))
+                    elif attr == "load":
+                        qual = self.repo.qualify(mod, node.func) or ""
+                        fp_arg = kws.get("fp") or (node.args[0] if node.args else None)
+                        if (
+                            qual in ("pickle.load", "json.load")
+                            and isinstance(fp_arg, ast.Name)
+                            and fp_arg.id in readers
+                        ):
+                            pending_reads.append((mod, node, readers[fp_arg.id], "call", "load"))
+
+        for mod, node, key, shape, name in pending_writes:
+            self.write(mod, node, key, store, shape, name)
+        for mod, node, key, shape, name in pending_reads:
+            if key.scope in written_scopes:
+                self.read(mod, node, key, store, shape, name)
 
     # -- sql ------------------------------------------------------------------
 

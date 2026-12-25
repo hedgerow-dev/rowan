@@ -498,9 +498,14 @@ def _arg_sinks(names: set[str], syntax: _Syntax) -> list[dict]:
     return _by_name(names, "$N", head, [{"focus-metavariable": "$A"}])
 
 
-def _field_sinks(names: set[str]) -> list[dict]:
-    """The values Go struct literals give these fields, as sinks."""
-    head = [{"pattern": "$T{..., $K: $V, ...}"}]
+def _field_sinks(names: set[str], language: str = "go") -> list[dict]:
+    """The values Go struct literals or JS/TS object literals give these fields, as sinks."""
+    pattern = (
+        "{ ..., $K: $V, ... }"
+        if language in ("typescript", "javascript")
+        else "$T{..., $K: $V, ...}"
+    )
+    head = [{"pattern": pattern}]
     return _by_name(names, "$K", head, [{"focus-metavariable": "$V"}])
 
 
@@ -2367,6 +2372,174 @@ class _PyFields:
         return {f: True for f in fields if f not in names}
 
 
+_TS_IDENT = re.compile(rb"[A-Za-z_$][A-Za-z0-9_$]*")
+_TS_NOISE = re.compile(rb"//[^\n]*|/\*[\s\S]*?\*/")
+_TS_UNMUTATED_DEPTH = 8
+
+
+def _ts_blank(m: re.Match[bytes]) -> bytes:
+    return b" " * (m.end() - m.start())
+
+
+class _TsFields:
+    """Object-literal field sensitivity for TypeScript and JavaScript, backed by the
+    `objects` and `fn_fields` tables from rowan2.ts/extract.js."""
+
+    def __init__(self, walk: _Walk):
+        self.walk = walk
+        self._indexed: dict[str, tuple[dict, dict, dict, dict]] = {}
+        self._sources: dict[str, bytes] = {}
+        self._unmutated: dict[tuple[str, str, str], bool] = {}
+
+    def _file(self, rel: str):
+        if rel not in self._indexed:
+            data = self.walk.tables.get(rel) or {}
+            objects: dict[Span, dict[str, Span]] = {}
+            for s, e, entries in data.get("objects", ()):
+                objects[(s, e)] = {k: (vs, ve) for k, vs, ve in entries}
+            single_objs: dict[Span, Span] = {}
+            params: dict[tuple[str, str], tuple] = {}
+            call_results: dict[Span, tuple] = {}
+            for qualname, srows, prows, rrows in data.get("fn_fields", ()):
+                for us, ue, os_, oe in srows:
+                    single_objs[(us, ue)] = (os_, oe)
+                for pname, mutated, passed_to, path2_clean, prop_sinks, var_fields in prows:
+                    params[(qualname, pname)] = (
+                        mutated,
+                        tuple(tuple(c) for c in passed_to),
+                        path2_clean,
+                        tuple((ps, pe, k) for ps, pe, k in prop_sinks),
+                        {v: tuple(fs) for v, fs in var_fields},
+                    )
+                for cs, ce, local_name, prop_sinks, var_fields in rrows:
+                    call_results[(cs, ce)] = (
+                        local_name,
+                        tuple((ps, pe, k) for ps, pe, k in prop_sinks),
+                        {v: tuple(fs) for v, fs in var_fields},
+                    )
+            self._indexed[rel] = (objects, single_objs, params, call_results)
+        return self._indexed[rel]
+
+    def _source(self, rel: str) -> bytes:
+        if rel not in self._sources:
+            self._sources[rel] = opengrep.read_source(self.walk.root / rel, self.walk.root) or b""
+        return self._sources[rel]
+
+    def _sink_fields(
+        self,
+        rel: str,
+        sink: tuple[str, int, int],
+        tracked_name: str,
+        prop_sinks: tuple[tuple[int, int, str], ...],
+        var_fields: dict[str, tuple[str, ...]],
+    ) -> tuple[str, ...]:
+        _, start, end = sink
+        if tracked_name and not tracked_name.isascii():
+            return ()
+        raw = self._source(rel)
+        if not (0 <= start <= end <= len(raw)):
+            return ()
+        fields: set[str] = set()
+        skip: list[tuple[int, int]] = []
+        for ps, pe, fname in prop_sinks:
+            if start <= ps and pe <= end:
+                fields.add(fname)
+                skip.append((ps - start, pe - start))
+        cleaned = _TS_NOISE.sub(_ts_blank, raw[start:end])
+        for m in _TS_IDENT.finditer(cleaned):
+            ms, me = m.start(), m.end()
+            if any(ss <= ms and me <= se for ss, se in skip):
+                continue
+            if ms > 0 and cleaned[ms - 1 : ms] == b"." and cleaned[max(0, ms - 3) : ms] != b"...":
+                continue
+            ident = m.group().decode("utf-8", errors="ignore")
+            if tracked_name and ident == tracked_name:
+                return ()
+            fields.update(var_fields.get(ident, ()))
+        return tuple(sorted(fields)) if fields else ()
+
+    def param_unmutated(
+        self, rel: str, qualname: str, name: str, busy: frozenset = frozenset()
+    ) -> bool:
+        key = (rel, qualname, name)
+        if key in self._unmutated:
+            return self._unmutated[key]
+        if key in busy or len(busy) >= _TS_UNMUTATED_DEPTH:
+            return False
+        _, _, params, _ = self._file(rel)
+        info = params.get((qualname, name))
+        if info is None or info[0]:
+            self._unmutated[key] = False
+            return False
+        next_busy = busy | {key}
+        for line, col, arg_idx in info[1]:
+            edges = self.walk.by_site.get((rel, line, col), [])
+            if not edges:
+                self._unmutated[key] = False
+                return False
+            for e in edges:
+                if e.how != "type-resolved" or not e.callee_file or not e.callee_line:
+                    self._unmutated[key] = False
+                    return False
+                fn = self.walk.file(e.callee_file).by_line.get(e.callee_line)
+                if fn is None or arg_idx >= len(fn.positional):
+                    self._unmutated[key] = False
+                    return False
+                if fn.variadic and arg_idx >= len(fn.positional) - 1:
+                    self._unmutated[key] = False
+                    return False
+                if not self.param_unmutated(
+                    e.callee_file, fn.qualname, fn.positional[arg_idx], next_busy
+                ):
+                    self._unmutated[key] = False
+                    return False
+        self._unmutated[key] = True
+        return True
+
+    def param_fields(
+        self, path: str, qualname: str, name: str, sink: tuple[str, int, int]
+    ) -> tuple[str, ...]:
+        if sink[0] != path:
+            return ()
+        _, _, params, _ = self._file(path)
+        info = params.get((qualname, name))
+        if info is None:
+            return ()
+        _, _, path2_clean, prop_sinks, var_fields = info
+        for ps, pe, fname in prop_sinks:
+            if (sink[1], sink[2]) == (ps, pe):
+                return (fname,) if self.param_unmutated(path, qualname, name) else ()
+        if not path2_clean:
+            return ()
+        return self._sink_fields(path, sink, name, prop_sinks, var_fields)
+
+    def result_fields(
+        self, path: str, call_span: Span, sink: tuple[str, int, int]
+    ) -> tuple[str, ...]:
+        if sink[0] != path:
+            return ()
+        _, _, _, call_results = self._file(path)
+        info = call_results.get(call_span)
+        if info is None:
+            return ()
+        local_name, prop_sinks, var_fields = info
+        for ps, pe, fname in prop_sinks:
+            if (sink[1], sink[2]) == (ps, pe):
+                return (fname,)
+        return self._sink_fields(path, sink, local_name, prop_sinks, var_fields)
+
+    def field_values(
+        self, rel: str, span: Span, fields: tuple[str, ...]
+    ) -> list[tuple[str, Span]] | None:
+        objects, single_objs, _, _ = self._file(rel)
+        props = objects.get(span)
+        if props is None and span in single_objs:
+            props = objects.get(single_objs[span])
+        if props is None:
+            return None
+        return [(f, props[f]) for f in fields if f in props]
+
+
 # ---------------------------------------------------------------------------
 # The backward walk
 # ---------------------------------------------------------------------------
@@ -2434,6 +2607,7 @@ class _Walk:
         self.guard_foreign = _Foreign(root, [], edges) if self.language == "typescript" else None
         self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
         self.py_fields = _PyFields(self)
+        self.ts_fields = _TsFields(self)
         self.out: dict[tuple, dict[tuple, tuple]] = {}  # origin -> target -> (steps, edge)
         self.seen: set[tuple] = set()
         self.asked: set[tuple] = set()  # questions Opengrep has answered
@@ -2500,13 +2674,19 @@ class _Walk:
         paired = self.kinds.get(hit.origin, set()) & set(self.classes[hit.cls].source_kinds)
         if paired:
             return (hit.cls, "source", path, start, end, min(paired).value)
-        if want and self.py_fields.elsewhere(hit, want, self.allowed(hit.sink)):
+        if (
+            self.language == "python"
+            and want
+            and self.py_fields.elsewhere(hit, want, self.allowed(hit.sink))
+        ):
             return None  # it reaches other fields only
         f = self.file(path)
         if start in f.params:
             qualname, name = f.params[start]
             defs = [fn for fn in f.by_line.values() if fn.qualname == qualname]
-            if self.language != "python":
+            if self.language in ("typescript", "javascript"):
+                field_name = self.ts_fields.param_fields(path, qualname, name, hit.sink)
+            elif self.language != "python":
                 field_name = self.read_field(path, qualname, name, hit.sink)
             elif not defs or not (ctx or any(self.callers.get((path, fn.line)) for fn in defs)):
                 field_name = ""  # the walk goes no further, so the field is not needed
@@ -2522,12 +2702,15 @@ class _Walk:
         # A multi-value call reaches a sink only through the names its results are
         # assigned to, each a source of its own, so the call itself is not one.
         if (start, end) in f.calls and (start, end) not in f.multi:
-            field_name = ""
-            if self.language == "python":
+            if self.language in ("typescript", "javascript"):
+                field_name = self.ts_fields.result_fields(path, (start, end), hit.sink)
+            elif self.language == "python":
                 allowed = self.allowed(hit.sink)
                 field_name = self.py_fields.result_field(
                     path, (start, end), hit.sink, want, allowed
                 )
+            else:
+                field_name = ""
             return (hit.cls, "result", path, start, end, ctx, -1, field_name)
         return None
 
@@ -2575,30 +2758,36 @@ class _Walk:
                     if not spans and call.star:  # *args or **kwargs may carry it; cannot tell
                         self.unresolved.add((e.file, e.line, e.col))
                     for span in spans:
-                        arg = self.bound(cls, e, span, ctx[:-1], field_name)
-                        if arg is not None:
+                        for arg in self.bound(cls, e, span, ctx[:-1], field_name):
                             self.link(arg, node, (), e)
                             self.reach(arg)
 
-    def bound(self, cls: str, e: CallEdge, span: Span, ctx: tuple, field_name: str):
-        """The node for the argument at span when it binds a parameter that leads to a
-        sink through field_name only ("" for all of it): the argument, the value a
-        constructor (Python) or a struct literal (Go) gives the field there, or None
-        when the field keeps a default or zero there."""
+    def bound(self, cls: str, e: CallEdge, span: Span, ctx: tuple, field_name):
+        """The nodes for the argument at span when it binds a parameter that leads to a
+        sink through field_name only ("" or () for all of it): the argument, the values
+        a constructor (Python), struct literal (Go) or object literal (TS/JS) gives
+        those fields there, or [] when the field keeps a default or zero there."""
         if not field_name:
-            return (cls, "arg", e.file, *span, ctx, "")
+            return [(cls, "arg", e.file, *span, ctx, "")]
+        if self.language in ("typescript", "javascript"):
+            values = self.ts_fields.field_values(e.file, span, field_name)
+            if values is None:
+                return [(cls, "arg", e.file, *span, ctx, "")]
+            return [(cls, "field", e.file, *vspan, ctx, fname) for fname, vspan in values]
         if self.language == "python":
             value = self.py_fields.field_value(e.file, e.caller, span, field_name)
         else:
             value = self.field_value(e, span, field_name)
         if value == ():
-            return None
+            return []
         if value is None:
             # Python asks what reaches the field of the argument; Go, the argument
-            return (cls, "arg", e.file, *span, ctx, field_name if self.language == "python" else "")
+            return [
+                (cls, "arg", e.file, *span, ctx, field_name if self.language == "python" else "")
+            ]
         if self.language == "python":
-            return (cls, "arg", e.file, *value, ctx, "")
-        return (cls, "field", e.file, *value, ctx, field_name)
+            return [(cls, "arg", e.file, *value, ctx, "")]
+        return [(cls, "field", e.file, *value, ctx, field_name)]
 
     # -- struct fields (Go) ----------------------------------------------------
 
@@ -3048,6 +3237,7 @@ class _Walk:
             # cls -> (call name -> functions it is asked in, def names, their files)
             names: dict[str, tuple[dict[str, set[tuple[str, str]]], set[str], set[str]]] = {}
             field_names: dict[str, dict[str, set[str]]] = {}  # cls -> field -> files
+            field_asked: dict[str, set[str]] = {}  # cls -> enclosing call names
             wanted = set()  # the sinks asked about: only their answers are kept
             for key in new:
                 cls, path = key[0], key[1]
@@ -3055,6 +3245,20 @@ class _Walk:
                 f = self.file(path)
                 if len(key) == 5:
                     field_names.setdefault(cls, {}).setdefault(key[4], set()).add(path)
+                    owner = min(
+                        (
+                            c
+                            for c in f.calls.values()
+                            if c.token
+                            and any(
+                                a is not None and a[0] <= key[2] and key[3] <= a[1] for a in c.args
+                            )
+                        ),
+                        key=lambda c: c.span[1] - c.span[0],
+                        default=None,
+                    )
+                    if owner is not None:
+                        field_asked.setdefault(cls, set()).add(owner.token)
                     wanted.add(key[:4])
                 elif len(key) == 4:
                     func = (path, f.enclosing(key[2]) or "")
@@ -3090,7 +3294,12 @@ class _Walk:
             for cls_id, by_field in sorted(field_names.items()):
                 files = sorted(set().union(*by_field.values()))
                 rules = self.rules(
-                    "xf-field", self.classes[cls_id], _field_sinks(set(by_field)), files, real=True
+                    "xf-field",
+                    self.classes[cls_id],
+                    _field_sinks(set(by_field), self.language),
+                    files,
+                    real=True,
+                    asked=field_asked.get(cls_id, frozenset()),
                 )
                 groups.append((files, rules))
             hits = self.ask_all(groups)
@@ -3100,11 +3309,14 @@ class _Walk:
             self.asked.update(new)
             for hit in hits:
                 if (hit.cls, *hit.sink) in wanted:
-                    self.answers.setdefault((hit.cls, *hit.sink), []).append(hit)
+                    bucket = self.answers.setdefault((hit.cls, *hit.sink), [])
+                    if hit not in bucket:
+                        bucket.append(hit)
+        field_keys = {key[:4] for key in fields}
         asked = [(key, targets) for key, targets in sorted(args.items())]
         asked += [(key[:4], targets) for key, targets in sorted(fields.items())]
         if self.guard_foreign is not None:
-            want = {hit.steps[-1].file for key in args for hit in self.answers.get(key, [])}
+            want = {hit.steps[-1].file for key, _ in asked for hit in self.answers.get(key, [])}
             for (cls, path, qualname), _ in returns.items():
                 f = self.file(path)
                 if any(
@@ -3118,7 +3330,7 @@ class _Walk:
             for hit in self.answers.get(key, []):
                 # A caller that exits unless the argument passed a closed-shape check
                 # hands the callee only checked values, as a helper does its result.
-                if key in args and guarded(
+                if (key in args or key in field_keys) and guarded(
                     self.guard_repo,
                     list(hit.steps),
                     self.classes[key[0]].cwe,
@@ -3135,13 +3347,30 @@ class _Walk:
             f = self.file(path)
             spans = sorted(sp for sp, q in f.returns.items() if q == qualname)
             # A result followed for one field, and a return value that is a constructor
-            # fixing that field: the keyword's value is asked about instead.
+            # or object literal fixing that field: the field's value is asked about instead.
             built = set()
             for at in spans:
                 for result, e in results:
-                    value = None
-                    if result[7]:
-                        value = self.py_fields.field_value(path, qualname, at, result[7])
+                    if not result[7]:
+                        continue
+                    if self.language in ("typescript", "javascript"):
+                        values = self.ts_fields.field_values(path, at, result[7])
+                        if values is None:
+                            continue
+                        built.add((at, result))
+                        for fname, vspan in values:
+                            field_node = (
+                                cls,
+                                "field",
+                                path,
+                                *vspan,
+                                (*result[5], tuple(result[2:5])),
+                                fname,
+                            )
+                            self.link(field_node, result, (), e)
+                            self.reach(field_node)
+                        continue
+                    value = self.py_fields.field_value(path, qualname, at, result[7])
                     if value is None:
                         continue
                     built.add((at, result))
@@ -3166,7 +3395,11 @@ class _Walk:
                     if (i >= 0 and f.positions.get(at, i) != i) or (at, result) in built:
                         continue
                     # Inside the callee, remember the call it must return to.
-                    node = self.origin(hit, (*result[5], tuple(result[2:5])), result[7])
+                    node = self.origin(
+                        hit,
+                        (*result[5], tuple(result[2:5])),
+                        result[7] if self.language == "python" else "",
+                    )
                     if node is not None:
                         self.link(node, result, hit.steps, e)
                         self.arrive(node)

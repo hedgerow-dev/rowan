@@ -73,7 +73,7 @@ sinks:
                       - pattern: django.http.response.HttpResponse
                 - metavariable-regex:
                     metavariable: $CT
-                    regex: ^text/html
+                    regex: (?i)^(text/html|image/svg\+xml|application/xhtml\+xml)
         - focus-metavariable: $BODY
 
   - id: default-html-body
@@ -201,10 +201,12 @@ fixtures:
     - xss/http_markup_django.py
     - xss/http_fastapi_jinja.py
     - xss/llm_openai_html.py
+    - xss/http_svg_xhtml_xss.py
   safe:
     - xss/safe_escaped.py
     - xss/safe_not_html.py
     - xss/safe_fastapi_not_html.py
+    - xss/safe_non_html_mimetypes.py
   pending:
     - path: xss/pending_flask_text_echo.py
       reason: >

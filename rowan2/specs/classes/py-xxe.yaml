@@ -59,10 +59,69 @@ sinks:
                     - pattern-inside: |
                         $P = lxml.etree.XMLParser(..., no_network=False, ...)
                         ...
+                    - patterns:
+                        - pattern-inside: |
+                            $OPTS = {..., "resolve_entities": True, ...}
+                            ...
+                            $P = lxml.etree.XMLParser(..., **$OPTS)
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            $OPTS = {..., "no_network": False, ...}
+                            ...
+                            $P = lxml.etree.XMLParser(..., **$OPTS)
+                            ...
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                def $MK(...):
+                                  ...
+                                  return lxml.etree.XMLParser(..., resolve_entities=True, ...)
+                                ...
+                            - pattern-inside: |
+                                def $MK(...):
+                                  ...
+                                  return lxml.etree.XMLParser(..., no_network=False, ...)
+                                ...
+                        - pattern-inside: |
+                            $P = $MK(...)
+                            ...
                 - pattern-either:
                     - pattern: lxml.etree.$FUNC($XML, $P, ...)
                     - pattern: lxml.etree.$FUNC($XML, ..., parser=$P, ...)
                     - pattern: $P.feed($XML)
+            - patterns:
+                - pattern-inside: |
+                    $OPTS = {..., "resolve_entities": True, ...}
+                    ...
+                - pattern-either:
+                    - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., **$OPTS), ...)
+                    - pattern: lxml.etree.$FUNC($XML, ..., parser=lxml.etree.XMLParser(..., **$OPTS), ...)
+            - patterns:
+                - pattern-inside: |
+                    $OPTS = {..., "no_network": False, ...}
+                    ...
+                - pattern-either:
+                    - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., **$OPTS), ...)
+                    - pattern: lxml.etree.$FUNC($XML, ..., parser=lxml.etree.XMLParser(..., **$OPTS), ...)
+            - patterns:
+                - pattern-inside: |
+                    def $MK(...):
+                      ...
+                      return lxml.etree.XMLParser(..., resolve_entities=True, ...)
+                    ...
+                - pattern-either:
+                    - pattern: lxml.etree.$FUNC($XML, $MK(...), ...)
+                    - pattern: lxml.etree.$FUNC($XML, ..., parser=$MK(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    def $MK(...):
+                      ...
+                      return lxml.etree.XMLParser(..., no_network=False, ...)
+                    ...
+                - pattern-either:
+                    - pattern: lxml.etree.$FUNC($XML, $MK(...), ...)
+                    - pattern: lxml.etree.$FUNC($XML, ..., parser=$MK(...), ...)
             - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., resolve_entities=True, ...), ...)
             - pattern: lxml.etree.$FUNC($XML, lxml.etree.XMLParser(..., no_network=False, ...), ...)
             - pattern: lxml.etree.$FUNC($XML, ..., parser=lxml.etree.XMLParser(..., resolve_entities=True, ...), ...)
@@ -78,6 +137,16 @@ sinks:
         - pattern-either:
             - pattern: lxml.etree.iterparse($XML, ..., resolve_entities=True, ...)
             - pattern: lxml.etree.iterparse($XML, ..., no_network=False, ...)
+            - patterns:
+                - pattern-inside: |
+                    $OPTS = {..., "resolve_entities": True, ...}
+                    ...
+                - pattern: lxml.etree.iterparse($XML, ..., **$OPTS)
+            - patterns:
+                - pattern-inside: |
+                    $OPTS = {..., "no_network": False, ...}
+                    ...
+                - pattern: lxml.etree.iterparse($XML, ..., **$OPTS)
         - focus-metavariable: $XML
 
   - id: sax-external-entities
@@ -121,6 +190,8 @@ fixtures:
     - xxe/tool_langchain_lxml.py
     - xxe/llm_openai_lxml.py
     - xxe/file_hub_lxml_parse.py
+    - xxe/http_lxml_dict_and_helper.py
   safe:
     - xxe/safe_default_parsers.py
     - xxe/safe_defusedxml.py
+    - xxe/safe_lxml_dict_and_helper.py

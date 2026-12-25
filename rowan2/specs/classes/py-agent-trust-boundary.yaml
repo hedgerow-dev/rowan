@@ -381,6 +381,80 @@ sinks:
             - pattern: $CLIENT.chat_stream(..., message=$IN, ...)
         - focus-metavariable: $IN
 
+  - id: http-llm-endpoint
+    reason: >
+      Plain HTTP POST requests (requests or httpx) to a model endpoint such
+      as /api/chat, /api/generate, /chat/completions, /v1/completions,
+      /beta/completions, /v1/responses, or Anthropic's /v1/messages carry
+      the prompt in json=. Matched with the same URL regex as the
+      py-llm-http source.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: requests.post($URL, ..., json=$IN, ...)
+                    - pattern: httpx.post($URL, ..., json=$IN, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $CLIENT = requests.Session(...)
+                                ...
+                            - pattern-inside: |
+                                $CLIENT = httpx.Client(...)
+                                ...
+                            - pattern-inside: |
+                                $CLIENT = httpx.AsyncClient(...)
+                                ...
+                            - pattern-inside: |
+                                class $CLASS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    $CLIENT = requests.Session(...)
+                                  ...
+                            - pattern-inside: |
+                                class $CLASS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    $CLIENT = httpx.Client(...)
+                                  ...
+                            - pattern-inside: |
+                                class $CLASS(...):
+                                  ...
+                                  def $INIT(...):
+                                    ...
+                                    $CLIENT = httpx.AsyncClient(...)
+                                  ...
+                        - pattern: $CLIENT.post($URL, ..., json=$IN, ...)
+                - metavariable-regex:
+                    metavariable: $URL
+                    regex: '(?:^(?!f?["'']/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!f?["'']/)[\s\S]*/v1/messages)(?:\?[^"'']*)?["'']\s*$'
+            - patterns:
+                - pattern-inside: |
+                    $URL = $VALUE
+                    ...
+                - pattern-either:
+                    - pattern: requests.post($URL, ..., json=$IN, ...)
+                    - pattern: httpx.post($URL, ..., json=$IN, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                $CLIENT = requests.Session(...)
+                                ...
+                            - pattern-inside: |
+                                $CLIENT = httpx.Client(...)
+                                ...
+                            - pattern-inside: |
+                                $CLIENT = httpx.AsyncClient(...)
+                                ...
+                        - pattern: $CLIENT.post($URL, ..., json=$IN, ...)
+                - metavariable-regex:
+                    metavariable: $VALUE
+                    regex: '(?:^(?!f?["'']/)[\s\S]*(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses)|^(?=[\s\S]*anthropic)(?!f?["'']/)[\s\S]*/v1/messages)(?:\?[^"'']*)?["'']\s*$'
+        - focus-metavariable: $IN
+
 # Paths are relative to tests/v2/fixtures/rules. The sink marked `# expect:`
 # is the privileged tool's own sink (or the sink the reply reaches), since
 # that is where a finding of this class ends; its source kind is the kind
@@ -403,6 +477,7 @@ fixtures:
     - agent/cross_file/cohere_tool_loop
     - agent/cross_file/langchain_named_receivers
     - agent/cross_file/pydantic_ai_named_agent
+    - agent/cross_file/http_llm_endpoint_shell
   safe:
     - agent/cross_file/safe_no_privileged_tool
     - agent/cross_file/safe_constant_prompt
@@ -410,3 +485,4 @@ fixtures:
     - agent/safe_prompt_without_agent.py
     - agent/safe_sdk_clients_without_tools.py
     - agent/cross_file/safe_lookalike_model_methods
+    - agent/cross_file/safe_http_non_llm_endpoint
