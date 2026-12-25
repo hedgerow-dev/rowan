@@ -2959,3 +2959,339 @@ def test_lazy_trees_respects_lru_bound_and_matches_findings(tmp_path):
         f.rule == "py-privileged-route-login-only" and f.sink.file == "app.py" and f.sink.line == 4
         for f in findings
     )
+
+
+def test_separate_apps_not_pooled_and_options_skipped(tmp_path):
+    (tmp_path / "app_a.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "app_a = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "@app_a.get('/a1', dependencies=[Depends(get_current_user)])\n"
+        "def a1(): return 1\n"
+        "@app_a.get('/a2', dependencies=[Depends(get_current_user)])\n"
+        "def a2(): return 2\n"
+        "@app_a.get('/a3', dependencies=[Depends(get_current_user)])\n"
+        "def a3(): return 3\n"
+        "@app_a.options('/cors')\n"
+        "def preflight(): return {}\n"
+        "@app_a.post('/open_a')\n"
+        "def open_a(x: str): return x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_b.py").write_text(
+        "from fastapi import FastAPI\n"
+        "app_b = FastAPI()\n"
+        "@app_b.get('/b1')\n"
+        "def b1(): return 1\n"
+        "@app_b.get('/b2')\n"
+        "def b2(): return 2\n"
+        "@app_b.get('/b3')\n"
+        "def b3(): return 3\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == "py-route-without-login"]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("app_a.py", 12)]
+
+
+def test_per_app_middleware_only_shields_its_own_app(tmp_path):
+    (tmp_path / "apps.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "app_a = FastAPI()\n"
+        "app_b = FastAPI()\n"
+        "app_a.add_middleware(AuthMiddleware)\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "@app_a.get('/a1', dependencies=[Depends(get_current_user)])\n"
+        "def a1(): return 1\n"
+        "@app_a.get('/a2', dependencies=[Depends(get_current_user)])\n"
+        "def a2(): return 2\n"
+        "@app_a.post('/a_open')\n"
+        "def a_open(x: str): return x\n"
+        "@app_b.get('/b1', dependencies=[Depends(get_current_user)])\n"
+        "def b1(): return 1\n"
+        "@app_b.get('/b2', dependencies=[Depends(get_current_user)])\n"
+        "def b2(): return 2\n"
+        "@app_b.post('/b_open')\n"
+        "def b_open(x: str): return x\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == "py-route-without-login"]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("apps.py", 16)]
+
+
+def test_starlette_route_list_and_flask_self_app(tmp_path):
+    (tmp_path / "st_app.py").write_text(
+        "import os\n"
+        "from starlette.authentication import requires\n"
+        "from starlette.applications import Starlette\n"
+        "from starlette.routing import Route\n"
+        "from starlette.responses import JSONResponse\n"
+        "SECRET = os.getenv('WEBHOOK_SECRET', '')\n"
+        "@requires('authenticated')\n"
+        "async def check_a(request):\n"
+        "    return JSONResponse({'ok': True})\n"
+        "@requires('authenticated')\n"
+        "async def check_b(request):\n"
+        "    return JSONResponse({'ok': True})\n"
+        "async def handle_webhook(request):\n"
+        "    if SECRET:\n"
+        "        if request.headers.get('Authorization') != SECRET:\n"
+        "            return JSONResponse({}, status_code=401)\n"
+        "    return JSONResponse({'ok': True})\n"
+        "async def open_write(request):\n"
+        "    data = await request.json()\n"
+        "    return JSONResponse(data)\n"
+        "routes = [\n"
+        "    Route('/a', check_a, methods=['POST']),\n"
+        "    Route('/b', check_b, methods=['POST']),\n"
+        "    Route('/webhooks/nextcloud', handle_webhook, methods=['POST']),\n"
+        "    Route('/items', open_write, methods=['POST']),\n"
+        "]\n"
+        "app = Starlette(routes=routes)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dash.py").write_text(
+        "from flask import Flask, request\n"
+        "from flask_login import login_required\n"
+        "class DashboardAPI:\n"
+        "    def __init__(self):\n"
+        "        self._app = Flask(__name__)\n"
+        "        @self._app.route('/a', methods=['POST'])\n"
+        "        @login_required\n"
+        "        def a(): return 'ok'\n"
+        "        @self._app.route('/b', methods=['POST'])\n"
+        "        @login_required\n"
+        "        def b(): return 'ok'\n"
+        "        @self._app.route('/admin/cfg', methods=['POST'])\n"
+        "        @login_required\n"
+        "        def admin_cfg(): return request.get_json()\n"
+        "        @self._app.route('/save_memory', methods=['POST'])\n"
+        "        def save_memory(): return request.get_json()\n",
+        encoding="utf-8",
+    )
+    routes = authz.py_routes(tmp_path)
+    assert any(r[0] == "st_app.py" and r[4] == "/webhooks/nextcloud" for r in routes)
+    assert any(r[0] == "dash.py" and r[4] == "/save_memory" for r in routes)
+    findings = authz.scan_py(tmp_path)
+    rules_and_paths = {(f.rule, f.sink.file, f.sink.line) for f in findings}
+    assert ("py-route-without-login", "st_app.py", 25) in rules_and_paths
+    assert ("py-auth-skipped-when-secret-unset", "st_app.py", 14) in rules_and_paths
+    assert ("py-route-without-login", "dash.py", 15) in rules_and_paths
+    assert ("py-privileged-route-login-only", "dash.py", 12) in rules_and_paths
+
+
+def test_idor_body_ids_join_tables_and_all_reads(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, ForeignKey, Integer, String\n"
+        "class User:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    email = Column(String)\n"
+        "class Squad:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    name = Column(String)\n"
+        "class SquadRoster:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    squad_id = Column(Integer, ForeignKey('Squad.id'))\n"
+        "    account_id = Column(Integer, ForeignKey('User.id'))\n"
+        "class SquadMemo:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    squad_id = Column(Integer, ForeignKey('Squad.id'))\n"
+        "class Post:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    title = Column(String)\n"
+        "class Comment:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    user_id = Column(Integer, ForeignKey('User.id'))\n"
+        "    post_id = Column(Integer, ForeignKey('Post.id'))\n"
+        "    body = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "views.py").write_text(
+        "from flask import Flask, request\n"
+        "from flask_login import current_user, login_required\n"
+        "from models import SquadMemo, Post\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/memos')\n"
+        "@login_required\n"
+        "def list_memos():\n"
+        "    squad_id = request.args.get('squad_id')\n"
+        "    return SquadMemo.query.filter_by(squad_id=squad_id).all()\n"
+        "@app.route('/fallback')\n"
+        "@login_required\n"
+        "def fallback_owner():\n"
+        "    owner = request.args.get('owner') or current_user.id\n"
+        "    return SquadMemo.query.filter_by(owner_id=owner).all()\n"
+        "@app.route('/posts')\n"
+        "@login_required\n"
+        "def list_posts():\n"
+        "    post_id = request.get_json()['post_id']\n"
+        "    return Post.query.filter_by(id=post_id).all()\n"
+        "@app.route('/safe')\n"
+        "@login_required\n"
+        "def safe_memos():\n"
+        "    squad_id = request.args.get('squad_id')\n"
+        "    return SquadMemo.query.filter_by(squad_id=squad_id, owner_id=current_user.id).all()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from pydantic import BaseModel\n"
+        "from models import SquadMemo\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "class Req(BaseModel):\n"
+        "    squad_id: int\n"
+        "@app.post('/memo')\n"
+        "def get_memo(body: Req, user=Depends(get_current_user)):\n"
+        "    return db.get(SquadMemo, body.squad_id)\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == "py-object-without-owner-check"]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert ("views.py", 9) in got
+    assert ("views.py", 14) in got
+    assert ("api.py", 10) in got
+    # Public Post must NOT become owned via Comment; owner-scoped query stays clean.
+    assert ("views.py", 19) not in got
+    assert ("views.py", 24) not in got
+
+
+def test_thermos_authz_and_idor_edge_cases(tmp_path):
+    # 1. Shared router mounted with login on app_a and open on app_b; SessionMiddleware /
+    #    AuthenticationMiddleware do not suppress open routes; Starlette variable middleware,
+    #    @requires("admin"), Mount prefix, aliased endpoint, and two self._app classes.
+    (tmp_path / "shared_r.py").write_text(
+        "from fastapi import APIRouter\n"
+        "r = APIRouter()\n"
+        "@r.post('/shared')\n"
+        "def shared(x: str): return x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "two_apps.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from shared_r import r\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "app_a = FastAPI()\n"
+        "app_a.include_router(r, dependencies=[Depends(get_current_user)])\n"
+        "app_b = FastAPI()\n"
+        "@app_b.get('/b1', dependencies=[Depends(get_current_user)])\n"
+        "def b1(): return 1\n"
+        "@app_b.get('/b2', dependencies=[Depends(get_current_user)])\n"
+        "def b2(): return 2\n"
+        "app_b.include_router(r)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "st_mw.py").write_text(
+        "from starlette.applications import Starlette\n"
+        "from starlette.authentication import requires\n"
+        "from starlette.middleware import Middleware\n"
+        "from starlette.middleware.sessions import SessionMiddleware\n"
+        "from starlette.responses import JSONResponse\n"
+        "from starlette.routing import Mount, Route\n"
+        "from st_handlers import secret_fn as aliased_fn\n"
+        "@requires('authenticated')\n"
+        "async def a1(request): return JSONResponse({})\n"
+        "@requires(['authenticated', 'admin'])\n"
+        "async def a2(request): return JSONResponse({})\n"
+        "async def open_ep(request): return JSONResponse(await request.json())\n"
+        "mw = [Middleware(SessionMiddleware, secret_key='k')]\n"
+        "app = Starlette(middleware=mw, routes=[\n"
+        "    Route('/a1', a1, methods=['POST']),\n"
+        "    Route('/a2', a2, methods=['POST']),\n"
+        "    Mount('/api', routes=[Route('/open', open_ep, methods=['POST'])]),\n"
+        "    Route('/alias', aliased_fn, methods=['POST']),\n"
+        "])\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "st_handlers.py").write_text(
+        "from starlette.responses import JSONResponse\n"
+        "async def secret_fn(request): return JSONResponse(await request.json())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "two_flask.py").write_text(
+        "from flask import Flask, Blueprint\n"
+        "bp = Blueprint('bp', __name__)\n"
+        "@bp.route('/item')\n"
+        "def item(): return 'x'\n"
+        "class AppA:\n"
+        "    def __init__(self):\n"
+        "        self._app = Flask(__name__)\n"
+        "        @self._app.before_request\n"
+        "        def guard(): pass\n"
+        "        self._app.register_blueprint(bp, url_prefix='/a')\n"
+        "class AppB:\n"
+        "    def __init__(self):\n"
+        "        self._app = Flask(__name__)\n"
+        "        @self._app.route('/b')\n"
+        "        def b(): return 'b'\n",
+        encoding="utf-8",
+    )
+    # 2. IDOR: current_user() call check, inline body ID + fallbacks, reassigned body_vars,
+    #    Bookmark must NOT mark Article owned.
+    (tmp_path / "idor_models.py").write_text(
+        "from sqlalchemy import Column, DateTime, ForeignKey, Integer, String\n"
+        "class Article:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    title = Column(String)\n"
+        "class Bookmark:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    user_id = Column(Integer, ForeignKey('users.id'))\n"
+        "    article_id = Column(Integer, ForeignKey('Article.id'))\n"
+        "    created_at = Column(DateTime)\n"
+        "class Note:\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "idor_views.py").write_text(
+        "from flask import Flask, request\n"
+        "from flask_login import current_user, login_required\n"
+        "from idor_models import Article, Note\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/scoped')\n"
+        "@login_required\n"
+        "def scoped():\n"
+        "    nid = request.args.get('note_id')\n"
+        "    return Note.query.filter_by(id=nid, owner_id=auth.current_user().id).all()\n"
+        "@app.route('/inline')\n"
+        "@login_required\n"
+        "def inline():\n"
+        "    return Note.query.filter_by(owner_id=request.args.get('owner')).all()\n"
+        "@app.route('/get_fb')\n"
+        "@login_required\n"
+        "def get_fb():\n"
+        "    return Note.query.filter_by(owner_id=request.args.get('owner', current_user.id)).all()\n"
+        "@app.route('/reassigned')\n"
+        "@login_required\n"
+        "def reassigned():\n"
+        "    data = request.get_json()\n"
+        "    data = {'note_id': 1}\n"
+        "    return Note.query.filter_by(id=data['note_id']).first()\n"
+        "@app.route('/article')\n"
+        "@login_required\n"
+        "def read_article():\n"
+        "    aid = request.args.get('article_id')\n"
+        "    return Article.query.filter_by(id=aid).first()\n",
+        encoding="utf-8",
+    )
+    findings = authz.scan_py(tmp_path)
+    open_hits = {(f.sink.file, f.sink.line) for f in findings if f.rule == "py-route-without-login"}
+    assert ("shared_r.py", 3) in open_hits
+    assert ("st_mw.py", 17) in open_hits
+    assert ("st_mw.py", 18) in open_hits
+    assert ("st_mw.py", 16) not in open_hits  # @requires(['authenticated', 'admin'])
+
+    idor_hits = {
+        (f.sink.file, f.sink.line) for f in findings if f.rule == "py-object-without-owner-check"
+    }
+    assert ("idor_views.py", 13) in idor_hits
+    assert ("idor_views.py", 17) in idor_hits
+    assert ("idor_views.py", 9) not in idor_hits  # auth.current_user().id scopes
+    assert ("idor_views.py", 23) not in idor_hits  # data reassigned
+    assert ("idor_views.py", 28) not in idor_hits  # Article not owned via Bookmark
+
+    routes = authz.py_routes(tmp_path)
+    assert any(r[0] == "st_mw.py" and r[4] == "/api/open" for r in routes)
+    assert any(r[0] == "two_flask.py" and r[4] == "/a/item" for r in routes)
+    repo = authz._py_repo(tmp_path)
+    assert repo.routers[("two_flask.py", "AppA.self._app")].deps
+    assert not repo.routers[("two_flask.py", "AppB.self._app")].deps

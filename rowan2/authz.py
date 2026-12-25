@@ -599,11 +599,13 @@ METHODS_PY = frozenset(["get", "post", "put", "patch", "delete", "head", "option
 ROUTERS = {
     "FastAPI": "fastapi",
     "APIRouter": "fastapi",
+    "Starlette": "starlette",
     "Flask": "flask",
     "Blueprint": "flask",
     "Namespace": "flask",  # Flask-RESTX
     "Api": "flask",  # Flask-RESTful, Flask-RESTX
 }
+APP_ROUTERS = frozenset(["FastAPI", "Flask", "Starlette"])
 # A Flask-RESTful or RESTX resource: a class of these (or of a subclass) whose methods
 # named for HTTP methods handle the route it is added at.
 RESOURCE_BASES = frozenset(["Resource", "MethodView"])
@@ -632,7 +634,9 @@ SCOPING = frozenset(["get_queryset", "get_object"])
 # Lookups that raise when nothing matches, so a scoped one is a check.
 RAISING_LOOKUPS = frozenset(["get", "get_object_or_404", "get_or_404", "one", "first_or_404"])
 DJANGO_INPUT = frozenset(["GET", "POST", "body", "FILES", "data", "query_params"])
-PY_METHODS = frozenset(["get", "post", "put", "patch", "delete", "api_route", "route"])
+PY_METHODS = frozenset(
+    ["get", "post", "put", "patch", "delete", "api_route", "route", "options", "head"]
+)
 FLASK_INPUT = frozenset(["args", "form", "json", "get_json", "files", "values", "data", "get_data"])
 REQUEST_INPUT = frozenset(["json", "form", "body", "query_params", "path_params", "stream"])
 # Words that make a privilege-named call a check rather than an action on a role.
@@ -644,9 +648,11 @@ NOT_INPUT = frozenset(["Request", "Response", "BackgroundTasks", "WebSocket", "H
 
 @dataclass
 class _PyRouter:
-    kind: str  # "fastapi" or "flask"
+    kind: str  # "fastapi", "starlette", or "flask"
     prefix: str
     deps: list  # [(file, expr)]: what each route of the router depends on
+    is_app: bool = False
+    mw_exprs: list = field(default_factory=list)  # [(file, cls_expr)] from middleware=[...]
 
 
 _PY_SQL_WRITE_HINT = re.compile(rb"(?i)(?:create\s+table|insert\s+into|update\s+)")
@@ -660,11 +666,12 @@ _PY_SECRET_HINT = re.compile(rb"(?i)(?:key|secret|token|password)")
 _PY_REFUSE_HINT = re.compile(
     rb"(?i)(?:401|403|abort|exception|error|response|http|unauthori|forbidden|permission|denied|auth)"
 )
+_PY_STARLETTE_HINT = re.compile(rb"\bstarlette\b")
 _PY_ROUTE_HINT = re.compile(
-    rb"(?:@|\b(?:Resource|MethodView|FastAPI|APIRouter|Flask|Blueprint|Namespace|Api)\b|add_\w*resource)"
+    rb"(?:@|\b(?:Resource|MethodView|FastAPI|APIRouter|Starlette|Route|Flask|Blueprint|Namespace|Api)\b|add_\w*resource)"
 )
 _PY_WEB_FILE_HINT = re.compile(
-    rb"(?:\b(?:FastAPI|APIRouter|Flask|Blueprint|Namespace|Api|django|rest_framework|Resource|MethodView|FastMCP|custom_route|SseServerTransport|StreamableHTTPSessionManager)\b|add_\w*resource|@[^\n]*\.(?:get|post|put|patch|delete|route|api_route|head|options|before_request|before_app_request)\b)"
+    rb"(?:\b(?:FastAPI|APIRouter|Starlette|Flask|Blueprint|Namespace|Api|django|rest_framework|Resource|MethodView|FastMCP|custom_route|SseServerTransport|StreamableHTTPSessionManager)\b|add_\w*resource|@[^\n]*\.(?:get|post|put|patch|delete|route|api_route|head|options|before_request|before_app_request)\b)"
 )
 _PY_CLASS_HINT = re.compile(rb"^\s*class\s+", re.M)
 
@@ -750,7 +757,9 @@ class _PyRepo:
     aliases: dict = field(default_factory=dict)  # `CurrentUser = Annotated[.., Depends()]`
     instances: dict = field(default_factory=dict)  # `allow = RoleChecker(...)` -> classes
     models: set = field(default_factory=set)  # owned ORM model class names (_py_owned)
-    model_info: dict = field(default_factory=dict)  # class -> (table, owner field, keys)
+    model_info: dict = field(
+        default_factory=dict
+    )  # class -> (table, owner field, keys, is_membership)
     tables: set = field(default_factory=set)  # owned raw SQL tables (_sql_owned_tables_in_tree)
     class_defs: dict = field(default_factory=dict)  # class name -> [(file, lineno, bases)]
     method_class: dict = field(default_factory=dict)  # (file, lineno) -> its class's name
@@ -765,6 +774,7 @@ class _PyRepo:
     mcp_app_files: set[str] = field(default_factory=set)
     middleware_files: set[str] = field(default_factory=set)
     django_files: set[str] = field(default_factory=set)
+    starlette_files: set[str] = field(default_factory=set)
     drf_settings_files: set[str] = field(default_factory=set)
     secret_refuse_files: set[str] = field(default_factory=set)
     route_files: set[str] = field(default_factory=set)
@@ -784,29 +794,48 @@ class _PyRepo:
 
 
 def scan_py(root: Path) -> list[Finding]:
-    """The rule's findings for the FastAPI and Flask apps under root."""
+    """The rule's findings for the FastAPI, Starlette, Flask, and Django apps under root."""
     repo = _py_repo(root)
     repo.models = _py_owned(repo.model_info)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
-    states: dict[tuple[str, int], list] = {}  # handler -> [state per mount, route]
+    app_roots = {k for k, r in repo.routers.items() if r.is_app}
+    apps_by_kind: dict[str, list[tuple[str, str]]] = {}
+    for k in app_roots:
+        apps_by_kind.setdefault(repo.routers[k].kind, []).append(k)
+    # Bucket routes per mount context by its own root app so separate apps are never pooled.
+    app_states: dict[tuple[str, str], dict[tuple[str, int], list]] = {}
     for rel, fn, d_rel, deco, key, method, path, extra in _py_handlers(repo):
-        contexts = [(prefix, deps + extra) for prefix, deps in _py_contexts(repo, key, 0)]
-        if repo.routers[key].kind != "django":
-            row = states.setdefault((rel, fn.lineno), [[], None])
-            for prefix, deps in contexts:
-                row[0].append(_py_login_state(repo, rel, fn, deco, prefix + path, deps, d_rel))
+        contexts = _py_contexts_with_roots(repo, key)
+        router = repo.routers[key]
+        if router.kind != "django":
+            same_kind_apps = apps_by_kind.get(router.kind, [])
+            for prefix, deps, rkey in contexts:
+                full_deps = deps + extra
+                state = _py_login_state(
+                    repo, rel, fn, deco, method, prefix + path, full_deps, d_rel
+                )
+                if rkey in app_roots:
+                    bkey = rkey
+                elif len(same_kind_apps) == 1:
+                    bkey = same_kind_apps[0]
+                elif not same_kind_apps:
+                    bkey = ("", router.kind)
+                else:
+                    bkey = rkey
+                row = app_states.setdefault(bkey, {}).setdefault((rel, fn.lineno), [[], None])
+                row[0].append(state)
                 row[1] = row[1] or (rel, fn, deco, method, prefix + path, d_rel)
         # Reported only if every place the router is mounted leaves it unguarded.
         found = [
-            _py_check(repo, rel, fn, deco, method, prefix + path, deps, repo.routers[key], d_rel)
-            for prefix, deps in contexts
+            _py_check(repo, rel, fn, deco, method, prefix + path, deps + extra, router, d_rel)
+            for prefix, deps, _ in contexts
         ]
         if found and all(found):
             findings.append(found[0])
         # IDOR: one finding per lookup, whichever route reaches it first.
-        for prefix, deps in contexts[:1]:
-            for f in _py_idor(repo, rel, fn, deco, method, prefix + path, deps):
+        for prefix, deps, _ in contexts[:1]:
+            for f in _py_idor(repo, rel, fn, deco, method, prefix + path, deps + extra):
                 if (f.sink.file, f.sink.line) not in idor_seen:
                     idor_seen.add((f.sink.file, f.sink.line))
                     findings.append(f)
@@ -814,12 +843,33 @@ def scan_py(root: Path) -> list[Finding]:
         if (f.sink.file, f.sink.line) not in idor_seen:
             idor_seen.add((f.sink.file, f.sink.line))
             findings.append(f)
-    # A handler is open only if every place it is mounted leaves it open.
-    logins = sum("login" in found for found, _ in states.values())
-    opened = [route for found, route in states.values() if found and set(found) == {"open"}]
-    if logins >= 2 and logins >= len(opened) and not _py_auth_middleware(repo):
-        findings += [_py_open_finding(repo, *route, logins) for route in opened]
+    # A handler is open only if every place it is mounted leaves it open within its app.
+    open_seen: set[tuple[str, int]] = set()
+    for bkey in sorted(app_states):
+        states = app_states[bkey]
+        logins = sum("login" in found for found, _ in states.values())
+        opened = [route for found, route in states.values() if found and set(found) == {"open"}]
+        app_key = bkey if bkey in app_roots else None
+        if logins >= 2 and logins >= len(opened) and not _py_auth_middleware(repo, app_key=app_key):
+            for route in opened:
+                ident = (route[0], route[1].lineno)
+                if ident not in open_seen:
+                    open_seen.add(ident)
+                    findings.append(_py_open_finding(repo, *route, logins))
     return findings + _py_mcp_findings(repo) + _py_unset_secret_findings(repo)
+
+
+def _py_router_var(expr, cls_name: str | None = None) -> str | None:
+    """Router binding name for `app` (`"app"`) or `self._app` (`"<Cls>.self._app"`)."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "self"
+    ):
+        return f"{cls_name}.self.{expr.attr}" if cls_name else f"self.{expr.attr}"
+    return None
 
 
 def py_routes(
@@ -849,13 +899,21 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
     out = []
     for rel in sorted(repo.route_files):
         tree = repo.trees[rel]
-        for fn in ast.walk(tree):
-            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) or not fn.decorator_list:
-                continue
-            for deco in fn.decorator_list:
-                route = _py_route(repo, rel, deco)
-                if route is not None:
-                    out.append((rel, fn, rel, deco, *route, []))
+
+        def walk_routes(node: ast.AST, cls_name: str | None, _rel: str = rel) -> None:
+            if isinstance(node, ast.ClassDef):
+                for child in node.body:
+                    walk_routes(child, node.name, _rel)
+                return
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.decorator_list:
+                for deco in node.decorator_list:
+                    route = _py_route(repo, _rel, deco, cls_name)
+                    if route is not None:
+                        out.append((_rel, node, _rel, deco, *route, []))
+            for child in ast.iter_child_nodes(node):
+                walk_routes(child, cls_name, _rel)
+
+        walk_routes(tree, None)
     classes = repo.class_defs
     resources = set(RESOURCE_BASES)
     while True:
@@ -893,6 +951,7 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
                                 (rel, node, node.func.value, node.args[0].id, _py_str(url))
                             )
     out += _py_django_views(repo)
+    out += _py_starlette_routes(repo)
     for d_rel, call, receiver, name, path in registrations:
         key = _py_resource_router(repo, d_rel, receiver)
         for c_rel, cls in repo.iter_classes(name):
@@ -939,6 +998,117 @@ def _py_django_views(repo: _PyRepo) -> list[tuple]:
     return out
 
 
+def _py_starlette_routes(repo: _PyRepo) -> list[tuple]:
+    """_py_handlers' rows for Starlette `Route(path, endpoint, methods=[...])` calls
+    (including nested inside `Mount(prefix, routes=[...])`) in modules that import
+    `Route` from `starlette`."""
+    out = []
+    has_real_app = any(r.kind == "starlette" and r.is_app for r in repo.routers.values())
+    for rel in sorted(repo.starlette_files):
+        tree = repo.trees[rel]
+        imports = repo.imports.get(rel, {})
+        route_imp = imports.get("Route", "")
+        if not (
+            route_imp.startswith("starlette.")
+            or any(t.startswith("starlette.routing") for t in imports.values())
+        ):
+            continue
+        app_keys = [k for k, r in repo.routers.items() if k[0] == rel and r.kind == "starlette"]
+        key = app_keys[0] if app_keys else (rel, "<starlette>")
+        methods_by_cls: dict[str, dict[str, ast.AST]] = {}
+
+        def resolve_endpoint(
+            endpoint,
+            cls_stack: list[str],
+            _rel: str = rel,
+            _imports=imports,
+            _methods=methods_by_cls,
+        ):
+            if (
+                isinstance(endpoint, ast.Attribute)
+                and isinstance(endpoint.value, ast.Name)
+                and endpoint.value.id == "self"
+                and cls_stack
+            ):
+                meth = _methods.get(cls_stack[-1], {}).get(endpoint.attr)
+                return [(_rel, meth)] if meth is not None else []
+            if isinstance(endpoint, ast.Name):
+                local = _imports.get(endpoint.id, "")
+                if "." in local:
+                    module, orig = local.rsplit(".", 1)
+                    found = list(repo.iter_funcs(orig))
+                    return [f for f in found if _py_in_module(repo, f[0], module)]
+                found = list(repo.iter_funcs(endpoint.id))
+                if len(found) > 1:
+                    return [f for f in found if f[0] == _rel] or found
+                return found
+            if isinstance(endpoint, ast.Attribute):
+                module = _imports.get(_py_name(endpoint.value))
+                found = list(repo.iter_funcs(endpoint.attr))
+                if module is not None:
+                    return [f for f in found if _py_in_module(repo, f[0], module)]
+                return [f for f in found if f[0] == _rel] if len(found) > 1 else found
+            return []
+
+        def walk(
+            node: ast.AST,
+            cls_stack: list[str],
+            prefix: str,
+            _rel: str = rel,
+            _key=key,
+            _methods=methods_by_cls,
+            _resolve=resolve_endpoint,
+        ) -> None:
+            if isinstance(node, ast.ClassDef):
+                _methods[node.name] = {
+                    item.name: item
+                    for item in node.body
+                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
+                }
+                for child in ast.iter_child_nodes(node):
+                    walk(child, [*cls_stack, node.name], prefix)
+                return
+            if isinstance(node, ast.Call):
+                cname = _py_name(node.func)
+                if cname == "Mount":
+                    m_prefix = _py_str(node.args[0]) if node.args else _py_kwarg_str(node, "path")
+                    full = (prefix + (m_prefix or "")).rstrip("/")
+                    routes_arg = node.args[1] if len(node.args) >= 2 else _py_kwarg(node, "routes")
+                    if routes_arg is not None:
+                        walk(routes_arg, cls_stack, full)
+                    return
+                if cname == "Route":
+                    path = _py_str(node.args[0]) if node.args else _py_kwarg_str(node, "path")
+                    endpoint = node.args[1] if len(node.args) >= 2 else _py_kwarg(node, "endpoint")
+                    if path and isinstance(endpoint, ast.Name | ast.Attribute):
+                        methods_arg = _py_kwarg(node, "methods")
+                        if methods_arg is None:
+                            method = "GET"
+                        elif isinstance(methods_arg, ast.List | ast.Tuple | ast.Set):
+                            method = (
+                                "/".join(_py_str(e).upper() for e in methods_arg.elts if _py_str(e))
+                                or "ANY"
+                            )
+                        else:
+                            method = "ANY"
+                        found = _resolve(endpoint, cls_stack)
+                        if found:
+                            repo.routers.setdefault(
+                                _key, _PyRouter("starlette", "", [], is_app=not has_real_app)
+                            )
+                            for f_rel, fn in found:
+                                if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                                    out.append(
+                                        (f_rel, fn, _rel, node, _key, method, prefix + path, [])
+                                    )
+                    return
+            for child in ast.iter_child_nodes(node):
+                walk(child, cls_stack, prefix)
+
+        walk(tree, [], "")
+    return out
+
+
 def _py_resource_router(repo: _PyRepo, rel: str, receiver) -> tuple[str, str]:
     """The router a resource is registered on: a Namespace or Api built in the file or
     imported, else one standing for the receiver (a wrapper object), with no prefix."""
@@ -978,6 +1148,8 @@ def _record_py_hints(repo: _PyRepo, rel: str, data: bytes) -> None:
         repo.middleware_files.add(rel)
     if _PY_DJANGO_HINT.search(data):
         repo.django_files.add(rel)
+    if _PY_STARLETTE_HINT.search(data):
+        repo.starlette_files.add(rel)
     if _PY_DRF_SETTINGS_HINT.search(data):
         repo.drf_settings_files.add(rel)
     if _PY_SECRET_HINT.search(data) and _PY_REFUSE_HINT.search(data):
@@ -1047,6 +1219,7 @@ def _py_repo(
         repo.mcp_files &= repo.parsed_files
         repo.middleware_files &= repo.parsed_files
         repo.django_files &= repo.parsed_files
+        repo.starlette_files &= repo.parsed_files
         repo.drf_settings_files &= repo.parsed_files
         repo.secret_refuse_files &= repo.parsed_files
         repo.route_files &= repo.parsed_files
@@ -1058,6 +1231,7 @@ def _py_repo(
                 repo.mcp_files.add(rel)
                 repo.middleware_files.add(rel)
                 repo.django_files.add(rel)
+                repo.starlette_files.add(rel)
                 repo.drf_settings_files.add(rel)
                 repo.secret_refuse_files.add(rel)
                 repo.route_files.add(rel)
@@ -1074,17 +1248,15 @@ def _py_repo(
             _py_index(repo, rel, tree, includes)
             if rel in repo.sql_write_files:
                 repo.tables |= _sql_owned_tables_in_tree(tree)
-    for rel, call in includes:
-        parent = None
-        if isinstance(call.func.value, ast.Name):
-            key = (rel, call.func.value.id)
-            parent = key if key in repo.routers else None
+    for rel, call, cls_name in includes:
+        rvar = _py_router_var(call.func.value, cls_name)
+        parent = (rel, rvar) if rvar is not None and (rel, rvar) in repo.routers else None
         # None when the call sets no prefix: Flask then keeps the blueprint's own.
         kw = MOUNT_CALLS[call.func.attr]
         named = any(k.arg == kw for k in call.keywords)
         prefix = _py_kwarg_str(call, kw) if named else None
         deps = [(rel, d) for d in _py_dep_list(call)]
-        for child in _py_router_keys(repo, rel, call.args[0]):
+        for child in _py_router_keys(repo, rel, call.args[0], cls_name):
             repo.mounts.setdefault(child, []).append((parent, prefix, deps))
     return repo
 
@@ -1092,7 +1264,10 @@ def _py_repo(
 def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     imports = repo.imports.setdefault(rel, {})
     hooks: list[tuple[str, ast.AST]] = []
-    for node in ast.walk(tree):
+    list_vars: dict[str, list[ast.AST]] = {}
+    pending_mw: list[tuple[tuple[str, str], ast.AST]] = []
+
+    def index_node(node: ast.AST, cls_name: str | None) -> None:
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]  # `import a.b` binds a
@@ -1104,14 +1279,17 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             repo.funcs.setdefault(node.name, []).append((rel, node.lineno, node.name))
             for deco in node.decorator_list:
+                rvar = (
+                    _py_router_var(deco.value, cls_name)
+                    if isinstance(deco, ast.Attribute)
+                    else None
+                )
                 if (
                     isinstance(deco, ast.Attribute)
                     and deco.attr in ("before_request", "before_app_request")
-                    and isinstance(deco.value, ast.Name)
+                    and rvar is not None
                 ):
-                    hooks.append(
-                        (deco.value.id, ast.Name(id=node.name, lineno=node.lineno, col_offset=0))
-                    )
+                    hooks.append((rvar, ast.Name(id=node.name, lineno=node.lineno, col_offset=0)))
         elif isinstance(node, ast.ClassDef):
             bases = tuple(
                 _py_name(_unsubscript(b)) for b in node.bases if _py_name(_unsubscript(b))
@@ -1150,30 +1328,61 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
             info = _py_model(node)
             if info is not None:
                 repo.model_info[node.name] = info
+            for child in node.body:
+                index_node(child, node.name)
+            return
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in MOUNT_CALLS and node.args:
-                includes.append((rel, node))
+                includes.append((rel, node, cls_name))
             elif (
                 RESOURCE_ADD.match(node.func.attr)
                 and node.args
                 and isinstance(node.args[0], ast.Name)
             ):
                 repo.resource_files.add(rel)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target, value = node.targets[0], node.value
-            if not isinstance(target, ast.Name):
-                continue
-            if _py_mcp_app(value):
-                repo.mcp_app_files.add(rel)
-            ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
-            if ctor in ROUTERS:
-                deps = [(rel, d) for d in _py_dep_list(value)]
-                prefix = _py_kwarg_str(value, "prefix", "url_prefix", "path")
-                if ctor == "Namespace":
-                    # Flask-RESTX: path= or else /<its name>, without a trailing slash.
-                    name = _py_str(value.args[0]) if value.args else ""
-                    prefix = (prefix or "/" + name).rstrip("/")
-                repo.routers[(rel, target.id)] = _PyRouter(ROUTERS[ctor], prefix, deps)
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1) or (
+            isinstance(node, ast.AnnAssign) and node.value is not None
+        ):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            value = node.value
+            if isinstance(target, ast.Name) and isinstance(value, ast.List | ast.Tuple):
+                list_vars[target.id] = list(value.elts)
+            rvar = _py_router_var(target, cls_name)
+            if rvar is not None:
+                if isinstance(target, ast.Name) and _py_mcp_app(value):
+                    repo.mcp_app_files.add(rel)
+                ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
+                if ctor in ROUTERS:
+                    deps = [(rel, d) for d in _py_dep_list(value)]
+                    prefix = _py_kwarg_str(value, "prefix", "url_prefix", "path")
+                    if ctor == "Namespace":
+                        name = _py_str(value.args[0]) if value.args else ""
+                        prefix = (prefix or "/" + name).rstrip("/")
+                    repo.routers[(rel, rvar)] = _PyRouter(
+                        ROUTERS[ctor], prefix, deps, is_app=(ctor in APP_ROUTERS)
+                    )
+                    mw_arg = _py_kwarg(value, "middleware") if isinstance(value, ast.Call) else None
+                    if mw_arg is not None:
+                        pending_mw.append(((rel, rvar), mw_arg))
+        for child in ast.iter_child_nodes(node):
+            index_node(child, cls_name)
+
+    index_node(tree, None)
+
+    for rkey, mw_arg in pending_mw:
+        elts = (
+            list(mw_arg.elts)
+            if isinstance(mw_arg, ast.List | ast.Tuple)
+            else list_vars.get(mw_arg.id, [])
+            if isinstance(mw_arg, ast.Name)
+            else []
+        )
+        for e in elts:
+            if isinstance(e, ast.Call) and _py_name(e.func) == "Middleware":
+                cls_expr = e.args[0] if e.args else _py_kwarg(e, "cls")
+                if cls_expr is not None:
+                    repo.routers[rkey].mw_exprs.append((rel, cls_expr))
+
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
             continue
@@ -1194,15 +1403,18 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
             repo.routers[(rel, router_var)].deps.append((rel, hook))
 
 
-def _py_router_keys(repo: _PyRepo, rel: str, expr) -> list[tuple[str, str]]:
+def _py_router_keys(
+    repo: _PyRepo, rel: str, expr, cls_name: str | None = None
+) -> list[tuple[str, str]]:
     """The routers an include_router() argument names: a local one, `admin.router` with
     admin an imported module, a router imported by name, or the router a function call
     returns (`get_items_router()`)."""
     if isinstance(expr, ast.Call):
         return _py_factory_routers(repo, rel, expr.func)
+    rvar = _py_router_var(expr, cls_name)
+    if rvar is not None and (rel, rvar) in repo.routers:
+        return [(rel, rvar)]
     if isinstance(expr, ast.Name):
-        if (rel, expr.id) in repo.routers:
-            return [(rel, expr.id)]
         target = repo.imports.get(rel, {}).get(expr.id)
         if target is None or "." not in target:
             return []
@@ -1277,32 +1489,49 @@ def _py_router_in(repo: _PyRepo, module: str, var: str, depth: int) -> list[tupl
 
 def _py_contexts(repo: _PyRepo, key, depth: int) -> list[tuple[str, list]]:
     """Each (path prefix, dependencies) a router's routes get, one per way it is mounted."""
+    return [(p, d) for p, d, _ in _py_contexts_with_roots(repo, key, depth)]
+
+
+def _py_contexts_with_roots(
+    repo: _PyRepo, key, depth: int = 0, seen: frozenset = frozenset()
+) -> list[tuple[str, list, tuple[str, str]]]:
+    """Each (path prefix, dependencies, root_router_key) a router's routes get, one per
+    mount chain, cycle-safe."""
     router = repo.routers[key]
     mounts = repo.mounts.get(key, [])
-    if not mounts or depth >= MAX_HELPER_DEPTH:
-        return [(router.prefix, list(router.deps))]
+    if not mounts or key in seen or depth >= MAX_HELPER_DEPTH * 2:
+        return [(router.prefix, list(router.deps), key)]
+    next_seen = seen | {key}
     out = []
     for parent, prefix, deps in mounts:
-        outer = _py_contexts(repo, parent, depth + 1) if parent is not None else [("", [])]
+        outer = (
+            _py_contexts_with_roots(repo, parent, depth + 1, next_seen)
+            if parent is not None
+            else [("", [], key)]
+        )
         if router.kind == "flask" and prefix is not None:
             own = prefix  # Flask: register_blueprint(url_prefix=) replaces the blueprint's
         else:
             own = (prefix or "") + router.prefix  # FastAPI: include_router(prefix=) prepends
-        for p_prefix, p_deps in outer:
-            out.append((p_prefix + own, p_deps + deps + router.deps))
+        for p_prefix, p_deps, rkey in outer:
+            out.append((p_prefix + own, p_deps + deps + router.deps, rkey))
     return out
 
 
-def _py_route(repo: _PyRepo, rel: str, deco):
-    """(router key, method, path) for a `@router.post("/p")` decorator, else None."""
+def _py_route(repo: _PyRepo, rel: str, deco, cls_name: str | None = None):
+    """(router key, method, path) for a `@router.post("/p")` or `@self._app.route("/p")`
+    decorator, else None."""
     if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)):
         return None
-    if deco.func.attr not in PY_METHODS or not isinstance(deco.func.value, ast.Name):
+    if deco.func.attr not in PY_METHODS:
         return None
-    key = (rel, deco.func.value.id)
+    rvar = _py_router_var(deco.func.value, cls_name)
+    if rvar is None:
+        return None
+    key = (rel, rvar)
     if key not in repo.routers:
         # `from app.main import bp`: a router made in another module.
-        keys = _py_router_keys(repo, rel, deco.func.value)
+        keys = _py_router_keys(repo, rel, deco.func.value, cls_name)
         if not keys:
             return None
         key = keys[0]
@@ -1385,9 +1614,12 @@ def _py_route_deps(repo, rel, fn, deco, ctx_deps, d_rel) -> list:
     ]
 
 
-def _py_login_state(repo, rel, fn, deco, path, ctx_deps, d_rel) -> str | None:
+def _py_login_state(repo, rel, fn, deco, method, path, ctx_deps, d_rel) -> str | None:
     """ "login" when the route has a login or a gate, "open" when nothing in its chain or
-    handler may be an auth check, None when it is public by intent or not known."""
+    handler may be an auth check, None when it is public by intent, a preflight/HEAD
+    route, or not known."""
+    if method != "ANY" and set(method.split("/")) <= {"OPTIONS", "HEAD"}:
+        return None
     segments = [s for s in path.split("/") if s and s[0] not in "{<"]
     if not segments or any(PUBLIC_SEGMENT.match(s) for s in segments):
         return None
@@ -1420,10 +1652,29 @@ def _py_mentions_auth(fn) -> bool:
     return False
 
 
-def _py_auth_middleware(repo: _PyRepo, refusing: bool = False) -> bool:
+NON_AUTH_MIDDLEWARE = frozenset(["SessionMiddleware", "AuthenticationMiddleware"])
+
+
+def _py_auth_middleware(
+    repo: _PyRepo, refusing: bool = False, app_key: tuple[str, str] | None = None
+) -> bool:
     """Whether an app adds an auth-named middleware, or an @app.middleware function that
     mentions auth: its routes are then guarded outside their chains. With refusing, only
-    a middleware that refuses requests counts (_py_refusing_middleware)."""
+    a middleware that refuses requests counts (_py_refusing_middleware). When `app_key`
+    is given and the repo defines multiple apps, only middleware registered on that app
+    (or via `Starlette(..., middleware=[...])`) counts."""
+
+    def matches_mw(expr: ast.AST) -> bool:
+        mw_name = _py_name(expr)
+        if refusing:
+            return bool(_py_refusing_middleware(repo, expr))
+        return mw_name not in NON_AUTH_MIDDLEWARE and bool(AUTH_WORD.search(mw_name))
+
+    if app_key is not None and app_key in repo.routers:
+        for _, expr in repo.routers[app_key].mw_exprs:
+            if matches_mw(expr):
+                return True
+    multi_app = app_key is not None and sum(1 for r in repo.routers.values() if r.is_app) >= 2
     for rel in sorted(repo.middleware_files):
         tree = repo.trees[rel]
         for node in ast.walk(tree):
@@ -1431,20 +1682,38 @@ def _py_auth_middleware(repo: _PyRepo, refusing: bool = False) -> bool:
                 "add_middleware",
                 "Middleware",
             ):
-                if not node.args:
+                cls_expr = node.args[0] if node.args else _py_kwarg(node, "cls")
+                if cls_expr is None:
                     continue
                 if (
-                    _py_refusing_middleware(repo, node.args[0])
-                    if refusing
-                    else (AUTH_WORD.search(_py_name(node.args[0])))
+                    multi_app
+                    and isinstance(node.func, ast.Attribute)
+                    and _py_name(node.func) == "add_middleware"
                 ):
+                    targets = _py_router_keys(repo, rel, node.func.value)
+                    if app_key not in targets:
+                        continue
+                elif multi_app and _py_name(node.func) == "Middleware":
+                    # Tracked per app on `_PyRouter.mw_exprs`.
+                    continue
+                if matches_mw(cls_expr):
                     return True
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                marked = any(
-                    isinstance(d, ast.Call) and _py_name(d.func) == "middleware"
+                mw_decos = [
+                    d
                     for d in node.decorator_list
-                )
-                if marked and _py_mentions_auth(node):
+                    if isinstance(d, ast.Call) and _py_name(d.func) == "middleware"
+                ]
+                if not mw_decos or not _py_mentions_auth(node):
+                    continue
+                if multi_app:
+                    if any(
+                        isinstance(d.func, ast.Attribute)
+                        and app_key in _py_router_keys(repo, rel, d.func.value)
+                        for d in mw_decos
+                    ):
+                        return True
+                else:
                     return True
     return False
 
@@ -2335,11 +2604,26 @@ def _py_field_default(value):
 IDOR_RULE = "py-object-without-owner-check"
 # A request value picks a record when it is a path variable or a parameter named for an id.
 ID_NAME = re.compile(r"^(id|pk|uuid|key|slug)$|_(id|uuid|key|pk)$")
+BODY_ID_KEY = re.compile(
+    r"(?i)^(id|pk|uuid|key|slug|owner|user|account|tenant|org|workspace|team|project|member)$"
+    r"|_(id|uuid|key|pk)$"
+)
+MEMBERSHIP_MODEL = re.compile(
+    r"(?i)(member(ship)?|roster|collab(orator)?|participant|acl|user_?group|group_?user"
+    r"|team_?user|org_?user|workspace_?user|project_?user|squad_?user)"
+)
+PAYLOAD_COLUMN = frozenset(
+    ["body", "content", "text", "message", "title", "url", "amount", "price", "total"]
+)
+USER_TABLE = re.compile(r"(?i)^(users?|accounts?|members?|principals?|identit(y|ies))$")
+BODY_CONTAINERS = frozenset(
+    ["args", "form", "json", "get_json", "values", "GET", "POST", "query_params", "data"]
+)
 # The calls of an ORM read that take the record's key (stores.yaml's orm shapes, plus
-# Flask-SQLAlchemy's *_or_404 and Django's get_object_or_404).
+# Flask-SQLAlchemy's *_or_404, Django's get_object_or_404, and list reads ending in .all()).
 LOOKUPS = frozenset(
     [
-        "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "scalar",
+        "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "all", "scalar",
         "scalars", "filter", "filter_by", "where", "get_one", "execute", "exec",
         "get_object_or_404", "fetchone", "fetchall", "fetchmany",
     ]
@@ -2391,6 +2675,7 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
     if _py_name(deco.func) in DJANGO_ROUTES and params:
         # A Django view's request carries the caller: what a helper makes of it is theirs.
         principals.add(params[0][0].arg)
+    model_params: set[str] = set()
     for arg, default in params:
         dep = _py_depends(default) if default is not None else None
         ann_deps = _py_annotation_deps(repo, rel, arg.annotation)
@@ -2399,10 +2684,28 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
                 principals.add(arg.arg)
         elif arg.arg in variables or ID_NAME.search(arg.arg):
             ids.add(arg.arg)
-    if not ids:
+        elif (
+            arg.arg not in ("self", "cls", "db", "session", "conn", "request")
+            and arg.arg not in principals
+            and _py_name(arg.annotation) not in NOT_INPUT
+        ):
+            model_params.add(arg.arg)
+    body_ids, body_id_vars, body_vars, has_inline_id = _py_body_ids(fn, model_params, principals)
+    ids |= body_ids
+    if not ids and not has_inline_id:
         return []
-    open_, _, _ = _py_lookups(repo, rel, fn, ids, principals, 0)
-    who = ", ".join(sorted(ids))
+    open_, _, _ = _py_lookups(
+        repo,
+        rel,
+        fn,
+        ids,
+        principals,
+        0,
+        body_id_vars=body_id_vars,
+        body_vars=body_vars,
+        model_params=model_params,
+    )
+    who = ", ".join(sorted(ids)) if ids else "a request id"
     source = FlowStep(
         file=rel,
         line=fn.lineno,
@@ -2566,6 +2869,165 @@ def _drf_default_login(repo: _PyRepo) -> bool:
     return False
 
 
+def _is_body_container(expr) -> bool:
+    if isinstance(expr, ast.Await):
+        expr = expr.value
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or) and expr.values:
+        return _is_body_container(expr.values[0])
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr in ("get_json", "json")
+        and isinstance(expr.func.value, ast.Name)
+        and expr.func.value.id == "request"
+    ):
+        return True
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr in BODY_CONTAINERS
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "request"
+    )
+
+
+def _is_body_id_read(expr, body_vars: set[str], model_params: set[str]) -> bool:
+    if isinstance(expr, ast.Subscript):
+        holder, key = expr.value, expr.slice
+    elif (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "get"
+        and expr.args
+    ):
+        holder, key = expr.func.value, expr.args[0]
+    else:
+        return (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in model_params
+            and bool(BODY_ID_KEY.search(expr.attr))
+        )
+    if _is_body_container(holder) or (isinstance(holder, ast.Name) and holder.id in body_vars):
+        k = _py_str(key)
+        return bool(k and BODY_ID_KEY.search(k))
+    return False
+
+
+def _is_body_id_or_fallback(expr, body_vars: set[str], model_params: set[str]) -> bool:
+    if _is_body_id_read(expr, body_vars, model_params):
+        return True
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return any(_is_body_id_read(v, body_vars, model_params) for v in expr.values)
+    if isinstance(expr, ast.IfExp):
+        return _is_body_id_read(expr.body, body_vars, model_params) or _is_body_id_read(
+            expr.orelse, body_vars, model_params
+        )
+    return False
+
+
+def _walk_fn_body(stmts: list[ast.stmt]):
+    """Yield statements in source order within a function body, skipping nested defs/classes."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            continue
+        yield stmt
+        for attr in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, attr, None)
+            if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
+                yield from _walk_fn_body(sub)
+        for handler in getattr(stmt, "handlers", ()):
+            yield from _walk_fn_body(handler.body)
+        for case in getattr(stmt, "cases", ()):
+            yield from _walk_fn_body(case.body)
+
+
+def _py_body_ids(
+    fn, model_params: set[str], principals: set[str]
+) -> tuple[set[str], set[str], set[str], bool]:
+    """Seed IDs read from the request body/query/form or FastAPI body-model attributes,
+    including caller-is-fallback forms (`owner = request.args.get("owner") or user.id`).
+    Returns `(ids, body_id_vars, body_vars, has_inline_id)`."""
+    body_vars: set[str] = set()
+    ids: set[str] = set()
+    body_id_vars: set[str] = set()
+    has_inline_id = False
+    for stmt in _walk_fn_body(fn.body):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        else:
+            target = value = None
+        if isinstance(target, ast.Name) and target.id not in principals and value is not None:
+            if _is_body_container(value):
+                body_vars.add(target.id)
+            elif _is_body_id_or_fallback(value, body_vars, model_params):
+                ids.add(target.id)
+                body_id_vars.add(target.id)
+                body_vars.discard(target.id)
+            else:
+                body_vars.discard(target.id)
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in model_params
+                and BODY_ID_KEY.search(node.attr)
+            ):
+                ids.add(f"{node.value.id}.{node.attr}")
+            elif not has_inline_id and _is_body_id_read(node, body_vars, model_params):
+                has_inline_id = True
+    return ids, body_id_vars, body_vars, has_inline_id
+
+
+def _uses_body_id_or_principal(
+    node, ids: set[str], principals: set[str], body_vars: set[str], model_params: set[str]
+) -> tuple[bool, bool]:
+    """`(uses_id, uses_principal)` for a query call, treating caller-is-fallback
+    expressions (`or`, `if/else`, `.get(k, default)`) as untrusted IDs."""
+    skip_fallback: set[int] = set()
+    inline_id = False
+    principal_nodes = []
+    for n in ast.walk(node):
+        if (
+            isinstance(n, ast.BoolOp)
+            and isinstance(n.op, ast.Or)
+            and any(_is_body_id_read(v, body_vars, model_params) for v in n.values)
+        ):
+            inline_id = True
+            for v in n.values:
+                if not _is_body_id_read(v, body_vars, model_params):
+                    skip_fallback.update(id(sub) for sub in ast.walk(v))
+        elif isinstance(n, ast.IfExp) and (
+            _is_body_id_read(n.body, body_vars, model_params)
+            or _is_body_id_read(n.orelse, body_vars, model_params)
+        ):
+            inline_id = True
+            for branch in (n.body, n.orelse):
+                if not _is_body_id_read(branch, body_vars, model_params):
+                    skip_fallback.update(id(sub) for sub in ast.walk(branch))
+        elif (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "get"
+            and n.args
+            and _is_body_id_read(n, body_vars, model_params)
+        ):
+            inline_id = True
+            if len(n.args) >= 2:
+                skip_fallback.update(id(sub) for sub in ast.walk(n.args[1]))
+            for kw in n.keywords:
+                if kw.arg == "default":
+                    skip_fallback.update(id(sub) for sub in ast.walk(kw.value))
+        elif _is_body_id_read(n, body_vars, model_params):
+            inline_id = True
+        if _is_principal_node(n, principals):
+            principal_nodes.append(n)
+    uses_id = inline_id or _uses(node, ids)
+    uses_principal = any(id(n) not in skip_fallback for n in principal_nodes)
+    return uses_id, uses_principal
+
+
 def _py_lookups(
     repo: _PyRepo,
     rel: str,
@@ -2574,6 +3036,9 @@ def _py_lookups(
     principals: set,
     depth: int,
     models: frozenset = frozenset(),
+    body_id_vars: frozenset | set = frozenset(),
+    body_vars: frozenset | set = frozenset(),
+    model_params: frozenset | set = frozenset(),
 ):
     """(open, returned, shape): the unscoped lookups keyed by `ids` in fn and in the
     repo functions it passes them to (by name, a few calls deep), those of them fn
@@ -2589,12 +3054,18 @@ def _py_lookups(
     returned: list[_Lookup] = []
     statements = [n for n in ast.walk(fn) if isinstance(n, ast.stmt)]
     statements.sort(key=lambda n: (n.lineno, n.col_offset))
+    body_vars_set = set(body_vars)
+    model_params_set = set(model_params)
     for stmt in statements:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             target = stmt.targets[0]
             if isinstance(target, ast.Name):
                 if isinstance(stmt.value, ast.Compare | ast.BoolOp | ast.UnaryOp):
                     continue  # a flag, not a value of the caller
+                if target.id in body_id_vars and _is_body_id_or_fallback(
+                    stmt.value, body_vars_set, model_params_set
+                ):
+                    continue  # caller-is-fallback id stays an untrusted id
                 if _uses(stmt.value, principals):
                     principals.add(target.id)
                 elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
@@ -2613,8 +3084,14 @@ def _py_lookups(
     nested = {id(c) for p in calls for c in ast.walk(p) if c is not p and isinstance(c, ast.Call)}
     for node in calls:
         if _py_chain_lookup(repo, node, models):
-            if id(node) not in nested and _uses(node, ids) and not _uses(node, principals):
-                open_.append(_Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip()))
+            if id(node) not in nested:
+                has_id, has_principal = _uses_body_id_or_principal(
+                    node, ids, principals, body_vars_set, model_params_set
+                )
+                if has_id and not has_principal:
+                    open_.append(
+                        _Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip())
+                    )
         elif depth < MAX_HELPER_DEPTH:
             inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models, fn)
             if inner is not None:
@@ -2932,35 +3409,40 @@ def _sql_owned_tables_in_tree(tree: ast.AST) -> set[str]:
     return owned
 
 
-def _uses(node, names: set) -> bool:
-    """Whether node reads one of names: a variable, a dotted name (`request.user`), or
-    for "g.*" an attribute of flask.g named for a user."""
-    for n in ast.walk(node):
-        if isinstance(n, ast.Name) and n.id in names:
+def _is_principal_node(n, names: set) -> bool:
+    """Whether AST node `n` reads one of `names` (including `g.*` and `current_user()`)."""
+    if isinstance(n, ast.Name) and n.id in names:
+        return True
+    if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+        if f"{n.value.id}.{n.attr}" in names:
             return True
-        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
-            if f"{n.value.id}.{n.attr}" in names:
-                return True
-            if n.value.id == "g" and "g.*" in names and G_USER.search(n.attr):
-                return True
-        # Flask-HTTPAuth's `auth.current_user()`, a login helper's `get_current_user()`
-        if isinstance(n, ast.Call) and "current_user" in names:
-            if _py_name(n.func) in ("current_user", "get_current_user"):
-                return True
+        if n.value.id == "g" and "g.*" in names and G_USER.search(n.attr):
+            return True
+    # Flask-HTTPAuth's `auth.current_user()`, a login helper's `get_current_user()`
+    if isinstance(n, ast.Call) and "current_user" in names:
+        if _py_name(n.func) in ("current_user", "get_current_user"):
+            return True
     return False
 
 
+def _uses(node, names: set) -> bool:
+    """Whether node reads one of names: a variable, a dotted name (`request.user`), or
+    for "g.*" an attribute of flask.g named for a user."""
+    return any(_is_principal_node(n, names) for n in ast.walk(node))
+
+
 def _py_model(cls: ast.ClassDef):
-    """(table name, has an owner field, foreign key targets) for an ORM model: a class
-    body declaring columns or fields (stores.yaml's shapes), or a SQLModel class with
-    table=True, whose annotated names are its columns and whose table is its name in
-    lower case. None for any other class."""
+    """(table name, has an owner field, foreign key targets, is_membership) for an ORM
+    model: a class body declaring columns or fields (stores.yaml's shapes), or a
+    SQLModel class with table=True, whose annotated names are its columns and whose
+    table is its name in lower case. None for any other class."""
     sqlmodel = any(
         k.arg == "table" and isinstance(k.value, ast.Constant) and k.value.value is True
         for k in cls.keywords
     )
     model, owned = sqlmodel, False
     table, keys = (cls.name.lower() if sqlmodel else ""), set()
+    col_names: list[str] = []
     for item in cls.body:
         if not isinstance(item, ast.Assign | ast.AnnAssign):
             continue
@@ -2990,19 +3472,39 @@ def _py_model(cls: ast.ClassDef):
             head = ann.value if isinstance(ann, ast.Subscript) else ann
             field_ = field_ or _py_name(head) == "Mapped" or sqlmodel
         model = model or field_
-        if field_ and isinstance(target, ast.Name) and OWNER_FIELD.search(target.id):
-            owned = True
-    return (table, owned, keys) if model else None
+        if field_ and isinstance(target, ast.Name):
+            col_names.append(target.id)
+            if OWNER_FIELD.search(target.id):
+                owned = True
+    is_membership = (
+        owned
+        and bool(keys)
+        and bool(MEMBERSHIP_MODEL.search(cls.name) or MEMBERSHIP_MODEL.search(table))
+        and not any(c.lower() in PAYLOAD_COLUMN for c in col_names)
+    )
+    return (table, owned, keys, is_membership) if model else None
 
 
 def _py_owned(info: dict) -> set:
-    """The models a user owns: one with an owner field, or with a foreign key to an
-    owned model (a task of a project its user owns). A record with no owner (a
-    published article) is not another user's, so reading it by id is no IDOR."""
-    owned = {name for name, (_, has_owner, _) in info.items() if has_owner}
+    """The models a user owns: one with an owner field, one linked to users via a
+    membership join table (e.g. SquadRoster(squad_id, account_id)), or one with a
+    foreign key to an owned model (a task of a project its user owns). A record with no
+    owner (a published article) is not another user's, so reading it by id is no IDOR."""
+    owned = {name for name, (_, has_owner, _, _) in info.items() if has_owner}
+    by_table: dict[str, set[str]] = {}
+    for name, (table, _, _, _) in info.items():
+        by_table.setdefault(name, set()).add(name)
+        if table:
+            by_table.setdefault(table, set()).add(name)
+    for _, (_, _, keys, is_membership) in info.items():
+        if not is_membership:
+            continue
+        for fk in keys:
+            if not USER_TABLE.match(fk):
+                owned |= by_table.get(fk, set())
     while True:
         names = owned | {info[n][0] for n in owned if info[n][0]}
-        more = {n for n, (_, _, keys) in info.items() if n not in owned and keys & names}
+        more = {n for n, (_, _, keys, _) in info.items() if n not in owned and keys & names}
         if not more:
             return owned
         owned |= more
@@ -3022,7 +3524,19 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
         names = [name, *repo.instances.get(name, [])]
         if any(PRIV_CALL.search(n) for n in names):
             return True, None
-        if login is None and PY_LOGIN.search(name):
+        if name == "requires" and isinstance(expr, ast.Call) and expr.args:
+            scope_arg = expr.args[0]
+            scopes = (
+                [_py_str(e) for e in scope_arg.elts]
+                if isinstance(scope_arg, ast.List | ast.Tuple | ast.Set)
+                else [_py_str(scope_arg)]
+            )
+            scopes = [s for s in scopes if s]
+            if any(s.lower() != "authenticated" for s in scopes):
+                return True, None  # e.g. @requires("admin") or ["authenticated", "admin"]
+            if login is None and scopes:
+                login = (d_rel, expr)
+        elif login is None and PY_LOGIN.search(name):
             login = (d_rel, expr)
         if name in seen or depth >= MAX_HELPER_DEPTH:
             continue
@@ -3185,20 +3699,22 @@ def _py_reads_input(repo: _PyRepo, fn, kind: str, path: str) -> bool:
         if "<" in path:
             return True
         return _reads_attr(fn, "request", FLASK_INPUT if kind == "flask" else DJANGO_INPUT)
-    for arg, default in _py_params(fn):
-        if arg.arg in ("self", "cls") or (default is not None and _py_depends(default)):
-            continue
-        ann = arg.annotation
-        if ann is not None and any(_py_depends(n) is not None for n in ast.walk(ann)):
-            continue
-        name = _py_name(ann) if ann is not None else ""
-        if name == "Request":
-            if _reads_attr(fn, arg.arg, REQUEST_INPUT):
-                return True
-            continue
-        if name in NOT_INPUT or name in repo.aliases:
-            continue
-        return True
+    if kind in ("fastapi", "starlette"):
+        for arg, default in _py_params(fn):
+            if arg.arg in ("self", "cls") or (default is not None and _py_depends(default)):
+                continue
+            ann = arg.annotation
+            if ann is not None and any(_py_depends(n) is not None for n in ast.walk(ann)):
+                continue
+            name = _py_name(ann) if ann is not None else ""
+            if name == "Request":
+                if _reads_attr(fn, arg.arg, REQUEST_INPUT):
+                    return True
+                continue
+            if name in NOT_INPUT or name in repo.aliases:
+                continue
+            return True
+        return False
     return False
 
 
