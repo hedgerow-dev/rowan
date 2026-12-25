@@ -1420,3 +1420,368 @@ def test_second_pass_thermos_regressions(tmp_path):
     kept, suppressed = filter_guarded(tmp_path, js_kept)
     assert suppressed == []
     assert kept == js_kept
+
+
+def test_python_sequential_try_expanduser_and_ifelse_resolve(tmp_path):
+    (tmp_path / "path_safety.py").write_text(
+        "from pathlib import Path\n\n"
+        "class UnsafePathError(ValueError):\n"
+        "    pass\n\n"
+        "def assert_within(root: Path, path: Path) -> None:\n"
+        "    try:\n"
+        "        resolved_root = root.expanduser().resolve()\n"
+        "        resolved_path = path.expanduser().resolve()\n"
+        "    except RuntimeError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    try:\n"
+        "        resolved_path.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n\n"
+        "def assert_within_finally_ret(root: Path, path: Path) -> None:\n"
+        "    try:\n"
+        "        resolved_root = root.expanduser().resolve()\n"
+        "        resolved_path = path.expanduser().resolve()\n"
+        "    except RuntimeError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    try:\n"
+        "        resolved_path.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    finally:\n"
+        "        return None\n\n"
+        "def assert_within_clobbered(root: Path, path: Path) -> None:\n"
+        "    try:\n"
+        "        resolved_root = root.expanduser().resolve()\n"
+        "        resolved_path = path.expanduser().resolve()\n"
+        "    except RuntimeError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    resolved_path = root\n"
+        "    try:\n"
+        "        resolved_path.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n\n"
+        "def resolve_under(root: Path, raw_path: str, allow_absolute: bool = True) -> Path:\n"
+        "    candidate = Path(raw_path).expanduser()\n"
+        "    if candidate.is_absolute():\n"
+        "        if not allow_absolute:\n"
+        "            raise UnsafePathError('abs')\n"
+        "        resolved = candidate.resolve()\n"
+        "    else:\n"
+        "        resolved = (root / candidate).resolve()\n"
+        "    assert_within(root, resolved)\n"
+        "    return resolved\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from pathlib import Path\n"
+        "from path_safety import assert_within, assert_within_clobbered, assert_within_finally_ret\n\n"
+        "ROOT = Path('/srv/renders')\n\n"
+        "def kept_unexpanded(raw):\n"
+        "    assert_within(ROOT, raw)\n"
+        "    return open(raw)\n\n"
+        "def kept_partial_if(raw, cond):\n"
+        "    resolved = Path(raw)\n"
+        "    if cond:\n"
+        "        resolved = resolved.resolve()\n"
+        "    assert_within(ROOT, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def kept_finally_return(raw):\n"
+        "    resolved = (ROOT / raw).resolve()\n"
+        "    assert_within_finally_ret(ROOT, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def kept_tainted_root(raw, root):\n"
+        "    resolved = Path(raw).resolve()\n"
+        "    assert_within(root, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def kept_clobbered(raw):\n"
+        "    resolved = (ROOT / raw).resolve()\n"
+        "    assert_within_clobbered(ROOT, resolved)\n"
+        "    return open(resolved)\n",
+        encoding="utf-8",
+    )
+    repo = Repo(tmp_path)
+    safe_flow = _finding("path_safety.py", 42, "raw_path", 51, "resolved", "CWE-22").flow
+    assert guarded(repo, safe_flow, "CWE-22")
+
+    kept_cases = [
+        _finding("routes.py", 6, "raw", 8, "raw", "CWE-22"),
+        _finding("routes.py", 10, "raw", 15, "resolved", "CWE-22"),
+        _finding("routes.py", 17, "raw", 20, "resolved", "CWE-22"),
+        _finding("routes.py", 22, "root", 25, "resolved", "CWE-22"),
+        _finding("routes.py", 27, "raw", 30, "resolved", "CWE-22"),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, kept_cases)
+    assert suppressed == []
+    assert kept == kept_cases
+
+
+def test_python_config_dictcomp_nested_closure_and_helper(tmp_path):
+    (tmp_path / "keys.py").write_text(
+        'PROJECT_FIELDS = frozenset({"project_dir"})\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from keys import PROJECT_FIELDS\n\n"
+        'ALLOWED = {"host", "port", "project_dir"}\n\n'
+        "def _validate_const_key(d):\n"
+        '    if "project_dir" in d and d["project_dir"]:\n'
+        '        d["project_dir"] = "normalized"\n\n'
+        "def _mutate_dyn_key(d, k):\n"
+        '    d[k] = "1"\n\n'
+        "def _mutate_update(d, other):\n"
+        "    d.update(other)\n\n"
+        "def _alias_escape(d):\n"
+        "    x = d\n"
+        "    return x\n\n"
+        "def safe_nested(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    _validate_const_key(safe_body)\n"
+        "    def apply_settings():\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        "    if PROJECT_FIELDS.intersection(safe_body):\n"
+        "        apply_settings()\n\n"
+        "def kept_outer_dyn_mut(body, req_k):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    def apply_settings():\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        '    safe_body[req_k] = "1"\n'
+        "    apply_settings()\n\n"
+        "def kept_helper_dyn_mut(body, req_k):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    _mutate_dyn_key(safe_body, req_k)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def kept_helper_update(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    _mutate_update(safe_body, body)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def kept_helper_alias(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    _alias_escape(safe_body)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def kept_shadowed_inner(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    def apply_settings():\n"
+        "        safe_body = body\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        "    apply_settings()\n\n"
+        "def kept_def_before_assign(body):\n"
+        "    def apply_settings():\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    apply_settings()\n\n"
+        "def kept_nonconst_intersection(body, obj):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    obj.intersection(safe_body)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n",
+        encoding="utf-8",
+    )
+
+    def cfg(line_src, line_snk, expr_snk="env_key"):
+        f = _finding("app.py", line_src, "body", line_snk, expr_snk, "CWE-15")
+        return f.model_copy(update={"rule": "py-config-injection.http_input"})
+
+    safe = [cfg(21, 26)]
+    kept = [
+        cfg(31, 35),
+        cfg(40, 44),
+        cfg(47, 51),
+        cfg(54, 58),
+        cfg(61, 66),
+        cfg(70, 73),
+        cfg(79, 82),
+    ]
+    got_kept, got_suppressed = filter_guarded(tmp_path, [*safe, *kept])
+    assert got_suppressed == safe
+    assert got_kept == kept
+
+
+def test_python_thermos_guard_bypasses(tmp_path):
+    # 1. CWE-22 bypasses found by thermos security + quality reviewers.
+    (tmp_path / "ps.py").write_text(
+        "from pathlib import Path\n\n"
+        "class UnsafePathError(ValueError):\n"
+        "    pass\n\n"
+        "def assert_within(root: Path, path: Path) -> None:\n"
+        "    try:\n"
+        "        resolved_root = root.expanduser().resolve()\n"
+        "        resolved_path = path.expanduser().resolve()\n"
+        "    except RuntimeError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    try:\n"
+        "        resolved_path.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n\n"
+        "def assert_except_return(root: Path, path: Path, ignore: bool = False) -> None:\n"
+        "    try:\n"
+        "        resolved_root = root.expanduser().resolve()\n"
+        "        resolved_path = path.expanduser().resolve()\n"
+        "    except RuntimeError as exc:\n"
+        "        if ignore:\n"
+        "            return None\n"
+        "        raise UnsafePathError(str(exc)) from exc\n"
+        "    try:\n"
+        "        resolved_path.relative_to(resolved_root)\n"
+        "    except ValueError as exc:\n"
+        "        raise UnsafePathError(str(exc)) from exc\n\n"
+        "def outer_tainted_root(path: Path) -> None:\n"
+        "    resolved = Path(path).resolve()\n"
+        "    root = resolved.parent\n"
+        "    assert_within(root, resolved)\n\n"
+        "def assert_except_alias(root: Path, path: Path) -> None:\n"
+        "    p = path.resolve()\n"
+        "    try:\n"
+        "        raise ValueError()\n"
+        "    except ValueError as p:\n"
+        "        pass\n"
+        "    p.relative_to(root.resolve())\n\n"
+        "def assert_def_shadows(root: Path, path: Path) -> None:\n"
+        "    p = path.resolve()\n"
+        "    def p():\n"
+        "        return root\n"
+        "    p.relative_to(root.resolve())\n\n"
+        "def assert_exp_clears_abs(root: Path, path: Path) -> None:\n"
+        "    rp = path.resolve()\n"
+        "    rp = rp.expanduser()\n"
+        "    rp.relative_to(root.resolve())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "r22.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from ps import assert_def_shadows, assert_except_alias, assert_except_return, assert_exp_clears_abs, assert_within, outer_tainted_root\n\n"
+        "ROOT = Path('/srv/renders')\n\n"
+        "def k_except_ret(raw):\n"
+        "    resolved = (ROOT / raw).resolve()\n"
+        "    assert_except_return(ROOT, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def k_outer_tainted(raw):\n"
+        "    outer_tainted_root(raw)\n"
+        "    return open(raw)\n\n"
+        "def k_derived_root(raw):\n"
+        "    resolved = Path(raw).resolve()\n"
+        "    root = os.path.dirname(resolved)\n"
+        "    assert_within(root, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def k_walrus_if(raw):\n"
+        "    resolved = Path(raw).resolve()\n"
+        "    if not (resolved := Path(raw)):\n"
+        "        resolved = Path(raw).resolve()\n"
+        "    assert_within(ROOT, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def k_starred(raw, extra):\n"
+        "    resolved = (ROOT / raw).resolve()\n"
+        "    assert_within(*extra, resolved)\n"
+        "    return open(resolved)\n\n"
+        "def k_except_alias(raw):\n"
+        "    assert_except_alias(ROOT, raw)\n"
+        "    return open(raw)\n\n"
+        "def k_def_shadows(raw):\n"
+        "    assert_def_shadows(ROOT, raw)\n"
+        "    return open(raw)\n\n"
+        "def k_exp_clears(raw):\n"
+        "    assert_exp_clears_abs(ROOT, raw)\n"
+        "    return open(raw)\n",
+        encoding="utf-8",
+    )
+    kept_22 = [
+        _finding("r22.py", 7, "raw", 10, "resolved", "CWE-22"),
+        _finding("r22.py", 12, "raw", 14, "raw", "CWE-22"),
+        _finding("r22.py", 16, "raw", 20, "resolved", "CWE-22"),
+        _finding("r22.py", 22, "raw", 27, "resolved", "CWE-22"),
+        _finding("r22.py", 29, "raw", 32, "resolved", "CWE-22"),
+        _finding("r22.py", 34, "raw", 36, "raw", "CWE-22"),
+        _finding("r22.py", 38, "raw", 40, "raw", "CWE-22"),
+        _finding("r22.py", 42, "raw", 44, "raw", "CWE-22"),
+    ]
+    got_kept, got_supp = filter_guarded(tmp_path, kept_22)
+    assert got_supp == []
+    assert got_kept == kept_22
+
+    # 2. CWE-15 bypasses found by thermos security + quality reviewers.
+    (tmp_path / "k15.py").write_text(
+        'PROJECT_FIELDS = frozenset({"project_dir"})\n', encoding="utf-8"
+    )
+    (tmp_path / "r15.py").write_text(
+        "import os\n"
+        "from k15 import PROJECT_FIELDS\n\n"
+        'ALLOWED = {"host", "port"}\n\n'
+        "def _safe_helper(d):\n"
+        "    return len(d)\n\n"
+        "def k_unlisted_literal_write(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        '    safe_body["LD_PRELOAD"] = body["evil"]\n'
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def k_outer_shadows_allowed(body, ALLOWED):\n"
+        "    def inner():\n"
+        "        safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        "    inner()\n\n"
+        "def k_outer_shadows_pf(body, PROJECT_FIELDS):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    PROJECT_FIELDS.intersection(safe_body)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def k_nested_shadows_helper(body):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    def inner(_safe_helper):\n"
+        "        _safe_helper(safe_body)\n"
+        "    inner(lambda d: d.update(body))\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def k_outer_shadows_len(body, len):\n"
+        "    safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "    len(safe_body)\n"
+        "    for key, value in safe_body.items():\n"
+        '        env_key = f"APP_{key.upper()}"\n'
+        "        os.environ[env_key] = str(value)\n\n"
+        "def k_nonlocal_shadows_helper(evil, body):\n"
+        "    _safe_helper = evil\n"
+        "    def outer():\n"
+        "        nonlocal _safe_helper\n"
+        "        safe_body = {k: v for k, v in body.items() if k in ALLOWED}\n"
+        "        _safe_helper(safe_body)\n"
+        "        for key, value in safe_body.items():\n"
+        '            env_key = f"APP_{key.upper()}"\n'
+        "            os.environ[env_key] = str(value)\n"
+        "    outer()\n",
+        encoding="utf-8",
+    )
+
+    def cfg15(line_src, line_snk):
+        f = _finding("r15.py", line_src, "body", line_snk, "env_key", "CWE-15")
+        return f.model_copy(update={"rule": "py-config-injection.http_input"})
+
+    kept_15 = [
+        cfg15(9, 13),
+        cfg15(16, 19),
+        cfg15(22, 26),
+        cfg15(28, 34),
+        cfg15(36, 40),
+        cfg15(45, 49),
+    ]
+    got_kept_15, got_supp_15 = filter_guarded(tmp_path, kept_15)
+    assert got_supp_15 == []
+    assert got_kept_15 == kept_15

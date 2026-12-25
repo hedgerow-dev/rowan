@@ -987,6 +987,7 @@ class Repo:
         direct: bool = True,
         method: int = 0,
         receiver: str = "self",
+        allow_expanduser: bool = False,
     ) -> frozenset[int]:
         """The positional parameters that function `name`, as seen from `rel`,
         raises on unless they pass a closed-shape check, on every path through it:
@@ -1001,15 +1002,27 @@ class Repo:
         whose handlers all raise again (translating the error), up to three
         functions deep. `direct` as for predicate. A `method` line names the
         call `receiver.name(...)` on that line instead (_find_method), whose
-        parameters are counted after the one the receiver binds to, if any."""
-        key = ("raise", rel, name, cwe, direct, method, receiver)
+        parameters are counted after the one the receiver binds to, if any.
+        With `allow_expanduser`, `.expanduser()` is allowed inside a check only
+        when the caller has already proven the argument is absolute."""
+        key = ("raise", rel, name, cwe, direct, method, receiver, allow_expanduser)
         if key not in self.predicates:
             self.predicates[key] = frozenset()  # a recursive function checks nothing
-            self.predicates[key] = self._raiser(rel, name, cwe, depth, direct, method, receiver)
+            self.predicates[key] = self._raiser(
+                rel, name, cwe, depth, direct, method, receiver, allow_expanduser
+            )
         return self.predicates[key]
 
     def _raiser(
-        self, rel: str, name: str, cwe: str, depth: int, direct: bool, method: int, receiver: str
+        self,
+        rel: str,
+        name: str,
+        cwe: str,
+        depth: int,
+        direct: bool,
+        method: int,
+        receiver: str,
+        allow_expanduser: bool = False,
     ) -> frozenset[int]:
         if method:
             found = self._find_method(rel, name, method, receiver)
@@ -1024,7 +1037,16 @@ class Repo:
         return frozenset(
             i
             for i, param in enumerate(params)
-            if self._checks(home, func.body, {param}, cwe, consts, depth, direct)
+            if self._checks(
+                home,
+                func.body,
+                {param},
+                cwe,
+                consts,
+                depth,
+                direct,
+                allow_expanduser=allow_expanduser,
+            )
         )
 
     def _checks(
@@ -1037,6 +1059,8 @@ class Repo:
         depth: int,
         direct: bool,
         collapsed: set[str] | None = None,
+        allow_expanduser: bool = False,
+        abs_names: set[str] | None = None,
     ) -> bool:
         """A statement in `body`, reached on every path, raises unless one of
         `names` passes a check. Names assigned from a normalizing call on one of
@@ -1045,8 +1069,10 @@ class Repo:
         collapsed = (
             set(collapsed) if collapsed is not None else (set() if cwe == "CWE-22" else None)
         )
+        abs_names = set(abs_names) if abs_names is not None else set()
+        tainted_names = set(names)
         colls = self.constant_colls(home)
-        for stmt in body:
+        for stmt in _flatten_try(body, _raises):
             if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
                 return False  # a path that returns before the check
             target = None
@@ -1054,18 +1080,46 @@ class Repo:
                 target = stmt.targets[0]
             elif isinstance(stmt, ast.AnnAssign):
                 target = stmt.target
+            if isinstance(target, ast.Name) and isinstance(stmt.value, ast.Call):
+                call_name = _call_name(stmt.value)
+                is_norm = call_name in _NORMALIZERS and _is_subject(
+                    stmt.value, names, allow_expanduser=allow_expanduser
+                )
+                is_exp = (
+                    allow_expanduser
+                    and call_name == "expanduser"
+                    and _is_subject(stmt.value, names, allow_expanduser=True)
+                )
+                if is_norm or is_exp:
+                    names.add(target.id)
+                    tainted_names.add(target.id)
+                    if is_norm and collapsed is not None and call_name in _COLLAPSERS:
+                        collapsed.add(target.id)
+                    elif collapsed is not None:
+                        collapsed.discard(target.id)
+                    if is_norm and call_name in _ABSOLUTE:
+                        abs_names.add(target.id)
+                    else:
+                        abs_names.discard(target.id)
+                    continue
+            ctx = _Ctx(
+                names,
+                collapsed,
+                cwe,
+                consts,
+                self,
+                home,
+                colls,
+                direct=direct,
+                absolute=frozenset(abs_names),
+                tainted=frozenset(tainted_names),
+            )
             if (
-                isinstance(target, ast.Name)
-                and isinstance(stmt.value, ast.Call)
-                and _call_name(stmt.value) in _NORMALIZERS
-                and _is_subject(stmt.value, names)
+                isinstance(stmt, ast.If)
+                and _raises(stmt.body)
+                and not (_bound_names(stmt.test) & names)
+                and _classify(stmt.test, ctx)
             ):
-                names.add(target.id)
-                if collapsed is not None and _call_name(stmt.value) in _COLLAPSERS:
-                    collapsed.add(target.id)
-                continue
-            ctx = _Ctx(names, collapsed, cwe, consts, self, home, colls, direct=direct)
-            if isinstance(stmt, ast.If) and _raises(stmt.body) and _classify(stmt.test, ctx):
                 return True
             if _is_relative_to_raise(stmt, ctx):
                 return True
@@ -1074,10 +1128,32 @@ class Repo:
             if (
                 isinstance(stmt, ast.Try)
                 and stmt.handlers
+                and not stmt.finalbody
                 and all(_raises(h.body) for h in stmt.handlers)
-                and self._checks(home, stmt.body, names, cwe, consts, depth, direct, collapsed)
+                and not any(isinstance(n, ast.Return) for h in stmt.handlers for n in ast.walk(h))
+                and self._checks(
+                    home,
+                    [*stmt.body, *stmt.orelse],
+                    names,
+                    cwe,
+                    consts,
+                    depth,
+                    direct,
+                    collapsed,
+                    allow_expanduser=allow_expanduser,
+                    abs_names=abs_names,
+                )
             ):
                 return True
+            written = _bound_names(stmt)
+            if written:
+                names -= written
+                if collapsed is not None:
+                    collapsed -= written
+                abs_names -= written
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and stmt.value:
+                if _expr_names(stmt.value) & tainted_names:
+                    tainted_names |= written
         return False
 
     def checking_call(self, stmt: ast.stmt, rel: str, ctx: "_Ctx", depth: int) -> bool:
@@ -1107,13 +1183,45 @@ class Repo:
         # An async function's body runs only when its call is awaited.
         if found is None or (isinstance(found[1], ast.AsyncFunctionDef) and not awaited):
             return False
-        for direct in (True, False):
-            if receiver is None:
-                checked = self.raiser(rel, name, ctx.cwe, depth, direct)
-            else:
-                checked = self.raiser(rel, name, ctx.cwe, depth, direct, stmt.lineno, receiver)
-            if any(i < len(call.args) and _checked_arg(call.args[i], ctx, direct) for i in checked):
-                return True
+        has_abs_arg = ctx.cwe == "CWE-22" and any(
+            _is_absolute_arg(a, ctx.absolute) for a in call.args
+        )
+        for allow_expanduser in (False, True) if has_abs_arg else (False,):
+            for direct in (True, False):
+                if receiver is None:
+                    checked = self.raiser(
+                        rel, name, ctx.cwe, depth, direct, allow_expanduser=allow_expanduser
+                    )
+                else:
+                    checked = self.raiser(
+                        rel,
+                        name,
+                        ctx.cwe,
+                        depth,
+                        direct,
+                        stmt.lineno,
+                        receiver,
+                        allow_expanduser=allow_expanduser,
+                    )
+                for i in checked:
+                    if i >= len(call.args):
+                        continue
+                    if any(isinstance(a, ast.Starred) for a in call.args[: i + 1]):
+                        continue
+                    arg = call.args[i]
+                    if allow_expanduser and not _is_absolute_arg(arg, ctx.absolute):
+                        continue
+                    if ctx.cwe == "CWE-22" and any(
+                        isinstance(n, ast.Name) and n.id in (ctx.tainted | ctx.names)
+                        for other in (
+                            *(a for j, a in enumerate(call.args) if j != i),
+                            *(k.value for k in call.keywords),
+                        )
+                        for n in ast.walk(other)
+                    ):
+                        continue
+                    if _checked_arg(arg, ctx, direct):
+                        return True
         return False
 
     def _find_method(
@@ -1553,43 +1661,105 @@ def guarded(repo: Repo, flow: list[FlowStep], cwe: str, foreign: "_Foreign | Non
     return kind not in (None, "candidate", "separator")
 
 
+def _unwrap_path(expr: ast.expr) -> ast.expr:
+    while (
+        isinstance(expr, ast.Call)
+        and _call_name(expr) in ("str", "Path")
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        expr = expr.args[0]
+    return expr
+
+
+def _is_call_in(expr: ast.expr | None, calls: frozenset[str], unwrap_path: bool = False) -> bool:
+    if expr is None:
+        return False
+    if unwrap_path:
+        expr = _unwrap_path(expr)
+    return isinstance(expr, ast.Call) and _call_name(expr) in calls
+
+
+def _is_absolute_arg(expr: ast.expr, abs_names: frozenset[str]) -> bool:
+    expr = _unwrap_path(expr)
+    if isinstance(expr, ast.Name):
+        return expr.id in abs_names
+    return isinstance(expr, ast.Call) and _call_name(expr) in _ABSOLUTE
+
+
+def _block_guarantees(
+    stmts: list[ast.stmt], name: str, calls: frozenset[str], incoming: bool, set_line: int
+) -> tuple[bool, bool, int]:
+    """Return (exited, holds, set_line) after running `stmts` for `name`."""
+    holds = incoming
+    unwrap = calls == _ABSOLUTE
+    for raw in stmts:
+        for stmt in _completed(raw):
+            if isinstance(stmt, ast.If):
+                test_holds = False if name in _bound_names(stmt.test) else holds
+                b_exit, b_holds, b_line = _block_guarantees(
+                    stmt.body, name, calls, test_holds, set_line
+                )
+                e_exit, e_holds, e_line = _block_guarantees(
+                    stmt.orelse, name, calls, test_holds, set_line
+                )
+                if b_exit and e_exit:
+                    return True, False, 0
+                if b_exit:
+                    holds, set_line = e_holds, e_line
+                elif e_exit:
+                    holds, set_line = b_holds, b_line
+                else:
+                    holds = b_holds and e_holds
+                    if holds and (b_line != set_line or e_line != set_line):
+                        set_line = stmt.end_lineno
+                continue
+            if _exits([stmt]):
+                return True, False, 0
+            target = (
+                stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else None
+            )
+            target = stmt.target if isinstance(stmt, ast.AnnAssign) else target
+            if isinstance(target, ast.Name) and target.id == name:
+                if stmt.value is not None:
+                    holds = _is_call_in(stmt.value, calls, unwrap_path=unwrap)
+                    if holds:
+                        set_line = stmt.end_lineno
+                continue
+            if name in _bound_names(stmt):
+                holds = False
+    return False, holds, set_line
+
+
+def _guaranteed_calls(
+    func: ast.AST, stmts: list[ast.stmt], name: str, calls: frozenset[str], sink_line: int
+) -> bool:
+    """True when `name` is guaranteed on every path in `stmts` to hold a result
+    of `calls` and is not reassigned before `sink_line`."""
+    if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(func)):
+        return False
+    exited, holds, set_line = _block_guarantees(stmts, name, calls, False, 0)
+    return not exited and holds and not _reassigned(func, name, set_line, sink_line)
+
+
 def _returns_absolute(tree: ast.Module, step: FlowStep) -> bool:
     """The returned expression is realpath, abspath or resolve() of something, or
-    a name assigned from one on the return's path and not assigned again, maybe
-    inside str()."""
+    a name guaranteed from one on the return's path and not assigned again, maybe
+    inside str() or Path()."""
     try:
-        expr = ast.parse(step.snippet.strip(), mode="eval").body
+        expr = _unwrap_path(ast.parse(step.snippet.strip(), mode="eval").body)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     func = _enclosing_function(tree, step.line)
     if func is None:
         return False
-
-    def absolute(expr: ast.expr) -> bool:
-        if (
-            isinstance(expr, ast.Call)
-            and _call_name(expr) in ("str", "Path")
-            and len(expr.args) == 1
-        ):
-            return absolute(expr.args[0])
-        if isinstance(expr, ast.Call):
-            return _call_name(expr) in _ABSOLUTE
-        if not isinstance(expr, ast.Name):
-            return False
-        for s in _dominating(func.body, step.line)[1]:
-            target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else None
-            target = s.target if isinstance(s, ast.AnnAssign) else target
-            if (
-                isinstance(target, ast.Name)
-                and target.id == expr.id
-                and isinstance(s.value, ast.Call)
-                and _call_name(s.value) in _ABSOLUTE
-                and not _reassigned(func, expr.id, s.end_lineno, step.line)
-            ):
-                return True
+    if isinstance(expr, ast.Call):
+        return _call_name(expr) in _ABSOLUTE
+    if not isinstance(expr, ast.Name):
         return False
-
-    return absolute(expr)
+    return _guaranteed_calls(
+        func, _dominating(func.body, step.line)[1], expr.id, _ABSOLUTE, step.line
+    )
 
 
 def _check(
@@ -1606,7 +1776,9 @@ def _check(
         return None, 0
     colls = repo.constant_colls(flow[-1].file)
     if cwe == "CWE-15":
-        line = _allowlisted_keys(func, var, flow[-1].snippet, sink_line, colls)
+        line = _allowlisted_keys(
+            repo, tree, flow[-1].file, func, var, flow[-1].snippet, sink_line, colls
+        )
         if line:
             return "allowlist", line
     line = _looked_up(func, var, flow[-1].snippet, sink_line, repo.constant_maps(flow[-1].file))
@@ -1694,34 +1866,72 @@ def _is_relative_to_raise(stmt: ast.stmt, ctx: "_Ctx") -> bool:
 
 
 _DICT_READ_METHODS = frozenset({"items", "keys", "values", "get", "copy"})
+_SET_READ_METHODS = frozenset(
+    {
+        "intersection",
+        "union",
+        "difference",
+        "symmetric_difference",
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+    }
+)
 _KEY_STR_METHODS = frozenset({"upper", "lower", "strip", "lstrip", "rstrip"})
 
 
 def _allowlisted_keys(
-    func: ast.AST, var: str, snippet: str, sink_line: int, colls: frozenset[str]
+    repo: Repo,
+    tree: ast.Module,
+    file: str,
+    func: ast.AST,
+    var: str,
+    snippet: str,
+    sink_line: int,
+    colls: frozenset[str],
 ) -> int:
     """Line of a dominating dict comprehension `{k: v for ... if k in ALLOWED}`
-    that fixes every key of `var` for CWE-15, or 0."""
-    local = _locals(func)
-    found, dominating = _dominating(func.body, sink_line)
-    if not found:
-        return 0
+    in `func` or an enclosing function scope that fixes every key of `var` for
+    CWE-15, or 0."""
+    scopes = _enclosing_functions(tree, sink_line) or [func]
     allowed_dicts: dict[str, int] = {}
-    for stmt in dominating:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target, val = stmt.targets[0], stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            target, val = stmt.target, stmt.value
-        else:
+    shadowed: set[str] = set()
+    scope_all_bindings = [_local_bindings(s) for s in scopes]
+    for idx, scope in enumerate(scopes):
+        cutoff = sink_line if idx == 0 else scopes[idx - 1].lineno
+        enclosing_bindings = frozenset().union(*scope_all_bindings[idx:])
+        found, dominating = _dominating(scope.body, cutoff)
+        if not found:
+            shadowed |= scope_all_bindings[idx]
             continue
-        if isinstance(target, ast.Name) and isinstance(val, ast.DictComp):
-            name = target.id
-            if (
-                _stores(func, name) == 1
-                and _dictcomp_allowlisted(val, colls, local)
-                and _dict_not_mutated(func, name, target)
-            ):
-                allowed_dicts[name] = stmt.lineno
+        for stmt in dominating:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, val = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target, val = stmt.target, stmt.value
+            else:
+                continue
+            if isinstance(target, ast.Name) and isinstance(val, ast.DictComp):
+                name = target.id
+                if name in allowed_dicts or name in shadowed:
+                    continue
+                if _stores(scope, name) != 1:
+                    continue
+                allowed_keys = _dictcomp_allowlisted_keys(
+                    val, repo, file, colls, enclosing_bindings
+                )
+                if allowed_keys is not None and _dict_not_mutated(
+                    scope,
+                    name,
+                    target,
+                    repo,
+                    file,
+                    colls,
+                    enclosing_bindings,
+                    allowed_keys=allowed_keys,
+                ):
+                    allowed_dicts[name] = stmt.lineno
+        shadowed |= scope_all_bindings[idx]
     if not allowed_dicts:
         return 0
     if var in allowed_dicts and snippet.strip() == var:
@@ -1747,23 +1957,74 @@ def _allowlisted_keys(
     return 0
 
 
-def _dictcomp_allowlisted(comp: ast.DictComp, colls: frozenset[str], local: set[str]) -> bool:
+def _const_coll_keys(
+    repo: Repo, file: str, name: str, seen: set[str] | None = None
+) -> frozenset[str] | None:
+    """Static string keys of a verified constant collection `name` in `file`, or None."""
+    seen = seen if seen is not None else set()
+    if file in seen:
+        return None
+    seen.add(file)
+    tree = repo.tree(file)
+    if tree is None:
+        return None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, val = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, val = stmt.target, stmt.value
+        elif isinstance(stmt, ast.ImportFrom) and (stmt.module or stmt.level):
+            for alias in stmt.names:
+                if alias.name != "*" and (alias.asname or alias.name) == name:
+                    home = repo._module_file(file, stmt.module or "", stmt.level)
+                    return _const_coll_keys(repo, home, alias.name, seen) if home else None
+            continue
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == name:
+            while (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Name)
+                and val.func.id in _COLL_CALLS
+                and len(val.args) == 1
+                and not val.keywords
+            ):
+                val = val.args[0]
+            if isinstance(val, ast.Dict):
+                elts = val.keys
+            elif isinstance(val, (ast.List, ast.Tuple, ast.Set)):
+                elts = val.elts
+            else:
+                return None
+            if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
+                return frozenset(e.value for e in elts)
+            return None
+    return None
+
+
+def _dictcomp_allowlisted_keys(
+    comp: ast.DictComp,
+    repo: Repo,
+    file: str,
+    colls: frozenset[str],
+    local: frozenset[str],
+) -> frozenset[str] | None:
+    """Static allowlisted key set of `comp`, or None when `comp` is not allowlisted."""
     if not isinstance(comp.key, ast.Name):
-        return False
+        return None
     dk = comp.key.id
     if any(
         isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id == dk
         for n in ast.walk(comp)
     ):
-        return False
+        return None
     checked_at = -1
+    keys: frozenset[str] | None = None
     for idx, gen in enumerate(comp.generators):
         target_names = {n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name)}
         if dk in target_names and checked_at >= 0:
-            return False  # later generator rebinds dk
-        if checked_at >= 0:
-            continue
-        if dk not in target_names:
+            return None  # later generator rebinds dk
+        if checked_at >= 0 or dk not in target_names:
             continue
         for test in gen.ifs:
             conjuncts = (
@@ -1781,17 +2042,62 @@ def _dictcomp_allowlisted(comp: ast.DictComp, colls: frozenset[str], local: set[
                 ):
                     continue
                 coll = cond.comparators[0]
-                if (
-                    isinstance(coll, (ast.List, ast.Tuple, ast.Set))
-                    and all(isinstance(e, ast.Constant) for e in coll.elts)
-                ) or (isinstance(coll, ast.Name) and coll.id in colls and coll.id not in local):
-                    checked_at = idx
-    return checked_at >= 0
+                cond_keys: frozenset[str] | None = None
+                if isinstance(coll, (ast.List, ast.Tuple, ast.Set)) and all(
+                    isinstance(e, ast.Constant) for e in coll.elts
+                ):
+                    cond_keys = frozenset(e.value for e in coll.elts if isinstance(e.value, str))
+                elif isinstance(coll, ast.Name) and coll.id in colls and coll.id not in local:
+                    cond_keys = _const_coll_keys(repo, file, coll.id) or frozenset()
+                else:
+                    continue
+                checked_at = idx
+                keys = cond_keys if keys is None else (keys & cond_keys)
+    return keys if checked_at >= 0 else None
 
 
-def _dict_not_mutated(func: ast.AST, name: str, definition: ast.Name) -> bool:
+def _walk_with_bindings(root: ast.AST, base: frozenset[str]):
+    """Yield (node, active_bindings) including nested scopes' own bindings."""
+    stack: list[tuple[ast.AST, frozenset[str]]] = [(root, base)]
+    while stack:
+        node, active = stack.pop()
+        yield node, active
+        if isinstance(node, ast.ExceptHandler):
+            child_active = active | ({node.name} if node.name else set())
+        elif isinstance(node, ast.Lambda):
+            a = node.args
+            params = {
+                p.arg
+                for p in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+                if p is not None
+            }
+            child_active = active | params
+        elif node is not root and isinstance(node, _FUNCS):
+            child_active = active | _local_bindings(node)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_names = {
+                n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)
+            }
+            child_active = active | comp_names
+        else:
+            child_active = active
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, child_active))
+
+
+def _dict_not_mutated(
+    func: ast.AST,
+    name: str,
+    definition: ast.Name | None,
+    repo: Repo,
+    file: str,
+    colls: frozenset[str],
+    local: frozenset[str],
+    follow_helpers: bool = True,
+    allowed_keys: frozenset[str] = frozenset(),
+) -> bool:
     parents = {id(child): node for node in ast.walk(func) for child in ast.iter_child_nodes(node)}
-    for node in ast.walk(func):
+    for node, active in _walk_with_bindings(func, local):
         if node is definition or not (isinstance(node, ast.Name) and node.id == name):
             continue
         if not isinstance(node.ctx, ast.Load):
@@ -1809,14 +2115,19 @@ def _dict_not_mutated(func: ast.AST, name: str, definition: ast.Name) -> bool:
         if isinstance(parent, ast.For) and parent.iter is node:
             continue
         if isinstance(parent, ast.Subscript) and parent.value is node:
-            if isinstance(parent.ctx, ast.Load):
+            if isinstance(parent.ctx, ast.Load) or (
+                isinstance(parent.ctx, ast.Store)
+                and isinstance(parent.slice, ast.Constant)
+                and isinstance(parent.slice.value, str)
+                and parent.slice.value in allowed_keys
+            ):
                 continue
             return False
         if isinstance(parent, (ast.If, ast.Compare, ast.UnaryOp)):
             continue
         if isinstance(parent, ast.Call) and node in parent.args:
             fn = parent.func
-            if isinstance(fn, ast.Name) and fn.id in _READ_CALLS:
+            if isinstance(fn, ast.Name) and fn.id in _READ_CALLS and fn.id not in active:
                 continue
             if (
                 isinstance(fn, ast.Attribute)
@@ -1825,6 +2136,52 @@ def _dict_not_mutated(func: ast.AST, name: str, definition: ast.Name) -> bool:
                 and fn.value.attr in ("environ", "config")
             ):
                 continue
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in _SET_READ_METHODS
+                and not parent.keywords
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in colls
+                and fn.value.id not in active
+            ):
+                continue
+            if (
+                follow_helpers
+                and isinstance(fn, ast.Name)
+                and fn.id not in active
+                and not any(isinstance(a, ast.Starred) for a in parent.args)
+                and not any(k.arg is None for k in parent.keywords)
+                and not any(k.value is node for k in parent.keywords)
+            ):
+                found = repo._find_def(file, fn.id)
+                if found is None:
+                    return False
+                home, helper_func = found
+                home_tree = repo.tree(home)
+                if home_tree is None or not _plain(helper_func, home_tree):
+                    return False
+                params = [*helper_func.args.posonlyargs, *helper_func.args.args]
+                indices = [i for i, a in enumerate(parent.args) if a is node]
+                if not indices or any(i >= len(params) for i in indices):
+                    return False
+                home_colls = repo.constant_colls(home)
+                home_locals = _local_bindings(helper_func)
+                if all(
+                    _stores(helper_func, params[i].arg) == 0
+                    and _dict_not_mutated(
+                        helper_func,
+                        params[i].arg,
+                        None,
+                        repo,
+                        home,
+                        home_colls,
+                        home_locals,
+                        follow_helpers=False,
+                        allowed_keys=allowed_keys,
+                    )
+                    for i in indices
+                ):
+                    continue
             return False
         return False
     return True
@@ -2089,12 +2446,27 @@ def _ctx_before(
     derived = _derived(func, before, names, sink_line, joins, joins_only=repo is not None)
     names |= derived
     jnames = frozenset(derived) if repo is not None else frozenset()
-    collapsed, bases = None, frozenset()
+    collapsed, bases, absolute = None, frozenset(), frozenset()
     if cwe == "CWE-22":
-        collapsed = _collapsed(func, before, names, sink_line)
+        collapsed = _guaranteed_names(func, before, names, _COLLAPSERS, sink_line)
         bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
+        absolute = frozenset(_guaranteed_names(func, before, names, _ABSOLUTE, sink_line))
+        tainted = _transitive_tainted(before, tainted | names)
     return _Ctx(
-        names, collapsed, cwe, consts, repo, file, colls, local, joins, direct, jnames, bases
+        names,
+        collapsed,
+        cwe,
+        consts,
+        repo,
+        file,
+        colls,
+        local,
+        joins,
+        direct,
+        jnames,
+        bases,
+        absolute,
+        tainted,
     )
 
 
@@ -2192,14 +2564,19 @@ def _enclosing_ifs(block: list[ast.stmt], sink_line: int) -> list[ast.If]:
     return _enclosing(block, sink_line, ast.If)
 
 
+def _enclosing_functions(tree: ast.AST, line: int) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """All functions whose span contains `line`, sorted innermost first."""
+    return sorted(
+        (n for n in ast.walk(tree) if isinstance(n, _FUNCS) and n.lineno <= line <= n.end_lineno),
+        key=lambda n: (n.lineno, n.col_offset),
+        reverse=True,
+    )
+
+
 def _enclosing_function(tree: ast.AST, line: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The innermost function whose span contains `line`."""
-    best = None
-    for node in ast.walk(tree):
-        if isinstance(node, _FUNCS) and node.lineno <= line <= node.end_lineno:
-            if best is None or node.lineno > best.lineno:
-                best = node
-    return best
+    scopes = _enclosing_functions(tree, line)
+    return scopes[0] if scopes else None
 
 
 def _dominating(block: list[ast.stmt], sink_line: int) -> tuple[bool, list[ast.stmt]]:
@@ -2232,15 +2609,32 @@ def _dominating(block: list[ast.stmt], sink_line: int) -> tuple[bool, list[ast.s
     return False, []
 
 
+def _flatten_try(body: list[ast.stmt], handler_ok) -> list[ast.stmt]:
+    """Expand `try` blocks whose handlers all satisfy `handler_ok` and have no
+    `finally` (and no early `return` in any handler when `handler_ok` is `_raises`)."""
+    out: list[ast.stmt] = []
+    for stmt in body:
+        if (
+            isinstance(stmt, ast.Try)
+            and stmt.handlers
+            and not stmt.finalbody
+            and all(handler_ok(h.body) for h in stmt.handlers)
+            and not (
+                handler_ok is _raises
+                and any(isinstance(n, ast.Return) for h in stmt.handlers for n in ast.walk(h))
+            )
+        ):
+            out.extend(_flatten_try([*stmt.body, *stmt.orelse], handler_ok))
+        else:
+            out.append(stmt)
+    return out
+
+
 def _completed(stmt: ast.stmt) -> list[ast.stmt]:
     """`stmt`, or past a `try` whose handlers all leave, the statements of its
     body and else, which then ran to the end:
     `try: real = os.path.realpath(p) except OSError: raise`."""
-    if not (isinstance(stmt, ast.Try) and stmt.handlers and not stmt.finalbody):
-        return [stmt]
-    if not all(_exits(h.body) for h in stmt.handlers):
-        return [stmt]
-    return [s for sub in (*stmt.body, *stmt.orelse) for s in _completed(sub)]
+    return _flatten_try([stmt], _exits)
 
 
 def _exits(body: list[ast.stmt]) -> bool:
@@ -2350,17 +2744,57 @@ def _derived(
     return out
 
 
+def _bound_names(node: ast.AST) -> set[str]:
+    """Every name bound or deleted inside `node` (stores, dels, except aliases,
+    defs, classes, imports, global/nonlocal)."""
+    out: set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            out.add(n.id)
+        elif (isinstance(n, ast.ExceptHandler) and n.name) or isinstance(
+            n, (*_FUNCS, ast.ClassDef)
+        ):
+            out.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            out |= {(a.asname or a.name).split(".")[0] for a in n.names}
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            out |= set(n.names)
+    return out
+
+
 def _local_bindings(func: ast.AST) -> frozenset[str]:
-    """Every name `func` binds itself: parameters, stores, and the defs,
-    classes and imports inside it. A call to one is not a call to the module's
-    function of that name."""
+    """Every name `func` binds itself: parameters, stores, dels, except aliases,
+    nonlocal/global, and the defs, classes and imports inside it. A call to one
+    is not a call to the module's function of that name."""
     names = _locals(func)
     for node in ast.walk(func):
-        if node is not func and isinstance(node, (*_FUNCS, ast.ClassDef)):
+        if node is func:
+            continue
+        if isinstance(node, (*_FUNCS, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             names |= {(a.asname or a.name).split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names |= set(node.names)
     return frozenset(names)
+
+
+def _transitive_tainted(before: list[ast.stmt], seeds: frozenset[str] | set[str]) -> frozenset[str]:
+    """`seeds` plus names assigned on `before` from expressions mentioning them."""
+    tainted = set(seeds)
+    for stmt in before:
+        if isinstance(stmt, ast.Assign) and _expr_names(stmt.value) & tainted:
+            for t in stmt.targets:
+                tainted |= _bound_names(t)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)) and stmt.value:
+            if _expr_names(stmt.value) & tainted:
+                tainted |= _bound_names(stmt.target)
+        for n in ast.walk(stmt):
+            if isinstance(n, ast.NamedExpr) and _expr_names(n.value) & tainted:
+                tainted |= _bound_names(n.target)
+    return frozenset(tainted)
 
 
 def _absolute_names(
@@ -2399,23 +2833,16 @@ def _absolute_names(
     return out
 
 
-def _collapsed(func: ast.AST, before: list[ast.stmt], names: set[str], sink_line: int) -> set[str]:
-    """Names in `names` assigned from realpath, abspath, normpath or resolve()
-    on the guard's path (`full = os.path.realpath(p)`) and not assigned again
-    before the sink."""
-    out = set()
-    for stmt in before:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-            and stmt.targets[0].id in names
-            and isinstance(stmt.value, ast.Call)
-            and _call_name(stmt.value) in _COLLAPSERS
-            and not _reassigned(func, stmt.targets[0].id, stmt.end_lineno, sink_line)
-        ):
-            out.add(stmt.targets[0].id)
-    return out
+def _guaranteed_names(
+    func: ast.AST,
+    before: list[ast.stmt],
+    names: set[str],
+    calls: frozenset[str],
+    sink_line: int,
+) -> set[str]:
+    """Names in `names` guaranteed to come from `calls` on the guard's path and
+    not assigned again before the sink."""
+    return {name for name in names if _guaranteed_calls(func, before, name, calls, sink_line)}
 
 
 def _reassigned(func: ast.AST, name: str, after: int, sink_line: int) -> bool:
@@ -2487,6 +2914,10 @@ class _Ctx:
     # Names other than the tainted ones assigned once from realpath, abspath or
     # resolve(): absolute, `..`-free bases a prefix check may be made against.
     bases: frozenset[str] = frozenset()
+    # Names in `names` proven to hold a realpath/abspath/resolve result.
+    absolute: frozenset[str] = frozenset()
+    # All names in the finding's flow within this file.
+    tainted: frozenset[str] = frozenset()
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -3110,25 +3541,47 @@ def _is_subject(
     names: set[str] | frozenset[str],
     joins: frozenset[str] = frozenset(),
     inner: set[str] | None = None,
+    allow_expanduser: bool = False,
 ) -> bool:
     """`x` itself, or x passed through realpath, abspath, normpath, Path(...) or
     .resolve(), which name the same file. With `joins`, also os.path.join(BASE,
     ..., x) or Path(BASE, ..., x) whose leading arguments are one of those bases:
     the join the sink reads, with x among `inner` (default `names`). A join with
     another base, or a check of a join when the sink reads x itself, is a
-    different file."""
+    different file. With `allow_expanduser`, `.expanduser()` is unwrapped too."""
     if isinstance(expr, ast.Name):
         return expr.id in names
     if not isinstance(expr, ast.Call):
         return False
     base = _join_base(expr)
     if base is not None:
-        return base in joins and _is_subject(expr.args[-1], names if inner is None else inner)
-    if _call_name(expr) not in _NORMALIZERS:
+        return base in joins and _is_subject(
+            expr.args[-1], names if inner is None else inner, allow_expanduser=allow_expanduser
+        )
+    name = _call_name(expr)
+    if allow_expanduser and name == "expanduser" and not expr.keywords:
+        if isinstance(expr.func, ast.Attribute) and not expr.args:
+            return _is_subject(expr.func.value, names, joins, inner, allow_expanduser)
+        if len(expr.args) == 1 and (
+            isinstance(expr.func, ast.Name)
+            or (
+                isinstance(expr.func, ast.Attribute)
+                and (
+                    (isinstance(expr.func.value, ast.Name) and expr.func.value.id in _PATH_MODULES)
+                    or (
+                        isinstance(expr.func.value, ast.Attribute)
+                        and expr.func.value.attr == "path"
+                    )
+                )
+            )
+        ):
+            return _is_subject(expr.args[0], names, joins, inner, allow_expanduser)
+        return False
+    if name not in _NORMALIZERS:
         return False
     if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
-        return _is_subject(expr.func.value, names, joins, inner)
-    return len(expr.args) == 1 and _is_subject(expr.args[0], names, joins, inner)
+        return _is_subject(expr.func.value, names, joins, inner, allow_expanduser)
+    return len(expr.args) == 1 and _is_subject(expr.args[0], names, joins, inner, allow_expanduser)
 
 
 def _join_base(call: ast.Call) -> str | None:
