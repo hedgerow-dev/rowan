@@ -1,0 +1,34 @@
+# Go TLS configuration that disables server certificate verification.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: go-tls-verify-off
+language: go
+cwe: CWE-295
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+  - upstream: dgryski/semgrep-go
+    license: MIT
+    url: https://github.com/dgryski/semgrep-go
+reason: >
+  Setting InsecureSkipVerify to true skips TLS certificate verification, allowing
+  an attacker on the network path to intercept or modify traffic.
+message: >
+  This Go TLS configuration sets InsecureSkipVerify to true, disabling server
+  certificate verification. Remove it and configure RootCAs if you need to trust
+  a private certificate authority.
+opengrep:
+  pattern-either:
+    - pattern: |
+        tls.Config{..., InsecureSkipVerify: true, ...}
+    - pattern: |
+        $CFG.InsecureSkipVerify = true
+
+fixtures:
+  vulnerable:
+    - checks/tls_verify_off.go
+  safe:
+    - checks/safe_tls.go

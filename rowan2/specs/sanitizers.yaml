@@ -1385,3 +1385,80 @@ sanitizers:
       Django's QueryDict and arbitrary dicts/helpers expose `.dict()` too.
     opengrep:
       pattern: $M.model_dump(...)
+
+  - id: go-html-escape
+    language: go
+    clears: [xss]
+    reason: >
+      html.EscapeString escapes HTML metacharacters (<, >, &, quotes), neutralizing
+      markup injection when a string is placed into HTML text or quoted attributes.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/src/Security/CWE-079
+    opengrep:
+      pattern: html.EscapeString(...)
+
+  - id: go-redirect-relative
+    language: go
+    clears: [redirect]
+    reason: >
+      Checking strings.HasPrefix(u, "/") while rejecting protocol-relative "//"
+      prefixes constrains a redirect target to the same origin.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/src/Security/CWE-601
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            if strings.HasPrefix($U, "/") && !strings.HasPrefix($U, "//") {
+              ...
+            }
+        - pattern: $U
+
+  - id: go-ldap-escape
+    language: go
+    clears: [ldap]
+    reason: >
+      go-ldap's ldap.EscapeFilter and ldap.EscapeDN escape RFC 4515 and RFC 4514
+      metacharacters so untrusted input cannot alter search filter or DN syntax.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/lib/ext
+    opengrep:
+      pattern-either:
+        - pattern: ldap.EscapeFilter(...)
+        - pattern: ldap.EscapeDN(...)
+
+  - id: ts-regex-escape
+    language: typescript
+    clears: [regex]
+    reason: >
+      escape-string-regexp and lodash escapeRegExp escape regular expression
+      metacharacters so user input matches literally instead of triggering ReDoS.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/javascript/ql/src/Security/CWE-1333
+    opengrep:
+      pattern-either:
+        - pattern: escapeStringRegexp(...)
+        - pattern: escapeRegExp(...)
+
+  - id: py-ldap-escape
+    language: python
+    clears: [ldap]
+    reason: >
+      python-ldap and ldap3 escape_filter_chars escape LDAP search filter
+      metacharacters per RFC 4515 so user input stays literal data.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/python/ql/lib/ext
+    opengrep:
+      pattern-either:
+        - pattern: ldap.filter.escape_filter_chars(...)
+        - pattern: ldap3.utils.conv.escape_filter_chars(...)
+        - pattern: escape_filter_chars(...)

@@ -1,0 +1,54 @@
+# Go open redirect. A sink is the target URL passed to http.Redirect or to a
+# Gin, Echo, or Fiber context Redirect method.
+
+id: go-open-redirect
+language: go
+cwe: CWE-601
+base_severity: medium
+sink_class: redirect
+source_kinds: [http_input]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: dgryski/semgrep-go
+    license: MIT
+    url: https://github.com/dgryski/semgrep-go
+message: >
+  The redirect target comes from the HTTP request, allowing a crafted link to
+  send users to an attacker-controlled site. Redirect to a fixed path, or
+  validate that the target is a safe relative path or an allowlisted host.
+
+sinks:
+  - id: net-http-redirect
+    reason: >
+      http.Redirect(w, r, url, code) writes the url argument into the Location
+      response header.
+    opengrep:
+      patterns:
+        - pattern: http.Redirect($W, $R, $URL, $CODE)
+        - focus-metavariable: $URL
+
+  - id: framework-redirect
+    reason: >
+      Gin's c.Redirect(code, url), Echo's c.Redirect(code, url), and Fiber's
+      c.Redirect(url, ...) send the given URL in the Location header. Receiver
+      types are constrained to each framework's context type.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($C : *gin.Context).Redirect($CODE, $URL)'
+            - pattern: '($C : echo.Context).Redirect($CODE, $URL)'
+            - pattern: '($C : *fiber.Ctx).Redirect($URL, ...)'
+            - pattern: '($C : fiber.Ctx).Redirect($URL, ...)'
+            - pattern: '($C : fiber.Ctx).Redirect().To($URL)'
+        - focus-metavariable: $URL
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/redirect/http_net_http_redirect.go
+    - go/redirect/http_gin_echo_fiber_redirect.go
+  safe:
+    - go/redirect/safe_constant_redirect.go

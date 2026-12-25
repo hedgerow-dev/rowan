@@ -1,0 +1,31 @@
+package fixtures.redirect;
+
+import java.io.IOException;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.servlet.view.RedirectView;
+
+public class SafeRedirectServlet extends HttpServlet {
+    @Override
+    protected void doGet(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String _unused = request.getParameter("next");
+        response.sendRedirect("/dashboard");
+    }
+}
+
+@Controller
+class SafeLoginController {
+    @GetMapping("/after-login")
+    public String afterLogin(@RequestParam("returnUrl") String returnUrl) {
+        return "redirect:/home";
+    }
+
+    @GetMapping("/bounce")
+    public RedirectView bounce(@RequestParam("target") String target) {
+        return new RedirectView("/welcome");
+    }
+}

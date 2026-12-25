@@ -383,6 +383,118 @@ sinks:
             regex: ^(Client|AsyncClient|get|post|put|patch|delete|head|options|request|stream)$
         - focus-metavariable: $URL
 
+  - id: urllib3-request
+    reason: >
+      urllib3.request and PoolManager/ProxyManager request, request_encode_url,
+      request_encode_body and urlopen send an HTTP request to their URL
+      argument (the second positional argument after the method, or `url=`).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: urllib3.request($VERB, $URL, ...)
+            - pattern: urllib3.request(..., url=$URL, ...)
+            - pattern: urllib3.PoolManager(...).$METHOD($VERB, $URL, ...)
+            - pattern: urllib3.PoolManager(...).$METHOD(..., url=$URL, ...)
+            - pattern: urllib3.ProxyManager(...).$METHOD($VERB, $URL, ...)
+            - pattern: urllib3.ProxyManager(...).$METHOD(..., url=$URL, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $PM = urllib3.PoolManager(...)
+                        ...
+                    - pattern-inside: |
+                        $PM = urllib3.ProxyManager(...)
+                        ...
+                    - pattern-inside: |
+                        with urllib3.PoolManager(...) as $PM:
+                          ...
+                    - pattern-inside: |
+                        with urllib3.ProxyManager(...) as $PM:
+                          ...
+                - pattern-either:
+                    - pattern: $PM.$METHOD($VERB, $URL, ...)
+                    - pattern: $PM.$METHOD(..., url=$URL, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: $PM.$METHOD($VERB, $URL, ...)
+                    - pattern: $PM.$METHOD(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $PM
+                    regex: (?i)^(.*[._])?(pool_?manager|proxy_?manager|urllib3)$
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(request|request_encode_url|request_encode_body|urlopen)$
+        - focus-metavariable: $URL
+
+  - id: curl-cffi-requests
+    reason: >
+      curl_cffi mirrors the requests API with module helpers (requests.get,
+      post, request) as well as Session and AsyncSession instances. The URL is
+      the first positional argument for verb helpers, second for request, or
+      passed via `url=`.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: curl_cffi.requests.$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options)$
+            - pattern: curl_cffi.requests.request($VERB, $URL, ...)
+            - patterns:
+                - pattern: curl_cffi.requests.$METHOD(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|request)$
+            - patterns:
+                - pattern: curl_cffi.requests.$SESS(...).$METHOD($URL, ...)
+                - metavariable-regex:
+                    metavariable: $SESS
+                    regex: ^(Session|AsyncSession)$
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options)$
+            - patterns:
+                - pattern: curl_cffi.requests.$SESS(...).request($VERB, $URL, ...)
+                - metavariable-regex:
+                    metavariable: $SESS
+                    regex: ^(Session|AsyncSession)$
+            - patterns:
+                - pattern: curl_cffi.requests.$SESS(...).$METHOD(..., url=$URL, ...)
+                - metavariable-regex:
+                    metavariable: $SESS
+                    regex: ^(Session|AsyncSession)$
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(get|post|put|patch|delete|head|options|request)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $CLIENT = curl_cffi.requests.Session(...)
+                        ...
+                    - pattern-inside: |
+                        $CLIENT = curl_cffi.requests.AsyncSession(...)
+                        ...
+                    - pattern-inside: |
+                        with curl_cffi.requests.Session(...) as $CLIENT:
+                          ...
+                    - pattern-inside: |
+                        async with curl_cffi.requests.AsyncSession(...) as $CLIENT:
+                          ...
+                - pattern-either:
+                    - patterns:
+                        - pattern: $CLIENT.$METHOD($URL, ...)
+                        - metavariable-regex:
+                            metavariable: $METHOD
+                            regex: ^(get|post|put|patch|delete|head|options)$
+                    - pattern: $CLIENT.request($VERB, $URL, ...)
+                    - patterns:
+                        - pattern: $CLIENT.$METHOD(..., url=$URL, ...)
+                        - metavariable-regex:
+                            metavariable: $METHOD
+                            regex: ^(get|post|put|patch|delete|head|options|request)$
+        - focus-metavariable: $URL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -416,6 +528,7 @@ fixtures:
     - ssrf/http_mcp_transports.py
     - ssrf/http_base_url_proxy.py
     - ssrf/tool_http_clients.py
+    - py/ssrf/http_tornado_aiohttp_litestar.py
   safe:
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_http_clients_fixed_host.py
@@ -432,3 +545,4 @@ fixtures:
     - ssrf/safe_client_on_self.py
     - ssrf/safe_mcp_transports.py
     - ssrf/safe_base_url_proxy.py
+    - py/ssrf/safe_tornado_aiohttp_litestar.py

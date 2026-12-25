@@ -1,0 +1,36 @@
+# Java TLS trust managers and hostname verifiers that accept any certificate.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: java-tls-verify-off
+language: java
+cwe: CWE-295
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: gitlab-org/security-products/sast-rules
+    license: Apache-2.0
+    url: https://gitlab.com/gitlab-org/security-products/sast-rules
+reason: >
+  An empty checkServerTrusted method, NoopHostnameVerifier, or TrustAllStrategy
+  disables TLS certificate or hostname verification, enabling MITM attacks.
+message: >
+  This Java TLS code disables certificate or hostname verification. Delegate
+  to the default TrustManager and hostname verifier, or configure a custom
+  truststore for private certificate authorities.
+opengrep:
+  pattern-either:
+    - pattern: |
+        public void checkServerTrusted(...) {}
+    - pattern: NoopHostnameVerifier.INSTANCE
+    - pattern: new NoopHostnameVerifier(...)
+    - pattern: TrustAllStrategy.INSTANCE
+    - pattern: new TrustAllStrategy(...)
+
+fixtures:
+  vulnerable:
+    - checks/TlsVerifyOff.java
+  safe:
+    - checks/SafeTls.java

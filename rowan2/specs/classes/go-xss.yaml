@@ -1,0 +1,125 @@
+# Go cross-site scripting (XSS). A sink is untrusted input marked safe for
+# html/template (template.HTML, template.JS, template.URL, template.HTMLAttr)
+# or written directly as text/html via Gin, Echo, or Fiber responses. Plain
+# html/template Execute auto-escapes values and is not a sink.
+
+id: go-xss
+language: go
+cwe: CWE-79
+base_severity: medium
+sink_class: xss
+source_kinds: [http_input, llm_output]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+message: >
+  Untrusted input is rendered as raw HTML, JS, or a URL without escaping. Pass
+  data directly to html/template for automatic escaping, or escape it with
+  html.EscapeString before writing an HTML response.
+
+sinks:
+  - id: html-template-safe-types
+    reason: >
+      template.HTML, template.JS, template.URL, and template.HTMLAttr tell
+      html/template to skip contextual escaping for the wrapped string.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: template.HTML($VAL)
+            - pattern: template.JS($VAL)
+            - pattern: template.URL($VAL)
+            - pattern: template.HTMLAttr($VAL)
+        - focus-metavariable: $VAL
+
+  - id: gin-html-data
+    reason: >
+      Gin's c.Data writes raw bytes with the specified content type; when the
+      content type is text/html, untrusted bytes are parsed as HTML.
+    opengrep:
+      patterns:
+        - pattern: '($C : *gin.Context).Data($STATUS, $CT, $BODY)'
+        - metavariable-regex:
+            metavariable: $CT
+            regex: ^"text/html
+        - focus-metavariable: $BODY
+
+  - id: echo-html-response
+    reason: >
+      Echo's c.HTML and c.HTMLBlob send their body with Content-Type text/html
+      without escaping.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($C : echo.Context).HTML($STATUS, $BODY)'
+            - pattern: '($C : echo.Context).HTMLBlob($STATUS, $BODY)'
+        - focus-metavariable: $BODY
+
+  - id: fiber-html-response
+    reason: >
+      Fiber responses whose Content-Type is set to text/html (via Set or
+      Type("html")) send SendString and Send bodies as HTML without escaping.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    ($C : *fiber.Ctx).Set($HEADER, $CT)
+                    ...
+                - metavariable-regex:
+                    metavariable: $HEADER
+                    regex: (?i)^"content-type"$
+                - metavariable-regex:
+                    metavariable: $CT
+                    regex: ^"text/html
+                - pattern-either:
+                    - pattern: '($C : *fiber.Ctx).SendString($BODY)'
+                    - pattern: '($C : *fiber.Ctx).Send($BODY)'
+            - patterns:
+                - pattern-inside: |
+                    ($C : fiber.Ctx).Set($HEADER, $CT)
+                    ...
+                - metavariable-regex:
+                    metavariable: $HEADER
+                    regex: (?i)^"content-type"$
+                - metavariable-regex:
+                    metavariable: $CT
+                    regex: ^"text/html
+                - pattern-either:
+                    - pattern: '($C : fiber.Ctx).SendString($BODY)'
+                    - pattern: '($C : fiber.Ctx).Send($BODY)'
+            - patterns:
+                - pattern-inside: |
+                    ($C : *fiber.Ctx).Type($TYPE, ...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: (?i)^"(?:html|text/html)"$
+                - pattern-either:
+                    - pattern: '($C : *fiber.Ctx).SendString($BODY)'
+                    - pattern: '($C : *fiber.Ctx).Send($BODY)'
+            - patterns:
+                - pattern-inside: |
+                    ($C : fiber.Ctx).Type($TYPE, ...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $TYPE
+                    regex: (?i)^"(?:html|text/html)"$
+                - pattern-either:
+                    - pattern: '($C : fiber.Ctx).SendString($BODY)'
+                    - pattern: '($C : fiber.Ctx).Send($BODY)'
+        - focus-metavariable: $BODY
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/xss/http_template_safe_types.go
+    - go/xss/http_gin_echo_fiber_html.go
+    - go/xss/llm_openai_html.go
+  safe:
+    - go/xss/safe_auto_escaped_template.go
+    - go/xss/safe_constant_html.go

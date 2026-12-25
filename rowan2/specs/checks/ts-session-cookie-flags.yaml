@@ -1,0 +1,37 @@
+# TypeScript or JavaScript cookies that explicitly disable httpOnly or secure.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: ts-session-cookie-flags
+language: typescript
+cwe: CWE-1004
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: gitlab-org/security-products/sast-rules
+    license: MIT
+    url: https://gitlab.com/gitlab-org/security-products/sast-rules
+reason: >
+  Disabling httpOnly exposes cookies to client-side scripts during XSS, and
+  disabling secure permits transmission over plaintext HTTP.
+message: >
+  This cookie explicitly disables httpOnly or secure. Set both httpOnly: true
+  and secure: true for session and authentication cookies.
+opengrep:
+  pattern-either:
+    - pattern: |
+        $RES.cookie(..., { ..., httpOnly: false, ... }, ...)
+    - pattern: |
+        $RES.cookie(..., { ..., secure: false, ... }, ...)
+    - pattern: |
+        session({ ..., cookie: { ..., httpOnly: false, ... }, ... })
+    - pattern: |
+        session({ ..., cookie: { ..., secure: false, ... }, ... })
+
+fixtures:
+  vulnerable:
+    - checks/session_cookie_flags.ts
+  safe:
+    - checks/safe_cookies.ts

@@ -1,0 +1,185 @@
+# Kotlin XML external entity (XXE) injection. Uses the JVM XML factories
+# (DocumentBuilderFactory, SAXParserFactory, XMLInputFactory,
+# TransformerFactory) and dom4j's SAXReader without disallow-doctype-decl,
+# FEATURE_SECURE_PROCESSING, or disabled DTD / external entity properties.
+
+id: kotlin-xxe
+language: kotlin
+cwe: CWE-611
+base_severity: high
+sink_class: xml
+source_kinds: [http_input, tool_param, llm_output]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: gitlab-org/security-products/sast-rules
+    license: Apache-2.0
+    url: https://gitlab.com/gitlab-org/security-products/sast-rules
+message: >
+  Untrusted XML is parsed without disabling DTDs or enabling secure
+  processing, which lets a crafted document read local files or trigger SSRF.
+  Set disallow-doctype-decl to true (or SUPPORT_DTD to false on
+  XMLInputFactory) and enable FEATURE_SECURE_PROCESSING.
+
+sinks:
+  - id: document-builder-factory
+    reason: >
+      DocumentBuilderFactory.newInstance() creates a parser that resolves
+      external entities by default unless disallow-doctype-decl or
+      FEATURE_SECURE_PROCESSING is enabled on the factory.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: DocumentBuilderFactory.newInstance().newDocumentBuilder().parse($XML, ...)
+            - patterns:
+                - pattern-inside: |
+                    val $F = DocumentBuilderFactory.newInstance()
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true)
+                    ...
+                - pattern-either:
+                    - pattern: $F.newDocumentBuilder().parse($XML, ...)
+                    - patterns:
+                        - pattern-inside: |
+                            val $B = $F.newDocumentBuilder()
+                            ...
+                        - pattern: $B.parse($XML, ...)
+        - focus-metavariable: $XML
+
+  - id: sax-parser-factory
+    reason: >
+      SAXParserFactory.newInstance() parses external entities unless
+      disallow-doctype-decl or FEATURE_SECURE_PROCESSING is set.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: SAXParserFactory.newInstance().newSAXParser().parse($XML, ...)
+            - patterns:
+                - pattern-inside: |
+                    val $F = SAXParserFactory.newInstance()
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true)
+                    ...
+                - pattern-either:
+                    - pattern: $F.newSAXParser().parse($XML, ...)
+                    - patterns:
+                        - pattern-inside: |
+                            val $P = $F.newSAXParser()
+                            ...
+                        - pattern: $P.parse($XML, ...)
+        - focus-metavariable: $XML
+
+  - id: xml-input-factory
+    reason: >
+      XMLInputFactory.newInstance() allows DTDs and external entities unless
+      SUPPORT_DTD or IS_SUPPORTING_EXTERNAL_ENTITIES is disabled (or
+      FEATURE_SECURE_PROCESSING / disallow-doctype-decl is enabled).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: XMLInputFactory.newInstance().createXMLStreamReader($XML, ...)
+            - pattern: XMLInputFactory.newInstance().createXMLEventReader($XML, ...)
+            - patterns:
+                - pattern-inside: |
+                    val $F = XMLInputFactory.newInstance()
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty(XMLInputFactory.SUPPORT_DTD, false)
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty("javax.xml.stream.supportDTD", false)
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty("javax.xml.stream.isSupportingExternalEntities", false)
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setProperty("http://apache.org/xml/features/disallow-doctype-decl", true)
+                    ...
+                - pattern-either:
+                    - pattern: $F.createXMLStreamReader($XML, ...)
+                    - pattern: $F.createXMLEventReader($XML, ...)
+        - focus-metavariable: $XML
+
+  - id: transformer-factory
+    reason: >
+      TransformerFactory.newInstance() can load external DTDs and stylesheets
+      unless FEATURE_SECURE_PROCESSING is enabled or ACCESS_EXTERNAL_DTD is
+      set to "".
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: TransformerFactory.newInstance().newTransformer().transform($XML, ...)
+            - pattern: TransformerFactory.newInstance().newTransformer($XML)
+            - patterns:
+                - pattern-inside: |
+                    val $F = TransformerFactory.newInstance()
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true)
+                    ...
+                - pattern-not-inside: |
+                    $F.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+                    ...
+                - pattern-either:
+                    - pattern: $F.newTransformer().transform($XML, ...)
+                    - pattern: $F.newTransformer($XML)
+                    - patterns:
+                        - pattern-inside: |
+                            val $T = $F.newTransformer()
+                            ...
+                        - pattern: $T.transform($XML, ...)
+        - focus-metavariable: $XML
+
+  - id: dom4j-sax-reader
+    reason: >
+      dom4j's SAXReader parses external entities unless disallow-doctype-decl
+      or FEATURE_SECURE_PROCESSING is configured on the reader.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: SAXReader(...).read($XML, ...)
+            - patterns:
+                - pattern-inside: |
+                    val $R = SAXReader(...)
+                    ...
+                - pattern-not-inside: |
+                    $R.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                    ...
+                - pattern-not-inside: |
+                    $R.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                    ...
+                - pattern-not-inside: |
+                    $R.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true)
+                    ...
+                - pattern: $R.read($XML, ...)
+        - focus-metavariable: $XML
+
+fixtures:
+  vulnerable:
+    - kotlin/xxe/http_spring_ktor_xxe.kt
+  safe:
+    - kotlin/xxe/safe_xxe_disabled.kt

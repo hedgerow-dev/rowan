@@ -1,0 +1,37 @@
+# TypeScript or JavaScript TLS settings that disable certificate verification.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: ts-tls-verify-off
+language: typescript
+cwe: CWE-295
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+reason: >
+  Setting rejectUnauthorized to false or NODE_TLS_REJECT_UNAUTHORIZED to "0"
+  disables TLS certificate validation and enables man-in-the-middle attacks.
+message: >
+  This code disables TLS certificate verification (rejectUnauthorized: false or
+  NODE_TLS_REJECT_UNAUTHORIZED = "0"). Remove the override and pass a trusted
+  CA bundle if needed.
+opengrep:
+  pattern-either:
+    - pattern: |
+        { ..., rejectUnauthorized: false, ... }
+    - pattern: $O.rejectUnauthorized = false
+    - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+    - pattern: process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
+    - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
+    - pattern: process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0
+
+fixtures:
+  vulnerable:
+    - checks/tls_verify_off.ts
+  safe:
+    - checks/safe_tls.ts
