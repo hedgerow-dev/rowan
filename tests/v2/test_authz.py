@@ -2928,3 +2928,34 @@ def test_a_number_in_an_ordinary_call_is_not_a_refusal(tmp_path):
 def test_secret_with_no_known_default_is_not_reported(tmp_path):
     src = UNSET_HANDLER.replace("get_settings().webhook_secret", "load_secret()")
     assert _unset_findings(tmp_path, {"app/routes.py": src}) == []
+
+
+def test_lazy_trees_respects_lru_bound_and_matches_findings(tmp_path):
+    for i in range(6):
+        (tmp_path / f"mod_{i}.py").write_text(
+            f"def helper_{i}(x):\n    return x\n", encoding="utf-8"
+        )
+    trees = authz._LazyTrees(tmp_path, maxsize=2)
+    for i in range(6):
+        assert trees[f"mod_{i}.py"] is not None
+        assert len(trees._cache) <= 2
+    assert list(trees._cache.keys()) == ["mod_4.py", "mod_5.py"]
+    # Accessing mod_4 refreshes it to MRU so mod_5 gets evicted next.
+    assert trees["mod_4.py"] is not None
+    assert trees["mod_0.py"] is not None
+    assert list(trees._cache.keys()) == ["mod_4.py", "mod_0.py"]
+
+    (tmp_path / "app.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "@app.get('/admin/items', dependencies=[Depends(get_current_user)])\n"
+        "def admin_items(q: str):\n"
+        "    return q\n",
+        encoding="utf-8",
+    )
+    findings = authz.scan_py(tmp_path)
+    assert any(
+        f.rule == "py-privileged-route-login-only" and f.sink.file == "app.py" and f.sink.line == 4
+        for f in findings
+    )

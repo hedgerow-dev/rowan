@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -684,39 +685,108 @@ class _LazyLines:
         return lines
 
 
+class _LazyTrees:
+    """Bounded LRU cache of parsed Python ASTs with O(1) node lookup by (line, name)."""
+
+    def __init__(self, root: Path, parsed: dict[str, ast.Module] | None = None, maxsize: int = 256):
+        self._root = root
+        self._parsed = parsed or {}
+        self._maxsize = maxsize
+        self._cache: OrderedDict[str, tuple[ast.Module, dict] | None] = OrderedDict()
+        self._parsed_idx: dict[str, dict] = {}
+
+    def _entry(self, rel: str) -> tuple[ast.Module, dict] | None:
+        if rel in self._parsed:
+            tree = self._parsed[rel]
+            idx = self._parsed_idx.get(rel)
+            if idx is None:
+                idx = _index_nodes(tree)
+                self._parsed_idx[rel] = idx
+            return tree, idx
+        if rel in self._cache:
+            self._cache.move_to_end(rel)
+            return self._cache[rel]
+        data = opengrep.read_source(self._root / rel, self._root)
+        tree = opengrep.parse_python(data) if data is not None else None
+        entry = (tree, _index_nodes(tree)) if tree is not None else None
+        self._cache[rel] = entry
+        while len(self._cache) > self._maxsize:
+            self._cache.popitem(last=False)
+        return entry
+
+    def get(self, rel: str) -> ast.Module | None:
+        entry = self._entry(rel)
+        return entry[0] if entry is not None else None
+
+    def __getitem__(self, rel: str) -> ast.Module:
+        tree = self.get(rel)
+        if tree is None:
+            raise KeyError(rel)
+        return tree
+
+    def node(self, rel: str, lineno: int, name: str, is_class: bool):
+        entry = self._entry(rel)
+        return entry[1].get((lineno, name, is_class)) if entry is not None else None
+
+
+def _index_nodes(tree: ast.Module) -> dict[tuple[int, str, bool], ast.AST]:
+    idx: dict[tuple[int, str, bool], ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            idx.setdefault((node.lineno, node.name, True), node)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            idx.setdefault((node.lineno, node.name, False), node)
+    return idx
+
+
 @dataclass
 class _PyRepo:
-    trees: dict = field(default_factory=dict)
+    trees: _LazyTrees = field(default_factory=lambda: _LazyTrees(Path(".")))
     lines: dict | _LazyLines = field(default_factory=dict)
+    parsed_files: set[str] = field(default_factory=set)
     imports: dict = field(default_factory=dict)  # file -> {local name: dotted target}
     modules: dict = field(default_factory=dict)  # file -> dotted module name
-    funcs: dict = field(default_factory=dict)  # name -> [(file, def)], a class by __call__
+    funcs: dict = field(default_factory=dict)  # name -> [(file, lineno, def_name)]
     aliases: dict = field(default_factory=dict)  # `CurrentUser = Annotated[.., Depends()]`
     instances: dict = field(default_factory=dict)  # `allow = RoleChecker(...)` -> classes
     models: set = field(default_factory=set)  # owned ORM model class names (_py_owned)
     model_info: dict = field(default_factory=dict)  # class -> (table, owner field, keys)
-    tables: set = field(default_factory=set)  # owned raw SQL tables (_sql_owned_tables)
-    class_defs: dict = field(default_factory=dict)  # class name -> [(file, ClassDef)]
-    method_class: dict = field(default_factory=dict)  # id(method def) -> its class's name
+    tables: set = field(default_factory=set)  # owned raw SQL tables (_sql_owned_tables_in_tree)
+    class_defs: dict = field(default_factory=dict)  # class name -> [(file, lineno, bases)]
+    method_class: dict = field(default_factory=dict)  # (file, lineno) -> its class's name
     type_aliases: dict = field(default_factory=dict)  # `X = Annotated[T, ...]`: X -> that
     routers: dict = field(default_factory=dict)  # (file, var) -> _PyRouter
     # A router's includes: (parent key or None, prefix, deps), for each place it is mounted.
     mounts: dict = field(default_factory=dict)
-    field_index: dict[str, tuple[bool, list]] | None = None
+    field_required: set[str] = field(default_factory=set)
+    field_all_empty: dict[str, bool] = field(default_factory=dict)
     sql_write_files: set[str] = field(default_factory=set)
     mcp_files: set[str] = field(default_factory=set)
+    mcp_app_files: set[str] = field(default_factory=set)
     middleware_files: set[str] = field(default_factory=set)
     django_files: set[str] = field(default_factory=set)
     drf_settings_files: set[str] = field(default_factory=set)
     secret_refuse_files: set[str] = field(default_factory=set)
     route_files: set[str] = field(default_factory=set)
+    resource_files: set[str] = field(default_factory=set)
+
+    def iter_funcs(self, name: str):
+        for rel, lineno, def_name in self.funcs.get(name, ()):
+            node = self.trees.node(rel, lineno, def_name, False)
+            if node is not None:
+                yield rel, node
+
+    def iter_classes(self, name: str):
+        for rel, lineno, _ in self.class_defs.get(name, ()):
+            node = self.trees.node(rel, lineno, name, True)
+            if node is not None:
+                yield rel, node
 
 
 def scan_py(root: Path) -> list[Finding]:
     """The rule's findings for the FastAPI and Flask apps under root."""
     repo = _py_repo(root)
     repo.models = _py_owned(repo.model_info)
-    repo.tables = _sql_owned_tables({rel: repo.trees[rel] for rel in repo.sql_write_files})
     findings = []
     idor_seen: set[tuple[str, int]] = set()
     states: dict[tuple[str, int], list] = {}  # handler -> [state per mount, route]
@@ -792,15 +862,15 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
         more = {
             name
             for name, found in classes.items()
-            if name not in resources
-            and any(_py_name(b) in resources for _, c in found for b in c.bases)
+            if name not in resources and any(b in resources for _, _, bases in found for b in bases)
         }
         if not more:
             break
         resources |= more
     registrations = []  # (file, call, receiver, class name, path)
     if resources & classes.keys():
-        for rel, tree in sorted(repo.trees.items()):
+        for rel in sorted(repo.resource_files):
+            tree = repo.trees[rel]
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef) and node.name in resources:
                     for deco in node.decorator_list:
@@ -825,8 +895,8 @@ def _py_handlers(repo: _PyRepo) -> list[tuple]:
     out += _py_django_views(repo)
     for d_rel, call, receiver, name, path in registrations:
         key = _py_resource_router(repo, d_rel, receiver)
-        for c_rel, cls in classes.get(name, []):
-            extra = [(c_rel, d) for d in _py_class_decorators(classes, cls, 0)]
+        for c_rel, cls in repo.iter_classes(name):
+            extra = [(c_rel, d) for d in _py_class_decorators(repo, cls, 0)]
             for item in cls.body:
                 if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
                     if item.name.lower() in METHODS_PY:
@@ -858,7 +928,7 @@ def _py_django_views(repo: _PyRepo) -> list[tuple]:
             module = imports.get(_py_name(view.value)) if isinstance(view, ast.Attribute) else None
             if module is None:
                 module = imports.get(_py_name(view), "").rsplit(".", 1)[0] or None
-            found = repo.funcs.get(_py_name(view), [])
+            found = list(repo.iter_funcs(_py_name(view)))
             if module is not None:
                 found = [f for f in found if repo.modules[f[0]].endswith(module)] or found
             repo.routers.setdefault(key, _PyRouter("django", "", []))
@@ -882,7 +952,7 @@ def _py_resource_router(repo: _PyRepo, rel: str, receiver) -> tuple[str, str]:
     return key
 
 
-def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
+def _py_class_decorators(repo: _PyRepo, cls: ast.ClassDef, depth: int) -> list:
     """The view decorators a resource class lists, `decorators = [login_required]` and
     `method_decorators = [...]`, with its bases' (by name, a few deep)."""
     out = []
@@ -894,8 +964,8 @@ def _py_class_decorators(classes: dict, cls: ast.ClassDef, depth: int) -> list:
                     out += list(item.value.elts)
     if depth < MAX_HELPER_DEPTH:
         for base in cls.bases:
-            for _, parent in classes.get(_py_name(base), []):
-                out += _py_class_decorators(classes, parent, depth + 1)
+            for _, parent in repo.iter_classes(_py_name(base)):
+                out += _py_class_decorators(repo, parent, depth + 1)
     return out
 
 
@@ -923,10 +993,19 @@ def _py_repo(
     When `with_lines` is false, files already in `parsed` reuse that tree without
     reading from disk, and `repo.lines` is left empty."""
     root = Path(root).resolve()
-    repo = _PyRepo(lines=_LazyLines(root) if with_lines else {})
+    repo = _PyRepo(
+        trees=_LazyTrees(root, parsed if not with_lines else None),
+        lines=_LazyLines(root) if with_lines else {},
+    )
     includes = []
     candidates: list[str] = []
-    for rel in opengrep.sources(root, {"python"}):
+    if parsed is not None and not with_lines:
+        raw_files = opengrep.discover(root, {"python"})[1]
+        skip = opengrep.excluded(root, [f for f in raw_files if f not in parsed])
+        source_files = [f for f in raw_files if f not in skip]
+    else:
+        source_files = opengrep.sources(root, {"python"})
+    for rel in source_files:
         name = rel.rsplit("/", 1)[-1]
         # A test's app is not what is deployed.
         if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
@@ -959,17 +1038,18 @@ def _py_repo(
             tree = opengrep.parse_python(data)
             if tree is None:
                 continue
-            repo.trees[rel] = tree
+            repo.parsed_files.add(rel)
             repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
             _py_index(repo, rel, tree, includes)
-        parsed_keys = set(repo.trees)
-        repo.sql_write_files &= parsed_keys
-        repo.mcp_files &= parsed_keys
-        repo.middleware_files &= parsed_keys
-        repo.django_files &= parsed_keys
-        repo.drf_settings_files &= parsed_keys
-        repo.secret_refuse_files &= parsed_keys
-        repo.route_files &= parsed_keys
+            if rel in repo.sql_write_files:
+                repo.tables |= _sql_owned_tables_in_tree(tree)
+        repo.sql_write_files.clear()
+        repo.mcp_files &= repo.parsed_files
+        repo.middleware_files &= repo.parsed_files
+        repo.django_files &= repo.parsed_files
+        repo.drf_settings_files &= repo.parsed_files
+        repo.secret_refuse_files &= repo.parsed_files
+        repo.route_files &= repo.parsed_files
     else:
         for rel in candidates:
             if not with_lines and parsed and rel in parsed:
@@ -989,9 +1069,11 @@ def _py_repo(
                 tree = opengrep.parse_python(data)
                 if tree is None:
                     continue
-            repo.trees[rel] = tree
+            repo.parsed_files.add(rel)
             repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
             _py_index(repo, rel, tree, includes)
+            if rel in repo.sql_write_files:
+                repo.tables |= _sql_owned_tables_in_tree(tree)
     for rel, call in includes:
         parent = None
         if isinstance(call.func.value, ast.Name):
@@ -1020,31 +1102,69 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
             for a in node.names:
                 imports[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            repo.funcs.setdefault(node.name, []).append((rel, node))
+            repo.funcs.setdefault(node.name, []).append((rel, node.lineno, node.name))
             for deco in node.decorator_list:
                 if (
                     isinstance(deco, ast.Attribute)
                     and deco.attr in ("before_request", "before_app_request")
                     and isinstance(deco.value, ast.Name)
                 ):
-                    hooks.append((deco.value.id, ast.Name(id=node.name, lineno=node.lineno, col_offset=0)))
+                    hooks.append(
+                        (deco.value.id, ast.Name(id=node.name, lineno=node.lineno, col_offset=0))
+                    )
         elif isinstance(node, ast.ClassDef):
-            repo.class_defs.setdefault(node.name, []).append((rel, node))
+            bases = tuple(
+                _py_name(_unsubscript(b)) for b in node.bases if _py_name(_unsubscript(b))
+            )
+            repo.class_defs.setdefault(node.name, []).append((rel, node.lineno, bases))
+            if any(
+                isinstance(d, ast.Call)
+                and _py_name(d.func) == "route"
+                and isinstance(d.func, ast.Attribute)
+                and d.args
+                for d in node.decorator_list
+            ):
+                repo.resource_files.add(rel)
             for item in node.body:
                 if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-                    repo.method_class[id(item)] = node.name
+                    repo.method_class[(rel, item.lineno)] = node.name
                     if item.name == "__call__":
-                        repo.funcs.setdefault(node.name, []).append((rel, item))
+                        repo.funcs.setdefault(node.name, []).append((rel, item.lineno, item.name))
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    if item.value is None:
+                        repo.field_required.add(item.target.id)
+                    else:
+                        dval = _py_field_default(item.value)
+                        is_empty = isinstance(dval, ast.Constant) and dval.value in ("", None)
+                        repo.field_all_empty[item.target.id] = (
+                            repo.field_all_empty.get(item.target.id, True) and is_empty
+                        )
+                elif isinstance(item, ast.Assign):
+                    dval = _py_field_default(item.value)
+                    is_empty = isinstance(dval, ast.Constant) and dval.value in ("", None)
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            repo.field_all_empty[t.id] = (
+                                repo.field_all_empty.get(t.id, True) and is_empty
+                            )
             info = _py_model(node)
             if info is not None:
                 repo.model_info[node.name] = info
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in MOUNT_CALLS and node.args:
                 includes.append((rel, node))
+            elif (
+                RESOURCE_ADD.match(node.func.attr)
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+            ):
+                repo.resource_files.add(rel)
         elif isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, value = node.targets[0], node.value
             if not isinstance(target, ast.Name):
                 continue
+            if _py_mcp_app(value):
+                repo.mcp_app_files.add(rel)
             ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
             if ctor in ROUTERS:
                 deps = [(rel, d) for d in _py_dep_list(value)]
@@ -1129,7 +1249,7 @@ def _py_factory_routers(repo: _PyRepo, rel: str, func) -> list[tuple[str, str]]:
     if module is None:
         return []
     out = []
-    for f_rel, fn in repo.funcs.get(name, []):
+    for f_rel, fn in repo.iter_funcs(name):
         if not _py_in_module(repo, f_rel, module):
             continue
         for node in ast.walk(fn):
@@ -1279,7 +1399,7 @@ def _py_login_state(repo, rel, fn, deco, path, ctx_deps, d_rel) -> str | None:
     if any(AUTH_WORD.search(n) for n in names) or _py_mentions_auth(fn):
         return None
     # A dependency or hook may check auth in its body under any name.
-    if any(_py_mentions_auth(f) for n in names for _, f in repo.funcs.get(n, [])):
+    if any(_py_mentions_auth(f) for n in names for _, f in repo.iter_funcs(n)):
         return None
     return "open"
 
@@ -1419,8 +1539,9 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
         if not servers
         else [
             rel
-            for rel in sorted(repo.trees)
+            for rel in sorted(repo.parsed_files)
             if rel in repo.mcp_files
+            or rel in repo.mcp_app_files
             or any(t.rsplit(".", 1)[-1] in server_vars for t in repo.imports.get(rel, {}).values())
         ]
     )
@@ -1545,7 +1666,7 @@ def _py_routes_check_auth(repo: _PyRepo, rel: str, routes) -> bool:
         if target is None and len(node.args) > 1:
             target = node.args[1]
         if isinstance(target, ast.Name) and any(
-            f_rel == rel and _py_checks_auth(fn) for f_rel, fn in repo.funcs.get(target.id, [])
+            f_rel == rel and _py_checks_auth(fn) for f_rel, fn in repo.iter_funcs(target.id)
         ):
             return True
     return False
@@ -1574,7 +1695,7 @@ def _py_refusing_middleware(repo: _PyRepo, expr) -> bool:
     AuthenticationMiddleware (IDENTIFY_ONLY, when the repo defines no class of that
     name)."""
     name = _py_name(expr)
-    classes = repo.class_defs.get(name, [])
+    classes = list(repo.iter_classes(name))
     if any(_py_refuses(cls) for _, cls in classes):
         return True
     if name in IDENTIFY_ONLY and not classes:
@@ -1633,7 +1754,7 @@ def _py_handler_fn(repo: _PyRepo, rel: str, expr):
         return _py_table_handler(repo, rel, expr)
     if not isinstance(expr, ast.Name):
         return None
-    for f_rel, fn in repo.funcs.get(expr.id, []):
+    for f_rel, fn in repo.iter_funcs(expr.id):
         if f_rel == rel:
             return f_rel, fn
     imported = _py_imported(repo, rel, expr.id)
@@ -1641,7 +1762,7 @@ def _py_handler_fn(repo: _PyRepo, rel: str, expr):
         return None
     module, name = imported
     return next(
-        ((f, fn) for f, fn in repo.funcs.get(name, []) if _py_in_module(repo, f, module)), None
+        ((f, fn) for f, fn in repo.iter_funcs(name) if _py_in_module(repo, f, module)), None
     )
 
 
@@ -1880,7 +2001,7 @@ def _py_config_value(repo: _PyRepo, rel: str, expr):
         return given
     if call.args:
         return None  # passed by position: which field gets which value is not followed
-    classes = [c for _, c in repo.class_defs.get(_py_name(call.func), [])]
+    classes = [c for _, c in repo.iter_classes(_py_name(call.func))]
     if len(classes) != 1:
         return None
     defaults = _py_top_bindings(classes[0], expr.attr)
@@ -1897,7 +2018,7 @@ def _py_class_named(repo: _PyRepo, rel: str, name: str):
     if imported is None:
         return None
     module, original = imported
-    found = [c for f, c in repo.class_defs.get(original, []) if _py_in_module(repo, f, module)]
+    found = [c for f, c in repo.iter_classes(original) if _py_in_module(repo, f, module)]
     return found[0] if len(found) == 1 else None
 
 
@@ -2029,7 +2150,9 @@ def _py_unset_secret_findings(repo: _PyRepo) -> list[Finding]:
     return findings
 
 
-def _py_unset_gate(repo: _PyRepo, rel: str, fn, node: ast.If, after: list | None = None) -> Finding | None:
+def _py_unset_gate(
+    repo: _PyRepo, rel: str, fn, node: ast.If, after: list | None = None
+) -> Finding | None:
     test, unset_first = node.test, False
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         test, unset_first = test.operand, True
@@ -2185,31 +2308,9 @@ def _py_ships_empty(repo: _PyRepo, rel: str, fn, secret) -> bool:
         )
     if not isinstance(value, ast.Attribute):
         return False
-    if repo.field_index is None:
-        index: dict[str, list] = {}
-        required: set[str] = set()
-        for found in repo.class_defs.values():
-            for _, cls in found:
-                for stmt in cls.body:
-                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                        if stmt.value is None:
-                            required.add(stmt.target.id)
-                        else:
-                            index.setdefault(stmt.target.id, []).append(stmt.value)
-                    elif isinstance(stmt, ast.Assign):
-                        for t in stmt.targets:
-                            if isinstance(t, ast.Name):
-                                index.setdefault(t.id, []).append(stmt.value)
-        repo.field_index = {
-            name: (name in required, index.get(name, [])) for name in required | index.keys()
-        }
-    is_req, defaults = repo.field_index.get(value.attr, (False, []))
-    if is_req:
+    if value.attr in repo.field_required:
         return False
-    defaults = [_py_field_default(d) for d in defaults]
-    return bool(defaults) and all(
-        isinstance(d, ast.Constant) and d.value in ("", None) for d in defaults
-    )
+    return repo.field_all_empty.get(value.attr, False)
 
 
 def _py_required_field(cls: ast.ClassDef, name: str) -> bool:
@@ -2360,9 +2461,17 @@ def _py_django_class_views(repo: _PyRepo) -> list[Finding]:
     classes = repo.class_defs
     default_login = _drf_default_login(repo)
     out = []
-    for _, found in sorted(classes.items()):
-        for rel, cls in found:
-            chain = _py_class_chain(classes, rel, cls)
+    # Group class locators by file so _LazyTrees stays warm instead of thrashing.
+    by_file: dict[str, list[tuple[int, str]]] = {}
+    for cname, found in classes.items():
+        for rel, lineno, _ in found:
+            by_file.setdefault(rel, []).append((lineno, cname))
+    for rel in sorted(by_file):
+        for lineno, cname in sorted(by_file[rel]):
+            cls = repo.trees.node(rel, lineno, cname, True)
+            if cls is None:
+                continue
+            chain = _py_class_chain(repo, rel, cls)
             names = {_py_name(b) for _, c in chain for b in c.bases}
             if not names & DJANGO_SINGLE:
                 continue
@@ -2419,7 +2528,7 @@ def _reads_request_user(fn) -> bool:
     )
 
 
-def _py_class_chain(classes: dict, rel: str, cls: ast.ClassDef) -> list:
+def _py_class_chain(repo: _PyRepo, rel: str, cls: ast.ClassDef) -> list:
     """A class and its repo bases, by name, in lookup order (a few deep)."""
     chain, todo = [(rel, cls)], [(cls, 0)]
     while todo:
@@ -2427,7 +2536,7 @@ def _py_class_chain(classes: dict, rel: str, cls: ast.ClassDef) -> list:
         if depth >= MAX_HELPER_DEPTH:
             continue
         for b in c.bases:
-            for b_rel, parent in classes.get(_py_name(b), []):
+            for b_rel, parent in repo.iter_classes(_py_name(b)):
                 if (b_rel, parent) not in chain:
                     chain.append((b_rel, parent))
                     todo.append((parent, depth + 1))
@@ -2636,7 +2745,9 @@ def _py_callee_lookups(
     its receiver's class (_py_method_candidates)."""
     if not _uses(call, ids):
         return None
-    found = _py_method_candidates(repo, rel, call, caller, repo.funcs.get(_py_name(call.func), []))
+    found = _py_method_candidates(
+        repo, rel, call, caller, list(repo.iter_funcs(_py_name(call.func)))
+    )
     if not found:
         return None
     open_, returned, shape = [], [], {}
@@ -2680,8 +2791,8 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
     `shelf = Shelf(conn)` first), with the classes it inherits from; for a
     typing.Protocol, in any class defining all its methods. With none of these, only
     when one class alone defines a method by that name."""
-    methods = [(r, f) for r, f in found if id(f) in repo.method_class]
-    plain = [(r, f) for r, f in found if id(f) not in repo.method_class]
+    methods = [(r, f) for r, f in found if (r, f.lineno) in repo.method_class]
+    plain = [(r, f) for r, f in found if (r, f.lineno) not in repo.method_class]
     if isinstance(call.func, ast.Name):
         own = [(r, f) for r, f in plain if r == rel]
         if own:
@@ -2721,9 +2832,13 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
     if allowed is not None:
         allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
     if allowed is None:
-        owners = {repo.method_class[id(f)] for _, f in methods}
+        owners = {
+            repo.method_class[(r, f.lineno)]
+            for r, f in methods
+            if (r, f.lineno) in repo.method_class
+        }
         return plain + (methods if len(owners) == 1 else [])
-    return plain + [(r, f) for r, f in methods if repo.method_class[id(f)] in allowed]
+    return plain + [(r, f) for r, f in methods if repo.method_class.get((r, f.lineno)) in allowed]
 
 
 def _py_classes_for(repo: _PyRepo, annotation) -> set | None:
@@ -2735,7 +2850,7 @@ def _py_classes_for(repo: _PyRepo, annotation) -> set | None:
         first = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else None
         annotation = first
     name = _py_name(annotation) if annotation is not None else ""
-    defs = repo.class_defs.get(name, [])
+    defs = list(repo.iter_classes(name))
     if not defs:
         return None
     out = {name}
@@ -2747,8 +2862,8 @@ def _py_classes_for(repo: _PyRepo, annotation) -> set | None:
             for i in cls.body
             if isinstance(i, ast.FunctionDef | ast.AsyncFunctionDef) and not i.name.startswith("_")
         }
-        for other, other_defs in repo.class_defs.items():
-            for _, c in other_defs:
+        for other in repo.class_defs:
+            for _, c in repo.iter_classes(other):
                 has = {
                     i.name for i in c.body if isinstance(i, ast.FunctionDef | ast.AsyncFunctionDef)
                 }
@@ -2769,12 +2884,11 @@ def _py_with_bases(repo: _PyRepo, names: set) -> set:
     """These repo classes and every repo class they inherit from, by name."""
     out, todo = set(names), list(names)
     while todo:
-        for _, cls in repo.class_defs.get(todo.pop(), []):
-            for base in cls.bases:
-                name = _py_name(_unsubscript(base))
-                if name in repo.class_defs and name not in out:
-                    out.add(name)
-                    todo.append(name)
+        for _, _, bases in repo.class_defs.get(todo.pop(), []):
+            for base in bases:
+                if base in repo.class_defs and base not in out:
+                    out.add(base)
+                    todo.append(base)
     return out
 
 
@@ -2798,27 +2912,23 @@ def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bo
     return False
 
 
-def _sql_owned_tables(trees: dict) -> set:
-    """The raw SQL tables a user owns: those whose CREATE TABLE, or an INSERT or UPDATE
-    into them, names an owner column (OWNER_FIELD), as written in a string literal."""
-    owned = set()
-    for tree in trees.values():
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+def _sql_owned_tables_in_tree(tree: ast.AST) -> set[str]:
+    """Raw SQL tables in one AST whose CREATE TABLE, INSERT, or UPDATE names an owner column."""
+    owned: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        text = node.value
+        for m in CREATE_TABLE.finditer(text):
+            end = stores._sql_group(text, m.end() - 1)
+            if end is None:
                 continue
-            text = node.value
-            for m in CREATE_TABLE.finditer(text):
-                end = stores._sql_group(text, m.end() - 1)
-                if end is None:
-                    continue
-                columns = [
-                    c.split()[0] for c in stores._sql_split(text[m.end() : end]) if c.split()
-                ]
-                if any(OWNER_FIELD.match(stores._sql_name(c)) for c in columns):
-                    owned.add(stores._sql_name(m.group(1)))
-            written = stores._sql_write(text)
-            if written is not None and any(OWNER_FIELD.match(c) for c in written[1].values()):
-                owned.add(written[0])
+            columns = [c.split()[0] for c in stores._sql_split(text[m.end() : end]) if c.split()]
+            if any(OWNER_FIELD.match(stores._sql_name(c)) for c in columns):
+                owned.add(stores._sql_name(m.group(1)))
+        written = stores._sql_write(text)
+        if written is not None and any(OWNER_FIELD.match(c) for c in written[1].values()):
+            owned.add(written[0])
     return owned
 
 
@@ -2918,7 +3028,7 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
             continue
         seen.add(name)
         # When several functions share the name, a gate in any of them counts.
-        for f_rel, f in [d for n in names for d in repo.funcs.get(n, [])]:
+        for f_rel, f in [d for n in names for d in repo.iter_funcs(n)]:
             if _py_calls_gate(repo, f_rel, f, 0, set()):
                 return True, None
             gated, inner = _py_follow(repo, _py_param_deps(repo, f_rel, f), depth + 1, seen)
@@ -2942,7 +3052,7 @@ def _py_calls_gate(
     for node in ast.walk(fn):
         if isinstance(node, ast.Call) and _py_name(node.func) not in seen:
             seen.add(_py_name(node.func))
-            for f_rel, f in repo.funcs.get(_py_name(node.func), []):
+            for f_rel, f in repo.iter_funcs(_py_name(node.func)):
                 if _py_calls_gate(repo, f_rel, f, depth + 1, seen, roles_only):
                     return True
     return False
