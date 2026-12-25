@@ -14,7 +14,7 @@ import click
 from rowan2 import __version__, crossfile, diff, models, opengrep
 from rowan2.rules import load_rules
 from rowan2.scan import scan as run_scan
-from rowan2.schema import ScanResult, Severity, to_canonical_json, to_sarif
+from rowan2.schema import Entry, Finding, ScanResult, Severity, to_canonical_json, to_sarif
 
 FAIL_ON = ["low", "medium", "high", "critical"]
 
@@ -53,24 +53,77 @@ SOURCE_WORDS = {
 }
 
 
+def _entry_label(entry: Entry) -> str:
+    if entry.kind == "http":
+        base = " ".join(p for p in ("/".join(entry.methods), entry.path) if p) or "http"
+    else:
+        base = f"{entry.kind}:{entry.tool or entry.kind}"
+    return f"{base} ({entry.field})" if entry.field else base
+
+
+def _group_findings(findings: list[Finding]) -> list[list[Finding]]:
+    """Group findings that share a sink and source kind, preserving first-seen order."""
+    grouped: dict[tuple, list[Finding]] = {}
+    for f in findings:
+        key = (
+            f.rule,
+            f.sink.file,
+            f.sink.line,
+            " ".join(f.sink.snippet.split()),
+            f.source_kind,
+        )
+        grouped.setdefault(key, []).append(f)
+    return list(grouped.values())
+
+
 def _text(result: ScanResult, note: str | None = None) -> str:
     """The report for people: each finding with what is wrong and how to fix it, what
     was read, and a plain verdict last."""
     lines = []
-    for f in result.findings:
-        where = f"{f.sink.file}:{f.sink.line}"
-        source = SOURCE_WORDS.get(f.source_kind.value, f.source_kind.value) if f.source_kind else ""
-        head = f"{f.severity.value.upper():8}  {where}  {f.rule}"
+    groups = _group_findings(result.findings)
+    reps = [max(group, key=lambda f: f.severity.rank) for group in groups]
+    for group, rep in zip(groups, reps, strict=True):
+        where = f"{rep.sink.file}:{rep.sink.line}"
+        source = (
+            SOURCE_WORDS.get(rep.source_kind.value, rep.source_kind.value)
+            if rep.source_kind
+            else ""
+        )
+        head = f"{rep.severity.value.upper():8}  {where}  {rep.rule}"
         lines.append(f"{head}, from {source}" if source else head)
         lines.extend(
-            textwrap.wrap(_one_line(f.message), 86, initial_indent="  ", subsequent_indent="  ")
+            textwrap.wrap(_one_line(rep.message), 86, initial_indent="  ", subsequent_indent="  ")
         )
-        if f.in_unshipped_code:
+        if len(group) > 1:
+            labels: list[str] = []
+            seen: set[str] = set()
+            for f in group:
+                items = (
+                    [_entry_label(e) for e in f.entries]
+                    if f.entries
+                    else [f"{f.flow[0].file}:{f.flow[0].line}"]
+                )
+                for label in items:
+                    if label not in seen:
+                        seen.add(label)
+                        labels.append(label)
+            shown = labels[:8]
+            if len(labels) > 8:
+                shown.append(f"and {len(labels) - 8} more")
+            lines.extend(
+                textwrap.wrap(
+                    f"Reached from {len(group)} paths: {', '.join(shown)}",
+                    86,
+                    initial_indent="  ",
+                    subsequent_indent="    ",
+                )
+            )
+        if rep.in_unshipped_code and all(f.in_unshipped_code for f in group):
             lines.append(
                 "  Rated low at most: the flow is only test, example, script or docs code."
             )
-        if f.assumptions:
-            n = len(f.assumptions)
+        if rep.assumptions:
+            n = len(rep.assumptions)
             lines.append(
                 f"  Rowan assumed {n} thing{'s' if n > 1 else ''} here; the JSON report lists them."
             )
@@ -109,13 +162,21 @@ def _text(result: ScanResult, note: str | None = None) -> str:
         lines.append(note)
     lines.append("")
     if result.findings:
-        n = len(result.findings)
+        n = len(groups)
         counts = {}
-        for f in result.findings:
-            counts[f.severity.value] = counts.get(f.severity.value, 0) + 1
+        for rep in reps:
+            counts[rep.severity.value] = counts.get(rep.severity.value, 0) + 1
         order = [s.value for s in sorted(Severity, key=lambda s: s.rank, reverse=True)]
         by = ", ".join(f"{counts[s]} {s}" for s in order if s in counts)
-        lines.append(f"{n} problem{'s' if n > 1 else ''} found ({by}). Each is a lead to check.")
+        if len(groups) == len(result.findings):
+            lines.append(
+                f"{n} problem{'s' if n > 1 else ''} found ({by}). Each is a lead to check."
+            )
+        else:
+            lines.append(
+                f"{n} problem{'s' if n > 1 else ''} found ({by}; {len(result.findings)} paths total)."
+                " Each is a lead to check."
+            )
     else:
         lines.append("No problems found. That is not proof the code is safe: see Coverage.")
     return "\n".join(lines) + "\n"

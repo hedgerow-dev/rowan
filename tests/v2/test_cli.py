@@ -350,3 +350,156 @@ def test_no_crossfile_and_file_timeout_options(tmp_path, monkeypatch):
         assert opengrep._FILE_TIMEOUT == 15
     finally:
         opengrep.set_file_timeout(0)
+
+
+def _make_finding(
+    sink_file: str,
+    sink_line: int,
+    rule: str,
+    severity,
+    src_file: str,
+    src_line: int,
+    entries=(),
+    snippet: str = "os.system(cmd)",
+):
+    from rowan2.schema import Entry, EvidenceTier, Finding, FlowStep, SourceKind, StepKind
+
+    return Finding(
+        id=f"id-{src_file}-{src_line}-{sink_line}",
+        rule=rule,
+        cwe="CWE-78",
+        source_kind=SourceKind.http_input,
+        base_severity=severity,
+        severity=severity,
+        evidence_tier=EvidenceTier.taint_flow,
+        message="Command injection via shell call.",
+        flow=[
+            FlowStep(file=src_file, line=src_line, snippet="cmd", kind=StepKind.source),
+            FlowStep(file=sink_file, line=sink_line, snippet=snippet, kind=StepKind.sink),
+        ],
+        entries=[Entry(kind="http", framework="flask", **e) for e in entries],
+    )
+
+
+def test_text_groups_shared_sink_across_routes_and_preserves_json():
+    from rowan2 import cli
+    from rowan2.schema import ScanResult, Severity, hash_inputs
+
+    f1 = _make_finding(
+        "app.py",
+        20,
+        "py-command-injection.http_input",
+        Severity.high,
+        "routes.py",
+        5,
+        entries=[{"methods": ["POST"], "path": "/a", "field": "cmd"}],
+    )
+    f2 = _make_finding(
+        "app.py",
+        20,
+        "py-command-injection.http_input",
+        Severity.high,
+        "routes.py",
+        12,
+        entries=[{"methods": ["POST"], "path": "/b", "field": "cmd"}],
+    )
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={},
+        findings=[f1, f2],
+    )
+    text = cli._text(result)
+    assert text.count("app.py:20") == 1
+    assert "Reached from 2 paths: POST /a (cmd), POST /b (cmd)" in text
+    assert text.rstrip().endswith(
+        "1 problem found (1 high; 2 paths total). Each is a lead to check."
+    )
+    rendered_json = json.loads(cli._render(result, "json"))
+    assert len(rendered_json["findings"]) == 2
+
+
+def test_text_truncates_routes_past_8_and_handles_no_entries():
+    from rowan2 import cli
+    from rowan2.schema import ScanResult, Severity, hash_inputs
+
+    grouped = [
+        _make_finding(
+            "app.py",
+            30,
+            "py-command-injection.http_input",
+            Severity.critical,
+            "routes.py",
+            i + 1,
+            entries=[{"methods": ["GET"], "path": f"/r{i}", "field": "x"}],
+        )
+        for i in range(10)
+    ]
+    no_entry = [
+        _make_finding("util.py", 9, "py-command-injection.http_input", Severity.high, "a.py", 1),
+        _make_finding("util.py", 9, "py-command-injection.http_input", Severity.high, "b.py", 2),
+    ]
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={},
+        findings=[*grouped, *no_entry],
+    )
+    text = cli._text(result)
+    assert "Reached from 10 paths:" in text
+    assert "GET /r7 (x)" in text
+    assert "GET /r8 (x)" not in text
+    assert "and 2 more" in text
+    assert "Reached from 2 paths: a.py:1, b.py:2" in text
+    assert "2 problems found (1 critical, 1 high; 12 paths total)." in text
+
+
+def test_entry_label_handles_empty_methods_and_mcp_agent():
+    from rowan2 import cli
+    from rowan2.schema import Entry
+
+    assert cli._entry_label(Entry(kind="http", framework="flask", methods=[], path=None)) == "http"
+    assert (
+        cli._entry_label(Entry(kind="http", framework="flask", methods=[], path="/x", field="a"))
+        == "/x (a)"
+    )
+    assert cli._entry_label(Entry(kind="mcp", framework="fastmcp", tool=None)) == "mcp:mcp"
+    assert (
+        cli._entry_label(Entry(kind="agent", framework="pydantic_ai", tool="run", field="cmd"))
+        == "agent:run (cmd)"
+    )
+
+
+def test_text_mixed_severity_and_unshipped_group():
+    from rowan2 import cli
+    from rowan2.schema import ScanResult, Severity, hash_inputs
+
+    f_test = _make_finding(
+        "app.py",
+        10,
+        "py-command-injection.http_input",
+        Severity.low,
+        "tests/t.py",
+        1,
+    )
+    f_ship = _make_finding(
+        "app.py",
+        10,
+        "py-command-injection.http_input",
+        Severity.high,
+        "routes.py",
+        2,
+    )
+    result = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={},
+        findings=[f_test, f_ship],
+    )
+    text = cli._text(result)
+    assert "HIGH      app.py:10" in text
+    assert "only test, example, script or docs code" not in text
+    assert "1 problem found (1 high; 2 paths total)." in text

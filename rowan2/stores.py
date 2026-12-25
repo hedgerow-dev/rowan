@@ -123,6 +123,9 @@ class Key:
     kind: str
     scope: str | None  # None: not known; "?Name": a class known by bare name only
     names: frozenset[str] | None  # None: not known
+    # Each qualified model maps to one table per scan, so leaving table out of
+    # equality keeps existing Key comparisons and hashing unchanged.
+    table: str | None = field(default=None, compare=False)
 
     def __str__(self) -> str:
         names = "|".join(sorted(self.names)) if self.names is not None else "?"
@@ -133,7 +136,17 @@ def match(write: Key, read: Key) -> str | None:
     """ "exact" when the keys are the same store, "guess" when they may be (one side's
     scope or names are not known), None when they are different stores."""
     if write.kind != read.kind:
-        return None
+        if {write.kind, read.kind} != {"orm", "sql"}:
+            return None
+        orm_key, sql_key = (write, read) if write.kind == "orm" else (read, write)
+        if not orm_key.table or not sql_key.scope or orm_key.table != sql_key.scope:
+            return None
+        guess = orm_key.scope is None or orm_key.scope.startswith("?")
+        if orm_key.names is None or sql_key.names is None:
+            guess = True
+        elif not ({n.lower() for n in orm_key.names} & {n.lower() for n in sql_key.names}):
+            return None
+        return "guess" if guess else "exact"
     guess = False
     if write.scope is None or read.scope is None:
         guess = True
@@ -846,15 +859,55 @@ class _Indexer:
 
     # -- orm ------------------------------------------------------------------
 
+    @staticmethod
+    def _meta_db_table(mod: _Module, node: ast.ClassDef) -> str | None:
+        for stmt in node.body:
+            if not (isinstance(stmt, ast.ClassDef) and stmt.name == "Meta"):
+                continue
+            for inner in stmt.body:
+                if isinstance(inner, ast.Assign) and len(inner.targets) == 1:
+                    itarget, ivalue = inner.targets[0], inner.value
+                elif isinstance(inner, ast.AnnAssign) and inner.value is not None:
+                    itarget, ivalue = inner.target, inner.value
+                else:
+                    continue
+                if isinstance(itarget, ast.Name) and itarget.id == "db_table":
+                    if (raw := mod.string(ivalue)) is not None:
+                        return _sql_name(raw)
+        return None
+
+    def _is_sqlmodel(
+        self, declared: dict, sqlmodel_direct: set[str], qn: str, seen: frozenset = frozenset()
+    ) -> bool:
+        if qn in sqlmodel_direct:
+            return True
+        _, bases = declared.get(qn, (set(), []))
+        for base in bases:
+            if base == "SQLModel" or base.endswith(".SQLModel"):
+                return True
+            found = self._class_name(base, declared)
+            if found and found not in seen:
+                if self._is_sqlmodel(declared, sqlmodel_direct, found, seen | {qn}):
+                    return True
+        return False
+
     def _orm(self, store: Store) -> None:
         field_res = [re.compile(r) for r in store.shapes["fields"]]
         declared: dict[str, tuple[set[str], list[str]]] = {}  # class -> (fields, bases)
+        declared_tables: dict[str, str | None] = {}
+        annotated_fields: dict[str, set[str]] = {}
+        sqlmodel_direct: set[str] = set()
+        table_kw_classes: set[str] = set()
         for mod in self.repo.mods.values():
             for node in mod.tree.body:
                 if not isinstance(node, ast.ClassDef):
                     continue
-                names = set()
+                names: set[str] = set()
+                ann_names: set[str] = set()
+                table: str | None = None
                 for stmt in node.body:
+                    if isinstance(stmt, ast.ClassDef) and stmt.name == "Meta":
+                        continue
                     target, value, ann = None, None, None
                     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                         target, value = stmt.targets[0], stmt.value
@@ -862,22 +915,80 @@ class _Indexer:
                         target, value, ann = stmt.target, stmt.value, stmt.annotation
                     if not isinstance(target, ast.Name):
                         continue
+                    if target.id == "__tablename__" and value is not None:
+                        if (raw := mod.string(value)) is not None:
+                            table = _sql_name(raw)
+                        continue
                     callee = _dotted(value.func) if isinstance(value, ast.Call) else None
                     head = _dotted(ann.value if isinstance(ann, ast.Subscript) else ann)
                     if any(r.match(c) for r in field_res for c in (callee, head) if c):
                         names.add(target.id)
+                    if ann is not None and not target.id.startswith("_"):
+                        ann_names.add(target.id)
+                if table is None:
+                    table = self._meta_db_table(mod, node)
                 bases = [q for b in node.bases if (q := self.repo.qualify(mod, b))]
-                declared[f"{mod.name}.{node.name}"] = (names, bases)
+                qn = f"{mod.name}.{node.name}"
+                if any(b == "SQLModel" or b.endswith(".SQLModel") for b in bases):
+                    sqlmodel_direct.add(qn)
+                if any(
+                    kw.arg == "table"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is True
+                    for kw in node.keywords
+                ):
+                    table_kw_classes.add(qn)
+                declared[qn] = (names, bases)
+                declared_tables[qn] = table
+                annotated_fields[qn] = ann_names
+
+        for qn in table_kw_classes if store.id == "sqlalchemy-model" else ():
+            if not self._is_sqlmodel(declared, sqlmodel_direct, qn):
+                continue
+            if declared_tables[qn] is None:
+                declared_tables[qn] = _sql_name(qn.rsplit(".", 1)[-1])
+            # Include annotated fields from this class and any SQLModel base classes.
+            stack = [qn]
+            seen: set[str] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                declared[qn][0].update(annotated_fields.get(cur, ()))
+                for base in declared.get(cur, (set(), []))[1]:
+                    found = self._class_name(base, declared)
+                    if found and self._is_sqlmodel(declared, sqlmodel_direct, found):
+                        stack.append(found)
 
         models = {qn: f for qn in declared if (f := self._fields(declared, qn))}
         if not models:
             return
+        tables = {
+            qn: t for qn in models if (t := self._table(declared, declared_tables, qn)) is not None
+        }
         bare: dict[str, list[str]] = {}
         for qn in models:
             bare.setdefault(qn.rsplit(".", 1)[-1], []).append(qn)
         for mod in self.repo.mods.values():
             for func, _ in _functions(mod.tree):
-                _OrmFunction(self, mod, func, store, models, bare).run()
+                _OrmFunction(self, mod, func, store, models, bare, tables).run()
+
+    def _table(
+        self, declared: dict, declared_tables: dict, qn: str, seen: frozenset = frozenset()
+    ) -> str | None:
+        """A model class's declared SQL table name, or a repo base class's if inherited."""
+        table = declared_tables.get(qn)
+        if table is not None:
+            return table
+        _, bases = declared.get(qn, (set(), []))
+        for base in bases:
+            found = self._class_name(base, declared)
+            if found and found not in seen:
+                inherited = self._table(declared, declared_tables, found, seen | {qn})
+                if inherited is not None:
+                    return inherited
+        return None
 
     def _fields(self, declared: dict, qn: str, seen: frozenset = frozenset()) -> set[str]:
         """A model class's fields, its bases' included. A method, not a closure: a
@@ -2005,9 +2116,19 @@ _SAME_ITEMS = frozenset({"reversed", "sorted", "list", "tuple", "iter"})
 class _OrmFunction:
     """Model instances, field reads and field writes inside one function."""
 
-    def __init__(self, ix: _Indexer, mod: _Module, func, store: Store, models, bare):
+    def __init__(
+        self,
+        ix: _Indexer,
+        mod: _Module,
+        func,
+        store: Store,
+        models,
+        bare,
+        tables: dict[str, str] | None = None,
+    ):
         self.ix, self.mod, self.func, self.store = ix, mod, func, store
         self.models, self.bare = models, bare
+        self.tables = tables or {}
         self.managers = set(store.shapes["managers"])
         self.queries = set(store.shapes["queries"])
         self.writes = set(store.shapes["writes"])
@@ -2141,7 +2262,12 @@ class _OrmFunction:
         return self.models.get(model, set())
 
     def key(self, model: str, name: str) -> Key:
-        return Key("orm", model, frozenset({name}))
+        if model.startswith("?"):
+            candidates = {self.tables.get(q) for q in self.bare.get(model[1:], [])}
+            table = next(iter(candidates)) if len(candidates) == 1 else None
+        else:
+            table = self.tables.get(model)
+        return Key("orm", model, frozenset({name}), table=table)
 
 
 def index(

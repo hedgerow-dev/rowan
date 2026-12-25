@@ -795,3 +795,225 @@ def test_sql_in_a_local_name_and_a_cursor_statement_are_followed(tmp_path):
     body = stores.Key("sql", "notes", frozenset({"body"}))
     assert [(w.line, w.key) for w in writes] == [(3, body)]
     assert [(r.line, r.key, r.shape) for r in reads] == [(8, body, "item")]
+
+
+def test_orm_and_raw_sql_pair_by_declared_table_name(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/models.py": (
+                "from sqlalchemy import Column, String\n"
+                "from sqlalchemy.orm import DeclarativeBase\n"
+                "from django.db import models\n"
+                "from sqlmodel import SQLModel, Field\n\n"
+                "class Base(DeclarativeBase):\n    pass\n\n"
+                "class Job(Base):\n"
+                "    __tablename__ = 'jobs'\n"
+                "    command = Column(String)\n\n"
+                "class BaseJob(Base):\n"
+                "    __tablename__ = 'inherited_jobs'\n"
+                "    command = Column(String)\n\n"
+                "class ChildJob(BaseJob):\n    pass\n\n"
+                "class Audit(models.Model):\n"
+                "    command = models.TextField()\n"
+                "    class Meta:\n"
+                "        db_table = 'audits'\n\n"
+                "class Task(SQLModel, table=True):\n"
+                "    command: str = Field(default='')\n\n"
+                "class Untabled(Base):\n"
+                "    command = Column(String)\n"
+            ),
+            "app/api.py": (
+                "from app.models import Audit, ChildJob, Job, Task, Untabled\n\n"
+                "def create(session, cmd):\n"
+                "    session.add(Job(command=cmd))\n"
+                "    session.add(ChildJob(command=cmd))\n"
+                "    Audit(command=cmd).save()\n"
+                "    session.add(Task(command=cmd))\n"
+                "    session.add(Untabled(command=cmd))\n\n"
+                "def raw_write(conn, cmd):\n"
+                "    conn.execute('INSERT INTO jobs (command) VALUES (?)', (cmd,))\n"
+            ),
+            "app/worker.py": (
+                "from app.models import Job\n\n"
+                "def run_raw(conn):\n"
+                "    r1 = conn.execute('SELECT command FROM jobs').fetchone()\n"
+                "    r2 = conn.execute('SELECT * FROM jobs').fetchone()\n"
+                "    r3 = conn.execute('SELECT command FROM inherited_jobs').fetchone()\n"
+                "    r4 = conn.execute('SELECT command FROM audits').fetchone()\n"
+                "    r5 = conn.execute('SELECT command FROM task').fetchone()\n"
+                "    r6 = conn.execute('SELECT command FROM other').fetchone()\n"
+                "    r7 = conn.execute('SELECT other FROM jobs').fetchone()\n"
+                "    return r1['command'], dict(r2), r3['command'], r4['command'], r5['command'], r6['command'], r7['other']\n\n"
+                "def run_orm(session):\n"
+                "    return session.query(Job).first().command\n"
+            ),
+        },
+    )
+    orm_w = {w.key.scope: w.key for w in writes if w.key.kind == "orm"}
+    sql_w = next(w.key for w in writes if w.key.kind == "sql")
+    sql_r = [r.key for r in reads if r.key.kind == "sql"]
+    sql_by_col = {(k.scope, k.names): k for k in sql_r}
+    sql_whole = next(
+        k
+        for k in sql_r
+        if k.scope == "jobs"
+        and k.names == frozenset({"command"})
+        and any(r.shape == "name" and r.key == k for r in reads)
+    )
+    orm_r = next(r.key for r in reads if r.key.kind == "orm")
+
+    assert (
+        stores.match(orm_w["app.models.Job"], sql_by_col[("jobs", frozenset({"command"}))])
+        == "exact"
+    )
+    assert stores.match(orm_w["app.models.Job"], sql_whole) == "exact"
+    assert (
+        stores.match(
+            orm_w["app.models.ChildJob"], sql_by_col[("inherited_jobs", frozenset({"command"}))]
+        )
+        == "exact"
+    )
+    assert (
+        stores.match(orm_w["app.models.Audit"], sql_by_col[("audits", frozenset({"command"}))])
+        == "exact"
+    )
+    assert (
+        stores.match(orm_w["app.models.Task"], sql_by_col[("task", frozenset({"command"}))])
+        == "exact"
+    )
+    assert stores.match(sql_w, orm_r) == "exact"
+
+    # Negative cases: mismatched table, mismatched column, or undeclared table
+    assert (
+        stores.match(orm_w["app.models.Job"], sql_by_col[("other", frozenset({"command"}))]) is None
+    )
+    assert stores.match(orm_w["app.models.Job"], sql_by_col[("jobs", frozenset({"other"}))]) is None
+    assert (
+        stores.match(orm_w["app.models.Untabled"], sql_by_col[("jobs", frozenset({"command"}))])
+        is None
+    )
+    # SELECT * with no raw SQL write on that table has names=None -> guess
+    assert stores.match(orm_w["app.models.Audit"], stores.Key("sql", "audits", None)) == "guess"
+
+
+def test_orm_sql_bare_model_name_is_guess_and_ambiguous_table_is_none(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "a/models.py": (
+                "from sqlalchemy import Column, String\n"
+                "from sqlalchemy.orm import DeclarativeBase\n"
+                "class Base(DeclarativeBase):\n    pass\n"
+                "class Item(Base):\n"
+                "    __tablename__ = 'items_a'\n"
+                "    command = Column(String)\n"
+            ),
+            "b/models.py": (
+                "from sqlalchemy import Column, String\n"
+                "from sqlalchemy.orm import DeclarativeBase\n"
+                "class Base(DeclarativeBase):\n    pass\n"
+                "class Item(Base):\n"
+                "    __tablename__ = 'items_b'\n"
+                "    command = Column(String)\n"
+            ),
+            "a/api.py": (
+                "from a.models import *\n"
+                "def save(session, cmd):\n"
+                "    session.add(Item(command=cmd))\n"
+            ),
+            "worker.py": (
+                "def read(conn):\n"
+                "    row = conn.execute('SELECT command FROM items_a').fetchone()\n"
+                "    return row['command']\n"
+            ),
+        },
+    )
+    orm_w = next(w.key for w in writes if w.key.kind == "orm")
+    sql_r = next(r.key for r in reads if r.key.kind == "sql")
+    assert orm_w.scope == "?Item"
+    assert stores.match(orm_w, sql_r) is None
+    # Unambiguous bare name resolves its table and matches as guess.
+    bare_single = stores.Key("orm", "?Job", frozenset({"command"}), table="jobs")
+    assert stores.match(bare_single, stores.Key("sql", "jobs", frozenset({"command"}))) == "guess"
+    # None scope must also downgrade to guess, never exact.
+    assert (
+        stores.match(
+            stores.Key("orm", None, frozenset({"command"}), table="jobs"),
+            stores.Key("sql", "jobs", frozenset({"command"})),
+        )
+        == "guess"
+    )
+
+
+def test_sqlmodel_table_requires_sqlmodel_base_and_inherits_annotations(tmp_path):
+    writes, reads = _index(
+        tmp_path,
+        {
+            "app/models.py": (
+                "from sqlmodel import SQLModel, Field\n\n"
+                "class NotSqlModel:\n    pass\n\n"
+                "class FakeTable(NotSqlModel, table=True):\n"
+                "    command: str\n\n"
+                "class JobBase(SQLModel):\n"
+                "    command: str = Field(default='')\n\n"
+                "class Job(JobBase, table=True):\n"
+                "    id: int = 0\n"
+            ),
+            "app/api.py": (
+                "from app.models import FakeTable, Job\n\n"
+                "def save(session, cmd):\n"
+                "    FakeTable(command=cmd)\n"
+                "    session.add(Job(command=cmd))\n"
+            ),
+            "app/worker.py": (
+                "def read(conn):\n"
+                "    r1 = conn.execute('SELECT command FROM job').fetchone()\n"
+                "    r2 = conn.execute('SELECT command FROM faketable').fetchone()\n"
+                "    return r1['command'], r2['command']\n"
+            ),
+        },
+    )
+    orm_w = [w.key for w in writes if w.key.kind == "orm"]
+    assert [(k.scope, k.table) for k in orm_w] == [("app.models.Job", "job")]
+    sql_r = {r.key.scope: r.key for r in reads if r.key.kind == "sql"}
+    assert stores.match(orm_w[0], sql_r["job"]) == "exact"
+    assert stores.match(orm_w[0], sql_r["faketable"]) is None
+
+
+@needs_engines
+def test_scan_pairs_orm_write_with_raw_sql_read_and_skips_mismatched_table(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "models.py").write_text(
+        "from sqlalchemy import Column, String\n"
+        "from sqlalchemy.orm import DeclarativeBase\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n"
+        "class Job(Base):\n"
+        "    __tablename__ = 'jobs'\n"
+        "    command = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "api.py").write_text(
+        "from flask import Flask, request\n"
+        "from app.models import Job\n\n"
+        "app = Flask(__name__)\n\n"
+        "@app.post('/jobs')\n"
+        "def create(session):\n"
+        "    session.add(Job(command=request.form['cmd']))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "worker.py").write_text(
+        "import os\n\n"
+        "def run(conn):\n"
+        "    row = conn.execute('SELECT command FROM jobs').fetchone()\n"
+        "    os.system(row['command'])\n\n"
+        "def run_other(conn):\n"
+        "    row = conn.execute('SELECT command FROM other_jobs').fetchone()\n"
+        "    os.system(row['command'])\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules())
+    assert [
+        (f.rule, f.sink.file, f.sink.line, f.severity, f.assumptions) for f in result.findings
+    ] == [("py-command-injection.store", "app/worker.py", 5, Severity.critical, [])]
