@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Performance: `py-predictable-secret` prefilter and second-order store write pre-check**.
+  Rewrote `secret-from-local-helper` in `py-predictable-secret.yaml` so weak
+  `random`, `uuid`, and `hashlib` calls appear directly inside the `return`
+  pattern, allowing Opengrep to skip unrelated files instead of backtracking
+  across every function. Added a zero-sanitizer write pre-check in
+  `crossfile._second_order` (using `BugClass.model_construct` and falling back
+  cleanly whenever `prewalk.bounded` is non-empty) so clean stores skip the
+  read-side walk while preserving per-class sanitizers and TS-to-Python flows.
+  On cold `kicad-mcp-pro 4.20.1`, in-file scanning dropped from `139.31s` to
+  `10.13s`, `crossfile.analyze` from `474.59s` to `216.00s`, and total wall time
+  from `715.10s` to `325.20s` with identical findings.
+
 - **Wave 12 P3 authz and Python web framework sources (`#45`, `#81`)**.
   Added `py-collection-without-owner-filter` (`CWE-862`) in `rowan2/authz.py`
   for login-only routes returning rows of owned models without a caller-derived
