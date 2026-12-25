@@ -15,6 +15,7 @@ Hayward's "not fully read" results are coverage, not findings.
 import hashlib
 import os
 import re
+import time
 from pathlib import Path
 
 import hayward
@@ -178,6 +179,16 @@ _BOUND_REASONS = frozenset(
     }
 )
 _MEMBER_KEYS = ("zip_member", "tar_member", "7z_member")
+_NON_MODEL_ARCHIVE_MEMBER_EXTS = frozenset(
+    {
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+        ".css", ".scss", ".html", ".htm", ".xml", ".svg",
+        ".md", ".txt", ".rst", ".json", ".yaml", ".yml",
+        ".toml", ".ini", ".cfg", ".sh", ".bash",
+        ".go", ".rs", ".java", ".kt", ".c", ".h", ".cpp",
+        ".rb", ".php", ".sql", ".tf", ".tfvars", ".lock",
+    }
+)
 _SSTI_HIT = re.compile(r"construct \('(.+?)'\) inside")
 _MAX_SNIPPET = 200
 
@@ -228,17 +239,38 @@ def _root_and_files(path: Path) -> tuple[Path, list[str]]:
     return target, discover_models(target)
 
 
-def scan_models(path: Path) -> tuple[list[Finding], LanguageCoverage]:
+def _is_non_model_archive_pickle(raw: hayward.Finding) -> bool:
+    if not raw.rule_id.startswith("MFV-PICKLE-"):
+        return False
+    for key in _MEMBER_KEYS:
+        member = raw.metadata.get(key)
+        if isinstance(member, str) and Path(member).suffix.lower() in _NON_MODEL_ARCHIVE_MEMBER_EXTS:
+            return True
+    return False
+
+
+def scan_models(path: Path, *, deadline: float | None = None) -> tuple[list[Finding], LanguageCoverage]:
     """Scan one model file, or every model file under a directory."""
-    return _scan(*_root_and_files(path))
+    return _scan(*_root_and_files(path), deadline=deadline)
 
 
-def _scan(root: Path, files: list[str]) -> tuple[list[Finding], LanguageCoverage]:
+def _scan(
+    root: Path,
+    files: list[str],
+    *,
+    deadline: float | None = None,
+) -> tuple[list[Finding], LanguageCoverage]:
     scanner = hayward.ModelFileScanner()
     findings: list[Finding] = []
     failed: dict[str, bool] = {}  # path -> a bound was hit
-    for rel in files:
+    for idx, rel in enumerate(files):
+        if deadline is not None and time.monotonic() >= deadline:
+            for remaining_rel in files[idx:]:
+                failed[remaining_rel] = True
+            break
         for raw in scanner.scan_file(root / rel):
+            if _is_non_model_archive_pickle(raw):
+                continue
             gap = _gap(raw)
             if gap is None:
                 findings.append(_finding(raw, rel))
