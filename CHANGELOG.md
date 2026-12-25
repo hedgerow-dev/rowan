@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Wave 14: JS/TS packaging discovery, tainted executables (`CWE-78`), and curated CLI argument injection (`CWE-88`)**.
+  Added `opengrep.root_skip_dirs()` (shared by `discover()`, `sources()`,
+  `deps.discover()`, and `models.discover_models()`) so top-level `build/` and
+  `dist/` are scanned when no source tree exists outside them (unpacked npm
+  tarballs, including packages with `package.json` entrypoints beside a `bin/`
+  or root shim, ignoring `--exclude` and `exports.types`). Stripped standalone
+  trailing inline `sourceMappingURL=data:` comment lines in `_minified()`
+  without dropping surrounding code or adding blank lines, and warned in
+  `rowan scan` when non-bound JS/TS failures exceed parsed files. Added
+  tainted-executable sinks (`spawn`, `spawnSync`, `execFile`, `execFileSync`,
+  promisified `execFile`, `subprocess.*` list/tuple/`executable=`,
+  `asyncio.create_subprocess_exec`, `os.exec*`, `os.spawn*`) to
+  `ts-command-injection` and `py-command-injection`. Added curated
+  `ts-arg-injection` and `py-arg-injection` (`CWE-88`) classes for `git`,
+  `kubectl`, `curl`, `ssh`, `scp`, `tar`, `rsync`, `find`, and `openssl` with
+  non-dash-prefix sanitizers (excluding backslash escapes and signed numeric
+  casts), leading-dash guards in `rowan2/guards.py` (requiring `ctx.direct` in
+  Python and uncollapsed values in TS/JS), and sound Python AST positional
+  `"--"` terminator checking.
+
 - **Performance: `py-predictable-secret` prefilter and second-order store write pre-check**.
   Rewrote `secret-from-local-helper` in `py-predictable-secret.yaml` so weak
   `random`, `uuid`, and `hashlib` calls appear directly inside the `return`

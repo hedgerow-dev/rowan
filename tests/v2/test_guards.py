@@ -2523,3 +2523,242 @@ def test_go_explain_near_misses_survives_helper_call_check(tmp_path):
     )
     misses = explain_near_misses(tmp_path, finding)
     assert any(m["kind"] == "unanchored-regex" and m["line"] == 19 for m in misses), misses
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "cwe", "should_suppress"),
+    [
+        (
+            "py_startswith_dash_raise",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_lstrip_startswith_dash_raise",
+            "def f(arg):\n"
+            '    if arg.lstrip().startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_not_startswith_dash_sink",
+            "def f(arg):\n"
+            '    if not arg.startswith("-"):\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_index_zero_eq_dash_return",
+            "def f(arg):\n"
+            '    if arg[0] == "-":\n'
+            "        return None\n"
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_index_zero_ne_dash_sink",
+            "def f(arg):\n"
+            '    if arg[0] != "-":\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_slice_one_eq_dash_return",
+            "def f(arg):\n"
+            '    if arg[:1] == "-":\n'
+            "        return None\n"
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_double_dash_not_safe",
+            "def f(arg):\n"
+            '    if arg.startswith("--"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            False,
+        ),
+        (
+            "py_wrong_polarity_not_safe",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "py_cwe78_not_suppressed_by_dash_check",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-78",
+            False,
+        ),
+        (
+            "py_dash_fstring_not_suppressed",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", f"-{arg}"])\n',
+            "CWE-88",
+            False,
+        ),
+    ],
+)
+def test_py_cwe88_leading_dash_guard(tmp_path, name, body, cwe, should_suppress):
+    rel = f"{name}.py"
+    (tmp_path / rel).write_text(body, encoding="utf-8")
+    sink_line = next(i for i, line in enumerate(body.splitlines(), 1) if "run(" in line)
+    sink_snip = 'f"-{arg}"' if "fstring" in name else "arg"
+    finding = Finding(
+        rule=("py-arg-injection" if cwe == "CWE-88" else "py-command-injection") + ".http_input",
+        cwe=cwe,
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file=rel, line=1, snippet="arg", kind=StepKind.source),
+            FlowStep(file=rel, line=sink_line, snippet=sink_snip, kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    if should_suppress:
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
+def test_py_cwe88_reassigned_terminator_var_not_suppressed(tmp_path):
+    body = (
+        "import subprocess\n"
+        "def f(ref, a):\n"
+        '    cmd = ["git", "log", "--", a]\n'
+        '    cmd = ["git", "log", ref]\n'
+        "    return subprocess.run(cmd)\n"
+    )
+    (tmp_path / "reassign.py").write_text(body, encoding="utf-8")
+    finding = Finding(
+        rule="py-arg-injection.http_input",
+        cwe="CWE-88",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="reassign.py", line=2, snippet="ref", kind=StepKind.source),
+            FlowStep(file="reassign.py", line=5, snippet="cmd", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    assert kept == [finding] and suppressed == []
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "cwe", "should_suppress"),
+    [
+        (
+            "ts_startswith_dash_throw",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "ts_not_startswith_dash_sink",
+            "function f(arg: string) {\n"
+            '  if (!arg.startsWith("-")) {\n'
+            '    return execFileSync("git", ["log", arg]);\n'
+            "  }\n"
+            "  return '';\n"
+            "}\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "ts_double_dash_not_safe",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("--")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "ts_wrong_polarity_not_safe",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    return execFileSync("git", ["log", arg]);\n'
+            "  }\n"
+            "  return '';\n"
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "ts_cwe78_not_suppressed_by_dash_check",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-78",
+            False,
+        ),
+        (
+            "ts_path_resolve_startsWith_dash_not_safe",
+            'import path from "path";\n'
+            "function f(arg: string) {\n"
+            '  if (path.resolve(arg).startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+    ],
+)
+def test_ts_cwe88_leading_dash_guard(tmp_path, name, body, cwe, should_suppress):
+    rel = f"{name}.ts"
+    (tmp_path / rel).write_text(body, encoding="utf-8")
+    sink_line = next(i for i, line in enumerate(body.splitlines(), 1) if "execFileSync(" in line)
+    finding = Finding(
+        rule=("ts-arg-injection" if cwe == "CWE-88" else "ts-command-injection") + ".http_input",
+        cwe=cwe,
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file=rel, line=1, snippet="arg", kind=StepKind.source),
+            FlowStep(file=rel, line=sink_line, snippet="arg", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    if should_suppress:
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []

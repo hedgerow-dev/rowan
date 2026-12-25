@@ -581,7 +581,7 @@ def coverage() -> str:
             "languages": {lang: cov.model_dump(mode="json") for lang, cov in langs.items()},
             "not_analyzed": (
                 f"Files other than {exts}, symlinks, dot-directories, virtualenvs, "
-                f"{skipped}, and top-level {top}."
+                f"{skipped}, and top-level {top} (when source exists outside them)."
             ),
         }
     return _json({"scans": scans})

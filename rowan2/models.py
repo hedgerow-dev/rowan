@@ -188,12 +188,11 @@ RULES_VERSION = f"hayward {hayward.__version__}"
 def discover_models(target: Path) -> list[str]:
     """Sorted repo-relative paths of the model files under `target`, chosen by
     v1's classifier and skipped by the same rules as rowan2.opengrep.discover."""
+    root_skip = opengrep.root_skip_dirs(target)
     files = []
     for dirpath, dirnames, filenames in os.walk(target):  # does not follow symlinks
         here = Path(dirpath)
-        skip = (
-            opengrep.SKIP_DIRS | opengrep.ROOT_SKIP_DIRS if here == target else opengrep.SKIP_DIRS
-        )
+        skip = opengrep.SKIP_DIRS | root_skip if here == target else opengrep.SKIP_DIRS
         dirnames[:] = [
             d
             for d in dirnames

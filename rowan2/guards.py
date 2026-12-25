@@ -122,6 +122,9 @@ def filter_guarded(
         if _through_http_body(repo, finding.flow) or _shadowed_module(repo, finding):
             suppressed.append(finding)
             continue
+        if finding.cwe == "CWE-88" and _after_option_terminator(repo, finding):
+            suppressed.append(finding)
+            continue
         tree = repo.tree(finding.sink.file)
         kind, line = _check(repo, tree, finding.flow, finding.cwe) if tree else (None, 0)
         if kind == "candidate" and candidates is not None:
@@ -3565,6 +3568,8 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
         return "relative"
     if ctx.cwe == "CWE-22" and (_no_separators(test, ctx) or _no_climb(test, ctx)):
         return "separator"  # either way a value that cannot climb, wherever it is joined
+    if ctx.cwe == "CWE-88" and _no_leading_dash(test, ctx):
+        return "no-dash"
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
         # `if p != base and not p.startswith(base + os.sep): exit`: afterwards p is
         # the base itself, or passed the check against it.
@@ -3961,6 +3966,208 @@ def _relative_path(test: ast.expr, ctx: _Ctx) -> bool:
         return False
     tree = ctx.repo.tree(ctx.file)
     return tree is not None and not _imports(tree, ("flask", "werkzeug"))
+
+
+def _after_option_terminator(repo: Repo, finding: Finding) -> bool:
+    """True when every Python subprocess/asyncio exec call on a CWE-88 sink line
+    proves all non-literal arguments lie strictly after a literal "--" option
+    terminator. For variable argv lists/tuples, requires a single assignment
+    with literal strings before "--" and no mutation that could insert before it."""
+    if not finding.sink.file.endswith(".py"):
+        return False
+    tree = repo.tree(finding.sink.file)
+    if tree is None:
+        return False
+    func = _enclosing_function(tree, finding.sink.line)
+    scope = func or tree
+    calls = [
+        n
+        for n in ast.walk(scope)
+        if isinstance(n, ast.Call)
+        and n.lineno <= finding.sink.line <= (n.end_lineno or n.lineno)
+        and _is_py_exec_call(n)
+    ]
+    if not calls:
+        return False
+    return all(_py_exec_after_terminator(call, scope, func is not None) for call in calls)
+
+
+_PY_SUBPROCESS_FUNCS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
+
+
+def _is_py_exec_call(call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
+        return False
+    return (call.func.value.id == "subprocess" and call.func.attr in _PY_SUBPROCESS_FUNCS) or (
+        call.func.value.id == "asyncio" and call.func.attr == "create_subprocess_exec"
+    )
+
+
+def _literal_prefix_before_terminator(items: list[ast.expr] | tuple[ast.expr, ...]) -> bool:
+    for item in items:
+        if isinstance(item, ast.Constant) and item.value == "--":
+            return True
+        if not (isinstance(item, ast.Constant) and isinstance(item.value, str)):
+            return False
+    return False
+
+
+def _py_exec_after_terminator(call: ast.Call, scope: ast.AST, in_func: bool) -> bool:
+    if not call.args:
+        return False
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "create_subprocess_exec":
+        return _literal_prefix_before_terminator(call.args)
+    first = call.args[0]
+    if isinstance(first, (ast.List, ast.Tuple)):
+        return _literal_prefix_before_terminator(first.elts)
+    if not (in_func and isinstance(first, ast.Name) and isinstance(scope, _FUNCS)):
+        return False
+    var = first.id
+    args = scope.args
+    params = [p for p in (*args.posonlyargs, *args.args, *args.kwonlyargs) if p is not None]
+    if any(p.arg == var for p in params) or (
+        (args.vararg and args.vararg.arg == var) or (args.kwarg and args.kwarg.arg == var)
+    ):
+        return False
+    parents = {id(c): p for p in ast.walk(scope) for c in ast.iter_child_nodes(p)}
+    nested_nodes: set[int] = set()
+    for node in _own_nodes(scope):
+        if isinstance(node, (*_FUNCS, ast.ClassDef, ast.Lambda)):
+            nested_nodes.update(id(sub) for sub in ast.walk(node))
+    assigns: list[ast.stmt] = []
+    assign_val: ast.expr | None = None
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and var in node.names:
+            return False
+        if isinstance(node, ast.Name) and node.id == var and id(node) in nested_nodes:
+            return False
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var for t in node.targets):
+                assigns.append(node)
+                assign_val = node.value
+            elif any(
+                isinstance(n, ast.Name) and n.id == var and not isinstance(n.ctx, ast.Load)
+                for t in node.targets
+                for n in ast.walk(t)
+            ):
+                return False
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == var:
+                if node.value is None:
+                    return False
+                assigns.append(node)
+                assign_val = node.value
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == var:
+                if not isinstance(node.op, ast.Add):
+                    return False
+            elif any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(node.target)):
+                return False
+        elif isinstance(node, ast.Delete):
+            if any(
+                isinstance(n, ast.Name) and n.id == var for t in node.targets for n in ast.walk(t)
+            ):
+                return False
+        elif isinstance(node, ast.NamedExpr) and node.target.id == var:
+            return False
+    if len(assigns) != 1 or not isinstance(assign_val, (ast.List, ast.Tuple)):
+        return False
+    if assigns[0].lineno >= call.lineno:
+        return False
+    if not _literal_prefix_before_terminator(assign_val.elts):
+        return False
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Name) and node.id == var and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node))
+            if parent is call and call.args and call.args[0] is node:
+                continue
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                grand = parents.get(id(parent))
+                if (
+                    isinstance(grand, ast.Call)
+                    and grand.func is parent
+                    and parent.attr in ("append", "extend")
+                ):
+                    continue
+                return False
+            return False
+    return True
+
+
+def _no_leading_dash(test: ast.expr, ctx: _Ctx) -> bool:
+    """Exiting on `test` proves the value does not start with "-". Only "-" is
+    accepted, never "--", because rejecting "--" still permits single-dash flags."""
+    if not ctx.direct:
+        return False
+    for fact, value in _facts(test, False):
+        if not value:
+            if (
+                isinstance(fact, ast.Call)
+                and isinstance(fact.func, ast.Attribute)
+                and fact.func.attr == "startswith"
+                and len(fact.args) == 1
+                and not fact.keywords
+                and isinstance(fact.args[0], ast.Constant)
+                and fact.args[0].value == "-"
+            ):
+                subj = fact.func.value
+                if (
+                    isinstance(subj, ast.Call)
+                    and isinstance(subj.func, ast.Attribute)
+                    and subj.func.attr in ("lstrip", "strip")
+                    and not subj.args
+                    and not subj.keywords
+                ):
+                    subj = subj.func.value
+                if isinstance(subj, ast.Name) and subj.id in ctx.names:
+                    return True
+            if (
+                isinstance(fact, ast.Compare)
+                and len(fact.ops) == 1
+                and isinstance(fact.ops[0], ast.Eq)
+                and _is_leading_char_dash(fact.left, fact.comparators[0], ctx)
+            ):
+                return True
+        elif (
+            isinstance(fact, ast.Compare)
+            and len(fact.ops) == 1
+            and isinstance(fact.ops[0], ast.NotEq)
+            and _is_leading_char_dash(fact.left, fact.comparators[0], ctx)
+        ):
+            return True
+    return False
+
+
+def _is_leading_char_dash(left: ast.expr, right: ast.expr, ctx: _Ctx) -> bool:
+    for sub, const in ((left, right), (right, left)):
+        if not (isinstance(const, ast.Constant) and const.value == "-"):
+            continue
+        if not (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id in ctx.names
+        ):
+            continue
+        sl = sub.slice
+        if isinstance(sl, ast.Constant) and sl.value == 0 and not isinstance(sl.value, bool):
+            return True
+        if (
+            isinstance(sl, ast.Slice)
+            and (
+                sl.lower is None
+                or (
+                    isinstance(sl.lower, ast.Constant)
+                    and sl.lower.value == 0
+                    and not isinstance(sl.lower.value, bool)
+                )
+            )
+            and isinstance(sl.upper, ast.Constant)
+            and sl.upper.value == 1
+            and not isinstance(sl.upper.value, bool)
+            and sl.step is None
+        ):
+            return True
+    return False
 
 
 def _no_separators(test: ast.expr, ctx: _Ctx) -> bool:
@@ -5301,6 +5508,23 @@ def _ir_facts(test: dict | None, holds: bool) -> list[tuple[dict, bool]]:
     return [(test, holds)]
 
 
+def _ir_no_leading_dash(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
+    """Exiting on `test` proves the tainted value does not start with "-".
+    Rejects "--" checks because single-dash flags remain allowed."""
+    for leaf, holds in _ir_facts(test, not negated):
+        if holds:
+            continue
+        subj = leaf.get("s")
+        if (
+            _ir_tested(subj, ctx)
+            and not subj.get("collapsed")
+            and "prefix" in leaf
+            and leaf["prefix"].get("value") == "-"
+        ):
+            return True
+    return False
+
+
 def _ir_relative_containment(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
     """True when `test` (false if `negated`) proves a fresh path.relative(base, target)
     is neither absolute nor climbing with '..'."""
@@ -5458,6 +5682,8 @@ def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None
         return None
     if _ir_relative_containment(test, ctx, negated):
         return "relative"
+    if ctx.cwe == "CWE-88" and _ir_no_leading_dash(test, ctx, negated):
+        return "no-dash"
     if "not" in test:
         return _passes(test["not"], ctx, not negated)
     for op, conjunction in (("and", True), ("or", False)):

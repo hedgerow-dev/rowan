@@ -158,12 +158,11 @@ def discover(target: Path) -> tuple[Path, list[str]]:
     target = Path(target).resolve()
     if target.is_file():
         return target.parent, [target.name] if is_dependency_manifest(target) else []
+    root_skip = opengrep.root_skip_dirs(target)
     files = []
     for dirpath, dirnames, filenames in os.walk(target):  # does not follow symlinks
         here = Path(dirpath)
-        skip = (
-            opengrep.SKIP_DIRS | opengrep.ROOT_SKIP_DIRS if here == target else opengrep.SKIP_DIRS
-        )
+        skip = opengrep.SKIP_DIRS | root_skip if here == target else opengrep.SKIP_DIRS
         dirnames[:] = [
             d
             for d in dirnames

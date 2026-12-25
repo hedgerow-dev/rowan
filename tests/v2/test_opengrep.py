@@ -778,3 +778,174 @@ def test_deeply_nested_python_pre_excluded_before_opengrep(tmp_path, monkeypatch
     cov = res.coverage["python"]
     assert "deep.py" in cov.failed_files
     assert cov.files_parsed == 1
+
+
+def test_discover_scans_root_dist_when_no_other_source_exists(tmp_path):
+    from rowan2 import deps, models
+
+    (tmp_path / "package.json").write_text(
+        '{"name": "pkg", "main": "dist/index.js"}\n', encoding="utf-8"
+    )
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "index.js").write_text("export const x = 1;\n", encoding="utf-8")
+    (tmp_path / "dist" / "index.d.ts").write_text(
+        "export declare const x: number;\n", encoding="utf-8"
+    )
+    (tmp_path / "dist" / "package.json").write_text('{"name": "inner"}\n', encoding="utf-8")
+    (tmp_path / "dist" / "model.pkl").write_bytes(b"\x80\x04\x95")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "helper.js").write_text("export const y = 2;\n", encoding="utf-8")
+
+    assert opengrep.discover(tmp_path, {"typescript", "javascript"})[1] == [
+        "build/helper.js",
+        "dist/index.d.ts",
+        "dist/index.js",
+    ]
+    assert opengrep.sources(tmp_path, {"javascript"}) == [
+        "build/helper.js",
+        "dist/index.js",
+    ]
+    assert deps.discover(tmp_path)[1] == ["dist/package.json", "package.json"]
+    assert models.discover_models(tmp_path) == [
+        "dist/model.pkl",
+        "dist/package.json",
+        "package.json",
+    ]
+
+
+def test_discover_scans_package_json_dist_beside_bin_shim_only(tmp_path):
+    (tmp_path / "package.json").write_text(
+        '{"name": "pkg", "main": "././dist/index.js", "bin": {"pkg": "./bin/cli.js"},'
+        ' "exports": {"types": "./build/index.d.ts", "import": "./dist/index.js"}}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "cli.js").write_text('require("../dist/index.js");\n', encoding="utf-8")
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "unused.js").write_text("module.exports = {};\n", encoding="utf-8")
+
+    assert opengrep.discover(tmp_path, {"javascript"})[1] == [
+        "bin/cli.js",
+        "dist/index.js",
+    ]
+
+
+def test_discover_still_skips_dist_when_src_or_lib_or_routes_exists_or_excluded(tmp_path):
+    # TS repo with src/ + dist/ still skips dist/, even when --exclude hides src/.
+    ts_repo = tmp_path / "ts_repo"
+    ts_repo.mkdir()
+    (ts_repo / "package.json").write_text(
+        '{"name": "pkg", "main": "dist/index.js"}\n', encoding="utf-8"
+    )
+    (ts_repo / "src").mkdir()
+    (ts_repo / "src" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (ts_repo / "dist").mkdir()
+    (ts_repo / "dist" / "index.js").write_text("exports.x = 1;\n", encoding="utf-8")
+    assert opengrep.discover(ts_repo, {"typescript", "javascript"})[1] == ["src/index.ts"]
+    with opengrep.excluding(["src"]):
+        assert opengrep.discover(ts_repo, {"typescript", "javascript"})[1] == []
+
+    # JS repo with routes/ + dist/ still skips dist/.
+    js_repo = tmp_path / "js_repo"
+    js_repo.mkdir()
+    (js_repo / "package.json").write_text(
+        '{"name": "pkg", "main": "dist/bundle.js"}\n', encoding="utf-8"
+    )
+    (js_repo / "routes").mkdir()
+    (js_repo / "routes" / "app.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (js_repo / "dist").mkdir()
+    (js_repo / "dist" / "bundle.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    assert opengrep.discover(js_repo, {"javascript"})[1] == ["routes/app.js"]
+
+
+def test_minified_keeps_license_and_single_line_sourcemap_bundles_skipped(tmp_path):
+    import base64
+
+    payload = base64.b64encode(b'{"version":3,"sources":["a.ts"],"mappings":"AAAA"}').decode()
+    (tmp_path / "license_single.js").write_text(
+        "/* @license */ "
+        + "a=1;" * 700
+        + f" //# sourceMappingURL=data:application/json;base64,{payload}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lf_single.js").write_text(
+        "a=1;" * 625 + f"\n//# sourceMappingURL=data:application/json;base64,{payload}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "crlf_single.js").write_bytes(
+        (
+            "a=1;" * 625 + f"\r\n//# sourceMappingURL=data:application/json;base64,{payload}\r\n"
+        ).encode()
+    )
+    assert opengrep.excluded(tmp_path, ["license_single.js", "lf_single.js", "crlf_single.js"]) == {
+        "license_single.js": False,
+        "lf_single.js": False,
+        "crlf_single.js": False,
+    }
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_inline_sourcemap_does_not_trigger_minified_exclusion(tmp_path):
+    import base64
+
+    payload = base64.b64encode(
+        b'{"version":3,"sources":["a.ts"],"mappings":"' + b"A" * 6000 + b'"}'
+    )
+    src = (
+        'const express = require("express");\n'
+        "const app = express();\n"
+        'app.get("/", (req, res) => {\n'
+        "  return eval(req.query.c);\n"
+        "});\n"
+        "//# sourceMappingURL=data:application/json;base64," + payload.decode("ascii") + "\n"
+    )
+    (tmp_path / "server.js").write_text(src, encoding="utf-8")
+    (tmp_path / "bundle.min.js").write_text("x=1;\n", encoding="utf-8")
+    (tmp_path / "single.js").write_text("x=1;" * 600 + "\n", encoding="utf-8")
+
+    assert opengrep.excluded(tmp_path, ["server.js", "bundle.min.js", "single.js"]) == {
+        "bundle.min.js": False,
+        "single.js": False,
+    }
+    from rowan2.rules import load_rules
+
+    res = opengrep.scan(tmp_path, load_rules())
+    cov = res.coverage["javascript"]
+    assert cov.files_parsed == 1
+    assert cov.failed_files == ["bundle.min.js", "single.js"]
+    assert [f.sink.file for f in res.findings] == ["server.js"]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_dist_only_npm_package_crossfile_ts_arg_injection(tmp_path):
+    from rowan2.rules import load_rules
+    from rowan2.scan import scan
+
+    (tmp_path / "package.json").write_text(
+        '{"name": "dist-only-pkg", "main": "dist/index.js"}\n', encoding="utf-8"
+    )
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "runner.js").write_text(
+        'const { execFileSync } = require("child_process");\n'
+        "function runGit(args) {\n"
+        '  return execFileSync("git", args).toString();\n'
+        "}\n"
+        "module.exports = { runGit };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dist" / "index.js").write_text(
+        'const express = require("express");\n'
+        'const { runGit } = require("./runner");\n'
+        "const app = express();\n"
+        'app.get("/log", (req, res) => {\n'
+        '  const args = ["log", String(req.query.ref)];\n'
+        "  res.send(runGit(args));\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan(tmp_path, load_rules())
+    assert res.coverage["javascript"].files_parsed == 2
+    hits = [(f.rule, f.sink.file) for f in res.findings]
+    assert ("ts-arg-injection.http_input", "dist/runner.js") in hits

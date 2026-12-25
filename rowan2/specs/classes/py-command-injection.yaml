@@ -10,8 +10,8 @@ base_severity: critical
 sink_class: command
 source_kinds: [http_input, tool_param, llm_output, store]
 message: >
-  Untrusted input reaches a shell command. Pass arguments as a list without
-  shell=True, or quote each value with shlex.quote.
+  Untrusted input reaches a shell command or program name. Pass arguments as a
+  list with a fixed executable and no shell=True, or quote with shlex.quote.
 
 sinks:
   - id: os-system
@@ -65,6 +65,37 @@ sinks:
             regex: ^["']-[a-z]*c["']$
         - focus-metavariable: $CMD
 
+  - id: subprocess-program-name
+    reason: >
+      The first item of a list or tuple passed to subprocess.*, or the
+      executable argument to asyncio.create_subprocess_exec, os.exec*, or
+      os.spawn*, selects the program to run even without shell=True. Bare
+      subprocess.$FUNC($CMD, ...) is not matched because $CMD may hold a list
+      with a fixed executable.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: subprocess.$FUNC([$CMD, ...], ...)
+                    - pattern: subprocess.$FUNC(($CMD, ...), ...)
+                    - pattern: subprocess.$FUNC(..., executable=$CMD, ...)
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(run|call|check_call|check_output|Popen)$
+            - pattern: asyncio.create_subprocess_exec($CMD, ...)
+            - patterns:
+                - pattern: os.$EXEC($CMD, ...)
+                - metavariable-regex:
+                    metavariable: $EXEC
+                    regex: ^(execl|execle|execlp|execlpe|execv|execve|execvp|execvpe)$
+            - patterns:
+                - pattern: os.$SPAWN($MODE, $CMD, ...)
+                - metavariable-regex:
+                    metavariable: $SPAWN
+                    regex: ^(spawnl|spawnle|spawnlp|spawnlpe|spawnv|spawnve|spawnvp|spawnvpe)$
+        - focus-metavariable: $CMD
+
   - id: gitpython-arg-injection
     reason: >
       GitPython's repo.git.<cmd>(...) and git.Git(...).<cmd>(...) pass each
@@ -111,6 +142,7 @@ fixtures:
     - command/http_flask_os_system.py
     - command/http_fastapi_shell_true.py
     - command/http_django_popen.py
+    - command/http_subprocess_program_name.py
     - command/http_gitpython_arg_injection.py
     - command/http_fastapi_annotated_params.py
     - command/http_drf_views.py

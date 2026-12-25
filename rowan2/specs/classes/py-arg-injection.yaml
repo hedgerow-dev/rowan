@@ -1,0 +1,77 @@
+# Python CLI argument injection (CWE-88).
+# List-form subprocess calls avoid shell interpretation, but flag-interpreting
+# programs (git, kubectl, curl, ssh, scp, tar, rsync, find, openssl) still
+# parse values starting with "-" as options (for example --upload-pack, --exec,
+# -o). Positional "--" termination is verified by AST in rowan2.guards so
+# tainted values before "--" or in mutated/reassigned variables are never
+# suppressed. Calls with shell=True are reported as CWE-78 instead.
+
+id: py-arg-injection
+language: python
+cwe: CWE-88
+base_severity: high
+sink_class: arg-injection
+source_kinds: [http_input, tool_param, llm_output, store]
+message: >
+  Untrusted input reaches arguments of a flag-interpreting CLI program. Insert
+  a "--" option terminator before positional arguments, reject values starting
+  with "-", or allowlist accepted values.
+
+sinks:
+  - id: subprocess-arg-list
+    reason: >
+      Inline list or tuple argv passed to subprocess.* or
+      asyncio.create_subprocess_exec for high-risk flag-interpreting binaries
+      allows leading "-" option injection unless proven after "--" in
+      rowan2.guards.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: subprocess.$FUNC([$BIN, ..., $ARG, ...], ...)
+                - pattern-not: subprocess.$FUNC(..., shell=True, ...)
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(run|call|check_call|check_output|Popen)$
+            - patterns:
+                - pattern: subprocess.$FUNC(($BIN, ..., $ARG, ...), ...)
+                - pattern-not: subprocess.$FUNC(..., shell=True, ...)
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(run|call|check_call|check_output|Popen)$
+            - pattern: asyncio.create_subprocess_exec($BIN, ..., $ARG, ...)
+        - metavariable-regex:
+            metavariable: $BIN
+            regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(git|kubectl|curl|ssh|scp|tar|rsync|find|openssl)["']$
+        - focus-metavariable: $ARG
+
+  - id: subprocess-arg-variable
+    reason: >
+      A list or tuple variable initialized with a high-risk flag-interpreting
+      binary and passed to subprocess.* allows leading "-" option injection
+      unless rowan2.guards proves single assignment with literal elements
+      before "--" and no pre-"--" mutation.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $ARGS = [$BIN, ...]
+                ...
+            - pattern-inside: |
+                $ARGS = ($BIN, ...)
+                ...
+        - pattern: subprocess.$FUNC($ARGS, ...)
+        - pattern-not: subprocess.$FUNC(..., shell=True, ...)
+        - metavariable-regex:
+            metavariable: $FUNC
+            regex: ^(run|call|check_call|check_output|Popen)$
+        - metavariable-regex:
+            metavariable: $BIN
+            regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(git|kubectl|curl|ssh|scp|tar|rsync|find|openssl)["']$
+        - focus-metavariable: $ARGS
+
+fixtures:
+  vulnerable:
+    - arg_injection/http_and_tool_cli_args.py
+  safe:
+    - arg_injection/safe_cli_args.py

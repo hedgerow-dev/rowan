@@ -1,0 +1,260 @@
+# TypeScript and JavaScript CLI argument injection (CWE-88).
+# Passing untrusted input into an argument array avoids shell interpretation,
+# but flag-interpreting programs (git, kubectl, curl, ssh, scp, tar, rsync,
+# find, openssl) still parse values starting with "-" as options (for example
+# --upload-pack, --proxy, -o, --exec). Arguments after "--" are excluded as
+# positional, and calls with `shell: true` are reported as CWE-78 instead.
+
+id: ts-arg-injection
+language: typescript
+cwe: CWE-88
+base_severity: high
+sink_class: arg-injection
+source_kinds: [http_input, tool_param, llm_output]
+message: >
+  Untrusted input reaches arguments of a flag-interpreting CLI program. Insert
+  a "--" option terminator before positional arguments, reject values starting
+  with "-", or allowlist accepted values.
+
+sinks:
+  - id: child-process-arg-array
+    reason: >
+      Inline argv arrays passed to spawn, spawnSync, execFile, execFileSync, or
+      promisified execFile for high-risk flag-interpreting binaries allow
+      leading "-" option injection unless placed after "--". Note: if the exact
+      same identifier appears both before and after "--" in one inline array,
+      Opengrep's pattern-not matches structurally.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: child_process.$FUNC($BIN, [..., $ARG, ...], ...)
+                - pattern-not: child_process.$FUNC($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: child_process.$FUNC($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: 'child_process.$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        import $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const $CP = require("node:child_process");
+                        ...
+                - pattern: $CP.$FUNC($BIN, [..., $ARG, ...], ...)
+                - pattern-not: $CP.$FUNC($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: $CP.$FUNC($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: '$CP.$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:child_process");
+                        ...
+                - pattern: $FUNC($BIN, [..., $ARG, ...], ...)
+                - pattern-not: $FUNC($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: $FUNC($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: '$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC as $ALIAS } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC: $ALIAS } = require("node:child_process");
+                        ...
+                - pattern: $ALIAS($BIN, [..., $ARG, ...], ...)
+                - pattern-not: $ALIAS($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: $ALIAS($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: '$ALIAS($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        const $EF = $PROMISIFY(child_process.execFile);
+                        ...
+                    - patterns:
+                        - pattern-inside: |
+                            import { execFile } from "node:child_process";
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY(execFile);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            import { execFile as $ALIAS } from "node:child_process";
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY($ALIAS);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            const { execFile } = require("node:child_process");
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY(execFile);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            const { execFile: $ALIAS } = require("node:child_process");
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY($ALIAS);
+                            ...
+                - metavariable-regex:
+                    metavariable: $PROMISIFY
+                    regex: ^(util\.)?promisify$
+                - pattern: $EF($BIN, [..., $ARG, ...], ...)
+                - pattern-not: $EF($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: $EF($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: '$EF($BIN, ..., {..., shell: true, ...})'
+        - metavariable-regex:
+            metavariable: $BIN
+            regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(git|kubectl|curl|ssh|scp|tar|rsync|find|openssl)["']$
+        - focus-metavariable: $ARG
+
+  - id: child-process-arg-variable
+    reason: >
+      A variable argv array passed to spawn, spawnSync, execFile, execFileSync,
+      or promisified execFile for high-risk flag-interpreting binaries allows
+      leading "-" option injection unless it includes "--" before user input.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: child_process.$FUNC($BIN, $ARGS, ...)
+                - pattern-not: child_process.$FUNC($BIN, [...], ...)
+                - pattern-not: child_process.$FUNC($BIN, {...}, ...)
+                - pattern-not: child_process.$FUNC($BIN, (...) => ..., ...)
+                - pattern-not: 'child_process.$FUNC($BIN, function(...) { ... }, ...)'
+                - pattern-not: 'child_process.$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        import $CP from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const $CP = require("node:child_process");
+                        ...
+                - pattern: $CP.$FUNC($BIN, $ARGS, ...)
+                - pattern-not: $CP.$FUNC($BIN, [...], ...)
+                - pattern-not: $CP.$FUNC($BIN, {...}, ...)
+                - pattern-not: $CP.$FUNC($BIN, (...) => ..., ...)
+                - pattern-not: '$CP.$FUNC($BIN, function(...) { ... }, ...)'
+                - pattern-not: '$CP.$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC } = require("node:child_process");
+                        ...
+                - pattern: $FUNC($BIN, $ARGS, ...)
+                - pattern-not: $FUNC($BIN, [...], ...)
+                - pattern-not: $FUNC($BIN, {...}, ...)
+                - pattern-not: $FUNC($BIN, (...) => ..., ...)
+                - pattern-not: '$FUNC($BIN, function(...) { ... }, ...)'
+                - pattern-not: '$FUNC($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { $FUNC as $ALIAS } from "node:child_process";
+                        ...
+                    - pattern-inside: |
+                        const { $FUNC: $ALIAS } = require("node:child_process");
+                        ...
+                - pattern: $ALIAS($BIN, $ARGS, ...)
+                - pattern-not: $ALIAS($BIN, [...], ...)
+                - pattern-not: $ALIAS($BIN, {...}, ...)
+                - pattern-not: $ALIAS($BIN, (...) => ..., ...)
+                - pattern-not: '$ALIAS($BIN, function(...) { ... }, ...)'
+                - pattern-not: '$ALIAS($BIN, ..., {..., shell: true, ...})'
+                - metavariable-regex:
+                    metavariable: $FUNC
+                    regex: ^(spawn|spawnSync|execFile|execFileSync)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        const $EF = $PROMISIFY(child_process.execFile);
+                        ...
+                    - patterns:
+                        - pattern-inside: |
+                            import { execFile } from "node:child_process";
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY(execFile);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            import { execFile as $ALIAS } from "node:child_process";
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY($ALIAS);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            const { execFile } = require("node:child_process");
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY(execFile);
+                            ...
+                    - patterns:
+                        - pattern-inside: |
+                            const { execFile: $ALIAS } = require("node:child_process");
+                            ...
+                        - pattern-inside: |
+                            const $EF = $PROMISIFY($ALIAS);
+                            ...
+                - metavariable-regex:
+                    metavariable: $PROMISIFY
+                    regex: ^(util\.)?promisify$
+                - pattern: $EF($BIN, $ARGS, ...)
+                - pattern-not: $EF($BIN, [...], ...)
+                - pattern-not: $EF($BIN, {...}, ...)
+                - pattern-not: $EF($BIN, (...) => ..., ...)
+                - pattern-not: '$EF($BIN, function(...) { ... }, ...)'
+                - pattern-not: '$EF($BIN, ..., {..., shell: true, ...})'
+        - pattern-not-inside: |
+            const $ARGS = { ... };
+            ...
+        - pattern-not-inside: |
+            let $ARGS = { ... };
+            ...
+        - metavariable-regex:
+            metavariable: $BIN
+            regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(git|kubectl|curl|ssh|scp|tar|rsync|find|openssl)["']$
+        - focus-metavariable: $ARGS
+
+fixtures:
+  vulnerable:
+    - ts/arg_injection/http_and_mcp_cli_args.ts
+  safe:
+    - ts/arg_injection/safe_cli_args.ts

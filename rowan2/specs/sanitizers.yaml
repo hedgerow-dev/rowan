@@ -20,7 +20,7 @@ sanitizers:
 
   - id: py-constant-map-lookup
     language: python
-    clears: [code, sql, config, regex, cypher]
+    clears: [code, sql, config, regex, cypher, arg-injection]
     reason: >
       Looking input up in a module-level dict literal with an UPPER_CASE
       name, such as SORT_COLUMNS[request.args["sort"]], returns one of the
@@ -97,7 +97,7 @@ sanitizers:
 
   - id: py-hash-hexdigest
     language: python
-    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher]
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher, arg-injection]
     reason: >
       A hash's hexdigest(), as in a stored file named by the sha256 of its
       content, is only the characters 0-9 and a-f, so it cannot carry a path
@@ -143,6 +143,44 @@ sanitizers:
         - pattern: int(...)
         - pattern: float(...)
         - pattern: bool(...)
+
+  - id: py-arg-non-dash-prefix
+    language: python
+    clears: [arg-injection]
+    reason: >
+      A CLI argument that starts with a fixed non-dash, non-whitespace,
+      non-escape string (such as "refs/heads/" + ref or f"pods/{pod}") cannot
+      be parsed as a leading "-" option by the invoked program.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $P + $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'\\]
+        - patterns:
+            - pattern: $P % $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'%\\]
+        - patterns:
+            - pattern: $P.format(...)
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'{\\]
+        - pattern-regex: \b(?:[rR][fF]|[fF][rR]|[fF])["'][^-\s"'{\n\\][^"'\n]*["']
 
   - id: py-url-fixed-host-fstring
     language: python
@@ -339,7 +377,7 @@ sanitizers:
 
   - id: ts-hash-digest-hex
     language: typescript
-    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, arg-injection]
     reason: >
       Node crypto digest("hex") emits only 0-9 and a-f, so it cannot carry path
       separators, quotes, leading dashes, or other metacharacters whatever was
@@ -375,6 +413,26 @@ sanitizers:
         - pattern: Number(...)
         - pattern: parseInt(...)
         - pattern: parseFloat(...)
+
+  - id: ts-arg-non-dash-prefix
+    language: typescript
+    clears: [arg-injection]
+    reason: >
+      A CLI argument prefixed with a fixed non-dash, non-whitespace, non-escape
+      string (such as "refs/heads/" + ref or `pods/${pod}`) cannot be parsed as
+      a leading "-" option by the invoked program.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $P + $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'\\]
+        - pattern-regex: '`[^-\s$`\n\\][^`\n]*\$\{[^`\n]*`'
 
   - id: ts-sql-tagged-template
     language: typescript

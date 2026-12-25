@@ -67,6 +67,8 @@ EXTENSIONS = {
     "kotlin": (".kt", ".kts"),
 }
 _JS_TS = EXTENSIONS["typescript"] + EXTENSIONS["javascript"]
+_ALL_SOURCE_EXTS = tuple(ext for exts in EXTENSIONS.values() for ext in exts)
+_TS_DECL_EXTS = (".d.ts", ".d.mts", ".d.cts")
 # A JS or TS file whose lines average more than this many bytes is a minified bundle.
 MINIFIED_LINE_BYTES = 1000
 # Go's marker for a generated file (go help generate), on a line of its own before the
@@ -164,13 +166,164 @@ def discover(target: Path, languages: set[str]) -> tuple[Path, list[str]]:
     return target, walk(target, exts)
 
 
+def _package_root_dirs(target: Path) -> set[str]:
+    """Top-level build/dist directories referenced by package.json entrypoints."""
+    pkg = target / "package.json"
+    if not regular_file(pkg, target):
+        return set()
+    data = read_source(pkg, target)
+    if data is None:
+        return set()
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return set()
+    if not isinstance(doc, dict):
+        return set()
+
+    entries: list[str] = []
+
+    def collect(val: Any, depth: int = 0) -> None:
+        if depth > 10:
+            return
+        if isinstance(val, str):
+            entries.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                collect(item, depth + 1)
+        elif isinstance(val, dict):
+            for key, item in val.items():
+                if key == "types":
+                    continue
+                collect(item, depth + 1)
+
+    for key in ("main", "module", "browser"):
+        if isinstance(doc.get(key), str):
+            entries.append(doc[key])
+    bin_field = doc.get("bin")
+    if isinstance(bin_field, str):
+        entries.append(bin_field)
+    elif isinstance(bin_field, dict):
+        for item in bin_field.values():
+            if isinstance(item, str):
+                entries.append(item)
+    if "exports" in doc:
+        collect(doc["exports"])
+
+    out: set[str] = set()
+    for entry in entries:
+        cleaned = entry
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        cleaned = cleaned.lstrip("/")
+        if not cleaned or cleaned.startswith(".."):
+            continue
+        seg = cleaned.split("/", 1)[0]
+        if seg in ROOT_SKIP_DIRS:
+            out.add(seg)
+    return out
+
+
+def root_skip_dirs(target: Path) -> frozenset[str]:
+    """Return top-level build output directories to skip for target.
+
+    Independent of requested language extensions and --exclude so discover(),
+    sources(), deps, models, and every resolver agree on which files exist.
+    Unpacked npm packages often ship only dist/ or build/ (sometimes beside a
+    root/bin JS shim referenced with package.json); when no source tree exists
+    outside them, do not skip them.
+    """
+    has_root_build = False
+    for d in ROOT_SKIP_DIRS:
+        candidate = target / d
+        try:
+            if candidate.is_dir() and not candidate.is_symlink():
+                has_root_build = True
+                break
+        except OSError:
+            continue
+    if not has_root_build:
+        return ROOT_SKIP_DIRS
+    has_any_source = False
+    for dirpath, dirnames, filenames in os.walk(target):
+        here = Path(dirpath)
+        skip = SKIP_DIRS | ROOT_SKIP_DIRS if here == target else SKIP_DIRS
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not (
+                d.startswith(".")
+                or d in skip
+                or os.path.exists(here / d / "pyvenv.cfg")
+                or (d == "vendor" and (here / "go.mod").is_file())
+            )
+        ]
+        for name in filenames:
+            if (
+                name.startswith(".")
+                or not name.endswith(_ALL_SOURCE_EXTS)
+                or name.endswith(_TS_DECL_EXTS)
+            ):
+                continue
+            path = here / name
+            if not (path.is_file() and not path.is_symlink()):
+                continue
+            rel = path.relative_to(target).as_posix()
+            has_any_source = True
+            top = rel.split("/", 1)[0] if "/" in rel else ""
+            if name.endswith(EXTENSIONS["typescript"]) or (top and top != "bin"):
+                return ROOT_SKIP_DIRS
+    if not has_any_source:
+        with_source: set[str] = set()
+        for d in ROOT_SKIP_DIRS:
+            sub = target / d
+            try:
+                if not (sub.is_dir() and not sub.is_symlink()):
+                    continue
+            except OSError:
+                continue
+            found = False
+            for dirpath, dirnames, filenames in os.walk(sub):
+                here = Path(dirpath)
+                dirnames[:] = [
+                    x
+                    for x in dirnames
+                    if not (
+                        x.startswith(".")
+                        or x in SKIP_DIRS
+                        or os.path.exists(here / x / "pyvenv.cfg")
+                        or (x == "vendor" and (here / "go.mod").is_file())
+                    )
+                ]
+                for name in filenames:
+                    if (
+                        name.startswith(".")
+                        or not name.endswith(_ALL_SOURCE_EXTS)
+                        or name.endswith(_TS_DECL_EXTS)
+                    ):
+                        continue
+                    path = here / name
+                    if path.is_file() and not path.is_symlink():
+                        found = True
+                        break
+                if found:
+                    with_source.add(d)
+                    break
+        return ROOT_SKIP_DIRS - with_source
+    pkg_dirs = _package_root_dirs(target)
+    if pkg_dirs:
+        return ROOT_SKIP_DIRS - pkg_dirs
+    return ROOT_SKIP_DIRS
+
+
 def walk(target: Path, exts: tuple[str, ...]) -> list[str]:
     """The sorted repo-relative paths under a directory with these endings, skipping
     what discover() skips."""
+    root_skip = root_skip_dirs(target)
     files = []
     for dirpath, dirnames, filenames in os.walk(target):  # does not follow symlinks
         here = Path(dirpath)
-        skip = SKIP_DIRS | ROOT_SKIP_DIRS if here == target else SKIP_DIRS
+        skip = SKIP_DIRS | root_skip if here == target else SKIP_DIRS
         dirnames[:] = [
             d
             for d in dirnames
@@ -186,10 +339,11 @@ def walk(target: Path, exts: tuple[str, ...]) -> list[str]:
             path = here / name
             if name.startswith(".") or not name.endswith(exts):
                 continue
-            if is_excluded(path.relative_to(target).as_posix()):
+            rel = path.relative_to(target).as_posix()
+            if is_excluded(rel):
                 continue
             if path.is_file() and not path.is_symlink():
-                files.append(path.relative_to(target).as_posix())
+                files.append(rel)
     return sorted(files)
 
 
@@ -344,6 +498,25 @@ def _deep_python(path: Path, root: Path | None = None) -> bool:
     return deep and _is_depth_failure(data)
 
 
+def _strip_inline_sourcemap(data: bytes) -> bytes:
+    """Drop a standalone trailing inline data-URI sourceMappingURL comment line in O(N) time."""
+    idx = data.rfind(b"sourceMappingURL=data:")
+    if idx == -1:
+        return data
+    line_start = max(data.rfind(b"\n", 0, idx), data.rfind(b"\r", 0, idx))
+    prefix = data[line_start + 1 : idx].strip()
+    if prefix not in (b"//#", b"//@", b"/*#", b"/*@"):
+        return data
+    m = _LINE_BREAK.search(data, idx)
+    if m is not None:
+        return data[: line_start + 1] + data[m.end() :]
+    if line_start == -1:
+        return b""
+    if line_start > 0 and data[line_start - 1 : line_start + 1] == b"\r\n":
+        return data[: line_start - 1]
+    return data[:line_start]
+
+
 def _minified(path: Path) -> bool:
     """A minified bundle: *.min.js and the like, or lines averaging over
     MINIFIED_LINE_BYTES. Not source, so not analyzed, and reported as such."""
@@ -352,8 +525,9 @@ def _minified(path: Path) -> bool:
     data = read_source(path)
     if data is None:
         return False  # excluded() reports it as too large, without reading it
-    lines = len(_LINE_BREAK.findall(data)) + 1  # JavaScript ends a line at a bare \r too
-    return len(data) / lines > MINIFIED_LINE_BYTES
+    body = _strip_inline_sourcemap(data)
+    lines = len(_LINE_BREAK.findall(body)) + 1  # JavaScript ends a line at a bare \r too
+    return len(body) / lines > MINIFIED_LINE_BYTES
 
 
 # Languages that end a line at a bare \r, which Opengrep does not: Opengrep gets their
