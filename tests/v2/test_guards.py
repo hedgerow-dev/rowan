@@ -2537,4 +2537,3 @@ def test_filter_guarded_and_with_near_misses_respect_deadline(tmp_path):
     assert kept == [f]
     assert suppressed == []
     assert with_near_misses(tmp_path, [f], deadline=0.0) == [f]
-

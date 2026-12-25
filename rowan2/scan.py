@@ -396,12 +396,26 @@ def _scan_dir(
     if py_edges is not None:
         ts = (ts_edges, ts_opaque, ts_tables) if ts_edges is not None else None
         found, stats["python"] = crossfile.analyze(
-            target, ruleset, py_edges, result.findings, py_opaque, _remaining(), search=search, ts=ts
+            target,
+            ruleset,
+            py_edges,
+            result.findings,
+            py_opaque,
+            _remaining(),
+            search=search,
+            ts=ts,
         )
         new += found
     if ts_edges is not None:
         found, ts_stats = crossfile.analyze(
-            target, ruleset, ts_edges, result.findings, ts_opaque, _remaining(), "typescript", ts_tables
+            target,
+            ruleset,
+            ts_edges,
+            result.findings,
+            ts_opaque,
+            _remaining(),
+            "typescript",
+            ts_tables,
         )
         new += found
         # One walk covers both languages; each count goes to its file's language. A
@@ -449,9 +463,7 @@ def _scan_dir(
     helper_edges = [*(ts_edges or []), *go_edges]
     # A TypeScript client's call to a route shows as the route's own finding.
     findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
-    findings, dropped = filter_guarded(
-        target, findings, edges=helper_edges, deadline=scan_deadline
-    )
+    findings, dropped = filter_guarded(target, findings, edges=helper_edges, deadline=scan_deadline)
     if suppressed is not None:
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.

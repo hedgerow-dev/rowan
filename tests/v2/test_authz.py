@@ -3710,7 +3710,10 @@ def test_py_callee_lookups_skips_parsing_unrelated_method_files(tmp_path, monkey
     app_tree = repo.trees["app.py"]
     fn = app_tree.body[0]
     call = fn.body[0].value
-    assert authz._py_callee_lookups(repo, "app.py", call, {"item_id"}, set(), 0, frozenset(), fn) is None
+    assert (
+        authz._py_callee_lookups(repo, "app.py", call, {"item_id"}, set(), 0, frozenset(), fn)
+        is None
+    )
     assert parsed == []
 
 
@@ -3746,4 +3749,3 @@ def test_py_calls_gate_uses_precomputed_summary_and_respects_deadline(tmp_path, 
     assert authz._py_calls_gate_loc(repo, "app.py", 4, 0, set()) is True
     assert parsed == []
     assert authz.scan_py(tmp_path, deadline=0.0) == []
-
