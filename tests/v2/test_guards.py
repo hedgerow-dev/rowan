@@ -1859,3 +1859,438 @@ def test_mass_assignment_allowlist_and_schema_unpack_guards(tmp_path):
     kept, suppressed = filter_guarded(tmp_path, findings)
     assert [f.sink.line for f in suppressed] == [7, 10, 12, 14]
     assert [f.sink.line for f in kept] == [17, 19, 21, 23, 25]
+
+
+def test_returning_path_cleaner_guard(tmp_path):
+    (tmp_path / "helpers.py").write_text(
+        "from pathlib import Path\n"
+        "def sanitize_imported(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "").replace("..", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from urllib.parse import unquote\n"
+        "from helpers import sanitize_imported\n"
+        'INPUT_DIR = Path("/srv/uploads")\n'
+        "def sanitize_local(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "").replace("..", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def sanitize_relto(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    final.relative_to(input_dir.resolve())\n"
+        "    return clean\n"
+        "def bad_no_backslash(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("..", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def bad_counted(filename, input_dir):\n"
+        '    clean = filename.replace("/", "", 1).replace("\\\\", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def bad_dot_repl(filename, input_dir):\n"
+        '    clean = filename.replace("/", ".").replace("\\\\", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def bad_no_containment(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "").replace("..", "")\n'
+        "    return clean\n"
+        "def bad_no_raise(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        print('bad')\n"
+        "    return clean\n"
+        "def bad_early_return(filename, input_dir, flag):\n"
+        "    if flag:\n"
+        "        return filename\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def safe_local(raw):\n"
+        "    safe_name = sanitize_local(raw, INPUT_DIR)\n"
+        "    target = INPUT_DIR / safe_name\n"
+        "    return open(target)\n"
+        "def safe_imported(raw):\n"
+        "    safe_name = sanitize_imported(raw, INPUT_DIR)\n"
+        "    return open(os.path.join(INPUT_DIR, safe_name))\n"
+        "def safe_inline(raw):\n"
+        "    target = INPUT_DIR / sanitize_local(raw, INPUT_DIR)\n"
+        "    return open(target)\n"
+        "def safe_relto(raw):\n"
+        "    safe_name = sanitize_relto(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "class Uploader:\n"
+        "    def __init__(self, d):\n"
+        "        self.input_dir = d\n"
+        "    def _clean(self, filename, input_dir):\n"
+        '        clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "        final = (input_dir / clean).resolve()\n"
+        "        if not final.is_relative_to(input_dir.resolve()):\n"
+        "            raise ValueError(filename)\n"
+        "        return clean\n"
+        "    def save(self, raw):\n"
+        "        safe_name = self._clean(raw, self.input_dir)\n"
+        "        return open(self.input_dir / safe_name)\n"
+        "def vuln_no_backslash(raw):\n"
+        "    safe_name = bad_no_backslash(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_counted(raw):\n"
+        "    safe_name = bad_counted(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_dot_repl(raw):\n"
+        "    safe_name = bad_dot_repl(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_no_containment(raw):\n"
+        "    safe_name = bad_no_containment(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_no_raise(raw):\n"
+        "    safe_name = bad_no_raise(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_early_return(raw, flag):\n"
+        "    safe_name = bad_early_return(raw, INPUT_DIR, flag)\n"
+        "    return open(INPUT_DIR / safe_name)\n"
+        "def vuln_tainted_base(raw, user_dir):\n"
+        "    safe_name = sanitize_local(raw, user_dir)\n"
+        "    return open(user_dir / safe_name)\n"
+        "def vuln_decoded(raw):\n"
+        "    safe_name = sanitize_local(raw, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / unquote(safe_name))\n"
+        "def vuln_reassigned(raw, other):\n"
+        "    safe_name = sanitize_local(raw, INPUT_DIR)\n"
+        "    safe_name = other\n"
+        "    return open(INPUT_DIR / safe_name)\n",
+        encoding="utf-8",
+    )
+
+    def pf(src_line, src_snip, sink_line, sink_snip, mid=()):
+        flow = [
+            FlowStep(file="app.py", line=src_line, snippet=src_snip, kind=StepKind.source),
+            *(
+                FlowStep(file="app.py", line=ln, snippet=sn, kind=StepKind.propagate)
+                for ln, sn in mid
+            ),
+            FlowStep(file="app.py", line=sink_line, snippet=sink_snip, kind=StepKind.sink),
+        ]
+        return Finding(
+            rule="py-path-traversal.http_input",
+            cwe="CWE-22",
+            source_kind="http_input",
+            base_severity="high",
+            severity="high",
+            evidence_tier=EvidenceTier.taint_flow,
+            message="m",
+            flow=flow,
+        )
+
+    safe_findings = [
+        pf(52, "raw", 55, "target", mid=[(53, "safe_name")]),
+        pf(56, "raw", 58, "os.path.join(INPUT_DIR, safe_name)", mid=[(57, "safe_name")]),
+        pf(59, "raw", 61, "target", mid=[(60, "target")]),
+        pf(62, "raw", 64, "INPUT_DIR / safe_name", mid=[(63, "safe_name")]),
+        pf(74, "raw", 76, "safe_name", mid=[(75, "safe_name")]),
+    ]
+    vuln_findings = [
+        pf(77, "raw", 79, "INPUT_DIR / safe_name", mid=[(78, "safe_name")]),
+        pf(80, "raw", 82, "INPUT_DIR / safe_name", mid=[(81, "safe_name")]),
+        pf(83, "raw", 85, "INPUT_DIR / safe_name", mid=[(84, "safe_name")]),
+        pf(86, "raw", 88, "INPUT_DIR / safe_name", mid=[(87, "safe_name")]),
+        pf(89, "raw", 91, "INPUT_DIR / safe_name", mid=[(90, "safe_name")]),
+        pf(92, "raw", 94, "INPUT_DIR / safe_name", mid=[(93, "safe_name")]),
+        pf(95, "user_dir", 97, "user_dir / safe_name", mid=[(96, "safe_name")]),
+        pf(98, "raw", 100, "INPUT_DIR / unquote(safe_name)", mid=[(99, "safe_name")]),
+        pf(101, "raw", 104, "INPUT_DIR / safe_name", mid=[(102, "safe_name")]),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, [*safe_findings, *vuln_findings])
+    assert [f.sink.line for f in suppressed] == [f.sink.line for f in safe_findings]
+    assert [f.sink.line for f in kept] == [f.sink.line for f in vuln_findings]
+
+
+def test_ts_ternary_separator_root_guard(tmp_path):
+    (tmp_path / "paths.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        "function safeVar(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        "  const normalizedRoot = root.endsWith(path.sep) ? root : root + path.sep;\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function safeNegated(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        "  const normalizedRoot = !root.endsWith(path.sep) ? root + path.sep : root;\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function safeInline(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function safeEqOrPrefix(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        "  const normalizedRoot = root.endsWith(path.sep) ? root : root + path.sep;\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (resolved !== root && !resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function badSwapped(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        "  const normalizedRoot = root.endsWith(path.sep) ? root + path.sep : root;\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function badBareRoot(p) {\n"
+        '  const root = "/";\n'
+        "  const normalizedRoot = root.endsWith(path.sep) ? root : root + path.sep;\n"
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function badTaintedRoot(req) {\n"
+        "  const root = path.resolve(req.query.dir);\n"
+        "  const normalizedRoot = root.endsWith(path.sep) ? root : root + path.sep;\n"
+        "  const resolved = path.resolve(root, req.query.file);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n"
+        "function badNonSep(rootInput, p) {\n"
+        "  const root = path.resolve(rootInput);\n"
+        '  const normalizedRoot = root.endsWith("x") ? root : root + path.sep;\n'
+        "  const resolved = path.resolve(root, p);\n"
+        "  if (!resolved.startsWith(normalizedRoot)) return null;\n"
+        "  return fs.readFileSync(resolved);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    def tf(src_line, src_snip, sink_line):
+        return Finding(
+            rule="ts-path-traversal.http_input",
+            cwe="CWE-22",
+            source_kind="http_input",
+            base_severity="high",
+            severity="high",
+            evidence_tier=EvidenceTier.taint_flow,
+            message="m",
+            flow=[
+                FlowStep(file="paths.js", line=src_line, snippet=src_snip, kind=StepKind.source),
+                FlowStep(file="paths.js", line=sink_line, snippet="resolved", kind=StepKind.sink),
+            ],
+        )
+
+    safe_ts = [
+        tf(3, "p", 8),
+        tf(10, "p", 15),
+        tf(17, "p", 21),
+        tf(23, "p", 28),
+    ]
+    vuln_ts = [
+        tf(30, "p", 35),
+        tf(37, "p", 42),
+        tf(44, "req", 49),
+        tf(51, "p", 56),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, [*safe_ts, *vuln_ts])
+    assert [f.sink.line for f in suppressed] == [8, 15, 21, 28]
+    assert [f.sink.line for f in kept] == [35, 42, 49, 56]
+
+
+def test_wave5_thermos_security_regressions(tmp_path):
+    (tmp_path / "cleaners.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "INPUT_DIR = Path('/srv/uploads')\n"
+        "def clean_ok(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "").replace("..", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_local_root(filename):\n"
+        '    base = "/"\n'
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (Path(base) / clean).resolve()\n"
+        "    if not final.is_relative_to(base):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_reassigned_base(filename, get_a, get_b):\n"
+        "    base = get_a()\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (base / clean).resolve()\n"
+        "    base = get_b()\n"
+        "    if not final.is_relative_to(base):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_reassigned_clean(filename, input_dir):\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "").replace("..", "")\n'
+        "    final = (input_dir / clean).resolve()\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    if not final.is_relative_to(input_dir.resolve()):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_multi_assign_taint(filename):\n"
+        "    a = b = filename\n"
+        '    base = Path("/app") / a\n'
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (base / clean).resolve()\n"
+        "    if not final.is_relative_to(base):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_aug_assign_taint(filename):\n"
+        '    base = "/app/"\n'
+        "    base += filename\n"
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (Path(base) / clean).resolve()\n"
+        "    if not final.is_relative_to(Path(base)):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def clean_tuple_unpack_taint(filename):\n"
+        '    a, b = filename, ""\n'
+        '    base = Path("/app") / a\n'
+        '    clean = filename.replace("/", "").replace("\\\\", "")\n'
+        "    final = (base / clean).resolve()\n"
+        "    if not final.is_relative_to(base):\n"
+        "        raise ValueError(filename)\n"
+        "    return clean\n"
+        "def caller_inline_subscript(name, request):\n"
+        '    p = os.path.join(INPUT_DIR, request.args["dir"], clean_ok(name, INPUT_DIR))\n'
+        "    return open(p)\n"
+        "def caller_inline_transitive(name):\n"
+        "    sub = name\n"
+        "    p = INPUT_DIR / sub / clean_ok(name, INPUT_DIR)\n"
+        "    return open(p)\n"
+        "def caller_bare_root_arg(name):\n"
+        '    safe = clean_ok(name, Path("/"))\n'
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_local_root_helper(name):\n"
+        "    safe = clean_local_root(name)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_reassigned_base(name, get_a, get_b):\n"
+        "    safe = clean_reassigned_base(name, get_a, get_b)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_reassigned_clean(name):\n"
+        "    safe = clean_reassigned_clean(name, INPUT_DIR)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_multi_assign(name):\n"
+        "    safe = clean_multi_assign_taint(name)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_aug_assign(name):\n"
+        "    safe = clean_aug_assign_taint(name)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_tuple_unpack(name):\n"
+        "    safe = clean_tuple_unpack_taint(name)\n"
+        "    return open(INPUT_DIR / safe)\n"
+        "def caller_local_bare_root_arg(name):\n"
+        '    root = "/"\n'
+        "    safe = clean_ok(name, root)\n"
+        "    return open(INPUT_DIR / safe)\n",
+        encoding="utf-8",
+    )
+
+    def pyf(src_line, sink_line, sink_snip, mid=()):
+        return Finding(
+            rule="py-path-traversal.http_input",
+            cwe="CWE-22",
+            source_kind="http_input",
+            base_severity="high",
+            severity="high",
+            evidence_tier=EvidenceTier.taint_flow,
+            message="m",
+            flow=[
+                FlowStep(file="cleaners.py", line=src_line, snippet="name", kind=StepKind.source),
+                *(
+                    FlowStep(file="cleaners.py", line=ln, snippet=sn, kind=StepKind.propagate)
+                    for ln, sn in mid
+                ),
+                FlowStep(file="cleaners.py", line=sink_line, snippet=sink_snip, kind=StepKind.sink),
+            ],
+        )
+
+    py_vulns = [
+        pyf(56, 58, "p", mid=[(57, "p")]),
+        pyf(59, 62, "p", mid=[(61, "p")]),
+        pyf(63, 65, "INPUT_DIR / safe", mid=[(64, "safe")]),
+        pyf(66, 68, "INPUT_DIR / safe", mid=[(67, "safe")]),
+        pyf(69, 71, "INPUT_DIR / safe", mid=[(70, "safe")]),
+        pyf(72, 74, "INPUT_DIR / safe", mid=[(73, "safe")]),
+        pyf(75, 77, "INPUT_DIR / safe", mid=[(76, "safe")]),
+        pyf(78, 80, "INPUT_DIR / safe", mid=[(79, "safe")]),
+        pyf(81, 83, "INPUT_DIR / safe", mid=[(82, "safe")]),
+        pyf(84, 87, "INPUT_DIR / safe", mid=[(86, "safe")]),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, py_vulns)
+    assert suppressed == []
+    assert [f.sink.line for f in kept] == [f.sink.line for f in py_vulns]
+
+    (tmp_path / "ts_bypasses.js").write_text(
+        'const fs = require("fs");\n'
+        'const path = require("path");\n'
+        "function bareRootTernary(p) {\n"
+        '  const BASE = "/";\n'
+        "  const target = path.resolve(BASE, p);\n"
+        '  if (!target.startsWith(BASE.endsWith("/") ? BASE : BASE + "/")) return null;\n'
+        "  return fs.readFileSync(target);\n"
+        "}\n"
+        "function bareRootBranch(flag, p) {\n"
+        '  const target = path.resolve("/safe", p);\n'
+        '  if (!target.startsWith(flag ? "/safe/" : "/")) return null;\n'
+        "  return fs.readFileSync(target);\n"
+        "}\n"
+        "function mismatchedSep(dir, p) {\n"
+        "  const root = path.resolve(dir);\n"
+        "  const target = path.resolve(root, p);\n"
+        '  if (!target.startsWith(root.endsWith("\\\\") ? root : root + "/")) return null;\n'
+        "  return fs.readFileSync(target);\n"
+        "}\n"
+        "function whitespaceCollision(p) {\n"
+        '  const target = path.resolve("a b", p);\n'
+        '  const pref = path.resolve("a b").endsWith("/") ? path.resolve("a b") : path.resolve("ab") + "/";\n'
+        "  if (!target.startsWith(pref)) return null;\n"
+        "  return fs.readFileSync(target);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    def tsf(src_line, sink_line):
+        return Finding(
+            rule="ts-path-traversal.http_input",
+            cwe="CWE-22",
+            source_kind="http_input",
+            base_severity="high",
+            severity="high",
+            evidence_tier=EvidenceTier.taint_flow,
+            message="m",
+            flow=[
+                FlowStep(file="ts_bypasses.js", line=src_line, snippet="p", kind=StepKind.source),
+                FlowStep(
+                    file="ts_bypasses.js", line=sink_line, snippet="target", kind=StepKind.sink
+                ),
+            ],
+        )
+
+    ts_vulns = [tsf(3, 7), tsf(9, 12), tsf(14, 18), tsf(20, 24)]
+    ts_kept, ts_supp = filter_guarded(tmp_path, ts_vulns)
+    assert ts_supp == []
+    assert [f.sink.line for f in ts_kept] == [7, 12, 18, 24]

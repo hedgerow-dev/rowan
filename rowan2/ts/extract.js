@@ -349,8 +349,98 @@ function guardFile(sf) {
     walk(e);
     return [...out];
   }
+  function exprKey(e) {
+    e = unwrap(e);
+    if (ts.isIdentifier(e)) return `id:${e.text}`;
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) {
+      return `str:${JSON.stringify(e.text)}`;
+    }
+    if (ts.isPropertyAccessExpression(e)) {
+      const recv = exprKey(e.expression);
+      return recv !== null ? `${recv}.${e.name.text}` : null;
+    }
+    if (ts.isCallExpression(e)) {
+      const callee = exprKey(e.expression);
+      if (callee === null) return null;
+      const args = e.arguments.map(exprKey);
+      return args.every((a) => a !== null) ? `${callee}(${args.join(",")})` : null;
+    }
+    return null;
+  }
+  function sameBaseExpr(a, b) {
+    a = unwrap(a);
+    b = unwrap(b);
+    if (ts.isIdentifier(a) && ts.isIdentifier(b)) return a.text === b.text;
+    if (
+      ts.isCallExpression(a) &&
+      ts.isCallExpression(b) &&
+      GUARD_ABSOLUTE.has(calleeText(a)) &&
+      GUARD_ABSOLUTE.has(calleeText(b))
+    ) {
+      const ka = exprKey(a);
+      return ka !== null && ka === exprKey(b);
+    }
+    return false;
+  }
+  function sepToken(e, scope) {
+    e = unwrap(e);
+    if (isSep(e)) return "path.sep";
+    const v = stringValue(e, scope);
+    return v !== null && v.length > 0 && /^[/\\]+$/.test(v) ? v : null;
+  }
+  function trailingSepToken(e, scope) {
+    e = unwrap(e);
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return sepToken(e.right, scope);
+    }
+    if (ts.isTemplateExpression(e) && e.head.text === "" && e.templateSpans.length >= 1) {
+      const last = e.templateSpans[e.templateSpans.length - 1];
+      if (e.templateSpans.length === 1 && /^[/\\]+$/.test(last.literal.text)) {
+        return last.literal.text;
+      }
+      if (
+        e.templateSpans.length === 2 &&
+        e.templateSpans[0].literal.text === "" &&
+        last.literal.text === ""
+      ) {
+        return sepToken(last.expression, scope);
+      }
+    }
+    return null;
+  }
+  function endsWithSepTernary(e, scope) {
+    if (!ts.isConditionalExpression(e)) return null;
+    let condExpr = unwrap(e.condition);
+    let negated = false;
+    while (ts.isPrefixUnaryExpression(condExpr) && condExpr.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = !negated;
+      condExpr = unwrap(condExpr.operand);
+    }
+    if (!ts.isCallExpression(condExpr) || condExpr.arguments.length !== 1) return null;
+    const callee = unwrap(condExpr.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "endsWith") return null;
+    const sep = sepToken(condExpr.arguments[0], scope);
+    if (sep === null) return null;
+    const baseExpr = unwrap(callee.expression);
+    const whenEnds = negated ? e.whenFalse : e.whenTrue;
+    const whenNot = negated ? e.whenTrue : e.whenFalse;
+    if (!sameBaseExpr(whenEnds, baseExpr) || isBareRoot(baseExpr, scope)) return null;
+    const addedSep = trailingSepToken(whenNot, scope);
+    if (addedSep === null || addedSep !== sep) return null;
+    return { baseExpr, whenNot };
+  }
   function baseSepInfo(e, scope) {
     e = unwrap(e);
+    if (ts.isConditionalExpression(e)) {
+      const tern = endsWithSepTernary(e, scope);
+      if (!tern) return null;
+      const info = baseSepInfo(tern.whenNot, scope);
+      if (!info) return null;
+      const match = info.base
+        ? ts.isIdentifier(tern.baseExpr) && info.base === tern.baseExpr.text
+        : info.abs && ts.isCallExpression(tern.baseExpr) && info.expr === exprKey(tern.baseExpr);
+      return match ? info : null;
+    }
     let base = null;
     if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken && isSepExpr(e.right, scope)) {
       base = unwrap(e.left);
@@ -365,7 +455,8 @@ function guardFile(sf) {
     if (!base) return null;
     if (ts.isIdentifier(base)) return { base: base.text, abs: false, reads: [base.text] };
     if (ts.isCallExpression(base) && GUARD_ABSOLUTE.has(calleeText(base))) {
-      return { base: null, abs: true, reads: identReads(base), expr: calleeTextOf(base) };
+      const key = exprKey(base);
+      return key !== null ? { base: null, abs: true, reads: identReads(base), expr: key } : null;
     }
     return null;
   }
@@ -399,6 +490,18 @@ function guardFile(sf) {
 
   function endsWithSep(e, scope, depth = 0) {
     e = unwrap(e);
+    if (ts.isConditionalExpression(e)) {
+      if (
+        !isBareRoot(e.whenTrue, scope) &&
+        !isBareRoot(e.whenFalse, scope) &&
+        endsWithSep(e.whenTrue, scope, depth) &&
+        endsWithSep(e.whenFalse, scope, depth)
+      ) {
+        return true;
+      }
+      const tern = endsWithSepTernary(e, scope);
+      return tern !== null && isConst(tern.baseExpr, scope) && endsWithSep(tern.whenNot, scope, depth);
+    }
     if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       return isConst(e.left, scope) && endsWithSep(e.right, scope, depth);
     }
@@ -469,8 +572,10 @@ function guardFile(sf) {
         const kind = unwrap(b);
         const s = ts.isIdentifier(of) || ts.isPropertyAccessExpression(of) ? subject(of) : null;
         if (s !== null && ts.isCallExpression(kind) && GUARD_ABSOLUTE.has(calleeText(kind))) {
+          const key = exprKey(kind);
+          if (key === null) return null;
           const leaf = {
-            eq_base: { abs: true, reads: identReads(kind), expr: calleeTextOf(kind) },
+            eq_base: { abs: true, reads: identReads(kind), expr: key },
             s,
           };
           return equal ? leaf : { not: leaf };

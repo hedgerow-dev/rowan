@@ -21,5 +21,8 @@ app.get("/fetch", async (req, res) => {
   await fetch(`http://localhost:${x}/api/tasks`); // expect: http_input
   await fetch(`http://localhost:${PORT}${x}`); // expect: http_input
   await fetch(`http://localhost:${PORT}//${x}`); // expect: http_input
+  await fetch(`http://${process.env.HOST}/api/${x}`); // expect: http_input
+  await fetch(`http://localhost:${process.env.PORT || 3001}@${x}/api`); // expect: http_input
+  await fetch(`http://a:b:${process.env.PORT}/api/${x}`); // expect: http_input
   res.send("ok");
 });

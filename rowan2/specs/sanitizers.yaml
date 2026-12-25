@@ -394,11 +394,14 @@ sanitizers:
     reason: >
       The template-literal form of ts-url-fixed-host-concat: the literal
       starts with a scheme and host followed by /, ? or #, so every ${}
-      lands in the path or query of a fixed host. A literal whose host part
-      is itself a ${} (such as `${base}/users/${id}`) is not cleared, since
-      the base may be chosen by the input (the AI SDK base-override case).
+      lands in the path or query of a fixed host. An optional port read
+      from a port-named process.env.* variable (with an optional numeric
+      fallback via || or ??) before the /, ? or # separator keeps the host
+      fixed. A literal whose host part or port is otherwise dynamic (such
+      as `${base}/users/${id}` or `http://localhost:${port}/users/${id}`)
+      is not cleared, since the target may be chosen by the input.
     opengrep:
-      pattern-regex: '`https?://[^/?#`"''@$\s]+[/?#][^`]*`'
+      pattern-regex: '`https?://(?:[^/?#`"''@$\s:\\]+|\[[0-9a-fA-F:]+\])(?::(?:\d+|\$\{\s*process\.env\.(?:[A-Z0-9_]*_)?PORT(?:_[A-Z0-9_]*)?(?:\s*(?:\|\||\?\?)\s*(?:\d+|[''"]\d+[''"]))?\s*\}))?[/?#][^`]*`'
 
   - id: ts-url-path-components
     language: typescript

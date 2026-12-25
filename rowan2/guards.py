@@ -1224,6 +1224,120 @@ class Repo:
                         return True
         return False
 
+    def returning_path_cleaner(
+        self, rel: str, name: str, method: int = 0, receiver: str = ""
+    ) -> frozenset[int]:
+        """Positional parameters of `name` for which every return in the function
+        returns a local name that had both '/' and '\\' stripped (via uncounted
+        literal .replace with no '/', '\\', or '.' in the replacement) and passed a
+        raising containment check on `resolve(base / clean)` against the same
+        untainted base."""
+        key = ("cleaner", rel, name, method, receiver)
+        if key not in self.predicates:
+            self.predicates[key] = frozenset()
+            self.predicates[key] = self._returning_path_cleaner(rel, name, method, receiver)
+        return self.predicates[key]
+
+    def _returning_path_cleaner(
+        self, rel: str, name: str, method: int, receiver: str
+    ) -> frozenset[int]:
+        if method:
+            found = self._find_method(rel, name, method, receiver)
+        else:
+            plain = self._find_def(rel, name)
+            found = None if plain is None else (*plain, 0)
+        if found is None:
+            return frozenset()
+        home, func, bound = found
+        if not _exits(func.body):
+            return frozenset()
+        returns = [n for n in _own_nodes(func) if isinstance(n, ast.Return)]
+        if not returns:
+            return frozenset()
+        consts = _module_strings(self.tree(home))
+        params = [a.arg for a in func.args.posonlyargs + func.args.args][bound:]
+        nonlocals = {
+            n_name
+            for n in ast.walk(func)
+            if isinstance(n, (ast.Global, ast.Nonlocal))
+            for n_name in n.names
+        }
+        dom_by_ret: list[tuple[ast.Return, list[ast.stmt]]] = []
+        for ret in returns:
+            if not isinstance(ret.value, ast.Name) or ret.value.id in nonlocals:
+                return frozenset()
+            found_dom, dominating = _dominating(func.body, ret.lineno)
+            if not found_dom:
+                return frozenset()
+            dom_by_ret.append((ret, dominating))
+        out = set()
+        for i, param in enumerate(params):
+            ok = True
+            for ret, dominating in dom_by_ret:
+                ret_name = ret.value.id
+                clean_names, tainted = _stripped_cleaners(dominating, param, consts)
+                if ret_name not in clean_names:
+                    ok = False
+                    break
+                if not _has_joined_containment_raise(
+                    self, home, func, dominating, ret_name, tainted, consts, ret.lineno
+                ):
+                    ok = False
+                    break
+            if ok:
+                out.add(i)
+        return frozenset(out)
+
+    def cleaner_call(
+        self,
+        call: ast.Call,
+        awaited: bool,
+        rel: str,
+        line: int,
+        ctx: "_Ctx",
+        bare_roots: frozenset[str] | set[str] = frozenset(),
+    ) -> bool:
+        """True when `call` invokes a `returning_path_cleaner` helper whose other
+        arguments are all untainted, non-bare-root expressions (and contains no
+        *args/**kwargs before or alongside the cleaned parameter)."""
+        if ctx.cwe != "CWE-22":
+            return False
+        if any(kw.arg is None for kw in call.keywords):
+            return False
+        func_expr = call.func
+        if isinstance(func_expr, ast.Name):
+            if func_expr.id in ctx.local:
+                return False
+            name, receiver = func_expr.id, ""
+            found = self._find_def(rel, name)
+            method_line = 0
+        elif isinstance(func_expr, ast.Attribute) and isinstance(func_expr.value, ast.Name):
+            name, receiver = func_expr.attr, func_expr.value.id
+            found = self._find_method(rel, name, line, receiver)
+            method_line = line
+        else:
+            return False
+        if found is None or (isinstance(found[1], ast.AsyncFunctionDef) and not awaited):
+            return False
+        checked = self.returning_path_cleaner(rel, name, method_line, receiver)
+        for i in checked:
+            if i >= len(call.args):
+                continue
+            if any(isinstance(a, ast.Starred) for a in call.args[: i + 1]):
+                continue
+            others = [
+                *(a for j, a in enumerate(call.args) if j != i),
+                *(k.value for k in call.keywords),
+            ]
+            if any(
+                _is_bare_root_py(other, ctx.consts)
+                or bool(_load_names(other) & (ctx.tainted | ctx.names | bare_roots))
+                for other in others
+            ):
+                continue
+            return True
+        return False
+
     def _find_method(
         self, rel: str, name: str, line: int, receiver: str = "self"
     ) -> tuple[str, ast.FunctionDef, int] | None:
@@ -1809,6 +1923,10 @@ def _check(
     # sink: open(join(BASE, unquote(name))) climbs with "%2e%2e%2f".
     if found[0] == "separator" and _decoded(flow[-1].snippet, var):
         found = (None, 0)
+    if cwe == "CWE-22" and found[0] in (None, "candidate") and not _decoded(flow[-1].snippet, var):
+        inline_line = _inline_cleaner_join(repo, func, var, sink_line, file, consts, colls, tainted)
+        if inline_line:
+            found = ("separator", inline_line)
     leaves = _origins(func, var, sink_line) if cwe == "CWE-22" else set()
     on_flow = any(step.file == file and step.snippet in leaves for step in flow)
     if found[0] not in (None, "candidate") or not on_flow:
@@ -1836,6 +1954,377 @@ def _is_bare_root_py(expr: ast.expr, consts: dict[str, str]) -> bool:
             return not expr.args and not expr.keywords and _is_bare_root_py(expr.func.value, consts)
         if _call_name(expr) in ("Path", "PurePath", "PurePosixPath") and len(expr.args) == 1:
             return not expr.keywords and _is_bare_root_py(expr.args[0], consts)
+    return False
+
+
+def _single_assign(stmt: ast.stmt) -> tuple[ast.Name, ast.expr] | None:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target, value = stmt.targets[0], stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        target, value = stmt.target, stmt.value
+    else:
+        return None
+    return (target, value) if isinstance(target, ast.Name) else None
+
+
+def _unwrap_normalizer(expr: ast.expr, include_str: bool = False) -> ast.expr:
+    while isinstance(expr, ast.Call):
+        name = _call_name(expr)
+        if name in _NORMALIZERS or (include_str and name == "str"):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
+                if expr.args or expr.keywords:
+                    break
+                expr = expr.func.value
+                continue
+            if len(expr.args) == 1 and not expr.keywords:
+                expr = expr.args[0]
+                continue
+        break
+    return expr
+
+
+def _split_join(expr: ast.expr) -> tuple[list[ast.expr], ast.expr] | None:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        return [expr.left], expr.right
+    if isinstance(expr, ast.Call) and _join_base(expr) is not None:
+        return list(expr.args[:-1]), expr.args[-1]
+    return None
+
+
+def _load_names(node: ast.AST) -> set[str]:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+
+
+def _safe_inline_base(expr: ast.expr) -> bool:
+    """True when a base expression in `_inline_cleaner_join` contains no subscript
+    or non-normalizer call (so external input like `request.args['dir']` cannot
+    sneak in untainted)."""
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Subscript):
+            return False
+        if isinstance(node, ast.Call) and _call_name(node) not in _NORMALIZERS:
+            return False
+    return True
+
+
+def _local_bare_roots(before: list[ast.stmt], consts: dict[str, str]) -> set[str]:
+    bare: set[str] = set()
+    for stmt in before:
+        pair = _single_assign(stmt)
+        if pair is None:
+            bare -= _bound_names(stmt)
+            continue
+        target, value = pair
+        unwrapped = _unwrap_normalizer(value, include_str=True)
+        if _is_bare_root_py(unwrapped, consts) or (
+            isinstance(unwrapped, ast.Name) and unwrapped.id in bare
+        ):
+            bare.add(target.id)
+        else:
+            bare.discard(target.id)
+    return bare
+
+
+def _inline_cleaner_join(
+    repo: Repo,
+    func: ast.AST,
+    var: str,
+    sink_line: int,
+    file: str,
+    consts: dict[str, str],
+    colls: frozenset[str],
+    tainted: frozenset[str],
+) -> int:
+    """Line where `var` is assigned from `untainted_base / cleaner(...)` or
+    `join(untainted_base, cleaner(...))` (optionally wrapped in resolve/Path),
+    or 0."""
+    found, dominating = _dominating(func.body, sink_line)
+    if not found:
+        return 0
+    local = _local_bindings(func)
+    for stmt in dominating:
+        pair = _single_assign(stmt)
+        if pair is None or pair[0].id != var:
+            continue
+        if _reassigned(func, var, stmt.end_lineno, sink_line):
+            continue
+        val = _unwrap_normalizer(pair[1])
+        parts = _split_join(val)
+        if parts is None:
+            continue
+        base_exprs, rhs = parts
+        if len(base_exprs) != 1:
+            continue
+        base_expr = base_exprs[0]
+        if not _safe_inline_base(base_expr) or _is_bare_root_py(base_expr, consts):
+            continue
+        awaited = isinstance(rhs, ast.Await)
+        call = rhs.value if awaited else rhs
+        if not isinstance(call, ast.Call):
+            continue
+        ctx = _ctx_before(
+            repo,
+            func,
+            dominating,
+            var,
+            sink_line,
+            "CWE-22",
+            consts,
+            colls,
+            file,
+            local,
+            frozenset(),
+            True,
+            tainted,
+            stmt.lineno,
+        )
+        before = [s for s in dominating if s.end_lineno < stmt.lineno]
+        bare_roots = _local_bare_roots(before, consts)
+        if _load_names(base_expr) & (ctx.tainted | bare_roots):
+            continue
+        if repo.cleaner_call(call, awaited, file, stmt.lineno, ctx, bare_roots):
+            return stmt.lineno
+    return 0
+
+
+_CLEANER_PASSTHROUGH = frozenset({"strip", "lstrip", "rstrip", "lower", "upper"})
+
+
+def _stripped_cleaners(
+    before: list[ast.stmt], param: str, consts: dict[str, str]
+) -> tuple[set[str], set[str]]:
+    """Return (names guaranteed to have both '/' and '\\\\' stripped from `param`,
+    all names tainted from `param`) after running `before`. Note: on Windows,
+    drive-relative names like `C:` or `C:..` and `.`/`..`/empty strings are not
+    filtered by separator removal alone."""
+    seps: dict[str, set[str]] = {param: set()}
+    tainted: set[str] = {param}
+
+    def stripped_of(expr: ast.expr) -> set[str] | None:
+        if isinstance(expr, ast.Name):
+            return set(seps[expr.id]) if expr.id in seps else None
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            attr = expr.func.attr
+            if attr == "replace" and len(expr.args) == 2 and not expr.keywords:
+                old = _str_value(expr.args[0], consts)
+                new = _str_value(expr.args[1], consts)
+                inner = stripped_of(expr.func.value)
+                if (
+                    inner is not None
+                    and old is not None
+                    and new is not None
+                    and not any(c in new for c in "/\\.")
+                ):
+                    if old in ("/", "\\"):
+                        inner.add(old)
+                    return inner
+            elif (
+                attr in _CLEANER_PASSTHROUGH
+                and not expr.keywords
+                and all(_str_value(a, consts) is not None for a in expr.args)
+            ):
+                return stripped_of(expr.func.value)
+        return None
+
+    for stmt in before:
+        pair = _single_assign(stmt)
+        if pair is not None:
+            target, value = pair
+            got = stripped_of(value)
+            if got is not None:
+                seps[target.id] = got
+                tainted.add(target.id)
+            else:
+                seps.pop(target.id, None)
+                if _expr_names(value) & tainted:
+                    tainted.add(target.id)
+        else:
+            bound = _bound_names(stmt)
+            if bound and (_load_names(stmt) & tainted):
+                tainted |= bound
+            for name in bound:
+                seps.pop(name, None)
+    return {n for n, found in seps.items() if found >= {"/", "\\"}}, tainted
+
+
+def _base_key(expr: ast.expr, resolved_of: dict[str, str]) -> str:
+    """Canonical dump of a base expression with normalizer wrappers stripped."""
+    expr = _unwrap_normalizer(expr, include_str=True)
+    if isinstance(expr, ast.Name) and expr.id in resolved_of:
+        return resolved_of[expr.id]
+    return ast.dump(expr)
+
+
+def _has_joined_containment_raise(
+    repo: Repo,
+    home: str,
+    func: ast.AST,
+    before: list[ast.stmt],
+    clean_name: str,
+    tainted: set[str],
+    consts: dict[str, str],
+    ret_line: int,
+) -> bool:
+    """True when `before` builds a collapsed join of an untainted base and
+    `clean_name` and runs a raising containment check against that same base,
+    without reassigning `clean_name` or the base afterwards."""
+    joined_vars: dict[str, tuple[str, frozenset[str]]] = {}
+    final_vars: dict[str, tuple[str, frozenset[str]]] = {}
+    resolved_of: dict[str, str] = {}
+    abs_bases: set[str] = set()
+    bare_roots: set[str] = set()
+    tainted_all = set(tainted)
+
+    def invalidate(names: set[str]) -> None:
+        if not names:
+            return
+        for name in names:
+            joined_vars.pop(name, None)
+            final_vars.pop(name, None)
+            resolved_of.pop(name, None)
+            abs_bases.discard(name)
+            bare_roots.discard(name)
+        for store in (joined_vars, final_vars):
+            stale = [k for k, (_, deps) in store.items() if deps & names]
+            for k in stale:
+                store.pop(k, None)
+
+    def is_bare(expr: ast.expr) -> bool:
+        unwrapped = _unwrap_normalizer(expr, include_str=True)
+        if _is_bare_root_py(unwrapped, consts):
+            return True
+        return bool(_load_names(unwrapped) & bare_roots)
+
+    def join_info(expr: ast.expr) -> tuple[str, frozenset[str]] | None:
+        if isinstance(expr, ast.Name) and expr.id in joined_vars:
+            bkey, deps = joined_vars[expr.id]
+            return bkey, deps | {expr.id}
+        parts = _split_join(expr)
+        if parts is None:
+            return None
+        base_exprs, rhs = parts
+        rhs_inner = _unwrap_path(rhs)
+        if not (isinstance(rhs_inner, ast.Name) and rhs_inner.id == clean_name):
+            return None
+        if any(is_bare(b) for b in base_exprs):
+            return None
+        if any(_load_names(b) & tainted_all for b in base_exprs):
+            return None
+        bkey = (
+            _base_key(base_exprs[0], resolved_of)
+            if len(base_exprs) == 1
+            else "|".join(_base_key(b, resolved_of) for b in base_exprs)
+        )
+        deps = frozenset({clean_name, *(n for b in base_exprs for n in _load_names(b))})
+        return bkey, deps
+
+    def collapsed_join_info(expr: ast.expr) -> tuple[str, frozenset[str]] | None:
+        if not (isinstance(expr, ast.Call) and _call_name(expr) in _COLLAPSERS):
+            return None
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
+            if expr.args or expr.keywords:
+                return None
+            return join_info(expr.func.value)
+        if len(expr.args) == 1 and not expr.keywords:
+            return join_info(expr.args[0])
+        return None
+
+    def check_base_matches(arg: ast.expr, expected_key: str) -> bool:
+        if is_bare(arg):
+            return False
+        if _load_names(arg) & (tainted_all | set(final_vars) | set(joined_vars)):
+            return False
+        return _base_key(arg, resolved_of) == expected_key
+
+    def containment_matches(test_or_stmt: ast.expr | ast.stmt) -> bool:
+        for fname, (bkey, _) in final_vars.items():
+            sub_ctx = _Ctx(
+                {fname},
+                {fname},
+                "CWE-22",
+                consts,
+                repo,
+                home,
+                frozenset(),
+                direct=True,
+                bases=frozenset(abs_bases),
+                tainted=frozenset(tainted_all | {fname}),
+            )
+            if isinstance(test_or_stmt, ast.stmt):
+                if _is_relative_to_raise(test_or_stmt, sub_ctx):
+                    call = test_or_stmt.value
+                    if len(call.args) == 1 and check_base_matches(call.args[0], bkey):
+                        return True
+                continue
+            unwrapped, negated = _unwrap(test_or_stmt)
+            if (
+                negated
+                and isinstance(unwrapped, ast.Call)
+                and _is_relative_to(unwrapped, sub_ctx)
+                and len(unwrapped.args) == 1
+                and not unwrapped.keywords
+                and check_base_matches(unwrapped.args[0], bkey)
+            ):
+                return True
+            if isinstance(unwrapped, ast.Compare) and _in_parents(unwrapped, negated, sub_ctx):
+                if check_base_matches(unwrapped.left, bkey):
+                    return True
+            if isinstance(unwrapped, ast.Compare) and _commonpath(unwrapped, negated, sub_ctx):
+                for side in (unwrapped.left, unwrapped.comparators[0]):
+                    if isinstance(side, ast.Call) and _call_name(side) == "commonpath":
+                        other = (
+                            unwrapped.comparators[0] if side is unwrapped.left else unwrapped.left
+                        )
+                        if check_base_matches(other, bkey):
+                            return True
+            if (
+                negated
+                and isinstance(unwrapped, ast.Call)
+                and _prefix(unwrapped, sub_ctx)
+                and len(unwrapped.args) == 1
+            ):
+                arg = unwrapped.args[0]
+                if (
+                    isinstance(arg, ast.BinOp)
+                    and isinstance(arg.op, ast.Add)
+                    and _only_seps(arg.right, consts)
+                    and check_base_matches(arg.left, bkey)
+                ):
+                    return True
+        return False
+
+    for stmt in before:
+        if final_vars and (
+            (isinstance(stmt, ast.If) and _raises(stmt.body) and containment_matches(stmt.test))
+            or containment_matches(stmt)
+        ):
+            if not _reassigned(func, clean_name, stmt.end_lineno, ret_line):
+                return True
+        pair = _single_assign(stmt)
+        if pair is not None:
+            target, value = pair
+            tname = target.id
+            invalidate({tname})
+            if (info := collapsed_join_info(value)) is not None:
+                final_vars[tname] = info
+                tainted_all.add(tname)
+            elif (info := join_info(value)) is not None:
+                joined_vars[tname] = info
+                tainted_all.add(tname)
+            elif _load_names(value) & (tainted_all | set(final_vars) | set(joined_vars)):
+                tainted_all.add(tname)
+            elif is_bare(value):
+                bare_roots.add(tname)
+            else:
+                inner = _unwrap_path(value)
+                if isinstance(inner, ast.Call) and _call_name(inner) in _ABSOLUTE:
+                    abs_bases.add(tname)
+                    resolved_of[tname] = _base_key(inner, resolved_of)
+        else:
+            bound = _bound_names(stmt)
+            if bound and (_load_names(stmt) & (tainted_all | set(final_vars) | set(joined_vars))):
+                tainted_all |= bound
+            invalidate(bound)
     return False
 
 
@@ -2666,7 +3155,17 @@ def _guard(
             callee = call.func
             if repo is None or (isinstance(callee, ast.Name) and callee.id in local):
                 continue
-            if repo.checking_call(stmt, file, ctx_before(stmt.lineno), 0) and not _reassigned(
+            ctx = ctx_before(stmt.lineno)
+            if cwe == "CWE-22" and (pair := _single_assign(stmt)) is not None:
+                if pair[0].id == var and not _reassigned(func, var, stmt.end_lineno, sink_line):
+                    bare_roots = _local_bare_roots(
+                        [s for s in dominating if s.end_lineno < stmt.lineno], consts
+                    )
+                    if repo.cleaner_call(
+                        call, isinstance(held, ast.Await), file, stmt.lineno, ctx, bare_roots
+                    ):
+                        return "separator", stmt.lineno
+            if repo.checking_call(stmt, file, ctx, 0) and not _reassigned(
                 func, var, stmt.end_lineno, sink_line
             ):
                 return "helper", stmt.lineno
