@@ -47,6 +47,7 @@ import contextlib
 import functools
 import itertools
 import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -100,17 +101,22 @@ def filter_guarded(
     candidates: list[tuple[Finding, int]] | None = None,
     edges: list[CallEdge] | None = None,
     scanned: list[str] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """Split findings into (kept, suppressed), each in input order. A finding
     is suppressed when a closed-shape guard on its tainted variable dominates
     its sink. When `candidates` is given, each kept finding behind a generic
     predicate guard is appended to it with the guard's line. `edges` are the
     TypeScript, JavaScript and Go call edges (rowan2.resolve_ts, rowan2.resolve_go):
-    a call in a check there is a helper guard only through one of them."""
+    a call in a check there is a helper guard only through one of them. When
+    `deadline` is reached, remaining findings are kept unchanged."""
     repo = Repo(root, scanned)
     foreign = _Foreign(root, findings, edges or [])
     kept, suppressed = [], []
-    for finding in findings:
+    for idx, finding in enumerate(findings):
+        if deadline is not None and time.monotonic() >= deadline:
+            kept.extend(findings[idx:])
+            break
         if finding.sink.file.endswith(_FOREIGN_EXTS):
             facts = foreign.facts(finding.sink.file)
             try:
@@ -447,15 +453,24 @@ def _in_args(outer: ast.expr, call: ast.Call) -> bool:
 _NEAR_MISS = "near-miss guard"
 
 
-def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
+def with_near_misses(
+    root: Path, findings: list[Finding], deadline: float | None = None
+) -> list[Finding]:
     """The findings, each with a step before its sink for every check in its
     function that did not guard it (explain_near_misses), so every output shows why.
     A finding given again gets its steps worked out again, so an edited or removed
-    guard does not keep the note it had."""
+    guard does not keep the note it had. When `deadline` is reached, remaining
+    findings are returned unchanged."""
     repo = Repo(Path(root))
     flows = [f for f in findings if f.evidence_tier == EvidenceTier.taint_flow]
     foreign = _Foreign(Path(root), flows, [])
-    return [_with_near_misses(root, repo, foreign, f) for f in findings]
+    out: list[Finding] = []
+    for idx, f in enumerate(findings):
+        if deadline is not None and time.monotonic() >= deadline:
+            out.extend(findings[idx:])
+            break
+        out.append(_with_near_misses(root, repo, foreign, f))
+    return out
 
 
 def _with_near_misses(root: Path, repo: "Repo", foreign: "_Foreign", finding: Finding) -> Finding:

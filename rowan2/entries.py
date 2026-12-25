@@ -33,6 +33,7 @@ from __future__ import annotations
 import ast
 import functools
 import re
+import time
 from pathlib import Path
 
 from rowan2 import authz, opengrep, stores
@@ -59,15 +60,17 @@ FASTAPI_PARTS = {
 }
 
 
-def attach(root: Path, findings: list[Finding]) -> list[Finding]:
+def attach(root: Path, findings: list[Finding], deadline: float | None = None) -> list[Finding]:
     """The findings, each http_input one inside a route (with required_fields for
     FastAPI body models) and each tool_param one inside an MCP or in-process agent tool
-    given its entries."""
+    given its entries. Returns findings unchanged if `deadline` is reached."""
     kinds = {f.source_kind for f in findings}
     if not kinds & {SourceKind.http_input, SourceKind.tool_param}:
         return findings
+    if deadline is not None and time.monotonic() >= deadline:
+        return findings
     mounts: dict[tuple[str, int], list[tuple[str, str, str]]] = {}
-    for rel, line, kind, method, path in authz.py_routes(root):
+    for rel, line, kind, method, path in authz.py_routes(root, deadline=deadline):
         mounts.setdefault((rel, line), []).append((kind, method, path))
     trees: dict[str, ast.Module | None] = {}
     py_files = functools.cache(lambda: opengrep.sources(root, {"python"}))
@@ -77,7 +80,10 @@ def attach(root: Path, findings: list[Finding]) -> list[Finding]:
     )
     mcp_map = _mcp_registrations(root, py_files(), trees) if has_py_tool else {}
     out = []
-    for f in findings:
+    for idx, f in enumerate(findings):
+        if deadline is not None and time.monotonic() >= deadline:
+            out.extend(findings[idx:])
+            break
         if f.source_kind == SourceKind.tool_param:
             source = f.flow[0]
             tree = _tree(root, trees, source.file)

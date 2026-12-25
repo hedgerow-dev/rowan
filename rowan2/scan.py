@@ -375,10 +375,15 @@ def _scan_dir(
         for (src_path, _, _), src_kinds in search.kinds.items():
             for sk in src_kinds:
                 py_source_files.setdefault(sk, set()).add(src_path)
+    og_budget = (
+        max(60, _remaining() - min(60, timeout // 6))
+        if scan_deadline is not None and timeout >= 120
+        else _remaining()
+    )
     result = opengrep.scan(
         path,
         ruleset,
-        _remaining(),
+        og_budget,
         sanitizers,
         cache=cache,
         jobs=crossfile.PARALLEL_RUNS,
@@ -444,7 +449,9 @@ def _scan_dir(
     helper_edges = [*(ts_edges or []), *go_edges]
     # A TypeScript client's call to a route shows as the route's own finding.
     findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
-    findings, dropped = filter_guarded(target, findings, edges=helper_edges)
+    findings, dropped = filter_guarded(
+        target, findings, edges=helper_edges, deadline=scan_deadline
+    )
     if suppressed is not None:
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.
@@ -504,15 +511,31 @@ def _scan_dir(
     finally:
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
-    findings = with_near_misses(target, findings)
+    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+        bounds += 1
+    findings = with_near_misses(target, findings, deadline=scan_deadline)
     if authz:
-        findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            bounds += 1
+        else:
+            findings = [
+                *findings,
+                *scan_authz(target, go_edges, deadline=scan_deadline),
+                *scan_authz_py(target, deadline=scan_deadline),
+            ]
+            if scan_deadline is not None and time.monotonic() >= scan_deadline:
+                bounds += 1
     if scan_deadline is not None and time.monotonic() >= scan_deadline - 5:
         bounds += 1
     else:
         findings = opengrep.with_source_assumptions(target, ruleset, findings, _remaining())
     # How an attacker reaches each web finding's source, for validators (rowan2.entries).
-    findings = entries.attach(target, findings)
+    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+        bounds += 1
+    else:
+        findings = entries.attach(target, findings, deadline=scan_deadline)
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            bounds += 1
     skipped = 0
     if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()

@@ -1108,8 +1108,15 @@ def scan(
         if other_misses:
             rules_file = tmp_dir / "rules.yaml"
             rules_file.write_text(run_yaml, encoding="utf-8")
+            # Cap non-Python share when Python files are also waiting so one language cannot starve the other.
+            if py_misses and timeout > 0:
+                now = time.monotonic()
+                share = max(15.0, (deadline - now) * len(other_misses) / max(1, len(misses)))
+                other_deadline = min(deadline, now + share)
+            else:
+                other_deadline = deadline
             for batch in _batches(other_misses, MAX_BATCH_FILES):
-                left = deadline - time.monotonic()
+                left = min(deadline, other_deadline) - time.monotonic()
                 try:
                     out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
                 except subprocess.TimeoutExpired:

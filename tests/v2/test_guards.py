@@ -2523,3 +2523,18 @@ def test_go_explain_near_misses_survives_helper_call_check(tmp_path):
     )
     misses = explain_near_misses(tmp_path, finding)
     assert any(m["kind"] == "unanchored-regex" and m["line"] == 19 for m in misses), misses
+
+
+def test_filter_guarded_and_with_near_misses_respect_deadline(tmp_path):
+    from rowan2.guards import with_near_misses
+
+    (tmp_path / "app.py").write_text(
+        "import os\ndef f(x):\n    if x != 'ok':\n        return\n    os.system(x)\n",
+        encoding="utf-8",
+    )
+    f = _finding("app.py", 2, "x", 5, "x", "CWE-78")
+    kept, suppressed = filter_guarded(tmp_path, [f], deadline=0.0)
+    assert kept == [f]
+    assert suppressed == []
+    assert with_near_misses(tmp_path, [f], deadline=0.0) == [f]
+
