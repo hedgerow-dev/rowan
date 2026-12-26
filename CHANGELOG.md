@@ -2,6 +2,145 @@
 
 ## Unreleased
 
+- **Wave 19: JS/TS variable-array `CWE-88` guards, import-scoped `fsPromises.realpath`, and standalone validator near-misses**.
+  Added `_ir_cwe88_var_array_guard()` in `rowan2/guards.py` backed by
+  `decl`, `array_elems`, and single-use `arr_refs` extraction in
+  `rowan2/ts/extract.js`: a local JS/TS variable argv array passed to a
+  `CWE-88` CLI sink is suppressed and recorded in `guarded_sinks` only when it
+  has a single local declaration, is referenced exclusively at the sink line
+  (blocking aliasing, `shift`/`unshift`/`push`, `delete`, index writes, helper
+  calls, and `Object.assign`/`Reflect` mutations without a mutator denylist),
+  and either places a literal `"--"` after literal elements or passes every
+  non-literal element before `"--"` through a `CWE-88` guard. Excluded
+  numeric `type` checks for `CWE-88` because negative integers start with
+  `"-"`. Scoped `fsPromises.realpath` collapse/absolute recognition in
+  `rowan2/ts/extract.js` to unshadowed `(node:)?fs/promises` or
+  `{ promises }` imports. Added `call_stmt` extraction and
+  `unrecognized-validator` near-miss notes in `_ir_near_misses()` for
+  standalone validator calls on the sink variable (or its root), using a
+  separate `seen_call_lines` set so same-line `if` diagnostics remain visible.
+
+- **Wave 18: Framework MCP Origin check (`CWE-346`), instance-aliased `child_process` (`CWE-78`/`CWE-88`), Pyodide embedded-interpreter sink (`CWE-94`), and JS/TS `req.user` authz FP fix**.
+  Extended `ts-mcp-http-no-origin-check` from plain Node `createServer` to
+  Express, Fastify, and Hono routes mounting `/mcp` or `/sse` (including
+  subpaths and trailing slashes, 1- to 3-arg named handlers) with
+  `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` or
+  `SSEServerTransport`, without suppressing on static-key middleware names,
+  bare `cors()`, `enableDnsRebindingProtection: false`, or `console.log`.
+  Added class-field and constructor instance-alias bindings (`this.$FIELD = ...`
+  and `$FIELD = ...`, including aliased imports and promisified `execFile`) to
+  `ts-arg-injection` (`CWE-88`, both inline array and variable `args`) and
+  `ts-command-injection` (`CWE-78`, covering `spawn-shell-true` with
+  `const`/`let`/`var` options, string `shell` paths, callback trailing args,
+  and `opts.shell = false`, plus `spawn-shell-interpreter` and
+  `spawn-program-name`). Added `pyodide-run-python` (`CWE-94`) to
+  `ts-code-execution`, binding the receiver to `loadPyodide(...)`, `.then()`,
+  or dynamic `import("pyodide")` without flagging unrelated objects or
+  type-only imports. Updated `rowan2/ts/extract.js` `nodeMentionsAuth` to
+  recognize non-optional `req.user` / `request.user` / `ctx.user` / `c.user`
+  reads and uncoalesced Hono `c.get("user")` (excluding assignment LHS,
+  optional chaining, and Express header lookup `req.get("user")`).
+
+- **Wave 17: Graduated Origin checks (`CWE-346`), MCP `TokenVerifier` source, OOP FastMCP authz, async/mutation multi-hop IDOR, and whole-object secret logging (`CWE-532`)**.
+  Graduated `py-origin-prefix-check`, `ts-origin-prefix-check`, and
+  `ts-mcp-http-no-origin-check` from `--more-checks` to default-on; hardened
+  prefix/substring filters with `$ARG` metavariable regexes covering 2-arg
+  calls and trivial scheme/delimiter literals; gated `ts-mcp-http-no-origin-check`
+  on `http`/`https`/`node:http`/`node:https` imports and widened it to `/sse`,
+  `const`/`let`/`var` handlers, and `function` declarations. Added
+  `py-mcp-token-verifier` (`http_input`) in `sources.yaml` (and synced
+  `_PY_SOURCE_HINTS`) for MCP SDK and FastMCP `TokenVerifier.verify_token`.
+  Extended `authz.py` `py-mcp-http-without-auth` to class-scoped `self.<attr>`
+  FastMCP servers (including cross-file subclasses and `self.<app> =
+  self.<attr>.http_app()`), parameter-default hosts (respecting branch
+  reassignment and required caller-chosen params), and `os.getenv(...) or
+  "..."` defaults. Extended `py-object-without-owner-check` to unwrap `await`
+  and `AnnAssign`, catch ORM mutation/modifier chains (`.delete()`, `.update()`,
+  `.values()`, `.returning()`, `.limit()`, etc.) via receiver-chain inspection,
+  handle unconditional 2-line `stmt = stmt.where(...)` refinement via
+  `_always_in_branch`, propagate FastAPI body-model params into helpers, and
+  resolve `self.<method>` and cached `self.<attr>.<method>` disambiguation.
+  Added `rowan2/secret_log.py` (`py-secret-object-in-log`, `CWE-532`) with a
+  two-phase byte prefilter, lazy line reading, transitive nested-model and
+  inheritance tracking (separating `repr` vs `dump` visibility and rejecting
+  third-party/qualified class collisions and `type`/`Callable` annotations),
+  and support for `SecretStr`/`SecretBytes`,
+  `Annotated[..., Field(repr=False)]`, `Literal[...]`, `repr=False`/`exclude=True`,
+  and custom `__repr__`/`__str__`. Also gated `ts-mcp-http-no-origin-check` `/sse`
+  on MCP imports, used `focus-metavariable` in `py-mcp-token-verifier`,
+  excluded audit-column `.values(...)` payloads and propagated `scalar`/`execute`
+  records in IDOR, and ordered `self.<attr>` FastMCP inheritance via BFS.
+
+- **Wave 16: JS/TS authorization parity (`scan_ts`), `Hono`/`Fastify`/`node:http` sources, class-based TS MCP tools, `mssql`/`tedious` SQL sinks, and JWT fallback secret check**.
+  Added `authz.scan_ts()` backed by `rowan2/ts/extract.js` `mode: "authz"` and
+  `resolve_ts.authz_facts()` (sharing `_mode_facts()` and `parseFacts()` with
+  guard extraction) for `ts-route-without-login` (`CWE-306`),
+  `ts-privileged-route-login-only` (`CWE-862`),
+  `ts-auth-skipped-when-secret-unset` (`CWE-306`), and
+  `ts-mcp-http-without-auth` (`CWE-306`) across Express, Hono, Fastify, and
+  `node:http`/`serve` MCP servers. Scoped function lookup per file, kept
+  middleware ordering exact across mounted routers, tightened `TS_AUTH_WORD` and
+  `AUTHZ_WORD` to identifiers only (excluding `session`, bare `access`, and
+  `tokenCount`), required denying branches on privilege field checks, handled
+  shadowed secret params/locals, chained env defaults, nested `try`/`if`
+  blocks, Hono `await next()`/`c.text(..., 401)`, Fastify `reply.code(401)`,
+  array `method` routes, and multi-router `app.use(...)`. Added
+  `ts-hono-request`, `ts-node-http-request`, Fastify `route({ url, handler })`,
+  and `inputSchema`-scoped class-based MCP tool sources in `sources.yaml`.
+  Added `mssql`/`tedious` sinks (including callback form and `this.req.query`)
+  to `ts-sql-injection.yaml` and default-on `ts-jwt-fallback-secret`
+  (`CWE-798`) with strict import binding and split named/aliased import arms.
+
+- **Wave 15: `guarded_sinks` verification surface and redirect-following SSRF checks (`CWE-918`)**.
+  Added `GuardedSink` and optional `ScanResult.guarded_sinks` (omitted from
+  JSON when empty, regenerated `docs/schema/v2-finding.schema.json`) to emit
+  guard-suppressed taint flows with `guard_file`, `guard_line`, `guard_kind`,
+  and attached `entries` without polluting SAST findings or recording FP
+  filters (`_through_http_body`, `_shadowed_module`, `http-options`). Updated
+  `_ir_guard()` to return `(kind, line)` and attached findings and guarded
+  sinks in a single `entries.attach()` pass on directory scans (skipping it on
+  single-file scans). Added `py-ssrf-guard-follows-redirects` and
+  `ts-ssrf-guard-follows-redirects` (`CWE-918`, medium, pattern-only) for
+  requests that follow redirects after an explicit SSRF/URL/IP validator call
+  (including `if`/`assert` checks) or bound `ipaddress` check in the same
+  function, honoring library defaults (`requests.head` and `httpx` default to
+  no redirects; Node `http`/`https` and `undici.request` excluded) and
+  disabling options (`allow_redirects=False`, `follow_redirects=False`,
+  `redirect=False/0`, `retries=False/0`, `redirect: "manual"|"error"`,
+  `maxRedirects: 0`, `followRedirect: false`).
+
+- **Wave 14: JS/TS packaging discovery, tainted executables (`CWE-78`), and curated CLI argument injection (`CWE-88`)**.
+  Added `opengrep.root_skip_dirs()` (shared by `discover()`, `sources()`,
+  `deps.discover()`, and `models.discover_models()`) so top-level `build/` and
+  `dist/` are scanned when no source tree exists outside them (unpacked npm
+  tarballs, including packages with `package.json` entrypoints beside a `bin/`
+  or root shim, ignoring `--exclude` and `exports.types`). Stripped standalone
+  trailing inline `sourceMappingURL=data:` comment lines in `_minified()`
+  without dropping surrounding code or adding blank lines, and warned in
+  `rowan scan` when non-bound JS/TS failures exceed parsed files. Added
+  tainted-executable sinks (`spawn`, `spawnSync`, `execFile`, `execFileSync`,
+  promisified `execFile`, `subprocess.*` list/tuple/`executable=`,
+  `asyncio.create_subprocess_exec`, `os.exec*`, `os.spawn*`) to
+  `ts-command-injection` and `py-command-injection`. Added curated
+  `ts-arg-injection` and `py-arg-injection` (`CWE-88`) classes for `git`,
+  `kubectl`, `curl`, `ssh`, `scp`, `tar`, `rsync`, `find`, and `openssl` with
+  non-dash-prefix sanitizers (excluding backslash escapes and signed numeric
+  casts), leading-dash guards in `rowan2/guards.py` (requiring `ctx.direct` in
+  Python and uncollapsed values in TS/JS), and sound Python AST positional
+  `"--"` terminator checking.
+
+- **Performance: `py-predictable-secret` prefilter and second-order store write pre-check**.
+  Rewrote `secret-from-local-helper` in `py-predictable-secret.yaml` so weak
+  `random`, `uuid`, and `hashlib` calls appear directly inside the `return`
+  pattern, allowing Opengrep to skip unrelated files instead of backtracking
+  across every function. Added a zero-sanitizer write pre-check in
+  `crossfile._second_order` (using `BugClass.model_construct` and falling back
+  cleanly whenever `prewalk.bounded` is non-empty) so clean stores skip the
+  read-side walk while preserving per-class sanitizers and TS-to-Python flows.
+  On cold `kicad-mcp-pro 4.20.1`, in-file scanning dropped from `139.31s` to
+  `10.13s`, `crossfile.analyze` from `474.59s` to `216.00s`, and total wall time
+  from `715.10s` to `325.20s` with identical findings.
+
 - **Wave 12 P3 authz and Python web framework sources (`#45`, `#81`)**.
   Added `py-collection-without-owner-filter` (`CWE-862`) in `rowan2/authz.py`
   for login-only routes returning rows of owned models without a caller-derived

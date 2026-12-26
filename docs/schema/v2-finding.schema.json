@@ -286,6 +286,74 @@
       "title": "FlowStep",
       "type": "object"
     },
+    "GuardedSink": {
+      "additionalProperties": false,
+      "description": "A taint flow suppressed by a dominating security guard.\n\nEmitted on ScanResult.guarded_sinks as a verification surface for live\nvalidators (such as ai-red) and manual reviewers without adding SAST\nfindings. Absent from JSON when empty.",
+      "properties": {
+        "cwe": {
+          "pattern": "^CWE-[0-9]+$",
+          "title": "Cwe",
+          "type": "string"
+        },
+        "entries": {
+          "default": [],
+          "description": "How an attacker reaches the source (rowan2.entries); absent when not known.",
+          "items": {
+            "$ref": "#/$defs/Entry"
+          },
+          "title": "Entries",
+          "type": "array"
+        },
+        "guard_file": {
+          "title": "Guard File",
+          "type": "string"
+        },
+        "guard_kind": {
+          "minLength": 1,
+          "title": "Guard Kind",
+          "type": "string"
+        },
+        "guard_line": {
+          "minimum": 1,
+          "title": "Guard Line",
+          "type": "integer"
+        },
+        "id": {
+          "default": "",
+          "title": "Id",
+          "type": "string"
+        },
+        "rule": {
+          "minLength": 1,
+          "title": "Rule",
+          "type": "string"
+        },
+        "sink": {
+          "$ref": "#/$defs/FlowStep"
+        },
+        "source_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "rule",
+        "cwe",
+        "sink",
+        "guard_file",
+        "guard_line",
+        "guard_kind"
+      ],
+      "title": "GuardedSink",
+      "type": "object"
+    },
     "LanguageCoverage": {
       "additionalProperties": false,
       "description": "What one language's analysis could and could not see.",
@@ -469,6 +537,15 @@
         "$ref": "#/$defs/Finding"
       },
       "title": "Findings",
+      "type": "array"
+    },
+    "guarded_sinks": {
+      "default": [],
+      "description": "Taint flows suppressed by a security guard (rowan2.guards); absent when empty.",
+      "items": {
+        "$ref": "#/$defs/GuardedSink"
+      },
+      "title": "Guarded Sinks",
       "type": "array"
     },
     "input_hash": {

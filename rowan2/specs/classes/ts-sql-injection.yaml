@@ -40,7 +40,7 @@ sinks:
             regex: ^(query|execute)$
         - metavariable-regex:
             metavariable: $DB
-            regex: (?i)^(.*[._])?(pool|client|db|database|conn|connection|sequelize|knex|pg|mysql|sql|tx|trx|transaction|datasource|data_source|queryrunner|query_runner|entitymanager|entity_manager|manager)$
+            regex: ^(?:(?i:.*[._])?(?i:pool|client|db|database|conn|connection|sequelize|knex|pg|mysql|sql|tx|trx|transaction|datasource|data_source|queryrunner|query_runner|entitymanager|entity_manager|manager|em|typeorm|repo|repository)|.*[a-z0-9](?:DataSource|QueryRunner|EntityManager|Repository|TypeORM|Repo|Pool|Client|Db|Database|Connection|Conn))$
         - pattern-not: $X.req.query(...)
         - focus-metavariable: $SQL
 
@@ -60,7 +60,7 @@ sinks:
                     - pattern: $K.schema.raw($SQL, ...)
                 - metavariable-regex:
                     metavariable: $K
-                    regex: (?i)^(.*[._])?(knex|db|database|trx|tx|transaction|client|sql)$
+                    regex: (?i)^(.*[._])?(knex|db|database|trx|tx|transaction|client|sql|drizzle)$
             - patterns:
                 - pattern: $Q.$METHOD($SQL, ...)
                 - metavariable-regex:
@@ -99,17 +99,104 @@ sinks:
                     regex: (?i)^(.*[._])?(sql|db|postgres|pg)$
         - focus-metavariable: $SQL
 
+  - id: mssql-tedious
+    reason: >
+      node-mssql Request.query/batch and tedious new Request(sql, ...) execute
+      their SQL string directly against SQL Server. Matching requires an import
+      or require of "mssql" or "tedious" in the same file, and binds tedious
+      Request to its imported name so Fetch's new Request(url, opts) does not
+      match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $X from "mssql";
+                        ...
+                    - pattern-inside: |
+                        import * as $X from "mssql";
+                        ...
+                    - pattern-inside: |
+                        import { ..., $X, ... } from "mssql";
+                        ...
+                    - pattern-inside: |
+                        const $X = require("mssql");
+                        ...
+                    - pattern-inside: |
+                        const { ..., $X, ... } = require("mssql");
+                        ...
+                - pattern-either:
+                    - pattern: new $MOD.Request(...).$METHOD($SQL, ...)
+                    - pattern: new Request(...).$METHOD($SQL, ...)
+                    - pattern: $POOL.request().$METHOD($SQL, ...)
+                    - patterns:
+                        - pattern: $REQ.$METHOD($SQL, ...)
+                        - pattern-not: $REQ.$METHOD({...}, ...)
+                        - pattern-not: c.req.query(...)
+                        - pattern-not: ctx.req.query(...)
+                        - pattern-not: context.req.query(...)
+                        - metavariable-regex:
+                            metavariable: $REQ
+                            regex: (?i)^(.*[._])?(.*request|req|sql|pool|tx|transaction)$
+                - metavariable-regex:
+                    metavariable: $METHOD
+                    regex: ^(query|batch)$
+            - patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                import $T from "tedious";
+                                ...
+                            - pattern-inside: |
+                                import * as $T from "tedious";
+                                ...
+                            - pattern-inside: |
+                                const $T = require("tedious");
+                                ...
+                        - pattern: new $T.Request($SQL, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { ..., Request, ... } from "tedious";
+                                ...
+                            - pattern-inside: |
+                                const { ..., Request, ... } = require("tedious");
+                                ...
+                        - pattern-not-inside: |
+                            import { ..., Request as $ALIAS, ... } from "tedious";
+                            ...
+                        - pattern-not-inside: |
+                            const { ..., Request: $ALIAS, ... } = require("tedious");
+                            ...
+                        - pattern: new Request($SQL, ...)
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { ..., Request as $R, ... } from "tedious";
+                                ...
+                            - pattern-inside: |
+                                const { ..., Request: $R, ... } = require("tedious");
+                                ...
+                        - pattern: new $R($SQL, ...)
+        - focus-metavariable: $SQL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `// expect: <source_kind>`.
 fixtures:
   vulnerable:
     - ts/sql/http_express_pg.ts
     - ts/sql/http_next_prisma.ts
+    - ts/sql/http_hono_drizzle_typeorm.ts
     - ts/sql/tool_ai_sdk_pool.ts
     - ts/sql/tool_mcp_knex.ts
     - ts/sql/llm_openai_text_to_sql.ts
+    - ts/sql/tool_mcp_mssql.ts
   safe:
     - ts/sql/safe_parameterized.ts
     - ts/sql/safe_tagged_template.ts
     - ts/sql/safe_number_cast.ts
     - ts/sql/safe_unrelated_receivers.ts
+    - ts/sql/safe_mssql_parameterized.ts
+    - ts/sql/safe_hono_parameterized.ts

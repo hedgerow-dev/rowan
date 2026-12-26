@@ -4,8 +4,10 @@ TypeScript compiler, Go on its syntax tree), merged into one ScanResult."""
 
 import functools
 import importlib.metadata
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from rowan2 import (
@@ -17,16 +19,33 @@ from rowan2 import (
     opengrep,
     resolve_go,
     resolve_ts,
+    secret_log,
     stores,
 )
 from rowan2.authz import scan_go as scan_authz
 from rowan2.authz import scan_py as scan_authz_py
+from rowan2.authz import scan_ts as scan_authz_ts
 from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
-from rowan2.schema import Finding, LanguageCoverage, ScanResult, SourceKind
+from rowan2.schema import Finding, GuardedSink, LanguageCoverage, ScanResult, SourceKind
 
 TS_LANGUAGES = OPENGREP_LANGUAGES["typescript"]
+
+
+def _python_crossfile_budget(timeout: int) -> float | None:
+    """Wall-clock cap for basedpyright so cross-file resolution never starves Opengrep."""
+    raw = os.environ.get("ROWAN_CROSSFILE_TIMEOUT", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        else:
+            return None if parsed <= 0 else parsed
+    if timeout <= 0:
+        return None
+    return float(min(240, max(30, timeout // 2)))
 
 
 def scan(
@@ -70,6 +89,25 @@ def scan(
         )
 
 
+def _build_guarded_sinks(
+    attached: list[Finding], records: list[tuple[Finding, str, str, int]]
+) -> list[GuardedSink]:
+    """Build canonical GuardedSink records from findings with entries already attached."""
+    return [
+        GuardedSink(
+            rule=f.rule,
+            cwe=f.cwe,
+            source_kind=f.source_kind,
+            sink=f.sink,
+            guard_file=gfile,
+            guard_line=gline,
+            guard_kind=gkind,
+            entries=f.entries,
+        )
+        for f, (_, gkind, gfile, gline) in zip(attached, records, strict=True)
+    ]
+
+
 def _scan(
     path,
     ruleset,
@@ -90,7 +128,13 @@ def _scan(
     target = Path(path).resolve()
     if target.is_file():
         result = opengrep.scan(path, ruleset, timeout, jobs=crossfile.PARALLEL_RUNS)
-        kept, dropped = filter_guarded(target.parent, result.findings, scanned=[target.name])
+        guarded_records: list[tuple[Finding, str, str, int]] = []
+        kept, dropped = filter_guarded(
+            target.parent,
+            result.findings,
+            scanned=[target.name],
+            guarded_out=guarded_records,
+        )
         if suppressed is not None:
             suppressed += dropped
         with crossfile.counting_timeouts(target.parent) as timed:
@@ -104,11 +148,15 @@ def _scan(
         dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
+        secret_log_findings = secret_log.scan_py(target.parent, [target.name], skip_unshipped=False)
         single = ScanResult(
             **{
                 **dict(result),
-                "findings": [*kept, *dep_findings],
+                "findings": [*kept, *secret_log_findings, *dep_findings],
                 "coverage": coverage,
+                "guarded_sinks": _build_guarded_sinks(
+                    [r[0] for r in guarded_records], guarded_records
+                ),
                 "input_hash": deps.input_hash(result.input_hash, target)
                 if sca
                 else result.input_hash,
@@ -285,6 +333,13 @@ def _scan_dir(
     # Each language's resolver, or the gap it leaves. The schema has no field for a
     # note, so a resolver that cannot run shows as every call in its files counted
     # unresolved and no call followed.
+    scan_deadline: float | None = (time.monotonic() + timeout) if timeout > 0 else None
+
+    def _remaining(floor: int = 1) -> int:
+        if scan_deadline is None:
+            return timeout
+        return max(floor, int(scan_deadline - time.monotonic()))
+
     versions = []
     gaps: dict[str, int] = {}  # language -> calls unresolved
     files = opengrep.sources(target, {"python", *TS_LANGUAGES})
@@ -308,7 +363,12 @@ def _scan_dir(
         # Only the calls the walks can follow are resolved (crossfile.demand). TypeScript
         # goes first: Python reads back what its clients send (crossfile._second_order).
         try:
-            resolver = Resolver(target, python, cache)
+            resolver = Resolver(
+                target,
+                python,
+                cache,
+                budget_s=_python_crossfile_budget(timeout),
+            )
             try:
                 py_edges, search = crossfile.demand(target, ruleset, resolver, timeout, ts_tables)
             finally:
@@ -346,10 +406,15 @@ def _scan_dir(
         for (src_path, _, _), src_kinds in search.kinds.items():
             for sk in src_kinds:
                 py_source_files.setdefault(sk, set()).add(src_path)
+    og_budget = (
+        max(60, _remaining() - min(60, timeout // 6))
+        if scan_deadline is not None and timeout >= 120
+        else _remaining()
+    )
     result = opengrep.scan(
         path,
         ruleset,
-        timeout,
+        og_budget,
         sanitizers,
         cache=cache,
         jobs=crossfile.PARALLEL_RUNS,
@@ -362,12 +427,26 @@ def _scan_dir(
     if py_edges is not None:
         ts = (ts_edges, ts_opaque, ts_tables) if ts_edges is not None else None
         found, stats["python"] = crossfile.analyze(
-            target, ruleset, py_edges, result.findings, py_opaque, timeout, search=search, ts=ts
+            target,
+            ruleset,
+            py_edges,
+            result.findings,
+            py_opaque,
+            _remaining(),
+            search=search,
+            ts=ts,
         )
         new += found
     if ts_edges is not None:
         found, ts_stats = crossfile.analyze(
-            target, ruleset, ts_edges, result.findings, ts_opaque, timeout, "typescript", ts_tables
+            target,
+            ruleset,
+            ts_edges,
+            result.findings,
+            ts_opaque,
+            _remaining(),
+            "typescript",
+            ts_tables,
         )
         new += found
         # One walk covers both languages; each count goes to its file's language. A
@@ -386,7 +465,7 @@ def _scan_dir(
             )
     if go_edges:
         found, stats["go"] = crossfile.analyze(
-            target, ruleset, go_edges, result.findings, go_opaque, timeout, "go", go_tables
+            target, ruleset, go_edges, result.findings, go_opaque, _remaining(), "go", go_tables
         )
         new += found
 
@@ -408,32 +487,55 @@ def _scan_dir(
             )
         coverage[lang] = LanguageCoverage(**data)
     # Model files carry no dataflow, so they skip the cross-file layer and guard check.
-    model_findings, model_coverage = models.scan_models(target)
+    model_findings, model_coverage = models.scan_models(target, deadline=scan_deadline)
     if model_coverage.files_parsed or model_coverage.files_failed:
         coverage["models"] = model_coverage
     # A check made by a TypeScript, JavaScript or Go helper is found through the edges.
     helper_edges = [*(ts_edges or []), *go_edges]
     # A TypeScript client's call to a route shows as the route's own finding.
     findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
-    findings, dropped = filter_guarded(target, findings, edges=helper_edges)
+    guarded_records: list[tuple[Finding, str, str, int]] = []
+    findings, dropped = filter_guarded(
+        target,
+        findings,
+        edges=helper_edges,
+        guarded_out=guarded_records,
+        deadline=scan_deadline,
+    )
     if suppressed is not None:
         suppressed += dropped
     # Prompt flows become findings only when joined to what the model can do.
     try:
         ts = (ts_edges, ts_opaque, ts_tables) if ts_edges is not None else None
-        findings, bounds = agents.link(
-            target, ruleset, findings, by_lang["python"], py_edges or [], py_opaque, timeout, ts
-        )
+        if scan_deadline is not None and time.monotonic() >= scan_deadline - 5:
+            bounds = 1
+        else:
+            findings, bounds = agents.link(
+                target,
+                ruleset,
+                findings,
+                by_lang["python"],
+                py_edges or [],
+                py_opaque,
+                _remaining(),
+                ts,
+            )
         # Dependency CVEs, reachable through the same resolver and exploitable through
         # the same walks (rowan2.deps).
         reach = resolver if py_edges is not None else None
         flows = None
         if reach is not None and search is not None:
-            flows = functools.partial(crossfile.dep_flows, target, ruleset, timeout, search)
+            flows = functools.partial(crossfile.dep_flows, target, ruleset, _remaining(), search)
         # TypeScript's and Go's walks run their own source search.
         go_flows = (
             functools.partial(
-                crossfile.dep_flows, target, ruleset, timeout, None, language="go", tables=go_tables
+                crossfile.dep_flows,
+                target,
+                ruleset,
+                _remaining(),
+                None,
+                language="go",
+                tables=go_tables,
             )
             if use_crossfile
             else None
@@ -443,7 +545,7 @@ def _scan_dir(
                 crossfile.dep_flows,
                 target,
                 ruleset,
-                timeout,
+                _remaining(),
                 None,
                 language="typescript",
                 tables=ts_tables,
@@ -459,12 +561,45 @@ def _scan_dir(
     finally:
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
-    findings = with_near_misses(target, findings)
+    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+        bounds += 1
+    findings = with_near_misses(target, findings, deadline=scan_deadline)
+    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+        bounds += 1
+    else:
+        findings = [*findings, *secret_log.scan_py(target, by_lang["python"])]
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            bounds += 1
     if authz:
-        findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
-    findings = opengrep.with_source_assumptions(target, ruleset, findings, timeout)
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            bounds += 1
+        else:
+            findings = [
+                *findings,
+                *scan_authz(target, go_edges, deadline=scan_deadline),
+                *scan_authz_py(target, deadline=scan_deadline),
+                *scan_authz_ts(target, deadline=scan_deadline),
+            ]
+            if scan_deadline is not None and time.monotonic() >= scan_deadline:
+                bounds += 1
+    if scan_deadline is not None and time.monotonic() >= scan_deadline - 5:
+        bounds += 1
+    else:
+        findings = opengrep.with_source_assumptions(target, ruleset, findings, _remaining())
     # How an attacker reaches each web finding's source, for validators (rowan2.entries).
-    findings = entries.attach(target, findings)
+    # Attach findings and guarded sinks in one pass so authz/MCP indexing runs once.
+    if scan_deadline is not None and time.monotonic() >= scan_deadline:
+        bounds += 1
+        guarded_sinks = _build_guarded_sinks([r[0] for r in guarded_records], guarded_records)
+    else:
+        n_findings = len(findings)
+        attached = entries.attach(
+            target, [*findings, *(r[0] for r in guarded_records)], deadline=scan_deadline
+        )
+        findings = attached[:n_findings]
+        guarded_sinks = _build_guarded_sinks(attached[n_findings:], guarded_records)
+        if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            bounds += 1
     skipped = 0
     if py_edges is not None and resolver is not None:
         skipped = resolver.unresolved()
@@ -475,6 +610,7 @@ def _scan_dir(
         input_hash=deps.input_hash(result.input_hash, target) if sca else result.input_hash,
         coverage=_with_bounds(coverage, bounds, skipped),
         findings=[*findings, *model_findings, *dep_findings],
+        guarded_sinks=guarded_sinks,
     )
 
 

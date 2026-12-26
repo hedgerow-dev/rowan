@@ -3015,15 +3015,8 @@ class _Walk:
         if not files:
             return []
         if self.language == "python" and len(files) > 10:
-            actual_ids_by_kind: dict[SourceKind, set[str]] = {}
-            for s in self.ruleset.sources:
-                if s.language == "python":
-                    actual_ids_by_kind.setdefault(s.kind, set()).add(s.id)
-            active_hints: dict[SourceKind, re.Pattern[bytes]] = {}
-            for kind in kinds:
-                spec = opengrep._PY_SOURCE_HINTS.get(kind)
-                if spec is not None and actual_ids_by_kind.get(kind, set()) == spec[0]:
-                    active_hints[kind] = spec[1]
+            all_hints = opengrep.python_source_hints(self.ruleset)
+            active_hints = {k: all_hints[k] for k in kinds if k in all_hints}
             cands_by_kind: dict[SourceKind, list[str]] = {k: [] for k in kinds}
             for rel in files:
                 data = opengrep.read_source(self.root / rel, self.root) if active_hints else None
@@ -3621,6 +3614,26 @@ class _StoreWalk(_Walk):
         )
 
 
+def _matching_reads(reads: list[stores.Access], writes: list[stores.Access]) -> list[stores.Access]:
+    return [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
+
+
+def _reached_sinks(walk: _Walk) -> set[tuple]:
+    """Sink nodes reachable from `walk.sources` without materializing flow chains."""
+    seen = set(walk.sources)
+    queue = deque(seen)
+    sinks: set[tuple] = set()
+    while queue:
+        node = queue.popleft()
+        for target in walk.out.get(node, ()):
+            if target[1] == "sink":
+                sinks.add(target)
+            elif target not in seen:
+                seen.add(target)
+                queue.append(target)
+    return sinks
+
+
 def _accesses(
     root: Path, ruleset: RuleSet, ts_tables: dict[str, dict] | None = None
 ) -> tuple[list[stores.Access], list[stores.Access]]:
@@ -3630,7 +3643,7 @@ def _accesses(
     files = opengrep.sources(root, {"python"})
     writes, reads = stores.index(root, files, ruleset.stores, foreign) if files else ([], [])
     writes = sorted({*writes, *foreign})
-    return writes, [r for r in reads if any(stores.match(w.key, r.key) for w in writes)]
+    return writes, _matching_reads(reads, writes)
 
 
 def _second_order(
@@ -3663,18 +3676,64 @@ def _second_order(
     ]
     if not reads or not classes or not (kinds or ts_tables):
         return [], set(), 0
+    pre_unresolved: set = set()
+    py_writes = [w for w in writes if w.file not in ts_tables]
+    ts_writes = [w for w in writes if w.file in ts_tables]
+    if py_writes:
+        if not kinds:
+            writes = ts_writes
+            reads = _matching_reads(reads, writes)
+        else:
+            pre_kinds = sorted(
+                {k for c in classes for k in c.source_kinds if k != SourceKind.store}
+            )
+            if pre_kinds:
+                # Zero-sanitizer over-approximation: a write that no real source reaches
+                # even without sanitizers cannot taint any store read, so skip rwalk for it.
+                pseudo_pre = BugClass.model_construct(
+                    id="store-write-precheck",
+                    language="python",
+                    cwe="CWE-0",
+                    base_severity=Severity.low,
+                    sink_class="store-write-precheck",
+                    source_kinds=pre_kinds,
+                    message="store write precheck",
+                    sinks=[],
+                )
+                prewalk = _StoreWalk(
+                    root,
+                    ruleset,
+                    edges,
+                    opaque,
+                    timeout,
+                    [pseudo_pre],
+                    writes={pseudo_pre.id: py_writes},
+                    kinds=kinds,
+                )
+                prewalk.run()
+                if not prewalk.bounded:
+                    reached: set[stores.Access] = set()
+                    for sink in _reached_sinks(prewalk):
+                        reached.update(prewalk.wrote(pseudo_pre.id, sink[2:5]))
+                    writes = sorted({*ts_writes, *reached})
+                    reads = _matching_reads(reads, writes)
+                    if not reads:
+                        pre_unresolved |= prewalk.unresolved
+    if not reads:
+        return [], pre_unresolved, 0
     rwalk = _StoreWalk(root, ruleset, edges, opaque, timeout, classes, reads=reads)
     rwalk.sites = sites
     rwalk.run()
     at = {(r.file, r.start, r.end): r for r in reads}
     found = [(at[src[2:5]], src, sink, steps, a) for src, sink, steps, a in rwalk.chains()]
-    unresolved, bounded = set(rwalk.unresolved), len(rwalk.gaps())
+    unresolved = pre_unresolved | set(rwalk.unresolved)
+    bounded_set = set(rwalk.gaps())
     wanted: dict[str, set[stores.Access]] = {}  # pseudo-class id -> writes
     for read, src, *_ in found:
         pairs = {w for w in writes if stores.match(w.key, read.key)}
         wanted.setdefault(f"{src[0]}--store", set()).update(pairs)
     if not wanted:
-        return [], unresolved, bounded
+        return [], unresolved, len(bounded_set)
     by_id = {c.id: c for c in classes}
     tainted: dict[tuple[str, stores.Access], tuple] = {}  # (class, write) -> first chain
     for lang in ("python", "typescript"):
@@ -3709,7 +3768,7 @@ def _second_order(
             wwalk.search()  # its real sources: `kinds` are Python's
         wwalk.run()
         unresolved |= wwalk.unresolved
-        bounded += len(wwalk.gaps())
+        bounded_set |= wwalk.gaps()
         chains = list(wwalk.chains())
         if wwalk.guard_foreign is not None:
             wwalk.guard_foreign.ensure(steps[-1].file for _, _, steps, _ in chains if steps)
@@ -3774,7 +3833,7 @@ def _second_order(
                 message=" ".join(cls.message.split()),
             )
         )
-    return out, unresolved, bounded
+    return out, unresolved, len(bounded_set)
 
 
 # ---------------------------------------------------------------------------

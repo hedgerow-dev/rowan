@@ -1,0 +1,49 @@
+# Go LDAP injection. A sink is untrusted input placed in the filter or base DN
+# of an ldap.NewSearchRequest call.
+
+id: go-ldap-injection
+language: go
+cwe: CWE-90
+base_severity: high
+sink_class: ldap
+source_kinds: [http_input, tool_param]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+message: >
+  Untrusted input is passed into an LDAP search filter or base DN, allowing
+  attackers to alter the query logic or broaden the search scope. Escape user
+  values with ldap.EscapeFilter (or ldap.EscapeDN for DNs) and keep the search
+  structure fixed.
+
+sinks:
+  - id: ldap-search-filter
+    reason: >
+      The seventh argument of ldap.NewSearchRequest is the LDAP filter string;
+      untrusted input there can inject filter operators such as `*`, `(`, or `)`.
+    opengrep:
+      patterns:
+        - pattern: ldap.NewSearchRequest($BASEDN, $SCOPE, $DEREF, $SIZE, $TIME, $TYPES, $FILTER, ...)
+        - focus-metavariable: $FILTER
+
+  - id: ldap-search-base-dn
+    reason: >
+      The first argument of ldap.NewSearchRequest is the base distinguished
+      name; untrusted input there can redirect the search to another subtree.
+    opengrep:
+      patterns:
+        - pattern: ldap.NewSearchRequest($BASEDN, $SCOPE, $DEREF, $SIZE, $TIME, $TYPES, $FILTER, ...)
+        - focus-metavariable: $BASEDN
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/ldap/http_ldap_search.go
+    - go/ldap/tool_mcp_go_ldap.go
+  safe:
+    - go/ldap/safe_ldap_constant.go

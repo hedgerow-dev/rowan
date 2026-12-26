@@ -1,0 +1,38 @@
+# Go TLS configuration that allows deprecated SSLv3, TLS 1.0, or TLS 1.1.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: go-weak-tls-version
+language: go
+cwe: CWE-327
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+reason: >
+  Allowing SSLv3, TLS 1.0, or TLS 1.1 exposes connections to known protocol
+  downgrade and cryptographic weaknesses.
+message: >
+  This Go TLS configuration sets MinVersion below TLS 1.2. Raise MinVersion to
+  tls.VersionTLS12 or tls.VersionTLS13.
+opengrep:
+  pattern-either:
+    - pattern: |
+        tls.Config{..., MinVersion: tls.VersionSSL30, ...}
+    - pattern: |
+        tls.Config{..., MinVersion: tls.VersionTLS10, ...}
+    - pattern: |
+        tls.Config{..., MinVersion: tls.VersionTLS11, ...}
+    - pattern: $CFG.MinVersion = tls.VersionSSL30
+    - pattern: $CFG.MinVersion = tls.VersionTLS10
+    - pattern: $CFG.MinVersion = tls.VersionTLS11
+
+fixtures:
+  vulnerable:
+    - checks/weak_tls_version.go
+  safe:
+    - checks/safe_tls_version.go

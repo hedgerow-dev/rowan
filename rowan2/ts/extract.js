@@ -40,6 +40,7 @@ const GUARD_ABSOLUTE = new Set([
   "path.resolve", "path.posix.resolve", "fs.realpathSync", "fs.realpathSync.native",
   "realpathSync", "fs.promises.realpath", "fsp.realpath", "realpath",
 ]);
+const GUARD_VALIDATOR_CALL_RE = /^(?:validate|check|verify|assert|sanitize|ensure|guard)(?:[A-Z_]|$)/;
 const GUARD_RELATIVE = new Set(["path.relative", "path.posix.relative", "path.win32.relative"]);
 const GUARD_IS_ABS = new Set(["path.isAbsolute", "path.posix.isAbsolute", "path.win32.isAbsolute"]);
 const HTTP_ROUTING_KEYS = new Set([
@@ -51,7 +52,7 @@ const GUARD_COLL_READS = new Set(["includes", "has", "indexOf", "length", "size"
 const GUARD_REGEX_READS = new Set(["test", "exec", "source", "flags"]);
 const GUARD_NUMBER_TYPES = new Set(["number", "bigint", "boolean"]);
 
-function guardFacts(files) {
+function parseFacts(files, fn) {
   const out = {};
   for (const rel of files) {
     const file = path.join(root, rel);
@@ -62,10 +63,18 @@ function guardFacts(files) {
       out[rel] = null;
       continue;
     }
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, guardScriptKind(rel));
-    out[rel] = sf.parseDiagnostics.length ? null : guardFile(sf);
+    try {
+      const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, guardScriptKind(rel));
+      out[rel] = sf.parseDiagnostics.length ? null : fn(sf);
+    } catch {
+      out[rel] = null;
+    }
   }
   return out;
+}
+
+function guardFacts(files) {
+  return parseFacts(files, guardFile);
 }
 
 function guardScriptKind(rel) {
@@ -130,20 +139,43 @@ function guardFile(sf) {
   // loads (`const PREFIX = ROOT + path.sep`) is read through like a literal.
   const constInits = new Map();
   const httpModules = new Set();
+  const fsPromisesModules = new Set();
   for (const st of sf.statements) {
-    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && /^(?:node:)?https?$/.test(st.moduleSpecifier.text)) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
       const clause = st.importClause;
-      if (clause?.name) httpModules.add(clause.name.text);
-      if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) httpModules.add(clause.namedBindings.name.text);
-      continue;
+      if (/^(?:node:)?https?$/.test(mod)) {
+        if (clause?.name) httpModules.add(clause.name.text);
+        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) httpModules.add(clause.namedBindings.name.text);
+        continue;
+      }
+      if (/^(?:node:)?fs\/promises$/.test(mod)) {
+        if (clause?.name) fsPromisesModules.add(clause.name.text);
+        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) fsPromisesModules.add(clause.namedBindings.name.text);
+        continue;
+      }
+      if (/^(?:node:)?fs$/.test(mod) && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          const orig = el.propertyName ? el.propertyName.text : el.name.text;
+          if (orig === "promises") fsPromisesModules.add(el.name.text);
+        }
+        continue;
+      }
     }
     if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
     for (const d of st.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(unwrap(d.initializer))) {
+      if (d.initializer && ts.isCallExpression(unwrap(d.initializer))) {
         const call = unwrap(d.initializer);
         if (ts.isIdentifier(call.expression) && call.expression.text === "require" && call.arguments.length === 1) {
           const mod = literalString(unwrap(call.arguments[0]));
-          if (mod && /^(?:node:)?https?$/.test(mod)) httpModules.add(d.name.text);
+          if (ts.isIdentifier(d.name) && mod && /^(?:node:)?https?$/.test(mod)) httpModules.add(d.name.text);
+          if (ts.isIdentifier(d.name) && mod && /^(?:node:)?fs\/promises$/.test(mod)) fsPromisesModules.add(d.name.text);
+          if (ts.isObjectBindingPattern(d.name) && mod && /^(?:node:)?fs$/.test(mod)) {
+            for (const el of d.name.elements) {
+              const orig = el.propertyName ? el.propertyName.getText(sf) : el.name.getText(sf);
+              if (orig === "promises" && ts.isIdentifier(el.name)) fsPromisesModules.add(el.name.text);
+            }
+          }
         }
       }
     }
@@ -660,17 +692,31 @@ function guardFile(sf) {
     return null;
   }
 
+  function isFsPromisesRealpath(e, scope) {
+    const c = unwrap(e.expression);
+    if (!ts.isPropertyAccessExpression(c) || c.name.text !== "realpath") return false;
+    const recv = unwrap(c.expression);
+    return (
+      ts.isIdentifier(recv) &&
+      fsPromisesModules.has(recv.text) &&
+      !(scope && scope.has(recv.text)) &&
+      !written.has(recv.text)
+    );
+  }
+  const isCollapse = (e, scope) => GUARD_COLLAPSE.has(calleeText(e)) || isFsPromisesRealpath(e, scope);
+  const isAbsolute = (e, scope) => GUARD_ABSOLUTE.has(calleeText(e)) || isFsPromisesRealpath(e, scope);
+
   function value(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
     if (ts.isIdentifier(e)) return { copy: e.text };
     if (isBareRoot(e, scope)) return { bare_root: true };
-    if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) {
+    if (ts.isCallExpression(e) && isCollapse(e, scope)) {
       // path.join(base, "/etc/passwd") stays under base, so only a collapse of the
       // value alone is the same file as the value.
       const one = e.arguments.length === 1 && ts.isIdentifier(unwrap(e.arguments[0]));
       const out = { collapse: true, of: one ? unwrap(e.arguments[0]).text : null };
-      if (GUARD_ABSOLUTE.has(calleeText(e))) {
+      if (isAbsolute(e, scope)) {
         out.abs = true;
         out.reads = identReads(e);
       }
@@ -715,26 +761,44 @@ function guardFile(sf) {
     return test ? { slot: 0, nil: false, test } : null;
   }
 
+  function arrayElems(expr) {
+    const e = unwrap(expr);
+    if (!ts.isArrayLiteralExpression(e)) return null;
+    return e.elements.map((el) => {
+      const u = unwrap(el);
+      if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return { lit: u.text };
+      if (ts.isIdentifier(u)) return { var: u.text };
+      return { other: true };
+    });
+  }
+
   function assigns(node, scope) {
     const out = [];
     if (ts.isVariableStatement(node)) {
       for (const d of node.declarationList.declarations) {
         const targets = bindingNames(d.name);
         if (!targets.length) continue;
-        const v = d.initializer !== undefined && ts.isIdentifier(d.name) ? value(d.initializer, scope) : null;
+        const isIdent = ts.isIdentifier(d.name);
+        const v = d.initializer !== undefined && isIdent ? value(d.initializer, scope) : null;
         const reads = d.initializer !== undefined ? identReads(d.initializer) : [];
-        out.push({ line: lineOf(d), targets, value: v, reads });
+        const elems = d.initializer !== undefined && isIdent ? arrayElems(d.initializer) : null;
+        const entry = { line: lineOf(d), targets, value: v, reads, decl: true };
+        if (elems !== null) entry.array_elems = elems;
+        out.push(entry);
       }
     } else if (ts.isExpressionStatement(node) && isAssignment(node.expression)) {
       const e = node.expression;
       const targets = targetNames(e.left);
       const plain = e.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrap(e.left));
       if (targets.length) {
-        out.push({
+        const elems = plain ? arrayElems(e.right) : null;
+        const entry = {
           line: lineOf(node), targets,
           value: plain ? value(e.right, scope) : null,
           reads: identReads(e.right),
-        });
+        };
+        if (elems !== null) entry.array_elems = elems;
+        out.push(entry);
       }
     }
     return out;
@@ -768,7 +832,7 @@ function guardFile(sf) {
     if (ts.isIdentifier(v)) out.ret_var = v.text;
     else if (
       ts.isCallExpression(v) &&
-      GUARD_ABSOLUTE.has(calleeText(v)) &&
+      isAbsolute(v, scope) &&
       v.arguments.length === 1 &&
       ts.isIdentifier(unwrap(v.arguments[0]))
     ) {
@@ -826,6 +890,22 @@ function guardFile(sf) {
     if (ts.isSwitchStatement(node)) return { ...out, blocks: node.caseBlock.clauses.map((c) => block([...c.statements])) };
     if (ts.isLabeledStatement(node)) return { ...out, blocks: [block([node.statement])] };
     if (ts.isReturnStatement(node)) return { ...out, ...returned(node.expression, scope) };
+    if (ts.isExpressionStatement(node)) {
+      let expr = unwrap(node.expression);
+      while (ts.isAwaitExpression(expr)) expr = unwrap(expr.expression);
+      if (ts.isCallExpression(expr)) {
+        const callee = unwrap(expr.expression);
+        const shortName = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : "";
+        if (GUARD_VALIDATOR_CALL_RE.test(shortName)) {
+          const argIdents = [...new Set(expr.arguments.flatMap((a) => identReads(a)))];
+          return { ...out, kind: "call_stmt", name: shortName, args: argIdents };
+        }
+      }
+    }
     const found = assigns(node, scope);
     return found.length ? { ...out, assigns: found } : out;
   }
@@ -920,10 +1000,43 @@ function guardFile(sf) {
       (fn.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword || ts.isDecorator(m)) ||
       fn.asteriskToken !== undefined ||
       !fixedName(fn);
+    // Collect reference lines for local variables declared with array literals so CWE-88
+    // can prove the array is used only at the sink line (no aliasing, escape, or mutation).
+    const arrVars = new Set();
+    const collectArrVars = (list) => {
+      for (const s of list) {
+        for (const a of s.assigns || []) {
+          if (a.decl && a.array_elems) a.targets.forEach((t) => arrVars.add(t));
+        }
+        for (const b of s.blocks || []) collectArrVars(b);
+      }
+    };
+    collectArrVars(body);
+    const arrRefs = {};
+    if (arrVars.size > 0) {
+      const walkRefs = (n) => {
+        if (ts.isIdentifier(n) && arrVars.has(n.text)) {
+          const p = n.parent;
+          const isDecl = p && ts.isVariableDeclaration(p) && p.name === n;
+          const isParam = p && ts.isParameter(p) && p.name === n;
+          const isPropName =
+            p &&
+            (ts.isPropertyAccessExpression(p) ||
+              ts.isPropertyAssignment(p) ||
+              ts.isMethodDeclaration(p)) &&
+            p.name === n;
+          if (!isDecl && !isParam && !isPropName) {
+            (arrRefs[n.text] ||= []).push(lineOf(n));
+          }
+        }
+        n.forEachChild(walkRefs);
+      };
+      fn.body.forEachChild(walkRefs);
+    }
     return {
       start: lineOf(fn), end: endOf(fn), locals: [...new Set([...params, ...stores.map((s) => s[0])])],
       stores, loops, body, params: positional, returns, wrapped,
-      http_calls: httpCalls, obj_escapes: [...objEscapes],
+      http_calls: httpCalls, obj_escapes: [...objEscapes], arr_refs: arrRefs,
     };
   }
 
@@ -966,8 +1079,779 @@ function guardFile(sf) {
   return { lang: "typescript", funcs };
 }
 
+const AUTHZ_METHODS = new Set(["get", "post", "put", "patch", "delete", "all", "options", "head"]);
+const AUTHZ_WORD = /auth|jwt|login|api_?key|credential|password|secret|signature|permission|role|admin|verify|guard|protect|principal|identity|current_?user|bearer|check_?access|has_?access|can_?access|token(?!count)/i;
+const AUTHZ_PRIV_CALL = /admin|superuser|role|permission|privilege|rbac|casbin|authoriz|enforce|policy|staff|owner|accessible|checkaccess|hasaccess|canaccess/i;
+const AUTHZ_PRIV_FIELD = /admin|superuser|role|permission|privilege|staff/i;
+const AUTHZ_SECRET_NAME = /key|secret|token|password/i;
+const AUTHZ_INPUT_PROPS = new Set(["params", "query", "body", "headers", "cookies", "req"]);
+const AUTHZ_LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function authzFacts(files) {
+  return parseFacts(files, authzFile);
+}
+
+function authzFile(sf) {
+  const srcLines = sf.text.split("\n");
+  const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  const lineText = (line) => (srcLines[line - 1] ?? "").trim();
+  const commentNear = (line) => {
+    const cur = srcLines[line - 1] ?? "";
+    const prev = srcLines[line - 2] ?? "";
+    const idx = cur.indexOf("//");
+    const c1 = idx >= 0 ? cur.slice(idx) : "";
+    const c2 = prev.trim().startsWith("//") || prev.trim().startsWith("/*") ? prev : "";
+    return `${c2} ${c1}`.trim();
+  };
+  const strLit = (e) => {
+    if (!e) return null;
+    e = unwrap(e);
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+    return null;
+  };
+  const unwrapAwait = (e) => {
+    e = unwrap(e);
+    while (ts.isAwaitExpression(e)) e = unwrap(e.expression);
+    return e;
+  };
+  const isEnvRead = (e) => {
+    if (!e) return false;
+    e = unwrap(e);
+    if (ts.isPropertyAccessExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+      return e.expression.expression.getText(sf) === "process" && e.expression.name.text === "env";
+    }
+    if (ts.isElementAccessExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+      return e.expression.expression.getText(sf) === "process" && e.expression.name.text === "env";
+    }
+    return false;
+  };
+  const isEmptyEnvInit = (e) => {
+    if (!e) return false;
+    e = unwrap(e);
+    if (isEnvRead(e)) return true;
+    if (
+      ts.isBinaryExpression(e) &&
+      (e.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      return isEmptyEnvInit(e.left) && (strLit(e.right) === "" || isEmptyEnvInit(e.right));
+    }
+    return false;
+  };
+  const constStrings = new Map();
+  const hostFromExpr = (e) => {
+    if (!e) return null;
+    e = unwrap(e);
+    const s = strLit(e);
+    if (s !== null) return s;
+    if (ts.isIdentifier(e) && constStrings.has(e.text)) return constStrings.get(e.text);
+    if (
+      ts.isBinaryExpression(e) &&
+      (e.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      const fallback = hostFromExpr(e.right);
+      if (fallback !== null) return fallback;
+    }
+    return null;
+  };
+  const AUTHZ_PRINCIPAL_RECV = new Set(["req", "request", "ctx", "c"]);
+  const isAssignLhs = (node) => {
+    const p = node.parent;
+    return (
+      p &&
+      ts.isBinaryExpression(p) &&
+      p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      p.left === node
+    );
+  };
+  const isOptionalUserRead = (node) => {
+    if (node.questionDotToken) return true;
+    const p = node.parent;
+    return p && ts.isPropertyAccessExpression(p) && p.expression === node && Boolean(p.questionDotToken);
+  };
+  const nodeMentionsAuth = (node) => {
+    let found = false;
+    const walk = (n) => {
+      if (found) return;
+      if (ts.isIdentifier(n) && AUTHZ_WORD.test(n.text)) {
+        found = true;
+        return;
+      }
+      if (
+        ts.isPropertyAccessExpression(n) &&
+        n.name.text === "user" &&
+        ts.isIdentifier(n.expression) &&
+        AUTHZ_PRINCIPAL_RECV.has(n.expression.text) &&
+        !isAssignLhs(n) &&
+        !isOptionalUserRead(n)
+      ) {
+        found = true;
+        return;
+      }
+      // Restrict .get("user") to Hono's `c`: Express req.get("user") reads a spoofable header.
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "get" &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "c" &&
+        n.arguments.length >= 1 &&
+        strLit(n.arguments[0]) === "user"
+      ) {
+        const p = n.parent;
+        const isCoalesced =
+          p &&
+          ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+          p.left === n;
+        if (!isCoalesced) {
+          found = true;
+          return;
+        }
+      }
+      n.forEachChild(walk);
+    };
+    if (node) walk(node);
+    return found;
+  };
+  const isStatus401or403 = (expr) => {
+    const txt = unwrap(expr).getText(sf).trim();
+    return txt === "401" || txt === "403";
+  };
+  const isRefusalNode = (n) => {
+    if (ts.isThrowStatement(n)) {
+      const txt = n.getText(sf);
+      if (/unauthori|forbidden|401|403|denied|auth/i.test(txt)) return true;
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const m = n.expression.name.text;
+      if ((m === "status" || m === "code") && n.arguments.length >= 1 && isStatus401or403(n.arguments[0])) {
+        return true;
+      }
+      if (
+        (m === "text" || m === "json" || m === "send") &&
+        n.arguments.length >= 2 &&
+        isStatus401or403(n.arguments[n.arguments.length - 1])
+      ) {
+        return true;
+      }
+    }
+    if (
+      ts.isNewExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "Response" &&
+      n.arguments &&
+      n.arguments.length >= 2 &&
+      ts.isObjectLiteralExpression(unwrap(n.arguments[1]))
+    ) {
+      for (const prop of unwrap(n.arguments[1]).properties) {
+        if (
+          ts.isPropertyAssignment(prop) &&
+          propertyName(prop.name) === "status" &&
+          isStatus401or403(prop.initializer)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const isDenyBranch = (stmt) => {
+    if (!stmt) return false;
+    let denies = false;
+    const walk = (x) => {
+      if (denies) return;
+      if (ts.isReturnStatement(x) || ts.isThrowStatement(x) || isRefusalNode(x)) {
+        denies = true;
+        return;
+      }
+      x.forEachChild(walk);
+    };
+    walk(stmt);
+    return denies;
+  };
+  const nodeHasPrivGate = (node) => {
+    let found = false;
+    const walk = (n) => {
+      if (found) return;
+      if (ts.isCallExpression(n)) {
+        const callee = n.expression;
+        const name = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : "";
+        if (AUTHZ_PRIV_CALL.test(name)) {
+          found = true;
+          return;
+        }
+      }
+      if (ts.isIfStatement(n)) {
+        let hasPrivField = false;
+        const walkTest = (t) => {
+          if (hasPrivField) return;
+          if (ts.isPropertyAccessExpression(t) && AUTHZ_PRIV_FIELD.test(t.name.text)) {
+            hasPrivField = true;
+            return;
+          }
+          t.forEachChild(walkTest);
+        };
+        walkTest(n.expression);
+        if (hasPrivField && (isDenyBranch(n.thenStatement) || isDenyBranch(n.elseStatement))) {
+          found = true;
+          return;
+        }
+      }
+      n.forEachChild(walk);
+    };
+    if (node) walk(node);
+    return found;
+  };
+  const nodeReadsInput = (node) => {
+    let found = false;
+    const walk = (n) => {
+      if (found) return;
+      if (ts.isPropertyAccessExpression(n) && AUTHZ_INPUT_PROPS.has(n.name.text)) {
+        found = true;
+        return;
+      }
+      n.forEachChild(walk);
+    };
+    if (node) walk(node);
+    return found;
+  };
+  const stmtList = (s) => (ts.isBlock(s) ? Array.from(s.statements) : [s]);
+  const isNextCall = (expr) => {
+    const ex = unwrapAwait(expr);
+    return ts.isCallExpression(ex) && ts.isIdentifier(ex.expression) && ex.expression.text === "next";
+  };
+  const isPassThrough = (stmts) => {
+    if (!stmts.length) return false;
+    const last = stmts[stmts.length - 1];
+    if (ts.isReturnStatement(last)) {
+      if (!last.expression) {
+        if (stmts.length >= 2) {
+          const prev = stmts[stmts.length - 2];
+          if (ts.isExpressionStatement(prev) && isNextCall(prev.expression)) return true;
+        }
+        return false;
+      }
+      const ex = unwrapAwait(last.expression);
+      if (ex.kind === ts.SyntaxKind.TrueKeyword) return true;
+      if (isNextCall(ex)) return true;
+    }
+    return false;
+  };
+  const isRefusal = (stmts) => {
+    let refused = false;
+    const walk = (n) => {
+      if (refused) return;
+      if (isRefusalNode(n)) {
+        refused = true;
+        return;
+      }
+      n.forEachChild(walk);
+    };
+    for (const s of stmts) walk(s);
+    return refused;
+  };
+  const hasIdent = (expr, name) => {
+    let ok = false;
+    const w = (x) => {
+      if (ok) return;
+      if (ts.isIdentifier(x) && x.text === name) {
+        const p = x.parent;
+        if (p && ts.isPropertyAccessExpression(p) && p.name === x) return;
+        ok = true;
+        return;
+      }
+      x.forEachChild(w);
+    };
+    w(expr);
+    return ok;
+  };
+  const comparesIdent = (nodes, name) => {
+    let hit = false;
+    const walk = (n) => {
+      if (hit) return;
+      if (
+        ts.isBinaryExpression(n) &&
+        [
+          ts.SyntaxKind.EqualsEqualsToken,
+          ts.SyntaxKind.EqualsEqualsEqualsToken,
+          ts.SyntaxKind.ExclamationEqualsToken,
+          ts.SyntaxKind.ExclamationEqualsEqualsToken,
+        ].includes(n.operatorToken.kind)
+      ) {
+        if (hasIdent(n.left, name) || hasIdent(n.right, name)) {
+          hit = true;
+          return;
+        }
+      }
+      if (ts.isCallExpression(n)) {
+        const txt = n.expression.getText(sf);
+        if (/timingSafeEqual|constantTime|secureCompare/i.test(txt)) {
+          for (const a of n.arguments) {
+            if (hasIdent(a, name)) {
+              hit = true;
+              return;
+            }
+          }
+        }
+      }
+      n.forEachChild(walk);
+    };
+    for (const nd of nodes) walk(nd);
+    return hit;
+  };
+  const mwRefName = (arg) => {
+    arg = unwrap(arg);
+    if (ts.isIdentifier(arg)) return arg.text;
+    if (ts.isPropertyAccessExpression(arg)) return arg.name.text;
+    if (ts.isCallExpression(arg)) {
+      const callee = arg.expression;
+      if (ts.isIdentifier(callee)) return callee.text;
+      if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
+    }
+    return "";
+  };
+
+  const imports = [];
+  const mcpTransportNames = new Set();
+  const httpModules = new Set();
+  const httpServerNames = new Set();
+  const emptyEnvVars = new Set();
+  const routers = [];
+  const routerNames = new Set();
+  const uses = [];
+  const routes = [];
+  const funcs = [];
+  const unsetGates = [];
+  const mcpListens = [];
+  let fileMentionsAuth = false;
+
+  const isCreateServerCall = (expr) => {
+    const e = unwrap(expr);
+    if (!ts.isCallExpression(e)) return false;
+    const callee = unwrap(e.expression);
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "createServer") {
+      const recv = unwrap(callee.expression);
+      return ts.isIdentifier(recv) && httpModules.has(recv.text);
+    }
+    return ts.isIdentifier(callee) && callee.text === "createServer" && httpModules.has("createServer");
+  };
+
+  const recordMcpTransportRequire = (mod, decl) => {
+    if (/^@modelcontextprotocol\/sdk/.test(mod) && ts.isObjectBindingPattern(decl.name)) {
+      for (const el of decl.name.elements) {
+        const orig = el.propertyName ? el.propertyName.getText(sf) : el.name.getText(sf);
+        if (orig === "SSEServerTransport" || orig === "StreamableHTTPServerTransport") {
+          mcpTransportNames.add(el.name.getText(sf));
+        }
+      }
+    }
+  };
+
+  const collectMw = (args) => {
+    const mwNames = [];
+    let mwAuth = false;
+    let mwPriv = false;
+    for (const ma of args) {
+      const u = unwrap(ma);
+      if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+        if (nodeMentionsAuth(u.body)) {
+          mwAuth = true;
+          fileMentionsAuth = true;
+        }
+        if (nodeHasPrivGate(u.body)) mwPriv = true;
+      } else {
+        const nm = mwRefName(u);
+        if (nm) mwNames.push(nm);
+        if (AUTHZ_WORD.test(nm)) fileMentionsAuth = true;
+      }
+    }
+    return { mwNames, mwAuth, mwPriv };
+  };
+
+  const pushRoute = (target, method, rPath, line, mwNames, mwAuth, mwPriv, handlerArg) => {
+    const isInlineFn =
+      ts.isArrowFunction(handlerArg) ||
+      ts.isFunctionExpression(handlerArg) ||
+      ts.isMethodDeclaration(handlerArg);
+    const hMentionsAuth = mwAuth || (isInlineFn && nodeMentionsAuth(handlerArg.body));
+    if (hMentionsAuth) fileMentionsAuth = true;
+    routes.push({
+      target,
+      method,
+      path: rPath,
+      line,
+      snippet: lineText(line),
+      comment: commentNear(line),
+      mw_names: mwNames,
+      handler_name: !isInlineFn && ts.isIdentifier(handlerArg) ? handlerArg.text : null,
+      handler_line: lineOf(handlerArg),
+      handler_snippet: lineText(lineOf(handlerArg)),
+      handler_mentions_auth: hMentionsAuth,
+      handler_has_priv_gate: mwPriv || (isInlineFn && nodeHasPrivGate(handlerArg.body)),
+      handler_reads_input: isInlineFn && nodeReadsInput(handlerArg.body),
+    });
+  };
+
+  // Module-level declarations only: do not recurse into nested function/block scopes.
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
+      imports.push(mod);
+      const clause = st.importClause;
+      if (/^(?:node:)?https?$/.test(mod) && clause) {
+        if (clause.name) httpModules.add(clause.name.text);
+        if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+          httpModules.add(clause.namedBindings.name.text);
+        } else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            if ((el.propertyName ?? el.name).text === "createServer") {
+              httpModules.add(el.name.text === "createServer" ? "createServer" : el.name.text);
+            }
+          }
+        }
+      }
+      if (/^@modelcontextprotocol\/sdk/.test(mod) && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          const orig = (el.propertyName ?? el.name).text;
+          if (orig === "SSEServerTransport" || orig === "StreamableHTTPServerTransport") {
+            mcpTransportNames.add(el.name.text);
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(st)) {
+      const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const d of st.declarationList.declarations) {
+        if (!d.initializer) continue;
+        const init = unwrap(d.initializer);
+        if (
+          ts.isCallExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          init.expression.text === "require" &&
+          init.arguments.length >= 1
+        ) {
+          const mod = strLit(init.arguments[0]);
+          if (mod) {
+            imports.push(mod);
+            if (/^(?:node:)?https?$/.test(mod)) {
+              if (ts.isIdentifier(d.name)) httpModules.add(d.name.text);
+              else if (ts.isObjectBindingPattern(d.name)) {
+                for (const el of d.name.elements) {
+                  const orig = el.propertyName ? el.propertyName.getText(sf) : el.name.getText(sf);
+                  if (orig === "createServer") httpModules.add(el.name.getText(sf));
+                }
+              }
+            }
+            recordMcpTransportRequire(mod, d);
+          }
+        }
+        if (!ts.isIdentifier(d.name)) continue;
+        const name = d.name.text;
+        if (AUTHZ_SECRET_NAME.test(name) && isEmptyEnvInit(init)) {
+          emptyEnvVars.add(name);
+        }
+        if (isConst) {
+          const hv = hostFromExpr(init);
+          if (hv !== null) constStrings.set(name, hv);
+        }
+        if (isCreateServerCall(init)) {
+          httpServerNames.add(name);
+        }
+        let fw = null;
+        let kind = null;
+        if (ts.isCallExpression(init)) {
+          const ct = calleeText(init);
+          if (ct === "express") {
+            fw = "express";
+            kind = "app";
+          } else if (ct === "express.Router" || ct === "Router") {
+            fw = "express";
+            kind = "router";
+          } else if (ct === "fastify" || ct === "Fastify") {
+            fw = "fastify";
+            kind = "app";
+          }
+        } else if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "Hono") {
+          fw = "hono";
+          kind = "app";
+        }
+        if (fw) {
+          routers.push({ name, kind, framework: fw, line: lineOf(d) });
+          routerNames.add(name);
+        }
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          const mAuth = nodeMentionsAuth(init.body) || init.parameters.some((p) => AUTHZ_WORD.test(p.getText(sf)));
+          if (mAuth) fileMentionsAuth = true;
+          funcs.push({
+            name,
+            line: lineOf(d),
+            mentions_auth: mAuth,
+            has_priv_gate: nodeHasPrivGate(init.body),
+            reads_input: nodeReadsInput(init.body),
+          });
+        }
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(st) && st.name && st.body) {
+      const mAuth = nodeMentionsAuth(st.body) || st.parameters.some((p) => AUTHZ_WORD.test(p.getText(sf)));
+      if (mAuth) fileMentionsAuth = true;
+      funcs.push({
+        name: st.name.text,
+        line: lineOf(st),
+        mentions_auth: mAuth,
+        has_priv_gate: nodeHasPrivGate(st.body),
+        reads_input: nodeReadsInput(st.body),
+      });
+    }
+  }
+
+  const checkUnsetInFn = (fn, fnName) => {
+    if (!fn.body || !ts.isBlock(fn.body)) return;
+    const localEmpty = new Set(emptyEnvVars);
+    for (const p of fn.parameters) {
+      for (const nm of bindingNames(p.name)) localEmpty.delete(nm);
+    }
+    const scanBlock = (stmts, emptySet) => {
+      const curEmpty = new Set(emptySet);
+      for (let i = 0; i < stmts.length; i++) {
+        const st = stmts[i];
+        if (ts.isVariableStatement(st)) {
+          for (const decl of st.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) {
+              const nm = decl.name.text;
+              if (AUTHZ_SECRET_NAME.test(nm) && isEmptyEnvInit(decl.initializer)) {
+                curEmpty.add(nm);
+              } else {
+                curEmpty.delete(nm);
+              }
+            } else {
+              for (const nm of bindingNames(decl.name)) curEmpty.delete(nm);
+            }
+          }
+          continue;
+        }
+        if (ts.isTryStatement(st)) {
+          scanBlock(Array.from(st.tryBlock.statements), curEmpty);
+          if (st.catchClause) scanBlock(Array.from(st.catchClause.block.statements), curEmpty);
+          if (st.finallyBlock) scanBlock(Array.from(st.finallyBlock.statements), curEmpty);
+          continue;
+        }
+        if (!ts.isIfStatement(st)) continue;
+        let test = unwrap(st.expression);
+        let unsetFirst = false;
+        if (ts.isPrefixUnaryExpression(test) && test.operator === ts.SyntaxKind.ExclamationToken) {
+          test = unwrap(test.operand);
+          unsetFirst = true;
+        }
+        const thenStmts = stmtList(st.thenStatement);
+        const elseStmts = st.elseStatement ? stmtList(st.elseStatement) : [];
+        if (ts.isIdentifier(test) && AUTHZ_SECRET_NAME.test(test.text) && curEmpty.has(test.text)) {
+          const secretName = test.text;
+          if (unsetFirst) {
+            const rest = stmts.slice(i + 1);
+            if (isPassThrough(thenStmts) && !isRefusal(thenStmts) && isRefusal(rest) && comparesIdent(rest, secretName)) {
+              unsetGates.push({
+                func_name: fnName,
+                func_line: lineOf(fn),
+                func_snippet: lineText(lineOf(fn)),
+                if_line: lineOf(st),
+                if_snippet: lineText(lineOf(st)),
+                secret_name: secretName,
+              });
+            }
+          } else if (!isRefusal(elseStmts) && isRefusal(thenStmts) && comparesIdent(thenStmts, secretName)) {
+            unsetGates.push({
+              func_name: fnName,
+              func_line: lineOf(fn),
+              func_snippet: lineText(lineOf(fn)),
+              if_line: lineOf(st),
+              if_snippet: lineText(lineOf(st)),
+              secret_name: secretName,
+            });
+          }
+        }
+        scanBlock(thenStmts, curEmpty);
+        if (elseStmts.length) scanBlock(elseStmts, curEmpty);
+      }
+    };
+    scanBlock(Array.from(fn.body.statements), localEmpty);
+  };
+
+  const visitCalls = (n) => {
+    if (isFunctionLike(n) && n.body) {
+      let fnName = "<anonymous>";
+      if (ts.isFunctionDeclaration(n) && n.name) fnName = n.name.text;
+      else if (ts.isVariableDeclaration(n.parent) && ts.isIdentifier(n.parent.name)) fnName = n.parent.name.text;
+      checkUnsetInFn(n, fnName);
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const targetExpr = unwrap(n.expression.expression);
+      const target = targetExpr.getText(sf);
+      const method = n.expression.name.text;
+      const line = lineOf(n);
+
+      if ((method === "use" || (method === "route" && n.arguments.length >= 2 && ts.isIdentifier(unwrap(n.arguments[1])))) && routerNames.has(target)) {
+        const args = Array.from(n.arguments);
+        let prefix = null;
+        let startIdx = 0;
+        const firstStr = strLit(args[0]);
+        if (firstStr !== null) {
+          prefix = firstStr;
+          startIdx = 1;
+        }
+        const mwArgs = [];
+        const mountedRouters = [];
+        for (let i = startIdx; i < args.length; i++) {
+          const a = unwrap(args[i]);
+          if (ts.isIdentifier(a) && routerNames.has(a.text)) {
+            mountedRouters.push(a.text);
+          } else {
+            mwArgs.push(args[i]);
+          }
+        }
+        const { mwNames, mwAuth, mwPriv } = collectMw(mwArgs);
+        if (mountedRouters.length > 0) {
+          for (const mounted of mountedRouters) {
+            uses.push({
+              target,
+              prefix,
+              mw_names: mwNames,
+              mounted,
+              has_auth_inline: mwAuth,
+              has_priv_inline: mwPriv,
+              line,
+            });
+          }
+        } else {
+          uses.push({
+            target,
+            prefix,
+            mw_names: mwNames,
+            mounted: null,
+            has_auth_inline: mwAuth,
+            has_priv_inline: mwPriv,
+            line,
+          });
+        }
+      } else if (AUTHZ_METHODS.has(method) && routerNames.has(target) && n.arguments.length >= 2) {
+        const p = strLit(n.arguments[0]);
+        if (p !== null) {
+          const args = Array.from(n.arguments).slice(1);
+          const handlerArg = unwrap(args[args.length - 1]);
+          const { mwNames, mwAuth, mwPriv } = collectMw(args.slice(0, -1));
+          pushRoute(target, method.toUpperCase(), p, line, mwNames, mwAuth, mwPriv, handlerArg);
+        }
+      } else if (method === "route" && routerNames.has(target) && n.arguments.length === 1 && ts.isObjectLiteralExpression(unwrap(n.arguments[0]))) {
+        const obj = unwrap(n.arguments[0]);
+        let rMethods = ["ANY"];
+        let rPath = null;
+        let handlerArg = null;
+        const hookItems = [];
+        for (const prop of obj.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const k = propertyName(prop.name);
+            if (k === "method") {
+              const init = unwrap(prop.initializer);
+              if (ts.isArrayLiteralExpression(init)) {
+                const ms = init.elements.map((el) => strLit(el)).filter((s) => s !== null).map((s) => s.toUpperCase());
+                rMethods = ms.length ? ms : ["ANY"];
+              } else {
+                rMethods = [(strLit(init) ?? "ANY").toUpperCase()];
+              }
+            } else if (k === "url") rPath = strLit(prop.initializer);
+            else if (k === "handler") handlerArg = unwrap(prop.initializer);
+            else if (k === "preHandler" || k === "onRequest") {
+              const items = ts.isArrayLiteralExpression(unwrap(prop.initializer))
+                ? Array.from(unwrap(prop.initializer).elements)
+                : [prop.initializer];
+              hookItems.push(...items);
+            }
+          } else if (ts.isMethodDeclaration(prop) && propertyName(prop.name) === "handler") {
+            handlerArg = prop;
+          }
+        }
+        if (rPath !== null && handlerArg !== null) {
+          const { mwNames, mwAuth, mwPriv } = collectMw(hookItems);
+          for (const rMethod of rMethods) {
+            pushRoute(target, rMethod, rPath, line, mwNames, mwAuth, mwPriv, handlerArg);
+          }
+        }
+      } else if (
+        method === "listen" &&
+        mcpTransportNames.size > 0 &&
+        (routerNames.has(target) || httpServerNames.has(target) || isCreateServerCall(targetExpr))
+      ) {
+        const listenTarget = routerNames.has(target) || httpServerNames.has(target) ? target : "";
+        if (n.arguments.length === 1) {
+          const first = unwrap(n.arguments[0]);
+          if (ts.isObjectLiteralExpression(first)) {
+            for (const prop of first.properties) {
+              if (ts.isPropertyAssignment(prop) && propertyName(prop.name) === "host") {
+                const host = hostFromExpr(prop.initializer);
+                if (host !== null && !AUTHZ_LOOPBACK.has(host.toLowerCase())) {
+                  mcpListens.push({ line, snippet: lineText(line), host, target: listenTarget });
+                }
+              }
+            }
+          } else {
+            mcpListens.push({ line, snippet: lineText(line), host: "::", target: listenTarget });
+          }
+        } else if (n.arguments.length >= 2) {
+          const host = hostFromExpr(n.arguments[1]);
+          if (host !== null && !AUTHZ_LOOPBACK.has(host.toLowerCase())) {
+            mcpListens.push({ line, snippet: lineText(line), host, target: listenTarget });
+          }
+        }
+      }
+    } else if (
+      ts.isCallExpression(n) &&
+      mcpTransportNames.size > 0 &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "serve" &&
+      n.arguments.length >= 1 &&
+      ts.isObjectLiteralExpression(unwrap(n.arguments[0]))
+    ) {
+      const obj = unwrap(n.arguments[0]);
+      for (const prop of obj.properties) {
+        if (ts.isPropertyAssignment(prop) && propertyName(prop.name) === "hostname") {
+          const host = hostFromExpr(prop.initializer);
+          if (host !== null && !AUTHZ_LOOPBACK.has(host.toLowerCase())) {
+            mcpListens.push({ line: lineOf(n), snippet: lineText(lineOf(n)), host, target: "" });
+          }
+        }
+      }
+    }
+    n.forEachChild(visitCalls);
+  };
+  sf.forEachChild(visitCalls);
+
+  return {
+    imports,
+    routers,
+    uses,
+    routes,
+    funcs,
+    unset_gates: unsetGates,
+    mcp_listens: mcpListens,
+    file_mentions_auth: fileMentionsAuth,
+  };
+}
+
 if (input.mode === "guards") {
   process.stdout.write(JSON.stringify(guardFacts(input.files)));
+  return;
+}
+if (input.mode === "authz") {
+  process.stdout.write(JSON.stringify(authzFacts(input.files)));
   return;
 }
 

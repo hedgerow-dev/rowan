@@ -2523,3 +2523,637 @@ def test_go_explain_near_misses_survives_helper_call_check(tmp_path):
     )
     misses = explain_near_misses(tmp_path, finding)
     assert any(m["kind"] == "unanchored-regex" and m["line"] == 19 for m in misses), misses
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "cwe", "should_suppress"),
+    [
+        (
+            "py_startswith_dash_raise",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_lstrip_startswith_dash_raise",
+            "def f(arg):\n"
+            '    if arg.lstrip().startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_not_startswith_dash_sink",
+            "def f(arg):\n"
+            '    if not arg.startswith("-"):\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_index_zero_eq_dash_return",
+            "def f(arg):\n"
+            '    if arg[0] == "-":\n'
+            "        return None\n"
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_index_zero_ne_dash_sink",
+            "def f(arg):\n"
+            '    if arg[0] != "-":\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_slice_one_eq_dash_return",
+            "def f(arg):\n"
+            '    if arg[:1] == "-":\n'
+            "        return None\n"
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            True,
+        ),
+        (
+            "py_double_dash_not_safe",
+            "def f(arg):\n"
+            '    if arg.startswith("--"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-88",
+            False,
+        ),
+        (
+            "py_wrong_polarity_not_safe",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        return run(["git", "log", arg])\n'
+            "    return None\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "py_cwe78_not_suppressed_by_dash_check",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", arg])\n',
+            "CWE-78",
+            False,
+        ),
+        (
+            "py_dash_fstring_not_suppressed",
+            "def f(arg):\n"
+            '    if arg.startswith("-"):\n'
+            '        raise ValueError("bad")\n'
+            '    return run(["git", "log", f"-{arg}"])\n',
+            "CWE-88",
+            False,
+        ),
+    ],
+)
+def test_py_cwe88_leading_dash_guard(tmp_path, name, body, cwe, should_suppress):
+    rel = f"{name}.py"
+    (tmp_path / rel).write_text(body, encoding="utf-8")
+    sink_line = next(i for i, line in enumerate(body.splitlines(), 1) if "run(" in line)
+    sink_snip = 'f"-{arg}"' if "fstring" in name else "arg"
+    finding = Finding(
+        rule=("py-arg-injection" if cwe == "CWE-88" else "py-command-injection") + ".http_input",
+        cwe=cwe,
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file=rel, line=1, snippet="arg", kind=StepKind.source),
+            FlowStep(file=rel, line=sink_line, snippet=sink_snip, kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    if should_suppress:
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
+def test_py_cwe88_reassigned_terminator_var_not_suppressed(tmp_path):
+    body = (
+        "import subprocess\n"
+        "def f(ref, a):\n"
+        '    cmd = ["git", "log", "--", a]\n'
+        '    cmd = ["git", "log", ref]\n'
+        "    return subprocess.run(cmd)\n"
+    )
+    (tmp_path / "reassign.py").write_text(body, encoding="utf-8")
+    finding = Finding(
+        rule="py-arg-injection.http_input",
+        cwe="CWE-88",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="reassign.py", line=2, snippet="ref", kind=StepKind.source),
+            FlowStep(file="reassign.py", line=5, snippet="cmd", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    assert kept == [finding] and suppressed == []
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "cwe", "should_suppress"),
+    [
+        (
+            "ts_startswith_dash_throw",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "ts_not_startswith_dash_sink",
+            "function f(arg: string) {\n"
+            '  if (!arg.startsWith("-")) {\n'
+            '    return execFileSync("git", ["log", arg]);\n'
+            "  }\n"
+            "  return '';\n"
+            "}\n",
+            "CWE-88",
+            True,
+        ),
+        (
+            "ts_double_dash_not_safe",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("--")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "ts_wrong_polarity_not_safe",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    return execFileSync("git", ["log", arg]);\n'
+            "  }\n"
+            "  return '';\n"
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+        (
+            "ts_cwe78_not_suppressed_by_dash_check",
+            "function f(arg: string) {\n"
+            '  if (arg.startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-78",
+            False,
+        ),
+        (
+            "ts_path_resolve_startsWith_dash_not_safe",
+            'import path from "path";\n'
+            "function f(arg: string) {\n"
+            '  if (path.resolve(arg).startsWith("-")) {\n'
+            '    throw new Error("bad");\n'
+            "  }\n"
+            '  return execFileSync("git", ["log", arg]);\n'
+            "}\n",
+            "CWE-88",
+            False,
+        ),
+    ],
+)
+def test_ts_cwe88_leading_dash_guard(tmp_path, name, body, cwe, should_suppress):
+    rel = f"{name}.ts"
+    (tmp_path / rel).write_text(body, encoding="utf-8")
+    sink_line = next(i for i, line in enumerate(body.splitlines(), 1) if "execFileSync(" in line)
+    finding = Finding(
+        rule=("ts-arg-injection" if cwe == "CWE-88" else "ts-command-injection") + ".http_input",
+        cwe=cwe,
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file=rel, line=1, snippet="arg", kind=StepKind.source),
+            FlowStep(file=rel, line=sink_line, snippet="arg", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    kept, suppressed = filter_guarded(tmp_path, [finding])
+    if should_suppress:
+        assert suppressed == [finding] and kept == []
+    else:
+        assert kept == [finding] and suppressed == []
+
+
+def test_filter_guarded_records_security_guards_only(tmp_path):
+    (tmp_path / "py_guard.py").write_text(
+        "ALLOWED = {'a.example'}\n"
+        "def fetch(host):\n"
+        "    if host not in ALLOWED:\n"
+        "        return None\n"
+        "    return requests.get(host)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ts_guard.ts").write_text(
+        'const ALLOWED = new Set(["a.example"]);\n'
+        "function fetchHost(host: string) {\n"
+        "  if (!ALLOWED.has(host)) return null;\n"
+        "  return fetch(host);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "http_body.py").write_text(
+        "import requests\n"
+        "def f(model):\n"
+        '    addr = requests.post("https://fixed.example/api", json={"model": model}).json()["url"]\n'
+        "    return requests.get(addr)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "shadow.py").write_text(
+        "from queue import Queue\ndef f(x):\n    requests = Queue()\n    requests.put(x)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ts_opts.ts").write_text(
+        'import http from "http";\n'
+        "function f(p: string) {\n"
+        '  return http.request({ hostname: "127.0.0.1", port: 3001, path: "/" + p });\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    f_py = _finding("py_guard.py", 2, "host", 5, "host", "CWE-918")
+    f_ts = Finding(
+        rule="ts-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="ts_guard.ts", line=2, snippet="host", kind=StepKind.source),
+            FlowStep(file="ts_guard.ts", line=4, snippet="host", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    f_body = Finding(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="http_body.py", line=2, snippet="model", kind=StepKind.source),
+            FlowStep(
+                file="http_body.py",
+                line=3,
+                snippet='requests.post("https://fixed.example/api", json={"model": model}).json()["url"]',
+                kind=StepKind.propagate,
+            ),
+            FlowStep(file="http_body.py", line=4, snippet="addr", kind=StepKind.sink),
+        ],
+        message="test",
+    )
+    f_shadow = _finding("shadow.py", 2, "x", 4, "x", "CWE-918")
+    f_ts_opts = Finding(
+        rule="ts-ssrf.http_input",
+        cwe="CWE-918",
+        base_severity=Severity.high,
+        evidence_tier=EvidenceTier.taint_flow,
+        source_kind=SourceKind.http_input,
+        flow=[
+            FlowStep(file="ts_opts.ts", line=2, snippet="p", kind=StepKind.source),
+            FlowStep(
+                file="ts_opts.ts",
+                line=3,
+                snippet='{ hostname: "127.0.0.1", port: 3001, path: "/" + p }',
+                kind=StepKind.sink,
+            ),
+        ],
+        message="test",
+    )
+    records = []
+    kept, suppressed = filter_guarded(
+        tmp_path, [f_py, f_ts, f_body, f_shadow, f_ts_opts], guarded_out=records
+    )
+    assert kept == []
+    assert len(suppressed) == 5
+    # Only actual security guards are recorded, never FP filters.
+    got = [(f.sink.file, kind, gfile, gline) for f, kind, gfile, gline in records]
+    assert got == [
+        ("py_guard.py", "membership", "py_guard.py", 3),
+        ("ts_guard.ts", "membership", "ts_guard.ts", 3),
+    ]
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_scan_emits_canonical_guarded_sinks_with_entries(tmp_path):
+    from rowan2.schema import to_canonical_json
+
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask, request\n"
+        "import requests\n"
+        "app = Flask(__name__)\n"
+        'ALLOWED_HOSTS = {"https://a.example/", "https://b.example/"}\n'
+        '@app.route("/fetch")\n'
+        "def fetch_url():\n"
+        '    url = request.args["url"]\n'
+        "    if url not in ALLOWED_HOSTS:\n"
+        '        return "no", 400\n'
+        "    return requests.get(url, allow_redirects=False).text\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "server.js").write_text(
+        'const express = require("express");\n'
+        "const app = express();\n"
+        'const ALLOWED = new Set(["https://a.example/"]);\n'
+        'app.get("/go", (req, res) => {\n'
+        "  const url = String(req.query.url);\n"
+        "  if (!ALLOWED.has(url)) return res.status(400).end();\n"
+        '  return fetch(url, { redirect: "manual" });\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    rules = load_rules()
+    r1 = scan(tmp_path, rules, cache=False)
+    r2 = scan(tmp_path, rules, cache=False)
+    assert r1.findings == []
+    assert to_canonical_json(r1) == to_canonical_json(r2)
+    by_file = {g.sink.file: g for g in r1.guarded_sinks}
+    assert sorted(by_file) == ["app.py", "server.js"]
+    assert by_file["app.py"].guard_kind == "membership"
+    assert by_file["app.py"].guard_line == 8
+    assert by_file["app.py"].entries and by_file["app.py"].entries[0].path == "/fetch"
+    assert by_file["app.py"].entries[0].methods == ["GET"]
+    assert by_file["app.py"].entries[0].field == "url"
+    assert by_file["server.js"].guard_kind == "membership"
+    assert by_file["server.js"].guard_line == 6
+    assert by_file["server.js"].entries == []
+
+    # Single-file scan records guarded_sinks without walking sibling files via entries.attach.
+    single = scan(tmp_path / "app.py", rules, cache=False)
+    assert single.findings == []
+    assert len(single.guarded_sinks) == 1
+    assert single.guarded_sinks[0].guard_kind == "membership"
+    assert single.guarded_sinks[0].guard_line == 8
+    assert single.guarded_sinks[0].entries == []
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_cwe88_var_array_guards(tmp_path):
+    (tmp_path / "term.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        'app.get("/ok", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["-o", "StrictHostKeyChecking=accept-new", "--", host, "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "nodash.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        'app.get("/ok", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = ["-o", "StrictHostKeyChecking=accept-new", host, "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/before-term-guarded", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        "  const other = String(req.query.other);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = [host, "--", other];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    guarded = {(g.sink.file, g.sink.line): g.guard_kind for g in result.guarded_sinks}
+    assert guarded.get(("term.js", 7)) == "option-terminator"
+    assert guarded.get(("nodash.js", 8)) == "no-dash"
+    assert guarded.get(("nodash.js", 16)) == "no-dash"
+    assert result.findings == []
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_cwe88_var_array_escape_and_bypasses(tmp_path):
+    (tmp_path / "bad_cases.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        "let outerArgs;\n"
+        "function addFlags(a) { return a; }\n"
+        'app.get("/before-term", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["-o", "x", host, "--", "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-unshift", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        '  args.unshift("-o");\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-shift", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  args.shift();\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-push", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = ["-o", "x", host];\n'
+        "  args.push(String(req.query.extra));\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-index", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", "uptime"];\n'
+        "  args[0] = host;\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/reassigned", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  let args = ["--", host];\n'
+        '  args = ["-o", host];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/partial-guard", (req, res) => {\n'
+        "  const a = String(req.query.a);\n"
+        "  const b = String(req.query.b);\n"
+        '  if (a.startsWith("-")) return res.status(400).end();\n'
+        "  const args = [a, b];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/template", (req, res) => {\n'
+        "  const x = String(req.query.x);\n"
+        '  if (x.startsWith("-")) return res.status(400).end();\n'
+        "  const args = [`--opt=${x}`];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/alias-escape", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  const alias = args;\n"
+        '  alias.unshift("-o");\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/delete-elem", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  delete args[0];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/helper-escape", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  addFlags(args);\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/reflect-assign", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        '  Object.assign(args, ["-o"]);\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/outer-scope", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  outerArgs = ["--", host];\n'
+        '  spawn("ssh", outerArgs);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/neg-int", (req, res) => {\n'
+        "  const n = Number(req.query.n);\n"
+        "  if (!Number.isInteger(n)) return res.status(400).end();\n"
+        "  const args = [String(n)];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    finding_lines = {f.sink.line for f in result.findings if f.sink.file == "bad_cases.js"}
+    for line in (9, 16, 23, 31, 38, 45, 53, 60, 68, 75, 82, 89, 95, 102):
+        assert line in finding_lines, f"expected bad_cases.js:{line} (got {sorted(finding_lines)})"
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_fspromises_realpath_and_shadowing(tmp_path):
+    ok_dir = tmp_path / "ok"
+    sh_dir = tmp_path / "shadowed"
+    ok_dir.mkdir()
+    sh_dir.mkdir()
+    (ok_dir / "realpath_ok.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        'const fsPromises = require("node:fs/promises");\n'
+        'const path = require("node:path");\n'
+        "const app = express();\n"
+        'const ROOT = "/srv/data";\n'
+        'app.get("/read", async (req, res) => {\n'
+        "  const filePath = String(req.query.file);\n"
+        "  const real = await fsPromises.realpath(filePath);\n"
+        "  const root = await fsPromises.realpath(ROOT);\n"
+        "  if (!real.startsWith(root + path.sep)) return res.status(403).end();\n"
+        '  res.send(fs.readFileSync(real, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    (sh_dir / "shadowed.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        'const path = require("node:path");\n'
+        "const app = express();\n"
+        'const ROOT = "/srv/data";\n'
+        'app.get("/read", async (req, res) => {\n'
+        "  const fsPromises = { realpath: async (p) => p };\n"
+        "  const filePath = String(req.query.file);\n"
+        "  const real = await fsPromises.realpath(filePath);\n"
+        "  const root = await fsPromises.realpath(ROOT);\n"
+        "  if (!real.startsWith(root + path.sep)) return res.status(403).end();\n"
+        '  res.send(fs.readFileSync(real, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    rules = load_rules()
+    r_ok = scan(ok_dir, rules, cache=False)
+    r_sh = scan(sh_dir, rules, cache=False)
+    assert ("realpath_ok.js", 12) in {(g.sink.file, g.sink.line) for g in r_ok.guarded_sinks}
+    assert r_ok.findings == []
+    assert ("shadowed.js", 12) in {(f.sink.file, f.sink.line) for f in r_sh.findings}
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_validator_near_miss(tmp_path):
+    (tmp_path / "validator_nm.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        "const app = express();\n"
+        "function checkAuth(_r) {}\n"
+        "function validatePath(p) {\n"
+        '  if (p.includes("..")) throw new Error("bad");\n'
+        "}\n"
+        'app.get("/file", (req, res) => {\n'
+        "  checkAuth(req);\n"
+        "  const filePath = String(req.query.file);\n"
+        "  validatePath(filePath);\n"
+        '  res.send(fs.readFileSync(filePath, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    nm_findings = [f for f in result.findings if f.sink.file == "validator_nm.js"]
+    assert len(nm_findings) == 1
+    notes = [s.note for s in nm_findings[0].flow if s.note and "unrecognized-validator" in s.note]
+    assert any("validatePath" in n for n in notes)
+    assert not any("checkAuth" in n for n in notes)
+
+
+def test_filter_guarded_and_with_near_misses_respect_deadline(tmp_path):
+    from rowan2.guards import with_near_misses
+
+    (tmp_path / "app.py").write_text(
+        "import os\ndef f(x):\n    if x != 'ok':\n        return\n    os.system(x)\n",
+        encoding="utf-8",
+    )
+    f = _finding("app.py", 2, "x", 5, "x", "CWE-78")
+    kept, suppressed = filter_guarded(tmp_path, [f], deadline=0.0)
+    assert kept == [f]
+    assert suppressed == []
+    assert with_near_misses(tmp_path, [f], deadline=0.0) == [f]

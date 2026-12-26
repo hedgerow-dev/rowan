@@ -8,6 +8,7 @@ sources:
   - id: py-weak-random
     kind: weak_random
     language: python
+    prefilter: '\b(?:random|uuid)\b'
     reason: >
       The random module's functions share one Mersenne Twister, whose state an
       attacker recovers from 624 outputs, and uuid1 is the time and the MAC
@@ -30,6 +31,7 @@ sources:
   - id: py-unkeyed-hash-derivation
     kind: weak_random
     language: python
+    prefilter: '\b(?:hashlib|md5|sha1|sha224|sha256|sha384|sha512|blake2b|blake2s)\b'
     reason: >
       An unkeyed hash over deterministic inputs (such as username, email or
       timestamp) produces a predictable secret, whereas hashing a CSPRNG output
@@ -145,6 +147,7 @@ sources:
   - id: py-broad-exception
     kind: exception
     language: python
+    prefilter: '\b(?:Exception|BaseException|traceback|exc_info)\b'
     reason: >
       A handler that catches Exception or BaseException gets whatever failed: a
       database error quoting the query, an OS error naming a path, a library
@@ -174,6 +177,7 @@ sources:
   - id: py-credential-value
     kind: credential
     language: python
+    prefilter: '(?i:(?:password|passwd|secret|api_?key|private_?key|(?:access|refresh|auth|id|bearer)_?token))'
     reason: >
       A value whose own name says it is a password, API key, client secret,
       private key or a qualified token: a variable or parameter, an attribute
@@ -199,6 +203,7 @@ sources:
   - id: py-flask-request
     kind: http_input
     language: python
+    prefilter: '\bflask\b'
     reason: >
       Flask's request proxy carries the query string, form body, JSON body and
       headers of the current request. The import-qualified name means a local
@@ -217,6 +222,7 @@ sources:
   - id: py-fastapi-route-param
     kind: http_input
     language: python
+    prefilter: '@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b'
     reason: >
       FastAPI (and Flask 2 shortcut routes) bind path and query parameters to
       the handler's typed arguments. Only string-like annotations count, so
@@ -506,6 +512,7 @@ sources:
   - id: py-starlette-request
     kind: http_input
     language: python
+    prefilter: '\bRequest\b'
     reason: >
       A FastAPI or Starlette handler that takes `request: Request` reads the
       raw body, query and headers from it. The receiver must be a parameter
@@ -531,6 +538,7 @@ sources:
   - id: py-django-request
     kind: http_input
     language: python
+    prefilter: '\.(?:GET|POST)\b'
     reason: >
       Django views read query and form parameters from the uppercase GET and
       POST QueryDicts of the HttpRequest, an attribute shape no other common
@@ -543,6 +551,7 @@ sources:
   - id: py-langchain-tool-decorator
     kind: tool_param
     language: python
+    prefilter: 'langchain'
     reason: >
       Arguments of a LangChain @tool function are chosen by the model, so
       anyone who can steer the prompt chooses them. The decorator must resolve
@@ -604,6 +613,7 @@ sources:
   - id: py-function-tool-decorator
     kind: tool_param
     language: python
+    prefilter: '(?:crewai|function_tool)'
     reason: >
       The OpenAI Agents SDK's @function_tool and CrewAI's @tool turn a plain
       function into a tool whose arguments the model chooses. The decorator
@@ -665,6 +675,7 @@ sources:
   - id: py-tool-schema-dispatch
     kind: tool_param
     language: python
+    prefilter: '(?:input_schema|[''"]parameters[''"])'
     reason: >
       Hand-rolled function calling declares each tool as a schema dict, OpenAI's
       {"name": ..., "parameters": ...} (bare or under "function") or Anthropic's
@@ -696,6 +707,7 @@ sources:
   - id: py-langchain-basetool-run
     kind: tool_param
     language: python
+    prefilter: 'langchain'
     reason: >
       A LangChain BaseTool subclass receives the model-chosen arguments in
       `_run` and `_arun`. The base class must resolve to LangChain's BaseTool.
@@ -730,6 +742,7 @@ sources:
   - id: py-openai-chat-completion
     kind: llm_output
     language: python
+    prefilter: '\bcompletions\b'
     reason: >
       The OpenAI SDK's chat.completions.create returns the model's reply; its
       message content is text an attacker can steer through anything that
@@ -741,6 +754,7 @@ sources:
   - id: py-anthropic-messages
     kind: llm_output
     language: python
+    prefilter: '\bmax_tokens\b'
     reason: >
       The Anthropic SDK's messages.create returns the model's reply.
       `max_tokens=` is required by that API and separates it from Twilio's
@@ -751,6 +765,7 @@ sources:
   - id: py-langchain-invoke
     kind: llm_output
     language: python
+    prefilter: '\b(?:invoke|ainvoke)\b'
     reason: >
       LangChain and LangGraph chat models, chains and runnables return the
       model's reply from invoke and ainvoke. Receivers constructed from a known
@@ -912,6 +927,7 @@ sources:
   - id: py-python-multipart-on-file
     kind: http_input
     language: python
+    prefilter: '\b(?:multipart|python_multipart|create_form_parser|parse_form|FormParser)\b'
     reason: >
       python-multipart's create_form_parser, parse_form and FormParser pass a
       File object to the on_file callback whose file_name and field_name come
@@ -1018,6 +1034,7 @@ sources:
   - id: py-flask-request-body
     kind: http_input
     language: python
+    prefilter: '\bflask\b'
     reason: >
       Uploaded files and the raw request body. Endpoints that accept a model,
       a pickled job or a YAML config read it from request.files, the
@@ -1032,6 +1049,7 @@ sources:
   - id: py-quart-request
     kind: http_input
     language: python
+    prefilter: '\bquart\b'
     reason: >
       Quart is the asyncio twin of Flask with the same request proxy; the
       form, files, body and JSON are awaited (`await request.form`,
@@ -1055,6 +1073,7 @@ sources:
   - id: py-django-request-files
     kind: http_input
     language: python
+    prefilter: '\.FILES\b'
     reason: >
       Django puts uploaded files in the uppercase FILES MultiValueDict of the
       HttpRequest, the same attribute shape as GET and POST. The raw
@@ -1067,6 +1086,7 @@ sources:
   - id: py-fastapi-upload-file
     kind: http_input
     language: python
+    prefilter: '\bUploadFile\b'
     reason: >
       A FastAPI handler argument annotated UploadFile is a file the client
       uploaded; its read() returns the client's bytes. py-fastapi-route-param
@@ -1244,6 +1264,7 @@ sources:
   - id: py-http-server-handler
     kind: http_input
     language: python
+    prefilter: '(?:(?:import|from)\s+http\b|\b(?:BaseHTTPServer|SimpleHTTPServer)\b)'
     reason: >
       The standard library's http.server hands each request to a method of a
       BaseHTTPRequestHandler subclass, which reads the request line from
@@ -1277,6 +1298,7 @@ sources:
   - id: py-fastapi-body-model
     kind: http_input
     language: python
+    prefilter: '@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b'
     reason: >
       FastAPI fills a route handler argument annotated with a Pydantic model,
       as in vfapi's `async def put_user(user: User)`, from the JSON request
@@ -1443,6 +1465,7 @@ sources:
   - id: py-flask-request-param
     kind: http_input
     language: python
+    prefilter: '\b(?:flask|werkzeug)\b'
     reason: >
       Flask apps pass the request on to helpers, as in vulpy's
       `def authenticate(request)` reading request.headers['X-APIKEY'], and
@@ -1494,6 +1517,7 @@ sources:
   - id: py-gradio-handler
     kind: http_input
     language: python
+    prefilter: '\bgradio\b'
     reason: >
       Gradio calls an event handler with the values of its input components,
       which the browser sends. A function's parameters are sources when the
@@ -1593,6 +1617,7 @@ sources:
   - id: py-streamlit-widget
     kind: http_input
     language: python
+    prefilter: '\bstreamlit\b'
     reason: >
       Streamlit's free-text widgets return what the user typed or uploaded:
       text_input, text_area and chat_input return the text, file_uploader the
@@ -1612,6 +1637,7 @@ sources:
   - id: py-chainlit-on-message
     kind: http_input
     language: python
+    prefilter: '\bchainlit\b'
     reason: >
       Chainlit passes each chat message the user sends to the @cl.on_message
       handler; its content is the user's text and its elements their
@@ -1634,6 +1660,7 @@ sources:
   - id: py-hf-hub-download
     kind: file
     language: python
+    prefilter: '\b(?:hf_hub_download|snapshot_download)\b'
     reason: >
       huggingface_hub's hf_hub_download and snapshot_download fetch files from
       whatever Hub repo they are named, and anyone can publish a repo. When the
@@ -1664,9 +1691,40 @@ sources:
               - pattern: $NAME
               - pattern-not: '"..."'
 
+  - id: py-mcp-token-verifier
+    kind: http_input
+    language: python
+    prefilter: '\bverify_token\b'
+    reason: >
+      An MCP SDK or FastMCP TokenVerifier subclass receives the raw bearer token
+      from the HTTP Authorization header in verify_token(self, token). Untrusted
+      HTTP callers control that string completely, so using it as a file path,
+      command, or query without validation is exploitable.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                class $CLS(..., mcp.server.auth.provider.TokenVerifier, ...):
+                  ...
+            - pattern-inside: |
+                class $CLS(..., fastmcp.server.auth.TokenVerifier, ...):
+                  ...
+            - pattern-inside: |
+                class $CLS(..., fastmcp.server.auth.auth.TokenVerifier, ...):
+                  ...
+        - pattern-either:
+            - pattern: |
+                def verify_token(self, $TOK, ...):
+                  ...
+            - pattern: |
+                def verify_token(self, $TOK: $TYPE, ...):
+                  ...
+        - focus-metavariable: $TOK
+
   - id: py-mcp-server-tool
     kind: tool_param
     language: python
+    prefilter: '(?:fastmcp|\bmcp\b)'
     reason: >
       An MCP server tool's arguments are chosen by whichever client calls it,
       and in practice by the model driving that client. FastMCP (the official
@@ -1727,6 +1785,7 @@ sources:
   - id: py-pydantic-ai-tool
     kind: tool_param
     language: python
+    prefilter: 'pydantic_ai'
     reason: >
       Pydantic AI passes the model's chosen arguments to functions registered
       with @agent.tool or @agent.tool_plain. The agent must be built from
@@ -1769,6 +1828,7 @@ sources:
   - id: py-openai-agents-runner
     kind: llm_output
     language: python
+    prefilter: '\bRunner\b'
     reason: >
       The OpenAI Agents SDK's Runner.run, run_sync and run_streamed return
       the agent run's result, whose final_output is the model's reply.
@@ -1782,6 +1842,7 @@ sources:
   - id: py-pydantic-ai-run
     kind: llm_output
     language: python
+    prefilter: '\bpydantic_ai\b'
     reason: >
       A Pydantic AI agent's run, run_sync and run_stream return the run
       result, whose output is the model's reply. The receiver must be built
@@ -1799,6 +1860,7 @@ sources:
   - id: py-google-adk-runner
     kind: llm_output
     language: python
+    prefilter: '\badk\b'
     reason: >
       Google ADK's Runner.run_async and run yield the agent's events, and an
       event's content parts hold the model's text. The runner must be built
@@ -1823,6 +1885,7 @@ sources:
   - id: py-claude-agent-sdk
     kind: llm_output
     language: python
+    prefilter: '\bclaude_agent_sdk\b'
     reason: >
       The Claude Agent SDK's query() yields the agent's messages, and a
       ResultMessage's result is the model's final reply; ClaudeSDKClient
@@ -1846,6 +1909,7 @@ sources:
   - id: py-openai-responses
     kind: llm_output
     language: python
+    prefilter: '\bopenai\b'
     reason: >
       The OpenAI SDK's Responses API, client.responses.create, returns the
       model's reply as output_text and as output items. Real callers often
@@ -1902,6 +1966,7 @@ sources:
   - id: py-anthropic-messages-stream
     kind: llm_output
     language: python
+    prefilter: '\banthropic\b'
     reason: >
       The Anthropic SDK's streaming helper, `with client.messages.stream(...)
       as stream`, yields the model's reply through text_stream,
@@ -1960,6 +2025,7 @@ sources:
   - id: py-litellm-completion
     kind: llm_output
     language: python
+    prefilter: '\blitellm\b'
     reason: >
       litellm.completion and litellm.acompletion call any provider's model
       and return an OpenAI-shaped reply whose choices hold the model's text.
@@ -1973,6 +2039,7 @@ sources:
   - id: py-ollama-chat
     kind: llm_output
     language: python
+    prefilter: '\bollama\b'
     reason: >
       The ollama library's chat and generate, as module functions or on an
       ollama.Client or AsyncClient, return the local model's reply. The
@@ -2013,6 +2080,7 @@ sources:
   - id: py-llm-http-endpoint
     kind: llm_output
     language: python
+    prefilter: '(?:/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses|/v1/messages)'
     reason: >
       A model's reply fetched with a plain HTTP client instead of an SDK
       (docs/v2/llm-http-sources.md): requests or httpx, as module functions or
@@ -2093,6 +2161,7 @@ sources:
   - id: py-google-genai
     kind: llm_output
     language: python
+    prefilter: '\bgenai\b'
     reason: >
       The Google GenAI SDK's client.models.generate_content and
       generate_content_stream (and their client.aio twins) return the
@@ -2122,6 +2191,7 @@ sources:
   - id: py-bedrock-runtime
     kind: llm_output
     language: python
+    prefilter: 'bedrock-runtime'
     reason: >
       AWS Bedrock's runtime client returns the model's reply from converse
       and converse_stream, and as a JSON body from invoke_model and
@@ -2154,6 +2224,7 @@ sources:
   - id: py-cohere-chat
     kind: llm_output
     language: python
+    prefilter: '\bcohere\b'
     reason: >
       The Cohere SDK's chat and chat_stream return the model's reply (text
       in v1, message.content in v2). The client must be built from
@@ -2233,6 +2304,9 @@ sources:
                 - metavariable-regex:
                     metavariable: $METHOD
                     regex: ^(get|post|put|patch|delete|head|options|all|use)$
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler: ($REQ, ...) => {...}, ...})'
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler: function($REQ, ...) {...}, ...})'
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler($REQ, ...) {...}, ...})'
             - patterns:
                 - pattern-either:
                     - pattern-inside: '($REQ: $T, ...) => {...}'
@@ -2326,6 +2400,132 @@ sources:
             - pattern: $CTX.request.headers
             - pattern: $CTX.cookies.get(...)
             - pattern: $CTX.get(...)
+
+  - id: ts-hono-request
+    kind: http_input
+    language: typescript
+    reason: >
+      Hono handlers read query parameters, route params, headers, bodies, URL
+      and path from c.req. Matching requires an import or require of "hono" (or
+      any "hono/*" subpath) in the same file, or an explicit Hono.Context type
+      annotation.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                import $X from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                import * as $X from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                import { ..., $X, ... } from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                const $X = require("$MOD");
+                                ...
+                            - pattern-inside: |
+                                const { ..., $X, ... } = require("$MOD");
+                                ...
+                        - metavariable-regex:
+                            metavariable: $MOD
+                            regex: ^hono(/.*)?$
+                        - pattern-either:
+                            - patterns:
+                                - pattern-either:
+                                    - pattern-inside: $APP.$METHOD(..., ($C, ...) => {...})
+                                    - pattern-inside: $APP.$METHOD(..., function($C, ...) {...})
+                                - metavariable-regex:
+                                    metavariable: $METHOD
+                                    regex: ^(get|post|put|patch|delete|options|all|use|on)$
+                            - patterns:
+                                - pattern-either:
+                                    - pattern-inside: '($C: $T, ...) => {...}'
+                                    - pattern-inside: 'function $F($C: $T, ...) {...}'
+                                - metavariable-regex:
+                                    metavariable: $T
+                                    regex: ^(?:Hono\.|Hono)?Context\b
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: '($C: $T, ...) => {...}'
+                            - pattern-inside: 'function $F($C: $T, ...) {...}'
+                        - metavariable-regex:
+                            metavariable: $T
+                            regex: ^Hono\.Context\b
+        - pattern-either:
+            - pattern: $C.req.query(...)
+            - pattern: $C.req.queries(...)
+            - pattern: $C.req.param(...)
+            - pattern: $C.req.header(...)
+            - pattern: $C.req.json()
+            - pattern: $C.req.text()
+            - pattern: $C.req.parseBody()
+            - pattern: $C.req.formData()
+            - pattern: $C.req.arrayBuffer()
+            - pattern: $C.req.blob()
+            - pattern: $C.req.valid(...)
+            - pattern: $C.req.url
+            - pattern: $C.req.path
+            - pattern: $C.req.raw
+
+  - id: ts-node-http-request
+    kind: http_input
+    language: typescript
+    reason: >
+      Node core http/https createServer and "request" event listeners receive
+      an IncomingMessage whose url, headers, rawHeaders and trailers come from
+      the remote client. Matching requires an import or require of http, https,
+      node:http or node:https, or an explicit IncomingMessage type annotation.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $X from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $X from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import { ..., $X, ... } from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const $X = require("$MOD");
+                        ...
+                    - pattern-inside: |
+                        const { ..., $X, ... } = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(node:)?https?$
+                - pattern-either:
+                    - pattern-inside: createServer(($REQ, ...) => {...})
+                    - pattern-inside: createServer($OPTS, ($REQ, ...) => {...})
+                    - pattern-inside: createServer(function($REQ, ...) {...})
+                    - pattern-inside: createServer($OPTS, function($REQ, ...) {...})
+                    - pattern-inside: $HTTP.createServer(($REQ, ...) => {...})
+                    - pattern-inside: $HTTP.createServer($OPTS, ($REQ, ...) => {...})
+                    - pattern-inside: $HTTP.createServer(function($REQ, ...) {...})
+                    - pattern-inside: $HTTP.createServer($OPTS, function($REQ, ...) {...})
+                    - pattern-inside: $SERVER.on("request", ($REQ, ...) => {...})
+                    - pattern-inside: $SERVER.on("request", function($REQ, ...) {...})
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: '($REQ: $T, ...) => {...}'
+                    - pattern-inside: 'function $F($REQ: $T, ...) {...}'
+                - metavariable-regex:
+                    metavariable: $T
+                    regex: ^(https?\.)?IncomingMessage\b
+        - pattern-either:
+            - pattern: $REQ.url
+            - pattern: $REQ.headers
+            - pattern: $REQ.rawHeaders
+            - pattern: $REQ.trailers
 
   - id: ts-websocket-message
     kind: http_input
@@ -2444,10 +2644,14 @@ sources:
             - pattern-either:
                 - pattern: $S.$REG($NAME, ..., ({..., $P, ...}) => {...})
                 - pattern: '$S.$REG($NAME, ..., ({..., $P, ...}: $T) => {...})'
+                - pattern: $S.$REG($NAME, ..., function({..., $P, ...}, ...) {...})
+                - pattern: '$S.$REG($NAME, ..., function({..., $P, ...}: $T, ...) {...})'
                 - patterns:
                     - pattern-either:
                         - pattern: $S.$REG($NAME, ..., ($P, ...) => {...})
                         - pattern: '$S.$REG($NAME, ..., ($P: $T, ...) => {...})'
+                        - pattern: $S.$REG($NAME, ..., function($P, ...) {...})
+                        - pattern: '$S.$REG($NAME, ..., function($P: $T, ...) {...})'
                     - metavariable-regex:
                         metavariable: $P
                         regex: ^[A-Za-z_$][\w$]*$
@@ -2459,7 +2663,127 @@ sources:
             - pattern-either:
                 - pattern-inside: $S.setRequestHandler(CallToolRequestSchema, ($REQ, ...) => {...})
                 - pattern-inside: '$S.setRequestHandler(CallToolRequestSchema, ($REQ: $T, ...) => {...})'
+                - pattern-inside: $S.setRequestHandler(CallToolRequestSchema, function($REQ, ...) {...})
+                - pattern-inside: '$S.setRequestHandler(CallToolRequestSchema, function($REQ: $T, ...) {...})'
             - pattern: $REQ.params
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      inputSchema = ...;
+                      ...
+                    }
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      readonly inputSchema = ...;
+                      ...
+                    }
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      get inputSchema() { ... }
+                      ...
+                    }
+            - pattern-either:
+                - pattern: |
+                    class $CLS {
+                      ...
+                      $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      async $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      public $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      public async $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      $M({..., $P, ...}: $T, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      async $M({..., $P, ...}: $T, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - patterns:
+                    - pattern-either:
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              $M($P, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              async $M($P, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              async $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              public async $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                    - metavariable-regex:
+                        metavariable: $P
+                        regex: ^[A-Za-z_$][\w$]*$
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^(run|execute|call|handle)$
+            - focus-metavariable: $P
 
   - id: ts-ai-sdk-tool
     kind: tool_param
@@ -2832,6 +3156,60 @@ sources:
         - pattern: '$CLIENT.Messages.New($CTX, anthropic.MessageNewParams{...}, ...)'
         - pattern: '$CLIENT.Messages.New($CTX, ($P : anthropic.MessageNewParams), ...)'
 
+  - id: go-archive-entry
+    kind: file
+    language: go
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql
+      - upstream: securego/gosec
+        license: Apache-2.0
+        url: https://github.com/securego/gosec
+    reason: >
+      Archive entry names from archive/zip (*zip.File.Name) and archive/tar
+      (*tar.Header.Name) come from the archive itself, which may contain `..`
+      segments or absolute paths (Zip Slip). Constraining to the archive types
+      avoids matching unrelated structs with a Name field.
+    opengrep:
+      pattern-either:
+        - pattern: '($F : *zip.File).Name'
+        - pattern: '($F : zip.File).Name'
+        - pattern: '($H : *tar.Header).Name'
+        - pattern: '($H : tar.Header).Name'
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    for _, $F := range ($R : *zip.ReadCloser).File {
+                      ...
+                    }
+                - pattern-inside: |
+                    for _, $F := range ($R : *zip.Reader).File {
+                      ...
+                    }
+                - pattern-inside: |
+                    for _, $F := range ($R : zip.Reader).File {
+                      ...
+                    }
+                - pattern-inside: |
+                    $R, $ERR := zip.OpenReader(...)
+                    ...
+                    for _, $F := range $R.File {
+                      ...
+                    }
+                - pattern-inside: |
+                    $R, $ERR := zip.NewReader(...)
+                    ...
+                    for _, $F := range $R.File {
+                      ...
+                    }
+            - pattern: $F.Name
+        - patterns:
+            - pattern-inside: |
+                $H, $ERR := ($TR : *tar.Reader).Next()
+                ...
+            - pattern: $H.Name
+
   # Java. Receivers are constrained by declared type, (HttpServletRequest $R),
   # which Opengrep resolves from a parameter, local or field declaration in the
   # same file. Spring and JAX-RS bind request data to annotated parameters, so
@@ -3180,6 +3558,7 @@ sources:
   - id: py-drf-request
     kind: http_input
     language: python
+    prefilter: '\brest_framework\b'
     reason: >
       Django REST Framework hands a view the client's parsed body as
       request.data and the query string as request.query_params, beside
@@ -3238,6 +3617,7 @@ sources:
   - id: py-django-request-body
     kind: http_input
     language: python
+    prefilter: '\bdjango\b'
     reason: >
       Django views read JSON bodies as json.loads(request.body), and headers,
       the WSGI environ and cookies from request.headers, request.META and
@@ -3291,6 +3671,7 @@ sources:
   - id: py-aiohttp-web-request
     kind: http_input
     language: python
+    prefilter: '\baiohttp\b'
     reason: >
       aiohttp.web request handlers receive a Request (or BaseRequest) carrying
       query parameters, match_info, headers, cookies, and awaited body readers
@@ -3390,6 +3771,7 @@ sources:
   - id: py-tornado-request-handler
     kind: http_input
     language: python
+    prefilter: '\btornado\b'
     reason: >
       Tornado web handlers subclass tornado.web.RequestHandler and read input
       through self.get_argument*, self.get_cookie, self.request.*, and
@@ -3423,6 +3805,7 @@ sources:
   - id: py-sanic-request
     kind: http_input
     language: python
+    prefilter: '\bsanic\b'
     reason: >
       Sanic handlers receive a Request carrying args, form, json, body, files,
       headers, cookies, query_args, query_string, and match_info. Patterns
@@ -3520,6 +3903,7 @@ sources:
   - id: py-bottle-request
     kind: http_input
     language: python
+    prefilter: '\bbottle\b'
     reason: >
       Bottle exposes the active request through the module-level bottle.request
       proxy. Import-qualified like py-flask-request so unrelated request
@@ -3540,6 +3924,7 @@ sources:
   - id: py-litestar-request
     kind: http_input
     language: python
+    prefilter: '\blitestar\b'
     reason: >
       Litestar route handlers receive a litestar.Request object or typed string
       and bytes path/query parameters on @litestar.get/post/put/patch/delete/route
@@ -3633,6 +4018,7 @@ sources:
   - id: py-falcon-request
     kind: http_input
     language: python
+    prefilter: '\bfalcon\b'
     reason: >
       Falcon WSGI and ASGI responders receive a falcon.Request or
       falcon.asgi.Request carrying params, media, headers, cookies, streams,

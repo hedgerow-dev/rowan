@@ -1221,3 +1221,33 @@ def test_dynamic_instance_table_and_getattr_dispatch(tmp_path):
     assert "rebind.Target.danger" not in by_r["rebind.cleared"]
     assert "rebind.Target.danger" not in by_r["rebind.replaced"]
     assert "rebind.Target.safe" in by_r["rebind.replaced"]
+
+
+def test_python_crossfile_budget(monkeypatch):
+    from rowan2.scan import _python_crossfile_budget
+
+    monkeypatch.delenv("ROWAN_CROSSFILE_TIMEOUT", raising=False)
+    assert _python_crossfile_budget(420) == 210.0
+    assert _python_crossfile_budget(600) == 240.0
+    assert _python_crossfile_budget(40) == 30.0
+    assert _python_crossfile_budget(0) is None
+
+    monkeypatch.setenv("ROWAN_CROSSFILE_TIMEOUT", "0")
+    assert _python_crossfile_budget(420) is None
+
+    monkeypatch.setenv("ROWAN_CROSSFILE_TIMEOUT", "90")
+    assert _python_crossfile_budget(420) == 90.0
+
+
+def test_lsp_expired_budget_kills_and_raises():
+    import time
+
+    lsp = object.__new__(resolve_py._Lsp)
+    lsp.budget_s = 1.0
+    lsp.deadline = time.monotonic() - 0.1
+    killed = []
+    lsp._kill = lambda: killed.append(True)
+
+    with pytest.raises(resolve_py.LangserverError, match="time budget"):
+        lsp._check_budget()
+    assert killed == [True]

@@ -1,0 +1,135 @@
+# TypeScript and JavaScript unsafe deserialization. A sink is untrusted data
+# passed to a deserializer that can instantiate arbitrary functions or types:
+# node-serialize's unserialize (executes IIFEs inside serialized objects),
+# js-yaml's load with an unsafe schema (DEFAULT_FULL_SCHEMA or UNSAFE_SCHEMA),
+# and Node's v8.deserialize. JSON.parse and js-yaml's safeLoad / JSON_SCHEMA
+# / DEFAULT_SAFE_SCHEMA are not sinks.
+
+id: ts-unsafe-deserialization
+language: typescript
+cwe: CWE-502
+base_severity: critical
+sink_class: deserialize
+source_kinds: [http_input, tool_param, llm_output]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+message: >
+  Untrusted data is passed to an unsafe deserializer that can execute code or
+  construct arbitrary objects. Use JSON.parse with schema validation, or
+  js-yaml with JSON_SCHEMA / DEFAULT_SAFE_SCHEMA instead.
+
+sinks:
+  - id: node-serialize-unserialize
+    reason: >
+      node-serialize's unserialize evaluates JavaScript function payloads
+      embedded in the input string, giving immediate code execution.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $LIB from "node-serialize";
+                ...
+            - pattern-inside: |
+                import * as $LIB from "node-serialize";
+                ...
+            - pattern-inside: |
+                const $LIB = require("node-serialize");
+                ...
+            - pattern-inside: |
+                import {..., unserialize, ...} from "node-serialize";
+                ...
+            - pattern-inside: |
+                const {..., unserialize, ...} = require("node-serialize");
+                ...
+        - pattern-either:
+            - pattern: $LIB.unserialize($D, ...)
+            - pattern: unserialize($D, ...)
+        - focus-metavariable: $D
+
+  - id: js-yaml-unsafe-schema
+    reason: >
+      js-yaml's load with DEFAULT_FULL_SCHEMA or UNSAFE_SCHEMA allows
+      !!js/function and other unsafe tags. JSON_SCHEMA, FAILSAFE_SCHEMA,
+      DEFAULT_SAFE_SCHEMA and safeLoad are safe and do not match.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $YAML from "js-yaml";
+                        ...
+                    - pattern-inside: |
+                        import * as $YAML from "js-yaml";
+                        ...
+                    - pattern-inside: |
+                        const $YAML = require("js-yaml");
+                        ...
+                - pattern: '$YAML.load($D, {..., schema: $SCHEMA, ...})'
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import {..., load, ...} from "js-yaml";
+                        ...
+                    - pattern-inside: |
+                        const {..., load, ...} = require("js-yaml");
+                        ...
+                - pattern: 'load($D, {..., schema: $SCHEMA, ...})'
+            - patterns:
+                - pattern: '$YAML.load($D, {..., schema: $SCHEMA, ...})'
+                - metavariable-regex:
+                    metavariable: $YAML
+                    regex: ^(?i)(jsYaml|yaml)$
+        - metavariable-regex:
+            metavariable: $SCHEMA
+            regex: ^(?:[\w$]+\.)?(?:DEFAULT_FULL_SCHEMA|UNSAFE_SCHEMA)$
+        - focus-metavariable: $D
+
+  - id: v8-deserialize
+    reason: >
+      Node's v8.deserialize parses raw V8 heap serialization bytes, which is
+      unsafe for untrusted input and can trigger memory corruption or gadget
+      behavior.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $V8 from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $V8 from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const $V8 = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(?:node:)?v8$
+                - pattern: $V8.deserialize($D, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import {..., deserialize, ...} from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const {..., deserialize, ...} = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(?:node:)?v8$
+                - pattern: deserialize($D, ...)
+            - pattern: v8.deserialize($D, ...)
+        - focus-metavariable: $D
+
+fixtures:
+  vulnerable:
+    - ts/deserialize/http_express_deserialize.ts
+  safe:
+    - ts/deserialize/safe_deserialize.ts

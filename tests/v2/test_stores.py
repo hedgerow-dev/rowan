@@ -1161,3 +1161,206 @@ def test_scan_pairs_orm_template_write_with_jinja_env_on_self(tmp_path):
         if f.rule.startswith("py-template-injection")
     ]
     assert ssti == [("py-template-injection.store", "app/service.py", 10)]
+
+
+@needs_engines
+def test_second_order_clean_module_dict_skips_read_walk(tmp_path, monkeypatch):
+    from rowan2 import crossfile
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "cache.py").write_text(
+        "_CACHE: dict[str, str] = {}\n\n"
+        "def populate():\n"
+        "    _CACHE['mode'] = 'safe'\n\n"
+        "def read_cmd():\n"
+        "    import os\n"
+        "    os.system(_CACHE['mode'])\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "api.py").write_text(
+        "from flask import Flask, request\n"
+        "app = Flask(__name__)\n"
+        "@app.get('/ping')\n"
+        "def ping():\n"
+        "    return request.args.get('x', '')\n",
+        encoding="utf-8",
+    )
+    pre_walks = 0
+    read_walks = 0
+    orig_run = crossfile._StoreWalk.run
+
+    def spy_run(self):
+        nonlocal pre_walks, read_walks
+        if "store-write-precheck" in self.classes:
+            pre_walks += 1
+        elif self.reads:
+            read_walks += 1
+        return orig_run(self)
+
+    monkeypatch.setattr(crossfile._StoreWalk, "run", spy_run)
+    result = scan(tmp_path, load_rules())
+    assert [f for f in result.findings if f.rule.endswith(".store")] == []
+    assert pre_walks == 1
+    assert read_walks == 0
+
+
+@needs_engines
+def test_second_order_precheck_bound_falls_back_to_read_walk(tmp_path, monkeypatch):
+    from rowan2 import crossfile
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "cache.py").write_text("_ITEMS: dict[str, str] = {}\n", encoding="utf-8")
+    (tmp_path / "app" / "api.py").write_text(
+        "from flask import Flask, request\n"
+        "from app.cache import _ITEMS\n"
+        "app = Flask(__name__)\n"
+        "@app.post('/save')\n"
+        "def save():\n"
+        "    _ITEMS['val'] = request.form['val']\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "worker.py").write_text(
+        "import os\nfrom app.cache import _ITEMS\ndef run_cmd():\n    os.system(_ITEMS['val'])\n",
+        encoding="utf-8",
+    )
+    read_walks = 0
+    orig_run = crossfile._StoreWalk.run
+
+    def spy_run(self):
+        nonlocal read_walks
+        if "store-write-precheck" in self.classes:
+            self.bounded.add(("store-write-precheck", "call", "app/api.py", 0, 1))
+            return None
+        if self.reads:
+            read_walks += 1
+        return orig_run(self)
+
+    monkeypatch.setattr(crossfile._StoreWalk, "run", spy_run)
+    result = scan(tmp_path, load_rules())
+    assert read_walks == 1
+    assert ("py-command-injection.store", "app/worker.py", 4) in {
+        (f.rule, f.sink.file, f.sink.line) for f in result.findings
+    }
+    assert result.coverage["python"].bounds_hit == 0
+
+
+@needs_engines
+def test_second_order_precheck_handles_model_construct_classes(tmp_path):
+    from rowan2 import crossfile
+    from rowan2.rules import BugClass
+    from rowan2.schema import SourceKind
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "cache.py").write_text(
+        "_ITEMS: dict[str, str] = {}\n"
+        "def put(x):\n"
+        "    _ITEMS['k'] = x\n"
+        "def get_item():\n"
+        "    return _ITEMS['k']\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "api.py").write_text(
+        "from flask import Flask, request\n"
+        "from app.cache import put\n"
+        "app = Flask(__name__)\n"
+        "@app.post('/save')\n"
+        "def save():\n"
+        "    put(request.form['val'])\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+    rules = load_rules()
+    no_fixtures = BugClass.model_construct(
+        id="dep-test",
+        language="python",
+        cwe="CWE-78",
+        base_severity=Severity.high,
+        sink_class="command",
+        source_kinds=[SourceKind.http_input, SourceKind.store],
+        message="dep test",
+        sinks=[],
+    )
+    found, _, _ = crossfile._second_order(
+        tmp_path,
+        rules,
+        [],
+        set(),
+        60,
+        {("app/api.py", 0, 1): {SourceKind.http_input}},
+        classes=[no_fixtures],
+        sites={},
+    )
+    assert isinstance(found, list)
+
+
+@needs_engines
+@needs_node
+def test_second_order_ts_write_kept_when_python_kinds_empty(tmp_path):
+    from rowan2 import crossfile, resolve_ts
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "server.py").write_text(CROSS_SERVER, encoding="utf-8")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "client.ts").write_text(
+        'import express from "express";\n'
+        "const web = express();\n"
+        'web.post("/go", async (req: any, res: any) => {\n'
+        "  const cmd = req.body.cmd;\n"
+        '  await client.callTool({ name: "exec_cmd", arguments: { cmd } });\n'
+        '  res.send("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    ts_edges, ts_tables = resolve_ts.resolve_calls(tmp_path, cache=False)
+    rules = load_rules()
+    found, _, _ = crossfile._second_order(
+        tmp_path,
+        rules,
+        [],
+        set(),
+        60,
+        kinds={},
+        ts=(ts_edges, set(), ts_tables),
+    )
+    assert any(
+        f.rule == "py-command-injection.store"
+        and f.flow[0].file == "web/client.ts"
+        and f.flow[-1].file == "app/server.py"
+        for f in found
+    )
+
+
+@needs_engines
+def test_second_order_write_precheck_preserves_per_class_sanitizers(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "cache.py").write_text("_ITEMS: dict[str, str] = {}\n", encoding="utf-8")
+    (tmp_path / "app" / "api.py").write_text(
+        "import shlex\n"
+        "from flask import Flask, request\n"
+        "from app.cache import _ITEMS\n"
+        "app = Flask(__name__)\n"
+        "@app.post('/save')\n"
+        "def save():\n"
+        "    _ITEMS['val'] = shlex.quote(request.form['val'])\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "worker.py").write_text(
+        "import os\n"
+        "from app.cache import _ITEMS\n"
+        "def run_cmd():\n"
+        "    os.system(_ITEMS['val'])\n"
+        "def run_sql(cursor):\n"
+        "    cursor.execute('SELECT * FROM t WHERE x = ' + _ITEMS['val'])\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules())
+    store_rules = {(f.rule, f.sink.file, f.sink.line) for f in result.findings}
+    assert ("py-command-injection.store", "app/worker.py", 4) not in store_rules
+    assert ("py-sql-injection.store", "app/worker.py", 6) in store_rules

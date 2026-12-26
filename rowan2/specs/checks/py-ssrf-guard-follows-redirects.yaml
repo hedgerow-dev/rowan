@@ -1,0 +1,354 @@
+# Python HTTP request that follows redirects after an SSRF check on the initial
+# URL. Validating only the initial URL or resolved IP leaves a 3xx redirect free
+# to point the HTTP client at an internal host (such as 169.254.169.254 or
+# 127.0.0.1). On by default: requires an explicit SSRF/URL/IP validator call or
+# inline ipaddress property check inside the same function.
+#
+# Defaults by library:
+# - requests (get/post/put/patch/delete/options/request and Session): follows
+#   redirects by default; requests.head defaults to allow_redirects=False.
+# - aiohttp (all methods on ClientSession and aiohttp.request): follows by default.
+# - httpx (module helpers and Client/AsyncClient): defaults to follow_redirects=False,
+#   so only explicit follow_redirects=True is flagged (unless overridden per call).
+# - urllib.request (urlopen/urlretrieve): follows redirects by default.
+# - urllib3 (request and PoolManager): follows redirects unless redirect=False/0
+#   or retries=False/0 (on the call or PoolManager constructor).
+# Known pattern-only limits: later reassignment after session.max_redirects = 0
+# and validator-after-request ordering are not flow-checked.
+
+id: py-ssrf-guard-follows-redirects
+language: python
+cwe: CWE-918
+base_severity: medium
+reason: >
+  The function validates a URL or resolved IP against SSRF, then sends the
+  request with automatic redirect following enabled, allowing an
+  attacker-controlled URL to redirect to an internal address after passing the
+  initial check.
+message: >
+  This HTTP request follows redirects after an SSRF check on the initial URL,
+  so a 3xx response can redirect to an internal address (such as
+  169.254.169.254 or 127.0.0.1). Disable automatic redirects
+  (allow_redirects=False, follow_redirects=False, or redirect=False) or
+  revalidate every redirect target.
+opengrep:
+  patterns:
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      $V($URL, ...)
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      $V($URL, ...)
+                      ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      $OBJ.$V($URL, ...)
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      $OBJ.$V($URL, ...)
+                      ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      if <... $V($URL, ...) ...>:
+                        ...
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      if <... $V($URL, ...) ...>:
+                        ...
+                      ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      if <... $OBJ.$V($URL, ...) ...>:
+                        ...
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      if <... $OBJ.$V($URL, ...) ...>:
+                        ...
+                      ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      assert <... $V($URL, ...) ...>
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      assert <... $V($URL, ...) ...>
+                      ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      assert <... $OBJ.$V($URL, ...) ...>
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      assert <... $OBJ.$V($URL, ...) ...>
+                      ...
+            - metavariable-regex:
+                metavariable: $V
+                regex: (?i)^_?(?:validate|check|verify|assert|ensure|guard|is_safe|is_allowed|is_public|reject|block|deny|sanitize)_?(?:safe_?)?(?:url|ssrf|host|hostname|ip|address|target|endpoint)s?$
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            def $F(...):
+                              ...
+                              $IP = ipaddress.$IPFN(...)
+                              ...
+                        - pattern-inside: |
+                            async def $F(...):
+                              ...
+                              $IP = ipaddress.$IPFN(...)
+                              ...
+                    - pattern-either:
+                        - pattern-inside: |
+                            def $F(...):
+                              ...
+                              if <... $IP.$PROP ...>:
+                                ...
+                              ...
+                        - pattern-inside: |
+                            async def $F(...):
+                              ...
+                              if <... $IP.$PROP ...>:
+                                ...
+                              ...
+                - pattern-inside: |
+                    def $F(...):
+                      ...
+                      if <... ipaddress.$IPFN(...).$PROP ...>:
+                        ...
+                      ...
+                - pattern-inside: |
+                    async def $F(...):
+                      ...
+                      if <... ipaddress.$IPFN(...).$PROP ...>:
+                        ...
+                      ...
+            - metavariable-regex:
+                metavariable: $IPFN
+                regex: ^(ip_address|ip_network)$
+            - metavariable-regex:
+                metavariable: $PROP
+                regex: ^(?:is_private|is_loopback|is_link_local|is_reserved|is_multicast|is_global)$
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: requests.$METHOD($URL, ...)
+                - pattern: requests.$METHOD(..., url=$URL, ...)
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|options)$
+            - pattern-not: requests.$METHOD(..., allow_redirects=False, ...)
+            - pattern-not: requests.$METHOD("...", ...)
+            - pattern-not: requests.$METHOD(..., url="...", ...)
+        - patterns:
+            - pattern: requests.request($VERB, $URL, ...)
+            - pattern-not: requests.request(..., allow_redirects=False, ...)
+            - pattern-not: requests.request($VERB, "...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: requests.head($URL, ..., allow_redirects=True, ...)
+                - pattern: requests.head(..., url=$URL, ..., allow_redirects=True, ...)
+            - pattern-not: requests.head("...", ...)
+            - pattern-not: requests.head(..., url="...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    with requests.$SESS(...) as $S:
+                      ...
+                - pattern-inside: |
+                    $S = requests.$SESS(...)
+                    ...
+            - metavariable-regex:
+                metavariable: $SESS
+                regex: ^(Session|session)$
+            - pattern-not-inside: |
+                $S.max_redirects = 0
+                ...
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern: $S.$METHOD($URL, ...)
+                        - pattern: $S.$METHOD(..., url=$URL, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|options)$
+                    - pattern-not: $S.$METHOD(..., allow_redirects=False, ...)
+                    - pattern-not: $S.$METHOD("...", ...)
+                    - pattern-not: $S.$METHOD(..., url="...", ...)
+                - patterns:
+                    - pattern: $S.request($VERB, $URL, ...)
+                    - pattern-not: $S.request(..., allow_redirects=False, ...)
+                    - pattern-not: $S.request($VERB, "...", ...)
+                - patterns:
+                    - pattern-either:
+                        - pattern: $S.head($URL, ..., allow_redirects=True, ...)
+                        - pattern: $S.head(..., url=$URL, ..., allow_redirects=True, ...)
+                    - pattern-not: $S.head("...", ...)
+                    - pattern-not: $S.head(..., url="...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    async with aiohttp.ClientSession(...) as $S:
+                      ...
+                - pattern-inside: |
+                    with aiohttp.ClientSession(...) as $S:
+                      ...
+                - pattern-inside: |
+                    $S = aiohttp.ClientSession(...)
+                    ...
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern: $S.$METHOD($URL, ...)
+                        - pattern: $S.$METHOD(..., url=$URL, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|options)$
+                    - pattern-not: $S.$METHOD(..., allow_redirects=False, ...)
+                    - pattern-not: $S.$METHOD("...", ...)
+                    - pattern-not: $S.$METHOD(..., url="...", ...)
+                - patterns:
+                    - pattern: $S.request($VERB, $URL, ...)
+                    - pattern-not: $S.request(..., allow_redirects=False, ...)
+                    - pattern-not: $S.request($VERB, "...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: aiohttp.request($VERB, $URL, ...)
+                - pattern: aiohttp.request(..., url=$URL, ...)
+            - pattern-not: aiohttp.request(..., allow_redirects=False, ...)
+            - pattern-not: aiohttp.request($VERB, "...", ...)
+            - pattern-not: aiohttp.request(..., url="...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: httpx.$METHOD($URL, ..., follow_redirects=True, ...)
+                - pattern: httpx.$METHOD(..., url=$URL, ..., follow_redirects=True, ...)
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(get|post|put|patch|delete|head|options)$
+            - pattern-not: httpx.$METHOD("...", ...)
+            - pattern-not: httpx.$METHOD(..., url="...", ...)
+        - patterns:
+            - pattern: httpx.$METHOD($VERB, $URL, ..., follow_redirects=True, ...)
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(request|stream)$
+            - pattern-not: httpx.$METHOD($VERB, "...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    async with httpx.$CTOR(..., follow_redirects=True, ...) as $C:
+                      ...
+                - pattern-inside: |
+                    with httpx.$CTOR(..., follow_redirects=True, ...) as $C:
+                      ...
+                - pattern-inside: |
+                    $C = httpx.$CTOR(..., follow_redirects=True, ...)
+                    ...
+            - metavariable-regex:
+                metavariable: $CTOR
+                regex: ^(Client|AsyncClient)$
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern: $C.$METHOD($URL, ...)
+                        - pattern: $C.$METHOD(..., url=$URL, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(get|post|put|patch|delete|head|options)$
+                    - pattern-not: $C.$METHOD(..., follow_redirects=False, ...)
+                    - pattern-not: $C.$METHOD("...", ...)
+                    - pattern-not: $C.$METHOD(..., url="...", ...)
+                - patterns:
+                    - pattern: $C.$METHOD($VERB, $URL, ...)
+                    - metavariable-regex:
+                        metavariable: $METHOD
+                        regex: ^(request|stream)$
+                    - pattern-not: $C.$METHOD(..., follow_redirects=False, ...)
+                    - pattern-not: $C.$METHOD($VERB, "...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: urllib.request.urlopen($URL, ...)
+                - pattern: urllib.request.urlopen(urllib.request.Request($URL, ...), ...)
+                - pattern: urllib.request.urlretrieve($URL, ...)
+            - pattern-not: urllib.request.urlopen("...", ...)
+            - pattern-not: urllib.request.urlopen(urllib.request.Request("...", ...), ...)
+            - pattern-not: urllib.request.urlretrieve("...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern: urllib3.request($VERB, $URL, ...)
+                - pattern: urllib3.request(..., url=$URL, ...)
+            - pattern-not: urllib3.request(..., redirect=False, ...)
+            - pattern-not: urllib3.request(..., redirect=0, ...)
+            - pattern-not: urllib3.request(..., retries=False, ...)
+            - pattern-not: urllib3.request(..., retries=0, ...)
+            - pattern-not: urllib3.request($VERB, "...", ...)
+            - pattern-not: urllib3.request(..., url="...", ...)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    with urllib3.PoolManager(...) as $P:
+                      ...
+                - pattern-inside: |
+                    $P = urllib3.PoolManager(...)
+                    ...
+            - pattern-not-inside: |
+                with urllib3.PoolManager(..., redirect=False, ...) as $P:
+                  ...
+            - pattern-not-inside: |
+                with urllib3.PoolManager(..., redirect=0, ...) as $P:
+                  ...
+            - pattern-not-inside: |
+                with urllib3.PoolManager(..., retries=False, ...) as $P:
+                  ...
+            - pattern-not-inside: |
+                with urllib3.PoolManager(..., retries=0, ...) as $P:
+                  ...
+            - pattern-not-inside: |
+                $P = urllib3.PoolManager(..., redirect=False, ...)
+                ...
+            - pattern-not-inside: |
+                $P = urllib3.PoolManager(..., redirect=0, ...)
+                ...
+            - pattern-not-inside: |
+                $P = urllib3.PoolManager(..., retries=False, ...)
+                ...
+            - pattern-not-inside: |
+                $P = urllib3.PoolManager(..., retries=0, ...)
+                ...
+            - pattern-either:
+                - pattern: $P.$REQ($VERB, $URL, ...)
+                - pattern: $P.$REQ(..., url=$URL, ...)
+            - metavariable-regex:
+                metavariable: $REQ
+                regex: ^(request|urlopen)$
+            - pattern-not: $P.$REQ(..., redirect=False, ...)
+            - pattern-not: $P.$REQ(..., redirect=0, ...)
+            - pattern-not: $P.$REQ(..., retries=False, ...)
+            - pattern-not: $P.$REQ(..., retries=0, ...)
+            - pattern-not: $P.$REQ($VERB, "...", ...)
+            - pattern-not: $P.$REQ(..., url="...", ...)
+
+fixtures:
+  vulnerable:
+    - checks/ssrf_guard_redirects.py
+  safe:
+    - checks/safe_ssrf_guard_redirects.py

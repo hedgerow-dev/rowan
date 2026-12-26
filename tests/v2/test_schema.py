@@ -362,6 +362,7 @@ def test_scan_result_has_no_timestamp_or_path_fields():
         "input_hash",
         "coverage",
         "findings",
+        "guarded_sinks",
     }
 
 
@@ -606,3 +607,141 @@ def test_entry_supports_agent_kind_and_sorted_required_fields():
 
     doc = json.loads(to_canonical_json(make_result([make_finding(entries=[http, agent])])))
     jsonschema.Draft202012Validator(export_schema.build_schema()).validate(doc)
+
+
+def test_guarded_sinks_canonical_merge_and_omit_when_empty():
+    from rowan2.schema import Entry, GuardedSink
+
+    plain = json.loads(to_canonical_json(make_result([make_finding()])))
+    assert "guarded_sinks" not in plain
+
+    e_http = Entry(
+        kind="http", framework="fastapi", methods=["GET"], path="/fetch", location="query"
+    )
+    e_mcp = Entry(
+        kind="mcp", framework="fastmcp", tool="fetch_url", field="url", location="arguments"
+    )
+    sink = FlowStep(file="app/net.py", line=12, snippet="requests.get(url)", kind=StepKind.sink)
+
+    g1 = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=sink,
+        guard_file="app/net.py",
+        guard_line=9,
+        guard_kind="membership",
+        entries=[e_mcp],
+    )
+    g2 = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=sink,
+        guard_file="app/net.py",
+        guard_line=9,
+        guard_kind="membership",
+        entries=[e_http, e_mcp],
+    )
+    g_other = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=sink,
+        guard_file="app/net.py",
+        guard_line=10,
+        guard_kind="prefix",
+    )
+
+    res1 = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g_other, g2, g1],
+    )
+    res2 = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g1, g_other, g2],
+    )
+    j1 = to_canonical_json(res1)
+    assert j1 == to_canonical_json(res2)
+
+    doc = json.loads(j1)
+    jsonschema.Draft202012Validator(export_schema.build_schema()).validate(doc)
+    assert export_schema.SCHEMA_PATH.read_text(encoding="utf-8") == export_schema.render()
+
+    assert len(doc["guarded_sinks"]) == 2
+    first, second = doc["guarded_sinks"]
+    assert first["guard_line"] == 9
+    assert {e["kind"] for e in first["entries"]} == {"http", "mcp"}
+    assert second["guard_line"] == 10
+    assert "entries" not in second
+    assert second["id"] == f"{first['id']}-1"
+
+    # Dedup ignores sink.column and stays order-independent when sink.note differs.
+    sink_col = FlowStep(
+        file="app/net.py", line=12, column=5, snippet="requests.get(url)", kind=StepKind.sink
+    )
+    g_col = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=sink_col,
+        guard_file="app/net.py",
+        guard_line=9,
+        guard_kind="membership",
+    )
+    merged_col = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g1, g_col],
+    )
+    merged_col_rev = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g_col, g1],
+    )
+    assert len(merged_col.guarded_sinks) == 1
+    assert [e.kind for e in merged_col.guarded_sinks[0].entries] == ["mcp"]
+    assert to_canonical_json(merged_col) == to_canonical_json(merged_col_rev)
+
+    g_note_a = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=FlowStep(
+            file="app/net.py", line=12, snippet="requests.get(url)", kind=StepKind.sink, note="a"
+        ),
+        guard_file="app/net.py",
+        guard_line=9,
+        guard_kind="membership",
+    )
+    g_note_b = GuardedSink(
+        rule="py-ssrf.http_input",
+        cwe="CWE-918",
+        source_kind=SourceKind.http_input,
+        sink=FlowStep(
+            file="app/net.py", line=12, snippet="requests.get(url)", kind=StepKind.sink, note="b"
+        ),
+        guard_file="app/net.py",
+        guard_line=9,
+        guard_kind="membership",
+    )
+    r_ab = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g_note_a, g_note_b],
+    )
+    r_ba = ScanResult(
+        engine_version="2.0.0.dev0",
+        rules_version="r1",
+        input_hash=hash_inputs([("app/net.py", b"x")]),
+        guarded_sinks=[g_note_b, g_note_a],
+    )
+    assert to_canonical_json(r_ab) == to_canonical_json(r_ba)
+    assert len(r_ab.guarded_sinks) == 2

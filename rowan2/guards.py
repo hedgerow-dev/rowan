@@ -47,6 +47,7 @@ import contextlib
 import functools
 import itertools
 import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -100,32 +101,54 @@ def filter_guarded(
     candidates: list[tuple[Finding, int]] | None = None,
     edges: list[CallEdge] | None = None,
     scanned: list[str] | None = None,
+    guarded_out: list[tuple[Finding, str, str, int]] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """Split findings into (kept, suppressed), each in input order. A finding
     is suppressed when a closed-shape guard on its tainted variable dominates
     its sink. When `candidates` is given, each kept finding behind a generic
-    predicate guard is appended to it with the guard's line. `edges` are the
+    predicate guard is appended to it with the guard's line. When `guarded_out`
+    is given, each finding suppressed by an actual security guard (never an FP
+    filter such as _through_http_body, _shadowed_module, or http-options) is
+    appended as (finding, guard_kind, guard_file, guard_line). `edges` are the
     TypeScript, JavaScript and Go call edges (rowan2.resolve_ts, rowan2.resolve_go):
-    a call in a check there is a helper guard only through one of them."""
+    a call in a check there is a helper guard only through one of them. When
+    `deadline` is reached, remaining findings are kept unchanged."""
     repo = Repo(root, scanned)
     foreign = _Foreign(root, findings, edges or [])
     kept, suppressed = [], []
-    for finding in findings:
+
+    def record(finding: Finding, kind: str, line: int) -> None:
+        if guarded_out is not None:
+            guarded_out.append((finding, kind, finding.sink.file, line or finding.sink.line))
+
+    for idx, finding in enumerate(findings):
+        if deadline is not None and time.monotonic() >= deadline:
+            kept.extend(findings[idx:])
+            break
         if finding.sink.file.endswith(_FOREIGN_EXTS):
             facts = foreign.facts(finding.sink.file)
             try:
-                kind = _ir_check(facts, finding, foreign) if facts else None
+                kind, line = _ir_check(facts, finding, foreign) if facts else (None, 0)
             except (KeyError, IndexError, TypeError, ValueError, RecursionError):
-                kind = None  # a malformed or too deeply nested form keeps the finding
+                kind, line = None, 0  # a malformed or too deeply nested form keeps the finding
+            if kind and kind != "http-options":
+                record(finding, kind, line)
             (suppressed if kind else kept).append(finding)
             continue
         if _through_http_body(repo, finding.flow) or _shadowed_module(repo, finding):
+            suppressed.append(finding)
+            continue
+        if finding.cwe == "CWE-88" and _after_option_terminator(repo, finding):
+            record(finding, "option-terminator", finding.sink.line)
             suppressed.append(finding)
             continue
         tree = repo.tree(finding.sink.file)
         kind, line = _check(repo, tree, finding.flow, finding.cwe) if tree else (None, 0)
         if kind == "candidate" and candidates is not None:
             candidates.append((finding, line))
+        if kind and kind != "candidate":
+            record(finding, kind, line)
         (suppressed if kind and kind != "candidate" else kept).append(finding)
     return kept, suppressed
 
@@ -447,15 +470,24 @@ def _in_args(outer: ast.expr, call: ast.Call) -> bool:
 _NEAR_MISS = "near-miss guard"
 
 
-def with_near_misses(root: Path, findings: list[Finding]) -> list[Finding]:
+def with_near_misses(
+    root: Path, findings: list[Finding], deadline: float | None = None
+) -> list[Finding]:
     """The findings, each with a step before its sink for every check in its
     function that did not guard it (explain_near_misses), so every output shows why.
     A finding given again gets its steps worked out again, so an edited or removed
-    guard does not keep the note it had."""
+    guard does not keep the note it had. When `deadline` is reached, remaining
+    findings are returned unchanged."""
     repo = Repo(Path(root))
     flows = [f for f in findings if f.evidence_tier == EvidenceTier.taint_flow]
     foreign = _Foreign(Path(root), flows, [])
-    return [_with_near_misses(root, repo, foreign, f) for f in findings]
+    out: list[Finding] = []
+    for idx, f in enumerate(findings):
+        if deadline is not None and time.monotonic() >= deadline:
+            out.extend(findings[idx:])
+            break
+        out.append(_with_near_misses(root, repo, foreign, f))
+    return out
 
 
 def _with_near_misses(root: Path, repo: "Repo", foreign: "_Foreign", finding: Finding) -> Finding:
@@ -3565,6 +3597,8 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
         return "relative"
     if ctx.cwe == "CWE-22" and (_no_separators(test, ctx) or _no_climb(test, ctx)):
         return "separator"  # either way a value that cannot climb, wherever it is joined
+    if ctx.cwe == "CWE-88" and _no_leading_dash(test, ctx):
+        return "no-dash"
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
         # `if p != base and not p.startswith(base + os.sep): exit`: afterwards p is
         # the base itself, or passed the check against it.
@@ -3963,6 +3997,208 @@ def _relative_path(test: ast.expr, ctx: _Ctx) -> bool:
     return tree is not None and not _imports(tree, ("flask", "werkzeug"))
 
 
+def _after_option_terminator(repo: Repo, finding: Finding) -> bool:
+    """True when every Python subprocess/asyncio exec call on a CWE-88 sink line
+    proves all non-literal arguments lie strictly after a literal "--" option
+    terminator. For variable argv lists/tuples, requires a single assignment
+    with literal strings before "--" and no mutation that could insert before it."""
+    if not finding.sink.file.endswith(".py"):
+        return False
+    tree = repo.tree(finding.sink.file)
+    if tree is None:
+        return False
+    func = _enclosing_function(tree, finding.sink.line)
+    scope = func or tree
+    calls = [
+        n
+        for n in ast.walk(scope)
+        if isinstance(n, ast.Call)
+        and n.lineno <= finding.sink.line <= (n.end_lineno or n.lineno)
+        and _is_py_exec_call(n)
+    ]
+    if not calls:
+        return False
+    return all(_py_exec_after_terminator(call, scope, func is not None) for call in calls)
+
+
+_PY_SUBPROCESS_FUNCS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
+
+
+def _is_py_exec_call(call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
+        return False
+    return (call.func.value.id == "subprocess" and call.func.attr in _PY_SUBPROCESS_FUNCS) or (
+        call.func.value.id == "asyncio" and call.func.attr == "create_subprocess_exec"
+    )
+
+
+def _literal_prefix_before_terminator(items: list[ast.expr] | tuple[ast.expr, ...]) -> bool:
+    for item in items:
+        if isinstance(item, ast.Constant) and item.value == "--":
+            return True
+        if not (isinstance(item, ast.Constant) and isinstance(item.value, str)):
+            return False
+    return False
+
+
+def _py_exec_after_terminator(call: ast.Call, scope: ast.AST, in_func: bool) -> bool:
+    if not call.args:
+        return False
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "create_subprocess_exec":
+        return _literal_prefix_before_terminator(call.args)
+    first = call.args[0]
+    if isinstance(first, (ast.List, ast.Tuple)):
+        return _literal_prefix_before_terminator(first.elts)
+    if not (in_func and isinstance(first, ast.Name) and isinstance(scope, _FUNCS)):
+        return False
+    var = first.id
+    args = scope.args
+    params = [p for p in (*args.posonlyargs, *args.args, *args.kwonlyargs) if p is not None]
+    if any(p.arg == var for p in params) or (
+        (args.vararg and args.vararg.arg == var) or (args.kwarg and args.kwarg.arg == var)
+    ):
+        return False
+    parents = {id(c): p for p in ast.walk(scope) for c in ast.iter_child_nodes(p)}
+    nested_nodes: set[int] = set()
+    for node in _own_nodes(scope):
+        if isinstance(node, (*_FUNCS, ast.ClassDef, ast.Lambda)):
+            nested_nodes.update(id(sub) for sub in ast.walk(node))
+    assigns: list[ast.stmt] = []
+    assign_val: ast.expr | None = None
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and var in node.names:
+            return False
+        if isinstance(node, ast.Name) and node.id == var and id(node) in nested_nodes:
+            return False
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var for t in node.targets):
+                assigns.append(node)
+                assign_val = node.value
+            elif any(
+                isinstance(n, ast.Name) and n.id == var and not isinstance(n.ctx, ast.Load)
+                for t in node.targets
+                for n in ast.walk(t)
+            ):
+                return False
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == var:
+                if node.value is None:
+                    return False
+                assigns.append(node)
+                assign_val = node.value
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == var:
+                if not isinstance(node.op, ast.Add):
+                    return False
+            elif any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(node.target)):
+                return False
+        elif isinstance(node, ast.Delete):
+            if any(
+                isinstance(n, ast.Name) and n.id == var for t in node.targets for n in ast.walk(t)
+            ):
+                return False
+        elif isinstance(node, ast.NamedExpr) and node.target.id == var:
+            return False
+    if len(assigns) != 1 or not isinstance(assign_val, (ast.List, ast.Tuple)):
+        return False
+    if assigns[0].lineno >= call.lineno:
+        return False
+    if not _literal_prefix_before_terminator(assign_val.elts):
+        return False
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Name) and node.id == var and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node))
+            if parent is call and call.args and call.args[0] is node:
+                continue
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                grand = parents.get(id(parent))
+                if (
+                    isinstance(grand, ast.Call)
+                    and grand.func is parent
+                    and parent.attr in ("append", "extend")
+                ):
+                    continue
+                return False
+            return False
+    return True
+
+
+def _no_leading_dash(test: ast.expr, ctx: _Ctx) -> bool:
+    """Exiting on `test` proves the value does not start with "-". Only "-" is
+    accepted, never "--", because rejecting "--" still permits single-dash flags."""
+    if not ctx.direct:
+        return False
+    for fact, value in _facts(test, False):
+        if not value:
+            if (
+                isinstance(fact, ast.Call)
+                and isinstance(fact.func, ast.Attribute)
+                and fact.func.attr == "startswith"
+                and len(fact.args) == 1
+                and not fact.keywords
+                and isinstance(fact.args[0], ast.Constant)
+                and fact.args[0].value == "-"
+            ):
+                subj = fact.func.value
+                if (
+                    isinstance(subj, ast.Call)
+                    and isinstance(subj.func, ast.Attribute)
+                    and subj.func.attr in ("lstrip", "strip")
+                    and not subj.args
+                    and not subj.keywords
+                ):
+                    subj = subj.func.value
+                if isinstance(subj, ast.Name) and subj.id in ctx.names:
+                    return True
+            if (
+                isinstance(fact, ast.Compare)
+                and len(fact.ops) == 1
+                and isinstance(fact.ops[0], ast.Eq)
+                and _is_leading_char_dash(fact.left, fact.comparators[0], ctx)
+            ):
+                return True
+        elif (
+            isinstance(fact, ast.Compare)
+            and len(fact.ops) == 1
+            and isinstance(fact.ops[0], ast.NotEq)
+            and _is_leading_char_dash(fact.left, fact.comparators[0], ctx)
+        ):
+            return True
+    return False
+
+
+def _is_leading_char_dash(left: ast.expr, right: ast.expr, ctx: _Ctx) -> bool:
+    for sub, const in ((left, right), (right, left)):
+        if not (isinstance(const, ast.Constant) and const.value == "-"):
+            continue
+        if not (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id in ctx.names
+        ):
+            continue
+        sl = sub.slice
+        if isinstance(sl, ast.Constant) and sl.value == 0 and not isinstance(sl.value, bool):
+            return True
+        if (
+            isinstance(sl, ast.Slice)
+            and (
+                sl.lower is None
+                or (
+                    isinstance(sl.lower, ast.Constant)
+                    and sl.lower.value == 0
+                    and not isinstance(sl.lower.value, bool)
+                )
+            )
+            and isinstance(sl.upper, ast.Constant)
+            and sl.upper.value == 1
+            and not isinstance(sl.upper.value, bool)
+            and sl.step is None
+        ):
+            return True
+    return False
+
+
 def _no_separators(test: ast.expr, ctx: _Ctx) -> bool:
     """Exiting on `test` leaves "/" and "\\" out of x, and ".." out of it or x
     not starting with ".": a single name that cannot climb, wherever it is joined
@@ -4313,16 +4549,19 @@ def _call_name(call: ast.Call) -> str | None:
 # A file's form is {"lang", "funcs"}; each function is
 #   {"start", "end", "locals", "stores": [[name, line, nested]], "loops":
 #    [[start, end]], "body": [stmt], "params", "returns", "wrapped"?,
-#    "http_calls"?: [[line, {"var"} | {"obj", "text"}]], "obj_escapes"?: [name]}
+#    "http_calls"?: [[line, {"var"} | {"obj", "text"}]], "obj_escapes"?: [name],
+#    "arr_refs"?: {name: [line]}}
 # where a store is any write or declaration of a name (an element or property
 # write counts against its root name), `nested` marks one inside a closure, which
 # may run at any time, and a statement is
 #   {"line", "end", "blocks": [[stmt]], "assigns": [assign]} plus, for an if,
 #   "kind": "if", "test", "exits" (the then-branch's last statement leaves),
-#   "init" (Go's `if init; cond`), with blocks [then, else], and for a return,
+#   "init" (Go's `if init; cond`), with blocks [then, else], for a return,
 #   "kind": "return", "ret" ("false" for a value never true, "nil", "error" for
 #   one never nil, else "other"), "test" (the check the value is, or None), and
-#   optional TS/JS metadata "ret_text", "ret_var", "ret_abs", or "ret_obj_vars".
+#   optional TS/JS metadata "ret_text", "ret_var", "ret_abs", or "ret_obj_vars",
+#   and for a standalone validator call statement,
+#   "kind": "call_stmt", "name", "args" ([ident]).
 # "params" are the positional parameters (None for one that is not a plain name),
 # "returns" counts the function's own return statements, and "wrapped" marks a
 # function whose call may return something else than its body does: an async
@@ -4330,7 +4569,7 @@ def _call_name(call: ast.Call) -> str | None:
 # assigned (either may be replaced), or a Go function with named results or a
 # defer (a deferred call may change the results, or recover from the panic a
 # check exits with).
-# An assign is {"line", "targets", "value", "reads"?}, the value one of
+# An assign is {"line", "targets", "value", "reads"?, "decl"?, "array_elems"?}, the value one of
 # {"copy": name}, {"collapse": true, "abs"?, "reads"?} (realpath, path.resolve,
 # filepath.Clean and the like), {"rel": {"target", "base_reads", "base_root", "flavor"}}
 # (path.relative), {"base_sep": {"base", "abs", "reads", "expr"?}}, {"bare_root": true},
@@ -4630,29 +4869,34 @@ def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) 
                 helper,
                 direct=_ir_sink_direct(sink.snippet, var),
                 tainted=tainted,
-            )
+            )[0]
         )
-    if _ir_returns_absolute(func, var, sink) and _ir_guard(
-        func, var, sink.line, cwe, facts["lang"], helper, direct=True, tainted=tainted
+    if (
+        _ir_returns_absolute(func, var, sink)
+        and _ir_guard(
+            func, var, sink.line, cwe, facts["lang"], helper, direct=True, tainted=tainted
+        )[0]
     ):
         return True
     return bool(
-        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)
+        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)[
+            0
+        ]
     )
 
 
-def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
-    """The kind of guard that protects the finding's sink, or None: _check on the
+def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> tuple[str | None, int]:
+    """(guard kind, guard line) for the finding's sink, or (None, 0): _check on the
     language-neutral form."""
     flow = finding.flow
     sink_line = flow[-1].line
     funcs = [f for f in facts["funcs"] if f["start"] <= sink_line <= f["end"]]
     if not funcs:
-        return None
+        return None, 0
     func = max(funcs, key=lambda f: (f["start"], -f["end"]))
     var = _ir_sink_var(func, flow)
     if var is None:
-        return None
+        return None, 0
     tainted = _ir_flow_tainted(flow, finding.sink.file)
     if finding.cwe == "CWE-918" and finding.rule.startswith("ts-ssrf."):
         found, dominating = _ir_dominating(func["body"], sink_line)
@@ -4663,15 +4907,80 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> str | None:
             if _ir_http_options_safe(
                 func, var, sink_line, flow[-1].snippet, dominating, closed_tainted
             ):
-                return "http-options"
+                return "http-options", sink_line
 
     def helper(call: dict, i: int, nil: bool, direct: bool, arity: int = 1):
         return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct, arity=arity)
 
     direct = _ir_sink_direct(flow[-1].snippet, var)
-    return _ir_guard(
+    kind, line = _ir_guard(
         func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct, tainted=tainted
     )
+    if not kind and finding.cwe == "CWE-88":
+        return _ir_cwe88_var_array_guard(func, var, sink_line, facts["lang"], helper, tainted)
+    return kind, line
+
+
+def _ir_cwe88_var_array_guard(
+    func: dict,
+    var: str,
+    sink_line: int,
+    lang: str,
+    helper,
+    tainted: frozenset[str],
+) -> tuple[str | None, int]:
+    """Prove a JS/TS variable argv array passed to a CWE-88 CLI sink is safe:
+    local single declaration, used only once at `sink_line` (no aliasing, escape,
+    or mutation), and either all elements before literal "--" are string literals
+    or every non-literal element before "--" passes a CWE-88 guard."""
+    if lang not in ("typescript", "javascript"):
+        return None, 0
+    if var in (func.get("params") or ()):
+        return None, 0
+    stores = [s for s in func.get("stores", ()) if s[0] == var]
+    if len(stores) != 1 or stores[0][2]:
+        return None, 0
+    if (func.get("arr_refs") or {}).get(var) != [sink_line]:
+        return None, 0
+    found, dominating = _ir_dominating(func["body"], sink_line)
+    if not found:
+        return None, 0
+    matches = [
+        a
+        for stmt in dominating
+        for a in stmt.get("assigns", ())
+        if var in a.get("targets", ())
+        and a.get("decl")
+        and a["line"] < sink_line
+        and "array_elems" in a
+    ]
+    if len(matches) != 1:
+        return None, 0
+    assign = matches[0]
+    elems = assign["array_elems"]
+    pre_term: list[dict] = []
+    for el in elems:
+        if el.get("lit") == "--":
+            if all(p.get("lit") is not None for p in pre_term):
+                return "option-terminator", assign["line"]
+            break
+        pre_term.append(el)
+    if any(el.get("other") for el in pre_term):
+        return None, 0
+    el_vars = list(dict.fromkeys(el["var"] for el in pre_term if el.get("var")))
+    if not el_vars:
+        return None, 0
+    first_kind: str | None = None
+    first_line = 0
+    for el_var in el_vars:
+        k, gl = _ir_guard(
+            func, el_var, assign["line"], "CWE-88", lang, helper, direct=True, tainted=tainted
+        )
+        if not k:
+            return None, 0
+        if first_kind is None:
+            first_kind, first_line = k, gl
+    return first_kind, first_line
 
 
 def _ir_return_is_non_nil_err(func: dict, ret: dict) -> bool:
@@ -4761,7 +5070,7 @@ def _ir_helper(
             None if nil else ret,
             direct,
             used_bases=used_bases,
-        ):
+        )[0]:
             return None
         for idx, pname in enumerate(params):
             if idx != i and pname in used_bases:
@@ -4780,16 +5089,16 @@ def _ir_guard(
     direct: bool = True,
     tainted: frozenset[str] = frozenset(),
     used_bases: set[str] | None = None,
-) -> str | None:
-    """The kind of guard on `var` that protects line `sink_line` of `func`, or
-    None. `helper(call, i, nil)` judges a call to a repo function; None inside a
+) -> tuple[str | None, int]:
+    """(guard kind, guard line) for `var` protecting line `sink_line` of `func`, or
+    (None, 0). `helper(call, i, nil)` judges a call to a repo function; None inside a
     helper, which follows no further helper and lets a name assigned once from a
     collapsing call on the checked value count as it. `ret`, a return statement
     at the line, may hold the check itself. `direct`: the sink reads var itself, so
     a containment (prefix) check on it covers the sink (_same_value)."""
     found, dominating = _ir_dominating(func["body"], sink_line)
     if not found:
-        return None
+        return None, 0
     ctx_at = functools.partial(
         _ir_ctx,
         func,
@@ -4806,7 +5115,7 @@ def _ir_guard(
     if ret is not None:
         kind = _passes(ret.get("test"), ctx_at(ret))
         if kind:
-            return kind
+            return kind, ret["line"]
     # Stores are counted from the line before the branch that is known to run (the
     # one after an exiting then-branch, or the then-branch itself), so an else
     # branch or a store sharing the check's line is never skipped.
@@ -4815,13 +5124,13 @@ def _ir_guard(
             continue
         kind = _passes({"not": stmt["test"]}, ctx_at(stmt))
         if kind and not _ir_reassigned(func, var, stmt["blocks"][0][-1]["end"] - 1, sink_line):
-            return kind
+            return kind, stmt["line"]
     # The sink inside the branch a check selects: `if (ALLOWED.includes(h)) fetch(h)`.
     for stmt in _ir_enclosing_ifs(func["body"], sink_line):
         kind = _passes(stmt["test"], ctx_at(stmt))
         if kind and not _ir_reassigned(func, var, stmt["line"] - 1, sink_line):
-            return kind
-    return None
+            return kind, stmt["line"]
+    return None, 0
 
 
 def _ir_ctx(
@@ -4900,7 +5209,25 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
 
     out: list[dict] = []
     seen_lines: set[int] = set()
+    seen_call_lines: set[int] = set()
+    var_root = _ir_root(var)
     for stmt in dominating:
+        if stmt.get("kind") == "call_stmt":
+            sline = stmt["line"]
+            sargs = stmt.get("args") or ()
+            if sline not in seen_call_lines and (var in sargs or var_root in sargs):
+                seen_call_lines.add(sline)
+                out.append(
+                    {
+                        "line": sline,
+                        "kind": "unrecognized-validator",
+                        "reason": (
+                            f"call to {stmt['name']}() at line {sline} was not "
+                            f"proven to guard '{var}'"
+                        ),
+                    }
+                )
+            continue
         if stmt.get("kind") != "if":
             continue
         line = stmt["line"]
@@ -5301,6 +5628,23 @@ def _ir_facts(test: dict | None, holds: bool) -> list[tuple[dict, bool]]:
     return [(test, holds)]
 
 
+def _ir_no_leading_dash(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
+    """Exiting on `test` proves the tainted value does not start with "-".
+    Rejects "--" checks because single-dash flags remain allowed."""
+    for leaf, holds in _ir_facts(test, not negated):
+        if holds:
+            continue
+        subj = leaf.get("s")
+        if (
+            _ir_tested(subj, ctx)
+            and not subj.get("collapsed")
+            and "prefix" in leaf
+            and leaf["prefix"].get("value") == "-"
+        ):
+            return True
+    return False
+
+
 def _ir_relative_containment(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
     """True when `test` (false if `negated`) proves a fresh path.relative(base, target)
     is neither absolute nor climbing with '..'."""
@@ -5458,6 +5802,8 @@ def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None
         return None
     if _ir_relative_containment(test, ctx, negated):
         return "relative"
+    if ctx.cwe == "CWE-88" and _ir_no_leading_dash(test, ctx, negated):
+        return "no-dash"
     if "not" in test:
         return _passes(test["not"], ctx, not negated)
     for op, conjunction in (("and", True), ("or", False)):
@@ -5506,7 +5852,8 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
         return None
     # fs.readFile(3) reads file descriptor 3, so a number is no path guard in
     # TypeScript; Go's strconv.Atoi check leaves a digit string, which is.
-    if "type" in test and ctx.cwe != "CWE-918":
+    # For CWE-88, negative integers start with "-" and can act as CLI flags.
+    if "type" in test and ctx.cwe not in ("CWE-918", "CWE-88"):
         return "type" if ctx.cwe != "CWE-22" or ctx.lang == "go" else None
     return None
 

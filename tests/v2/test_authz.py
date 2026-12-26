@@ -3683,3 +3683,692 @@ def test_collection_thermos_15_regressions(tmp_path):
     # IDOR/collection dedup on multi-line select():
     assert ("api.py", 110) in idor
     assert ("api.py", 111) not in coll
+
+
+def test_ts_route_without_login_and_middleware_order(tmp_path):
+    (tmp_path / "app.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/health", (req, res) => res.send("ok"));\n'
+        'app.get("/login", (req, res) => res.send("login"));\n'
+        'app.get("/open-before", (req, res) => res.json({ a: 1 }));\n'
+        'app.get("/p1", requireAuth, (req, res) => res.json({ a: 1 }));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.json({ a: 2 }));\n'
+        'app.use("/sub", requireAuth);\n'
+        'app.get("/sub/item", (req, res) => res.json({ a: 3 }));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "global_auth.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "app.use(requireAuth);\n"
+        'app.get("/a", (req, res) => res.send("a"));\n'
+        'app.get("/b", (req, res) => res.send("b"));\n'
+        'app.get("/c", (req, res) => res.send("c"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mostly_public.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/o1", (req, res) => res.send("1"));\n'
+        'app.get("/o2", (req, res) => res.send("2"));\n'
+        'app.get("/o3", (req, res) => res.send("3"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mounted.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "const router = express.Router();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'router.get("/secret", (req, res) => res.send("s"));\n'
+        'app.use("/api", requireAuth, router);\n'
+        'app.get("/a", requireAuth, (req, res) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (req, res) => res.send("b"));\n'
+        'app.get("/open", (req, res) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_app.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const hono = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'hono.use("/admin/*", authMw);\n'
+        'hono.get("/admin/a", (c) => c.text("a"));\n'
+        'hono.get("/admin/b", (c) => c.text("b"));\n'
+        'hono.get("/data", (c) => c.text("open"));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("app.ts", 6),
+        ("mounted.ts", 9),
+        ("hono_app.ts", 7),
+    }
+
+
+def test_ts_privileged_route_login_only(tmp_path):
+    (tmp_path / "routes.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function requireAdmin(req: any, res: any, next: any) { next(); }\n"
+        'app.delete("/admin/users/:id", requireAuth, (req, res) => {\n'
+        "  const id = req.params.id;\n"
+        "  res.json({ deleted: id });\n"
+        "});\n"
+        'app.delete("/admin/safe/:id", requireAuth, requireAdmin, (req, res) => {\n'
+        "  res.json({ deleted: req.params.id });\n"
+        "});\n"
+        'app.post("/admin/checked", requireAuth, (req: any, res: any) => {\n'
+        '  if (req.user.role !== "admin") return res.status(403).end();\n'
+        "  res.json(req.body);\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_PRIV_RULE]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("routes.ts", 5)]
+
+
+def test_ts_auth_skipped_when_secret_unset(tmp_path):
+    (tmp_path / "mw.ts").write_text(
+        'const API_KEY = process.env.API_KEY || "";\n'
+        'const SAFE_KEY = process.env.SAFE_KEY || "non-empty";\n'
+        "export function checkOpen(req: any, res: any, next: any) {\n"
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function checkIfBlock(req: any, res: any, next: any) {\n"
+        "  if (API_KEY) {\n"
+        '    if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  }\n"
+        "  next();\n"
+        "}\n"
+        "export function checkClosed(req: any, res: any, next: any) {\n"
+        '  if (!API_KEY) return res.status(500).end("misconfigured");\n'
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function checkDefault(req: any, res: any, next: any) {\n"
+        "  if (!SAFE_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== SAFE_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_UNSET_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [
+        ("mw.ts", 4),
+        ("mw.ts", 9),
+    ]
+
+
+def test_ts_mcp_http_without_auth(tmp_path):
+    (tmp_path / "open_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "loopback_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "127.0.0.1");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "authed_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "app.use(requireAuth);\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_MCP_HTTP_RULE]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("open_mcp.ts", 5)]
+
+
+def test_ts_authz_round_19_regressions(tmp_path):
+    # Cross-file helper name collision: check() in file_a must not suppress file_b.
+    (tmp_path / "file_a.ts").write_text(
+        "export function check(req: any) { return Boolean(req.headers.authorization); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "file_b.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function check(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.send("2"));\n'
+        'app.get("/open", check, (req, res) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    # app.use(requireAuth) after routes must not suppress routes registered before it;
+    # session()/logAccess must not count as auth.
+    (tmp_path / "order_and_noise.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function session(opts: any) { return (req: any, res: any, next: any) => next(); }\n"
+        "function logAccess(req: any, res: any, next: any) { next(); }\n"
+        "app.use(session({}));\n"
+        'app.get("/before", logAccess, (req, res) => res.send("b"));\n'
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.send("2"));\n'
+        "app.use(requireAuth);\n",
+        encoding="utf-8",
+    )
+    # Named handler in ts-privileged-route-login-only + non-denying role check.
+    (tmp_path / "priv.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function deleteUser(req: any, res: any) { res.json({ id: req.params.id }); }\n"
+        'app.delete("/admin/users/:id", requireAuth, deleteUser);\n'
+        'app.post("/admin/log", requireAuth, (req: any, res: any) => {\n'
+        '  if (req.user.role === "admin") console.log("admin");\n'
+        "  res.json(req.body);\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    # Unset gates: shadowed param/local must NOT fire; chained env, nested try/if,
+    # Hono await next() + c.text(..., 401), Fastify reply.code(401) MUST fire.
+    (tmp_path / "unset.ts").write_text(
+        'const API_KEY = process.env.API_KEY || "";\n'
+        "const CHAIN_KEY = process.env.A || process.env.B;\n"
+        "export function shadowedParam(API_KEY: string, req: any, res: any, next: any) {\n"
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function shadowedLocal(req: any, res: any, next: any) {\n"
+        '  const API_KEY = "configured";\n'
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function chainedEnv(req: any, res: any, next: any) {\n"
+        "  if (!CHAIN_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== CHAIN_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function nestedTry(req: any, res: any, next: any) {\n"
+        "  try {\n"
+        "    if (!API_KEY) return next();\n"
+        '    if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  } catch (e) {}\n"
+        "  next();\n"
+        "}\n"
+        "export async function honoMw(c: any, next: any) {\n"
+        "  if (!API_KEY) { await next(); return; }\n"
+        '  if (c.req.header("x-api-key") !== API_KEY) return c.text("no", 401);\n'
+        "  await next();\n"
+        "}\n"
+        "export async function fastifyMw(req: any, reply: any) {\n"
+        "  if (!API_KEY) return true;\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return reply.code(401).send("no");\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    # MCP HTTP: sessionIdGenerator + unrelated string literal + 1-arg app.listen(3000) +
+    # const HOST = "0.0.0.0" + Fastify host object; non-HTTP pgClient.listen() must NOT fire.
+    (tmp_path / "mcp_no_host.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        'const label = "secret sauce";\n'
+        "const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => label });\n"
+        "void transport;\n"
+        "app.listen(3000);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mcp_const_host.ts").write_text(
+        'import Fastify from "fastify";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        'const HOST = "0.0.0.0";\n'
+        "const app = Fastify();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        "void transport;\n"
+        "app.listen({ port: 3000, host: HOST });\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mcp_pg_listen.ts").write_text(
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "declare const pgClient: { listen: (port: number, host: string) => void };\n"
+        "void StreamableHTTPServerTransport;\n"
+        'pgClient.listen(5432, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    findings = authz.scan_ts(tmp_path)
+    authn = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_AUTHN_RULE}
+    priv = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_PRIV_RULE}
+    unset = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_UNSET_RULE}
+    mcp = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_MCP_HTTP_RULE}
+    assert ("file_b.ts", 7) in authn
+    assert ("order_and_noise.ts", 7) in authn
+    assert {("priv.ts", 5), ("priv.ts", 6)} <= priv
+    assert unset == {
+        ("unset.ts", 15),
+        ("unset.ts", 21),
+        ("unset.ts", 27),
+        ("unset.ts", 32),
+    }
+    assert mcp == {
+        ("mcp_no_host.ts", 7),
+        ("mcp_const_host.ts", 7),
+    }
+
+
+def test_mcp_self_attr_and_param_default_host(tmp_path):
+    (tmp_path / "oop_server.py").write_text(
+        "import os\n"
+        "from fastmcp import FastMCP\n"
+        "class AgentServer:\n"
+        "    def __init__(self):\n"
+        "        self.mcp_server = FastMCP('agent')\n"
+        "    def serve(self, host: str = '0.0.0.0', transport: str = 'http'):\n"
+        "        self.mcp_server.run(transport=transport, host=host)\n"
+        "    def serve_safe(self, host: str = '127.0.0.1'):\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_caller_choice(self, host: str):\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_cond_branch(self, host: str = '127.0.0.1', public: bool = False):\n"
+        "        if public:\n"
+        "            host = '0.0.0.0'\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_req_fallback(self, host: str):\n"
+        "        if not host:\n"
+        "            host = '0.0.0.0'\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "class OrEnvServer:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('or-env')\n"
+        "    def start(self):\n"
+        "        host = os.getenv('MCP_HOST') or '0.0.0.0'\n"
+        "        self.mcp.run(transport='sse', host=host)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_server.py").write_text(
+        "import uvicorn\n"
+        "from oop_server import AgentServer\n"
+        "class SubServer(AgentServer):\n"
+        "    def launch(self):\n"
+        "        self.mcp_server.run(transport='http', host='0.0.0.0')\n"
+        "    def launch_uvicorn(self):\n"
+        "        self.app = self.mcp_server.http_app()\n"
+        "        uvicorn.run(self.app, host='0.0.0.0')\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.MCP_HTTP_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [
+        ("oop_server.py", 7),
+        ("oop_server.py", 25),
+        ("sub_server.py", 5),
+        ("sub_server.py", 8),
+    ]
+
+
+def test_idor_async_mutations_self_methods_and_stmt_refinement(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class ThreadORM:\n"
+        "    __tablename__ = 'threads'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    meta = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "service.py").write_text(
+        "from sqlalchemy import delete, select, update\n"
+        "from models import ThreadORM\n"
+        "class OtherService:\n"
+        "    async def _prepare(self, session, thread_id):\n"
+        "        return None\n"
+        "class OtherRepo:\n"
+        "    async def update_thread_metadata(self, session, thread_id, meta):\n"
+        "        return None\n"
+        "    async def delete_thread(self, session, thread_id):\n"
+        "        return None\n"
+        "class ThreadRepo:\n"
+        "    async def update_thread_metadata(self, session, thread_id, meta):\n"
+        "        stmt = update(ThreadORM).where(ThreadORM.id == thread_id).values(meta=meta)\n"
+        "        return await session.execute(stmt)\n"
+        "    async def fetch_thread(self, session, thread_id):\n"
+        "        stmt = select(ThreadORM).where(ThreadORM.id == thread_id).limit(1)\n"
+        "        return await session.scalar(stmt)\n"
+        "    async def delete_thread(self, session, thread_id):\n"
+        "        stmt = delete(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "        return await session.execute(stmt)\n"
+        "class RunService:\n"
+        "    def __init__(self, repo: ThreadRepo):\n"
+        "        self.repo = repo\n"
+        "    async def _prepare(self, session, thread_id, meta):\n"
+        "        return await self.repo.update_thread_metadata(session, thread_id, meta)\n"
+        "    async def create_run(self, session, body, user):\n"
+        "        return await self._prepare(session, body.thread_id, 'x')\n"
+        "    async def get_checked(self, session, thread_id, user):\n"
+        "        row = await self.repo.fetch_thread(session, thread_id)\n"
+        "        if row.owner_id != user.id:\n"
+        "            raise PermissionError('denied')\n"
+        "        return row\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from pydantic import BaseModel\n"
+        "from sqlalchemy import select\n"
+        "from models import ThreadORM\n"
+        "from service import RunService, ThreadRepo\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "class RunCreate(BaseModel):\n"
+        "    thread_id: int\n"
+        "@app.post('/runs')\n"
+        "async def create_run_ep(body: RunCreate, session=None, user=Depends(get_current_user)):\n"
+        "    svc = RunService(ThreadRepo())\n"
+        "    return await svc.create_run(session, body, user)\n"
+        "@app.get('/threads/{thread_id}')\n"
+        "async def checked_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    svc = RunService(ThreadRepo())\n"
+        "    return await svc.get_checked(session, thread_id, user)\n"
+        "@app.delete('/threads/{thread_id}')\n"
+        "async def delete_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    repo: ThreadRepo = ThreadRepo()\n"
+        "    return await repo.delete_thread(session, thread_id)\n"
+        "@app.get('/refined/{thread_id}')\n"
+        "async def refined_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "    stmt = stmt.where(ThreadORM.owner_id == user.id)\n"
+        "    return await session.scalar(stmt)\n"
+        "@app.get('/cond-refined/{thread_id}')\n"
+        "async def cond_refined_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "    if user.prefers_mine_only:\n"
+        "        stmt = stmt.where(ThreadORM.owner_id == user.id)\n"
+        "    return await session.scalar(stmt)\n"
+        "@app.post('/cache/{thread_id}')\n"
+        "async def cache_update_ep(thread_id: int, user=Depends(get_current_user)):\n"
+        "    cache = {}\n"
+        "    payload = {thread_id: 'v'}\n"
+        "    cache.update({'model': ThreadORM, 'id': payload.get(thread_id)})\n"
+        "    return cache\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.IDOR_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert (
+        ("service.py", 13) in got
+    )  # 3-hop async create_run -> _prepare -> self.repo.update_thread_metadata (disambiguated vs OtherRepo)
+    assert ("service.py", 19) in got  # delete(ThreadORM).where(...) via ThreadRepo
+    assert (
+        "routes.py",
+        29,
+    ) in got  # conditional stmt refinement under user.prefers_mine_only must NOT suppress
+    assert ("service.py", 16) not in got  # get_checked awaits fetch_thread and checks row.owner_id
+    assert ("routes.py", 24) not in got  # refined_ep unconditionally scopes stmt with owner_id
+    assert (
+        "routes.py",
+        37,
+    ) not in got  # dict cache.update({... payload.get(thread_id)}) is NOT an ORM query
+
+
+def test_mcp_base_order_and_multi_or_env_host(tmp_path):
+    (tmp_path / "bases.py").write_text(
+        "import os\n"
+        "from fastmcp import FastMCP\n"
+        "class AlphaBase:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('unauth')\n"
+        "class ZetaAuthBase(AlphaBase):\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('auth', auth=object())\n"
+        "class SubAuthed(ZetaAuthBase):\n"
+        "    def start(self):\n"
+        "        self.mcp.run(transport='http', host='0.0.0.0')\n"
+        "class MultiEnv:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('multi')\n"
+        "    def start(self):\n"
+        "        host = os.getenv('A', '').strip() or os.getenv('B') or '0.0.0.0'\n"
+        "        self.mcp.run(transport='http', host=host)\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.MCP_HTTP_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [("bases.py", 17)]
+
+
+def test_idor_round_20b_regressions(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class Note:\n"
+        "    __tablename__ = 'notes'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    updated_by = Column(Integer)\n"
+        "    meta = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc.py").write_text(
+        "from sqlalchemy import select\n"
+        "from models import Note\n"
+        "class BaseSvc:\n"
+        "    async def _fetch(self, session, note_id, user):\n"
+        "        return await session.scalar(select(Note).where(Note.id == note_id))\n"
+        "class SafeSubSvc(BaseSvc):\n"
+        "    async def _fetch(self, session, note_id, user):\n"
+        "        return await session.scalar(\n"
+        "            select(Note).where(Note.id == note_id, Note.owner_id == user.id)\n"
+        "        )\n"
+        "    async def run(self, session, note_id, user):\n"
+        "        return await self._fetch(session, note_id, user)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from fastapi import FastAPI, Depends, HTTPException\n"
+        "from pydantic import BaseModel\n"
+        "from sqlalchemy import select, update\n"
+        "from models import Note\n"
+        "from svc import SafeSubSvc\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "class PatchBody(BaseModel):\n"
+        "    owner_id: int\n"
+        "@app.post('/audit/{note_id}')\n"
+        "async def audit_update(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = update(Note).where(Note.id == note_id).values(updated_by=user.id)\n"
+        "    return await session.execute(stmt)\n"
+        "@app.get('/scalar-one/{note_id}')\n"
+        "async def scalar_one_ep(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    return (await session.execute(select(Note).where(Note.id == note_id))).scalar_one_or_none()\n"
+        "@app.get('/same-fn-check/{note_id}')\n"
+        "async def same_fn_check(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Note).where(Note.id == note_id).limit(1)\n"
+        "    row = await session.scalar(stmt)\n"
+        "    if row.owner_id != user.id:\n"
+        "        raise HTTPException(403)\n"
+        "    return row\n"
+        "@app.get('/new-var-scoped/{note_id}')\n"
+        "async def new_var_scoped(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    base = select(Note).where(Note.id == note_id)\n"
+        "    scoped = base.where(Note.owner_id == user.id)\n"
+        "    return await session.scalar(scoped)\n"
+        "@app.get('/reuse-stmt/{note_id}')\n"
+        "async def reuse_stmt(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Note).where(Note.id == note_id)\n"
+        "    await session.execute(stmt)\n"
+        "    stmt = select(Note).where(Note.owner_id == user.id)\n"
+        "    return await session.execute(stmt)\n"
+        "@app.delete('/del-get/{note_id}')\n"
+        "def del_get(note_id: int, db=None, user=Depends(get_current_user)):\n"
+        "    return db.get(Note, note_id).delete()\n"
+        "@app.post('/checked-body')\n"
+        "def checked_body(body: PatchBody, db=None, user=Depends(get_current_user)):\n"
+        "    if body.owner_id != user.id:\n"
+        "        raise HTTPException(403)\n"
+        "    return db.query(Note).filter_by(owner_id=body.owner_id).first()\n"
+        "@app.get('/override/{note_id}')\n"
+        "async def override_ep(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    svc = SafeSubSvc()\n"
+        "    return await svc.run(session, note_id, user)\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.IDOR_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert ("routes.py", 12) in got  # .values(updated_by=user.id) does NOT scope
+    assert ("routes.py", 16) in got  # (await session.execute(...)).scalar_one_or_none()
+    assert ("routes.py", 31) in got  # earlier unscoped stmt executed before reuse
+    assert ("routes.py", 37) in got  # db.get(Note, note_id).delete()
+    assert ("routes.py", 19) not in got  # same-fn check on row from session.scalar(stmt)
+    assert ("routes.py", 26) not in got  # scoped = base.where(Note.owner_id == user.id)
+    assert ("routes.py", 42) not in got  # checked body.owner_id
+    assert ("svc.py", 5) not in got  # SafeSubSvc overrides BaseSvc._fetch
+
+
+def test_ts_route_reading_req_user_not_flagged(tmp_path):
+    (tmp_path / "express_user.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/a", requireAuth, (req: any, res: any) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (req: any, res: any) => res.send("b"));\n'
+        'app.get("/discover", (req: any, res: any) => {\n'
+        "  res.json({ dir: req.user.directories });\n"
+        "});\n"
+        'app.get("/profile", (request: any, res: any) => {\n'
+        "  res.json({ id: request.user.id });\n"
+        "});\n"
+        'app.get("/open", (_req: any, res: any) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_user.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const app = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'app.use("/admin/*", authMw);\n'
+        'app.get("/admin/a", (c) => c.text("a"));\n'
+        'app.get("/admin/b", (c) => c.text("b"));\n'
+        'app.get("/me", (c: any) => c.json({ user: c.get("user") }));\n'
+        'app.get("/leak", (c) => c.text("open"));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("express_user.ts", 12),
+        ("hono_user.ts", 8),
+    }
+
+
+def test_ts_route_user_round_21_regressions(tmp_path):
+    # Optional-auth middleware assigning req.user without refusing must NOT silence open routes.
+    # Express req.get("user") (header), optional-chained req.user?.id, and coalesced c.get("user")
+    # must remain flagged.
+    (tmp_path / "opt_auth.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function tryParseCookie(_req: any) { return null; }\n"
+        "app.use((req: any, _res: any, next: any) => { req.user = tryParseCookie(req); next(); });\n"
+        'app.get("/a", requireAuth, (_req: any, res: any) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (_req: any, res: any) => res.send("b"));\n'
+        'app.get("/c", requireAuth, (_req: any, res: any) => res.send("c"));\n'
+        'app.get("/hdr", (req: any, res: any) => res.json({ u: req.get("user") }));\n'
+        'app.get("/opt", (req: any, res: any) => res.json({ by: req.user?.id ?? "anon" }));\n'
+        'app.get("/leak", (_req: any, res: any) => res.send("leak"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_opt.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const app = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'app.use("/admin/*", authMw);\n'
+        'app.get("/admin/a", (c) => c.text("a"));\n'
+        'app.get("/admin/b", (c) => c.text("b"));\n'
+        'app.get("/maybe", (c: any) => c.json({ user: c.get("user") ?? null }));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("opt_auth.ts", 9),
+        ("opt_auth.ts", 10),
+        ("opt_auth.ts", 11),
+        ("hono_opt.ts", 7),
+    }
+
+
+def test_py_callee_lookups_skips_parsing_unrelated_method_files(tmp_path, monkeypatch):
+    (tmp_path / "svc_a.py").write_text(
+        "class Alpha:\n    def get(self, item_id):\n        return item_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_b.py").write_text(
+        "class Beta:\n    def get(self, item_id):\n        return item_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "def handler(store, item_id):\n    return store.get(item_id)\n",
+        encoding="utf-8",
+    )
+    repo = authz._py_repo(tmp_path)
+    parsed: list[str] = []
+    real_node = repo.trees.node
+
+    def spy_node(rel, lineno, name, is_class):
+        parsed.append(rel)
+        return real_node(rel, lineno, name, is_class)
+
+    monkeypatch.setattr(repo.trees, "node", spy_node)
+    app_tree = repo.trees["app.py"]
+    fn = app_tree.body[0]
+    call = fn.body[0].value
+    assert (
+        authz._py_callee_lookups(repo, "app.py", call, {"item_id"}, set(), 0, frozenset(), fn)
+        is None
+    )
+    assert parsed == []
+
+
+def test_py_calls_gate_uses_precomputed_summary_and_respects_deadline(tmp_path, monkeypatch):
+    (tmp_path / "helpers.py").write_text(
+        "def check_role(user):\n"
+        "    if not user.is_admin:\n"
+        "        raise PermissionError()\n"
+        "def step_one(user):\n"
+        "    return check_role(user)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from helpers import step_one\n"
+        "app = FastAPI()\n"
+        "def get_current_user():\n"
+        "    return step_one(None)\n"
+        "@app.get('/admin/items', dependencies=[Depends(get_current_user)])\n"
+        "def admin_items(q: str):\n"
+        "    return q\n",
+        encoding="utf-8",
+    )
+    repo = authz._py_repo(tmp_path)
+    parsed: list[str] = []
+    real_node = repo.trees.node
+
+    def spy_node(rel, lineno, name, is_class):
+        parsed.append(rel)
+        return real_node(rel, lineno, name, is_class)
+
+    monkeypatch.setattr(repo.trees, "node", spy_node)
+    assert authz._py_calls_gate_loc(repo, "app.py", 4, 0, set()) is True
+    assert parsed == []
+    assert authz.scan_py(tmp_path, deadline=0.0) == []

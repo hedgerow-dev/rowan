@@ -1,0 +1,37 @@
+# Python usage of ECB mode or weak legacy ciphers (ARC4, DES, Blowfish).
+# Opt in (--more-checks) until measured on real repositories.
+
+id: py-weak-cipher-ecb
+language: python
+cwe: CWE-327
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: PyCQA/bandit
+    license: Apache-2.0
+    url: https://github.com/PyCQA/bandit
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+reason: >
+  ECB mode leaks identical plaintext blocks, and ARC4, DES, and Blowfish are
+  weak or deprecated ciphers unsuitable for protecting sensitive data.
+message: >
+  This code uses ECB mode or a weak cipher (ARC4, DES, or Blowfish). Use an
+  authenticated cipher mode such as AES-GCM or ChaCha20-Poly1305.
+opengrep:
+  pattern-either:
+    - pattern: cryptography.hazmat.primitives.ciphers.modes.ECB(...)
+    - pattern: $MOD.MODE_ECB
+    - pattern: Crypto.Cipher.ARC4.new(...)
+    - pattern: Cryptodome.Cipher.ARC4.new(...)
+    - pattern: Crypto.Cipher.DES.new(...)
+    - pattern: Cryptodome.Cipher.DES.new(...)
+    - pattern: Crypto.Cipher.Blowfish.new(...)
+    - pattern: Cryptodome.Cipher.Blowfish.new(...)
+
+fixtures:
+  vulnerable:
+    - checks/weak_cipher_ecb.py
+  safe:
+    - checks/safe_cipher.py

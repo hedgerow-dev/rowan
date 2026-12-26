@@ -1,0 +1,40 @@
+# TypeScript and JavaScript regular expression injection (ReDoS).
+# JavaScript's RegExp engine uses backtracking, so an untrusted pattern such
+# as (a+)+$ run against a short input can stall the event loop for seconds or
+# minutes. The sink is the pattern argument, not the text searched.
+
+id: ts-regex-injection
+language: typescript
+cwe: CWE-1333
+base_severity: medium
+sink_class: regex
+source_kinds: [http_input, tool_param, llm_output]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+message: >
+  Untrusted input is passed to RegExp, so a crafted pattern can backtrack and
+  stall the Node.js event loop. Escape special characters before building the
+  expression, or use string methods like includes for literal matching.
+
+sinks:
+  - id: regexp-constructor
+    reason: >
+      new RegExp(pattern, flags) and RegExp(pattern, flags) both compile the
+      first argument as a backtracking regular expression.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: new RegExp($PAT, ...)
+            - pattern: RegExp($PAT, ...)
+        - focus-metavariable: $PAT
+
+fixtures:
+  vulnerable:
+    - ts/regex/http_express_regex.ts
+  safe:
+    - ts/regex/safe_regex.ts

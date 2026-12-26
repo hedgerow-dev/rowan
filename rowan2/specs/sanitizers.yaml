@@ -20,7 +20,7 @@ sanitizers:
 
   - id: py-constant-map-lookup
     language: python
-    clears: [code, sql, config, regex, cypher]
+    clears: [code, sql, config, regex, cypher, arg-injection]
     reason: >
       Looking input up in a module-level dict literal with an UPPER_CASE
       name, such as SORT_COLUMNS[request.args["sort"]], returns one of the
@@ -97,7 +97,7 @@ sanitizers:
 
   - id: py-hash-hexdigest
     language: python
-    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher]
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher, arg-injection]
     reason: >
       A hash's hexdigest(), as in a stored file named by the sha256 of its
       content, is only the characters 0-9 and a-f, so it cannot carry a path
@@ -143,6 +143,44 @@ sanitizers:
         - pattern: int(...)
         - pattern: float(...)
         - pattern: bool(...)
+
+  - id: py-arg-non-dash-prefix
+    language: python
+    clears: [arg-injection]
+    reason: >
+      A CLI argument that starts with a fixed non-dash, non-whitespace,
+      non-escape string (such as "refs/heads/" + ref or f"pods/{pod}") cannot
+      be parsed as a leading "-" option by the invoked program.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $P + $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'\\]
+        - patterns:
+            - pattern: $P % $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'%\\]
+        - patterns:
+            - pattern: $P.format(...)
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'{\\]
+        - pattern-regex: \b(?:[rR][fF]|[fF][rR]|[fF])["'][^-\s"'{\n\\][^"'\n]*["']
 
   - id: py-url-fixed-host-fstring
     language: python
@@ -339,7 +377,7 @@ sanitizers:
 
   - id: ts-hash-digest-hex
     language: typescript
-    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, arg-injection]
     reason: >
       Node crypto digest("hex") emits only 0-9 and a-f, so it cannot carry path
       separators, quotes, leading dashes, or other metacharacters whatever was
@@ -375,6 +413,26 @@ sanitizers:
         - pattern: Number(...)
         - pattern: parseInt(...)
         - pattern: parseFloat(...)
+
+  - id: ts-arg-non-dash-prefix
+    language: typescript
+    clears: [arg-injection]
+    reason: >
+      A CLI argument prefixed with a fixed non-dash, non-whitespace, non-escape
+      string (such as "refs/heads/" + ref or `pods/${pod}`) cannot be parsed as
+      a leading "-" option by the invoked program.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern: $P + $X
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: ^["']?[^-\s"'\\]
+        - pattern-regex: '`[^-\s$`\n\\][^`\n]*\$\{[^`\n]*`'
 
   - id: ts-sql-tagged-template
     language: typescript
@@ -1385,3 +1443,80 @@ sanitizers:
       Django's QueryDict and arbitrary dicts/helpers expose `.dict()` too.
     opengrep:
       pattern: $M.model_dump(...)
+
+  - id: go-html-escape
+    language: go
+    clears: [xss]
+    reason: >
+      html.EscapeString escapes HTML metacharacters (<, >, &, quotes), neutralizing
+      markup injection when a string is placed into HTML text or quoted attributes.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/src/Security/CWE-079
+    opengrep:
+      pattern: html.EscapeString(...)
+
+  - id: go-redirect-relative
+    language: go
+    clears: [redirect]
+    reason: >
+      Checking strings.HasPrefix(u, "/") while rejecting protocol-relative "//"
+      prefixes constrains a redirect target to the same origin.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/src/Security/CWE-601
+    opengrep:
+      patterns:
+        - pattern-inside: |
+            if strings.HasPrefix($U, "/") && !strings.HasPrefix($U, "//") {
+              ...
+            }
+        - pattern: $U
+
+  - id: go-ldap-escape
+    language: go
+    clears: [ldap]
+    reason: >
+      go-ldap's ldap.EscapeFilter and ldap.EscapeDN escape RFC 4515 and RFC 4514
+      metacharacters so untrusted input cannot alter search filter or DN syntax.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/go/ql/lib/ext
+    opengrep:
+      pattern-either:
+        - pattern: ldap.EscapeFilter(...)
+        - pattern: ldap.EscapeDN(...)
+
+  - id: ts-regex-escape
+    language: typescript
+    clears: [regex]
+    reason: >
+      escape-string-regexp and lodash escapeRegExp escape regular expression
+      metacharacters so user input matches literally instead of triggering ReDoS.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/javascript/ql/src/Security/CWE-1333
+    opengrep:
+      pattern-either:
+        - pattern: escapeStringRegexp(...)
+        - pattern: escapeRegExp(...)
+
+  - id: py-ldap-escape
+    language: python
+    clears: [ldap]
+    reason: >
+      python-ldap and ldap3 escape_filter_chars escape LDAP search filter
+      metacharacters per RFC 4515 so user input stays literal data.
+    provenance:
+      - upstream: github/codeql
+        license: MIT
+        url: https://github.com/github/codeql/tree/main/python/ql/lib/ext
+    opengrep:
+      pattern-either:
+        - pattern: ldap.filter.escape_filter_chars(...)
+        - pattern: ldap3.utils.conv.escape_filter_chars(...)
+        - pattern: escape_filter_chars(...)

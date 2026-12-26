@@ -1,19 +1,18 @@
 # TypeScript or JavaScript Origin or Referer header checked by prefix or substring.
 # Same flaw as py-origin-prefix-check: "http://localhost.attacker.example" passes
 # origin.startsWith("http://localhost"), so any web page can send the server requests
-# (CSRF, DNS rebinding). Opt in (--more-checks) until measured.
+# (CSRF, DNS rebinding).
 #
 # Matched: .startsWith, .includes or .indexOf on a value named origin or referer (or
 # read by that header name). Not matched: a value whose name only contains the word
-# (allowedOrigins.includes(origin) is an exact membership test), and a startsWith on
-# a bare scheme ("http://", "https://"), the page's own location.origin, and test
-# files. Known noise: a format test such as origin.includes("://").
+# (allowedOrigins.includes(origin) is an exact membership test), format or scheme
+# checks (bare "http://", "https://", "://", "/", ".", "*", ",", whitespace), the
+# page's own location.origin, and test files.
 
 id: ts-origin-prefix-check
 language: typescript
 cwe: CWE-346
 base_severity: medium
-opt_in: true
 reason: >
   A prefix or substring test on an Origin or Referer accepts any longer value that
   starts with or contains an allowed one, such as http://localhost.attacker.example.
@@ -25,9 +24,12 @@ message: >
 opengrep:
   patterns:
     - pattern-either:
-        - pattern: $O.startsWith(...)
-        - pattern: $O.includes(...)
-        - pattern: $O.indexOf(...)
+        - pattern: $O.startsWith($ARG, ...)
+        - pattern: $O.includes($ARG, ...)
+        - pattern: $O.indexOf($ARG, ...)
+        - pattern: $O?.startsWith($ARG, ...)
+        - pattern: $O?.includes($ARG, ...)
+        - pattern: $O?.indexOf($ARG, ...)
     - metavariable-regex:
         metavariable: $O
         # The value itself: a name ending in the word, or a header read by that name.
@@ -37,15 +39,66 @@ opengrep:
     - metavariable-regex:
         metavariable: $O
         regex: ^(?!.*\blocation\.origin$)
-    # ... also when first copied into a local (const origin = window.location.origin).
+    # ... also when first copied into a local (const/let/var origin = window.location.origin).
     - pattern-not-inside: |
         const $O = $W.location.origin;
         ...
     - pattern-not-inside: |
         const $O = location.origin;
         ...
-    - pattern-not: $O.startsWith("http://")
-    - pattern-not: $O.startsWith("https://")
+    - pattern-not-inside: |
+        let $O = $W.location.origin;
+        ...
+    - pattern-not-inside: |
+        let $O = location.origin;
+        ...
+    - pattern-not-inside: |
+        var $O = $W.location.origin;
+        ...
+    - pattern-not-inside: |
+        var $O = location.origin;
+        ...
+    - pattern-not-inside: |
+        const { ..., $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        const { ..., $O, ... } = location;
+        ...
+    - pattern-not-inside: |
+        let { ..., $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        let { ..., $O, ... } = location;
+        ...
+    - pattern-not-inside: |
+        var { ..., $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        var { ..., $O, ... } = location;
+        ...
+    - pattern-not-inside: |
+        const { ..., origin: $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        const { ..., origin: $O, ... } = location;
+        ...
+    - pattern-not-inside: |
+        let { ..., origin: $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        let { ..., origin: $O, ... } = location;
+        ...
+    - pattern-not-inside: |
+        var { ..., origin: $O, ... } = $W.location;
+        ...
+    - pattern-not-inside: |
+        var { ..., origin: $O, ... } = location;
+        ...
+    # Array-valued CORS config (`Array.isArray(corsConfig.origin) && corsConfig.origin.includes(reqOrigin)`).
+    - pattern-not-inside: Array.isArray($O) && ...
+    - metavariable-regex:
+        metavariable: $ARG
+        regex: ^(?!["'`](?:(?:https?|wss?)(?::\/\/)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|(?:\\[nr])+)["'`]$)
   paths:
     exclude:
       - "*.test.*"

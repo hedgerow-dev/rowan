@@ -160,7 +160,7 @@ def test_check_flow_hit_anywhere_in_a_multiline_statement(scanned):
 @needs_opengrep
 def test_check_flow_miss_on_safe_line(scanned):
     repo, _, _ = scanned
-    line = _line_of(repo / "safe_list_form.py", "subprocess.run")
+    line = _line_of(repo / "safe_list_form.py", "grep")
     answer = _call(mcp_server.check_flow, "safe_list_form.py", line)
     assert answer["flow_found"] is False
     assert answer["flows"] == []

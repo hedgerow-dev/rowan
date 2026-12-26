@@ -193,6 +193,14 @@ def _text(result: ScanResult, note: str | None = None) -> str:
             f"{cov.calls_unresolved} calls not followed across files{timed_out}"
         )
         lines.extend(f"    not analyzed: {path}" for path in cov.failed_files)
+        if lang in ("javascript", "typescript"):
+            total = cov.files_parsed + cov.files_failed
+            non_bound = max(0, cov.files_failed - cov.bounds_hit)
+            if non_bound > cov.files_parsed:
+                lines.append(
+                    f"    warning: {non_bound} of {total} {lang} files were skipped or"
+                    " failed (for example minified bundles); scan unminified source if available."
+                )
         if cov.unmodelled_packages:
             names = ", ".join(
                 f"{name} ({n} file{'s' if n > 1 else ''})"
@@ -206,7 +214,7 @@ def _text(result: ScanResult, note: str | None = None) -> str:
     if exts:
         lines.append(
             f"Not analyzed: files other than {exts}, symlinks, dot-directories, virtualenvs,"
-            f" {skipped}, and top-level {top}."
+            f" {skipped}, and top-level {top} (when source exists outside them)."
         )
     if note:
         lines.append(note)

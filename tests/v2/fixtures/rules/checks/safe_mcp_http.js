@@ -23,3 +23,28 @@ export function startOther(handler, port) {
     if (req.url === "/health") res.end("ok");
   }).listen(port);
 }
+
+export function startNamedChecked(handler, port) {
+  const onReq = (req, res) => {
+    if (!ALLOWED.has(req.headers.origin)) return res.writeHead(403).end();
+    if (req.url === "/mcp") handler(req, res);
+  };
+  http.createServer(onReq).listen(port, "127.0.0.1");
+}
+
+export function startFunctionDeclChecked(handler, port) {
+  function onMcp(req, res) {
+    if (!ALLOWED.has(req.headers.origin)) return res.writeHead(403).end();
+    if (req.url === "/mcp") handler(req, res);
+  }
+  http.createServer(onMcp).listen(port, "127.0.0.1");
+}
+
+export function startPlainNonMcpSse(port) {
+  http.createServer((req, res) => {
+    if (req.url === "/sse") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: reload\n\n");
+    }
+  }).listen(port, "127.0.0.1");
+}

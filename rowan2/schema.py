@@ -344,6 +344,83 @@ def _sort_key(f: Finding) -> tuple:
     return (f.sink.file, f.sink.line, f.rule, f.id)
 
 
+class GuardedSink(_Frozen):
+    """A taint flow suppressed by a dominating security guard.
+
+    Emitted on ScanResult.guarded_sinks as a verification surface for live
+    validators (such as ai-red) and manual reviewers without adding SAST
+    findings. Absent from JSON when empty."""
+
+    id: str = ""
+    rule: Annotated[str, Field(min_length=1)]
+    cwe: Annotated[str, Field(pattern=r"^CWE-[0-9]+$")]
+    source_kind: SourceKind | None = None
+    sink: FlowStep
+    guard_file: RepoPath
+    guard_line: Line
+    guard_kind: Annotated[str, Field(min_length=1)]
+    entries: list[Entry] = Field(
+        default=[],
+        description="How an attacker reaches the source (rowan2.entries); absent when not known.",
+    )
+
+    @model_validator(mode="after")
+    def _derive(self):
+        if self.sink.kind != StepKind.sink:
+            raise ValueError("guarded_sinks.sink must have kind='sink'")
+        object.__setattr__(
+            self,
+            "id",
+            fingerprint(self.rule, self.sink.file, self.sink.snippet, self.source_kind),
+        )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_entries(self, handler):
+        data = handler(self)
+        if not data.get("entries"):
+            data.pop("entries", None)
+        return data
+
+
+def _guarded_sort_key(g: GuardedSink) -> tuple:
+    return (g.sink.file, g.sink.line, g.rule, g.guard_file, g.guard_line, g.guard_kind, g.id)
+
+
+def _guarded_dedup_key(g: GuardedSink) -> tuple:
+    return (
+        g.sink.file,
+        g.sink.line,
+        g.sink.snippet,
+        g.sink.note,
+        g.rule,
+        g.cwe,
+        g.source_kind,
+        g.guard_file,
+        g.guard_line,
+        g.guard_kind,
+    )
+
+
+def _assign_ids(items: list, sort_key) -> list:
+    """Sort canonically and add -1, -2... suffixes to duplicate base fingerprints."""
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            *sort_key(item),
+            json.dumps(item.model_dump(mode="json"), sort_keys=True),
+        ),
+    )
+    seen: dict[str, int] = {}
+    out = []
+    for item in ordered:
+        base = item.id.split("-")[0]
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        out.append(item.model_copy(update={"id": f"{base}-{n}" if n else base}))
+    return sorted(out, key=sort_key)
+
+
 class ScanResult(_Frozen):
     """A whole scan. Building one puts coverage and findings in canonical
     order and makes finding ids unique with occurrence suffixes."""
@@ -353,25 +430,42 @@ class ScanResult(_Frozen):
     input_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     coverage: dict[str, LanguageCoverage] = {}
     findings: list[Finding] = []
+    guarded_sinks: list[GuardedSink] = Field(
+        default=[],
+        description="Taint flows suppressed by a security guard (rowan2.guards); absent when empty.",
+    )
 
     @model_validator(mode="after")
     def _canonicalize(self):
         # Order duplicates by line (ties broken by full content), then give
         # the first occurrence the bare fingerprint and later ones -1, -2...
-        ordered = sorted(
-            self.findings,
-            key=lambda f: (*_sort_key(f), json.dumps(f.model_dump(mode="json"), sort_keys=True)),
-        )
-        seen: dict[str, int] = {}
-        findings = []
-        for f in ordered:
-            base = f.id.split("-")[0]
-            n = seen.get(base, 0)
-            seen[base] = n + 1
-            findings.append(f.model_copy(update={"id": f"{base}-{n}" if n else base}))
-        object.__setattr__(self, "findings", sorted(findings, key=_sort_key))
+        object.__setattr__(self, "findings", _assign_ids(self.findings, _sort_key))
         object.__setattr__(self, "coverage", dict(sorted(self.coverage.items())))
+
+        merged: dict[tuple, tuple[GuardedSink, dict[str, Entry]]] = {}
+        for g in sorted(
+            self.guarded_sinks, key=lambda x: (x.sink.column is None, x.sink.column or 0)
+        ):
+            key = _guarded_dedup_key(g)
+            if key not in merged:
+                merged[key] = (g, {})
+            entry_map = merged[key][1]
+            for entry in g.entries:
+                ekey = json.dumps(entry.model_dump(mode="json"), sort_keys=True)
+                entry_map[ekey] = entry
+        deduped = [
+            g.model_copy(update={"entries": [entry_map[k] for k in sorted(entry_map)]})
+            for g, entry_map in merged.values()
+        ]
+        object.__setattr__(self, "guarded_sinks", _assign_ids(deduped, _guarded_sort_key))
         return self
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_guarded(self, handler):
+        data = handler(self)
+        if not data.get("guarded_sinks"):
+            data.pop("guarded_sinks", None)
+        return data
 
 
 def hash_inputs(paths_and_bytes: Iterable[tuple[str, bytes | Path]]) -> str:

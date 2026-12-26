@@ -561,3 +561,93 @@ def test_text_collapses_more_than_three_error_exposure_findings_after_regular():
     assert "and 5 more; see JSON report" in " ".join(text.split())
     assert "11 problems found (1 high, 10 low)." in text
     assert len(json.loads(cli._render(result, "json"))["findings"]) == 11
+
+
+def test_text_warns_when_most_js_or_ts_files_skipped_non_bound():
+    from rowan2 import cli
+    from rowan2.schema import LanguageCoverage, ScanResult, hash_inputs
+
+    js_warn = LanguageCoverage(
+        files_parsed=1,
+        files_failed=3,
+        calls_unresolved=0,
+        bounds_hit=0,
+        failed_files=["a.min.js", "b.min.js", "c.js"],
+    )
+    res_warn = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"javascript": js_warn},
+        findings=[],
+    )
+    out_warn = cli._text(res_warn)
+    assert "warning: 3 of 4 javascript files were skipped or failed" in out_warn
+
+    # Exactly 50% skipped does not warn.
+    js_half = LanguageCoverage(
+        files_parsed=2,
+        files_failed=2,
+        calls_unresolved=0,
+        bounds_hit=0,
+        failed_files=["a.min.js", "b.min.js"],
+    )
+    res_half = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"javascript": js_half},
+        findings=[],
+    )
+    assert "warning:" not in cli._text(res_half)
+
+    # All failures due to resource bounds do not warn about minified bundles.
+    js_bounds = LanguageCoverage(
+        files_parsed=1,
+        files_failed=3,
+        calls_unresolved=0,
+        bounds_hit=3,
+        failed_files=["big1.js", "big2.js", "big3.js"],
+    )
+    res_bounds = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"javascript": js_bounds},
+        findings=[],
+    )
+    assert "warning:" not in cli._text(res_bounds)
+
+    # Mixed bounds and non-bound failures: only 1 non-bound <= 1 parsed -> no warning.
+    js_mixed_ok = LanguageCoverage(
+        files_parsed=1,
+        files_failed=3,
+        calls_unresolved=0,
+        bounds_hit=2,
+        failed_files=["big1.js", "big2.js", "a.min.js"],
+    )
+    res_mixed_ok = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"javascript": js_mixed_ok},
+        findings=[],
+    )
+    assert "warning:" not in cli._text(res_mixed_ok)
+
+    # Mixed bounds and non-bound failures: 3 non-bound > 1 parsed -> warns with non_bound count.
+    js_mixed_warn = LanguageCoverage(
+        files_parsed=1,
+        files_failed=4,
+        calls_unresolved=0,
+        bounds_hit=1,
+        failed_files=["big1.js", "a.min.js", "b.min.js", "c.js"],
+    )
+    res_mixed_warn = ScanResult(
+        engine_version="t",
+        rules_version="r",
+        input_hash=hash_inputs([]),
+        coverage={"javascript": js_mixed_warn},
+        findings=[],
+    )
+    assert "warning: 3 of 5 javascript files were skipped or failed" in cli._text(res_mixed_warn)

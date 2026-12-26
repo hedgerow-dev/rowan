@@ -1,0 +1,32 @@
+# Go usage of deprecated DES, TripleDES, or RC4 ciphers.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: go-weak-cipher
+language: go
+cwe: CWE-327
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+  - upstream: dgryski/semgrep-go
+    license: MIT
+    url: https://github.com/dgryski/semgrep-go
+reason: >
+  DES, 3DES, and RC4 are broken or deprecated symmetric ciphers that weaken
+  confidentiality guarantees.
+message: >
+  This code uses a weak cipher (DES, 3DES, or RC4). Use AES-GCM via
+  crypto/aes and crypto/cipher, or ChaCha20-Poly1305.
+opengrep:
+  pattern-either:
+    - pattern: des.NewCipher(...)
+    - pattern: des.NewTripleDESCipher(...)
+    - pattern: rc4.NewCipher(...)
+
+fixtures:
+  vulnerable:
+    - checks/weak_cipher.go
+  safe:
+    - checks/safe_cipher.go

@@ -67,11 +67,12 @@ from __future__ import annotations
 
 import ast
 import re
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rowan2 import opengrep, stores
+from rowan2 import opengrep, resolve_ts, stores
 from rowan2.resolve_go import _Offsets, _parser, _text
 from rowan2.resolve_py import CallEdge, _dotted, _unsubscript
 from rowan2.schema import (
@@ -83,6 +84,7 @@ from rowan2.schema import (
     Severity,
     SourceKind,
     StepKind,
+    unshipped,
 )
 
 RULE = "go-gin-privileged-route-login-only"
@@ -179,13 +181,17 @@ class _Repo:
         return (edge.callee_file, node) if node is not None else None
 
 
-def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
+def scan_go(root: Path, edges: list[CallEdge], deadline: float | None = None) -> list[Finding]:
     """The rule's findings for the Go files under root, given rowan2.resolve_go's edges."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     root = Path(root).resolve()
     repo = _Repo(root, edges)
     by_origin: list[tuple[tuple[str, int], list[_Route]]] = []
     called: set[tuple[str, int]] = set()
     for rel, tree in sorted(repo.trees.items()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         # A test's router is not what is deployed.
         if rel.endswith("_test.go") or GIN not in "\n".join(repo.lines[rel]):
             continue
@@ -200,6 +206,8 @@ def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
     # passes it the engine) is reported only if every way leaves the route unguarded.
     verdicts: dict[tuple[str, int], list[Finding | None]] = {}
     for route in routes:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         verdicts.setdefault((route.file, route.line), []).append(_check(repo, route))
     return [found[0] for _, found in sorted(verdicts.items()) if all(found)]
 
@@ -781,6 +789,10 @@ class _PyRepo:
     secret_refuse_files: set[str] = field(default_factory=set)
     route_files: set[str] = field(default_factory=set)
     resource_files: set[str] = field(default_factory=set)
+    self_attr_cache: dict[tuple[str, str], set[str] | None] = field(default_factory=dict)
+    func_gate: dict[tuple[str, int], tuple[bool, bool]] = field(default_factory=dict)
+    func_callees: dict[tuple[str, int], tuple[str, ...]] = field(default_factory=dict)
+    calls_gate_cache: dict[tuple[str, int, bool], bool] = field(default_factory=dict)
 
     def iter_funcs(self, name: str):
         for rel, lineno, def_name in self.funcs.get(name, ()):
@@ -795,9 +807,13 @@ class _PyRepo:
                 yield rel, node
 
 
-def scan_py(root: Path) -> list[Finding]:
+def scan_py(root: Path, deadline: float | None = None) -> list[Finding]:
     """The rule's findings for the FastAPI, Starlette, Flask, and Django apps under root."""
-    repo = _py_repo(root)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    repo = _py_repo(root, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     repo.models = _py_owned(repo.model_info)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
@@ -809,6 +825,8 @@ def scan_py(root: Path) -> list[Finding]:
     # Bucket routes per mount context by its own root app so separate apps are never pooled.
     app_states: dict[tuple[str, str], dict[tuple[str, int], list]] = {}
     for rel, fn, d_rel, deco, key, method, path, extra in _py_handlers(repo):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         contexts = _py_contexts_with_roots(repo, key)
         router = repo.routers[key]
         if router.kind != "django":
@@ -849,15 +867,16 @@ def scan_py(root: Path) -> list[Finding]:
                 if pos not in idor_seen and pos not in collection_seen:
                     collection_seen.add(pos)
                     findings.append(f)
-    for f in _py_django_class_views(repo):
-        pos = (f.sink.file, f.sink.line)
-        if f.rule == COLLECTION_RULE:
-            if pos not in idor_seen and pos not in collection_seen:
-                collection_seen.add(pos)
+    if deadline is None or time.monotonic() < deadline:
+        for f in _py_django_class_views(repo):
+            pos = (f.sink.file, f.sink.line)
+            if f.rule == COLLECTION_RULE:
+                if pos not in idor_seen and pos not in collection_seen:
+                    collection_seen.add(pos)
+                    findings.append(f)
+            elif pos not in idor_seen:
+                idor_seen.add(pos)
                 findings.append(f)
-        elif pos not in idor_seen:
-            idor_seen.add(pos)
-            findings.append(f)
     # A handler is open only if every place it is mounted leaves it open within its app.
     open_seen: set[tuple[str, int]] = set()
     for bkey in sorted(app_states):
@@ -871,7 +890,11 @@ def scan_py(root: Path) -> list[Finding]:
                 if ident not in open_seen:
                     open_seen.add(ident)
                     findings.append(_py_open_finding(repo, *route, logins))
-    return findings + _py_mcp_findings(repo) + _py_unset_secret_findings(repo)
+    if deadline is None or time.monotonic() < deadline:
+        findings += _py_mcp_findings(repo)
+    if deadline is None or time.monotonic() < deadline:
+        findings += _py_unset_secret_findings(repo)
+    return findings
 
 
 def _py_router_var(expr, cls_name: str | None = None) -> str | None:
@@ -888,7 +911,9 @@ def _py_router_var(expr, cls_name: str | None = None) -> str | None:
 
 
 def py_routes(
-    root: Path, trees: dict[str, ast.Module] | None = None
+    root: Path,
+    trees: dict[str, ast.Module] | None = None,
+    deadline: float | None = None,
 ) -> list[tuple[str, int, str, str, str]]:
     """(file, def line, "fastapi" or "flask", method, full path) for each route handler
     under root, once for each place its router is mounted. The method is as _py_route
@@ -896,7 +921,11 @@ def py_routes(
     `trees`: files the caller has already parsed, by path, used instead of a second
     parse (rowan2.stores holds every file's tree, and two copies of a large repo's
     trees do not fit in memory)."""
-    repo = _py_repo(root, trees, with_lines=False)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    repo = _py_repo(root, trees, with_lines=False, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     out = []
     for rel, fn, _, _, key, method, path, _ in _py_handlers(repo):
         for prefix, _ in _py_contexts(repo, key, 0):
@@ -1174,7 +1203,11 @@ def _record_py_hints(repo: _PyRepo, rel: str, data: bytes) -> None:
 
 
 def _py_repo(
-    root: Path, parsed: dict[str, ast.Module] | None = None, *, with_lines: bool = True
+    root: Path,
+    parsed: dict[str, ast.Module] | None = None,
+    *,
+    with_lines: bool = True,
+    deadline: float | None = None,
 ) -> _PyRepo:
     """The FastAPI and Flask apps under root: their routers and where each is mounted.
     When `with_lines` is false, files already in `parsed` reuse that tree without
@@ -1219,6 +1252,8 @@ def _py_repo(
         else:
             to_parse = []
         for rel in to_parse:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             data = opengrep.read_source(root / rel, root)
             if data is None:
                 continue
@@ -1240,6 +1275,8 @@ def _py_repo(
         repo.route_files &= repo.parsed_files
     else:
         for rel in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if not with_lines and parsed and rel in parsed:
                 tree = parsed[rel]
                 repo.sql_write_files.add(rel)
@@ -1279,6 +1316,7 @@ def _py_repo(
 def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     imports = repo.imports.setdefault(rel, {})
     hooks: list[tuple[str, ast.AST]] = []
+    func_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     list_vars: dict[str, list[ast.AST]] = {}
     pending_mw: list[tuple[tuple[str, str], ast.AST]] = []
 
@@ -1292,6 +1330,7 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
             for a in node.names:
                 imports[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            func_nodes.append(node)
             repo.funcs.setdefault(node.name, []).append((rel, node.lineno, node.name))
             for deco in node.decorator_list:
                 rvar = (
@@ -1364,7 +1403,7 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
                 list_vars[target.id] = list(value.elts)
             rvar = _py_router_var(target, cls_name)
             if rvar is not None:
-                if isinstance(target, ast.Name) and _py_mcp_app(value):
+                if _py_mcp_app(value):
                     repo.mcp_app_files.add(rel)
                 ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
                 if ctor in ROUTERS:
@@ -1416,6 +1455,21 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     for router_var, hook in hooks:
         if (rel, router_var) in repo.routers:
             repo.routers[(rel, router_var)].deps.append((rel, hook))
+    # Precompute gate flags and callees after repo.imports[rel] is complete so
+    # _py_calls_gate avoids re-parsing files during route analysis.
+    for fn in func_nodes:
+        key = (rel, fn.lineno)
+        repo.func_gate[key] = (
+            _py_has_gate(repo, rel, fn, False),
+            _py_has_gate(repo, rel, fn, True),
+        )
+        callees: dict[str, None] = {}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Call):
+                cname = _py_name(sub.func)
+                if cname:
+                    callees.setdefault(cname, None)
+        repo.func_callees[key] = tuple(callees)
 
 
 def _py_router_keys(
@@ -1788,36 +1842,65 @@ CHECK_WORD = re.compile(
 )
 
 
+def _iter_scoped_nodes(tree: ast.AST):
+    """Yield `(node, cls_name, scope)` in pre-order across `tree`, tracking enclosing
+    class and function scopes without nested closures."""
+    stack: list[tuple[ast.AST, str | None, ast.AST | None]] = [(tree, None, None)]
+    while stack:
+        node, cls_name, scope = stack.pop()
+        yield node, cls_name, scope
+        next_cls = node.name if isinstance(node, ast.ClassDef) else cls_name
+        next_scope = (
+            None
+            if isinstance(node, ast.ClassDef)
+            else node
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            else scope
+        )
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append((child, next_cls, next_scope))
+
+
 def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     """FastMCP servers (MCP SDK or fastmcp) served over HTTP on a literal non-loopback
     host with no auth argument (MCP_HTTP_RULE), and their custom write routes, which the
     server's auth never covers, whose handler shows no auth check (MCP_ROUTE_RULE). Both
     libraries bind 127.0.0.1 unless told otherwise; a host read from config is reported
     only by its literal default (`os.getenv("HOST", "0.0.0.0")`), also through a config
-    object's attribute (_py_config_value). Auth left None unless a branch sets it ships
-    off. A custom route counts on any receiver, as a decorator or a call
-    (`x.custom_route(path, methods)(handler)`), when its handler is a function found by
-    name or through a dict table. Low-level servers wired by hand are in
-    _py_mcp_lowlevel_findings. An app with a middleware that refuses requests is skipped
-    (_py_refusing_middleware)."""
+    object's attribute (_py_config_value) or an enclosing function parameter default.
+    Auth left None unless a branch sets it ships off. Both plain variables and
+    class-scoped `self.<attr> = FastMCP(...)` servers are tracked. A custom route counts
+    on any receiver, as a decorator or a call (`x.custom_route(path, methods)(handler)`),
+    when its handler is a function found by name or through a dict table. Low-level
+    servers wired by hand are in _py_mcp_lowlevel_findings. An app with a middleware that
+    refuses requests is skipped (_py_refusing_middleware)."""
     if not repo.mcp_files:
         return []
-    servers = {}  # (file, var) -> FastMCP(...) call
+    servers: dict[tuple[str, str], ast.Call] = {}  # (file, var or Cls.self.attr) -> FastMCP(...)
+    server_scopes: dict[tuple[str, str], ast.AST | None] = {}
     for rel in sorted(repo.mcp_files):
-        tree = repo.trees[rel]
-        for node in ast.walk(tree):
+        for node, cls_name, scope in _iter_scoped_nodes(repo.trees[rel]):
+            target, value = _assign_target_value(node)
             if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and isinstance(node.value, ast.Call)
-                and _py_name(node.value.func) == "FastMCP"
+                target is not None
+                and isinstance(value, ast.Call)
+                and _py_name(value.func) == "FastMCP"
             ):
-                servers[(rel, node.targets[0].id)] = node.value
+                var = _py_router_var(target, cls_name)
+                if var is not None and (isinstance(target, ast.Name) or cls_name is not None):
+                    servers[(rel, var)] = value
+                    server_scopes[(rel, var)] = scope
     if _py_auth_middleware(repo, refusing=True):
         return []
     findings = _py_mcp_lowlevel_findings(repo)
-    server_vars = {var for _, var in servers}
+    server_vars = {var for _, var in servers if ".self." not in var}
+    owner_classes = {var.split(".self.", 1)[0] for _, var in servers if ".self." in var}
+    sub_class_files: set[str] = set()
+    if owner_classes:
+        for cname, defs in repo.class_defs.items():
+            if _py_with_bases(repo, {cname}) & owner_classes:
+                sub_class_files.update(c_rel for c_rel, _, _ in defs)
     serve_files = (
         sorted(repo.mcp_files)
         if not servers
@@ -1826,19 +1909,32 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
             for rel in sorted(repo.parsed_files)
             if rel in repo.mcp_files
             or rel in repo.mcp_app_files
+            or rel in sub_class_files
             or any(t.rsplit(".", 1)[-1] in server_vars for t in repo.imports.get(rel, {}).values())
         ]
     )
     for rel in serve_files:
-        tree = repo.trees[rel]
-        apps = {}  # `app = mcp.http_app(...)` -> the http_app call
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                if isinstance(node.targets[0], ast.Name) and _py_mcp_app(node.value):
-                    apps[node.targets[0].id] = node.value
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                served = _py_mcp_served(repo, servers, rel, node, apps) if servers else None
+        scoped = list(_iter_scoped_nodes(repo.trees[rel]))
+        apps: dict[str, ast.Call] = {}  # var or Cls.self.attr -> http_app call
+        for node, cls_name, _ in scoped:
+            target, value = _assign_target_value(node)
+            if target is not None and _py_mcp_app(value):
+                var = _py_router_var(target, cls_name)
+                if var is not None and (isinstance(target, ast.Name) or cls_name is not None):
+                    apps[var] = value
+        for node, cls_name, scope in scoped:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for deco in node.decorator_list:
+                    if _py_custom_route(deco):
+                        f = _py_mcp_route_finding(repo, rel, deco, rel, node)
+                        if f is not None:
+                            findings.append(f)
+            elif isinstance(node, ast.Call):
+                served = (
+                    _py_mcp_served(repo, servers, server_scopes, rel, node, apps, cls_name, scope)
+                    if servers
+                    else None
+                )
                 if served is not None:
                     key, host = served
                     findings.append(_py_mcp_http_finding(repo, servers, key, rel, node, host))
@@ -1847,12 +1943,8 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
                     handler = _py_handler_fn(repo, rel, node.args[0])
                     if handler is not None:
                         f = _py_mcp_route_finding(repo, rel, node.func, *handler)
-                        findings += [f] if f else []
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                for deco in node.decorator_list:
-                    if _py_custom_route(deco):
-                        f = _py_mcp_route_finding(repo, rel, deco, rel, node)
-                        findings += [f] if f else []
+                        if f is not None:
+                            findings.append(f)
     return findings
 
 
@@ -1923,17 +2015,21 @@ def _py_scope(tree, node):
 
 
 def _py_local_value(tree, scope, expr):
-    """What a plain name is bound to: once in scope's own body, else once at the top of
-    the file. Any other expression is returned as it is; None when the name is bound
-    more than once or not at all, or is a parameter of scope (the caller chooses it)."""
+    """What a plain name is bound to: for a parameter of scope, its default when never
+    reassigned in scope (None when reassigned or when the parameter has no default,
+    since the caller or branch chooses it); otherwise a single local assignment in
+    scope, else a single top-level module binding. Any other expression is returned as
+    it is."""
     if not isinstance(expr, ast.Name):
         return expr
-    if scope is not None and any(
-        a.arg == expr.id
-        for a in [*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs]
-    ):
-        return None
-    values = (_py_bindings(scope, expr.id) if scope else []) or _py_top_bindings(tree, expr.id)
+    if scope is not None:
+        local = _py_bindings(scope, expr.id)
+        for arg, default in _py_params(scope):
+            if arg.arg == expr.id:
+                return None if local else default
+        if local:
+            return local[0] if len(local) == 1 else None
+    values = _py_top_bindings(tree, expr.id)
     return values[0] if len(values) == 1 else None
 
 
@@ -2150,8 +2246,24 @@ def _py_mcp_app(node) -> bool:
     )
 
 
-def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr):
-    """The FastMCP server key an expression names: local, or imported by name."""
+def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr, cls_name: str | None = None):
+    """The FastMCP server key an expression names: local, `self.<attr>` on the
+    enclosing class (or an inherited base class), or imported by name."""
+    if (
+        cls_name is not None
+        and isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "self"
+    ):
+        direct = (rel, _py_router_var(expr, cls_name))
+        if direct in servers:
+            return direct
+        for base in _py_base_chain(repo, cls_name):
+            want = f"{base}.self.{expr.attr}"
+            for key in sorted(servers):
+                if key[1] == want:
+                    return key
+        return None
     if not isinstance(expr, ast.Name):
         return None
     if (rel, expr.id) in servers:
@@ -2163,17 +2275,28 @@ def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr):
     return next((k for k in servers if k[1] == var and _py_in_module(repo, k[0], module)), None)
 
 
-def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps: dict):
+def _py_mcp_served(
+    repo: _PyRepo,
+    servers: dict,
+    server_scopes: dict,
+    rel: str,
+    call: ast.Call,
+    apps: dict,
+    cls_name: str | None = None,
+    scope: ast.AST | None = None,
+):
     """(server key, host) when this call serves an unauthenticated FastMCP server over
     HTTP on a literal non-loopback host, else None."""
     func = call.func
     if not isinstance(func, ast.Attribute):
         return None
     host_rel = rel  # the file the host expression is written in
+    host_scope = scope
     if func.attr == "run" and isinstance(func.value, ast.Name) and func.value.id == "uvicorn":
         app = call.args[0] if call.args else None
-        if isinstance(app, ast.Name):
-            app = apps.get(app.id)
+        app_var = _py_router_var(app, cls_name) if app is not None else None
+        if app_var is not None and (isinstance(app, ast.Name) or cls_name is not None):
+            app = apps.get(app_var)
         if not _py_mcp_app(app):
             return None
         middleware = _py_kwarg(app, "middleware")
@@ -2181,22 +2304,28 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
             AUTH_WORD.search(_py_name(n)) for n in ast.walk(middleware)
         ):
             return None
-        key = _py_mcp_server(repo, servers, rel, app.func.value)
+        key = _py_mcp_server(repo, servers, rel, app.func.value, cls_name)
         if key is None:
             return None
         host = _py_kwarg(call, "host")
     elif func.attr in MCP_RUNS:
-        key = _py_mcp_server(repo, servers, rel, func.value)
+        key = _py_mcp_server(repo, servers, rel, func.value, cls_name)
         if key is None:
             return None
         given = _py_kwarg(call, "transport") or (call.args[0] if call.args else None)
+        if given is not None:
+            given = _py_local_value(repo.trees[rel], scope, given)
         resolved = None if given is None else _py_config_value(repo, rel, given)
         transport = _py_shipped_str(resolved) or MCP_RUNS[func.attr]
         if transport not in MCP_HTTP_TRANSPORTS:
             return None
         host = _py_kwarg(call, "host")
         if host is None:
-            host, host_rel = _py_kwarg(servers[key], "host"), key[0]
+            host, host_rel, host_scope = (
+                _py_kwarg(servers[key], "host"),
+                key[0],
+                server_scopes.get(key),
+            )
     else:
         return None
     if any(
@@ -2210,6 +2339,9 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
         return None
     if host is None:
         return None  # the libraries' and uvicorn's default, 127.0.0.1
+    host = _py_local_value(repo.trees[host_rel], host_scope, host)
+    if host is None:
+        return None
     host = _py_shipped_str(_py_config_value(repo, host_rel, host))
     if host is None:
         return None  # read from config with no literal default: not shown
@@ -2217,9 +2349,10 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
 
 
 def _py_shipped_str(expr) -> str | None:
-    """A string setting's shipped value: a literal, or the literal default of an
-    environment read (`os.getenv("HOST", "0.0.0.0")`), either one through .lower() or
-    .strip(). None when it has none."""
+    """A string setting's shipped value: a literal, the literal default of an
+    environment read (`os.getenv("HOST", "0.0.0.0")` or `os.getenv("A") or
+    os.getenv("B") or "0.0.0.0"`), either one through .lower() or .strip().
+    None when it has none."""
     while (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -2227,6 +2360,23 @@ def _py_shipped_str(expr) -> str | None:
         and not expr.args
     ):
         expr = expr.func.value
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or) and len(expr.values) >= 2:
+        for val in expr.values[:-1]:
+            if _py_shipped_str(val) not in (None, ""):
+                return _py_shipped_str(val)
+            unwrapped = val
+            while (
+                isinstance(unwrapped, ast.Call)
+                and isinstance(unwrapped.func, ast.Attribute)
+                and unwrapped.func.attr in ("lower", "strip")
+                and not unwrapped.args
+            ):
+                unwrapped = unwrapped.func.value
+            if not (
+                isinstance(unwrapped, ast.Call) and _py_name(unwrapped.func) in ("getenv", "get")
+            ):
+                return None
+        return _py_shipped_str(expr.values[-1])
     if isinstance(expr, ast.Call) and _py_name(expr.func) in ("getenv", "get"):
         expr = expr.args[1] if len(expr.args) > 1 else _py_kwarg(expr, "default")
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -2663,8 +2813,8 @@ BODY_CONTAINERS = frozenset(
 LOOKUPS = frozenset(
     [
         "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "all", "scalar",
-        "scalars", "filter", "filter_by", "where", "get_one", "execute", "exec",
-        "get_object_or_404", "fetchone", "fetchall", "fetchmany",
+        "scalar_one", "scalar_one_or_none", "scalars", "filter", "filter_by", "where",
+        "get_one", "execute", "exec", "get_object_or_404", "fetchone", "fetchall", "fetchmany",
     ]
 )  # fmt: skip
 _NON_PRINCIPAL_CALLS = (
@@ -2732,6 +2882,32 @@ def _py_route_auth_state(
     return True, principals, non_dep_params
 
 
+_SCALAR_ANNOTATIONS = frozenset(
+    ["str", "int", "float", "bool", "bytes", "UUID", "Decimal", "date", "datetime", "Any", "None"]
+)
+
+
+def _is_scalar_annotation(ann) -> bool:
+    if ann is None:
+        return False
+    if isinstance(ann, ast.Subscript):
+        head = _py_name(ann.value)
+        if head == "Literal":
+            return True
+        if head == "Annotated":
+            first = ann.slice.elts[0] if isinstance(ann.slice, ast.Tuple) else ann.slice
+            return _is_scalar_annotation(first)
+        if head in ("Optional", "Union"):
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            return bool(elts) and all(_is_scalar_annotation(e) for e in elts)
+        return False
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _is_scalar_annotation(ann.left) and _is_scalar_annotation(ann.right)
+    if isinstance(ann, ast.Constant) and ann.value is None:
+        return True
+    return _py_name(ann) in _SCALAR_ANNOTATIONS
+
+
 def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Finding]:
     """The record lookups of one route that a request value keys and that the caller's
     identity never scopes (docs/v2/idor.md)."""
@@ -2750,12 +2926,16 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
             arg.arg not in ("self", "cls", "db", "session", "conn", "request")
             and arg.arg not in principals
             and _py_name(arg.annotation) not in NOT_INPUT
+            and not _is_scalar_annotation(arg.annotation)
         ):
             model_params.add(arg.arg)
     body_ids, body_id_vars, body_vars, has_inline_id = _py_body_ids(fn, model_params, principals)
     ids |= body_ids
     if not ids and not has_inline_id:
-        return []
+        if not model_params or not any(
+            isinstance(n, ast.Call) and _uses(n, model_params) for n in ast.walk(fn)
+        ):
+            return []
     open_, _, _ = _py_lookups(
         repo,
         rel,
@@ -2765,7 +2945,7 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
         0,
         body_id_vars=body_id_vars,
         body_vars=body_vars,
-        model_params=model_params,
+        model_params=frozenset(model_params),
     )
     who = ", ".join(sorted(ids)) if ids else "a request id"
     source = FlowStep(
@@ -3105,8 +3285,9 @@ def _dedup_lookups(lookups: list[_Lookup]) -> list[_Lookup]:
 
 
 def _always_in_branch(node, expr, parents: dict, related: set) -> bool:
-    """Like `_always`, but only treats an enclosing `if` as always-executed if its test
-    checks an ownership filter (not a user preference flag like `user.prefers_mine_only`)."""
+    """Like `_always`, but rejects any enclosing `if`, `except`, `match` case, or loop
+    so conditional refinements (`if user.prefers_mine_only: stmt = stmt.where(...)`)
+    never count as unconditional."""
     for b in ast.walk(expr):
         if isinstance(b, ast.BoolOp) and isinstance(b.op, ast.And):
             if not all(_uses(v, related) for v in b.values):
@@ -3118,6 +3299,8 @@ def _always_in_branch(node, expr, parents: dict, related: set) -> bool:
         if isinstance(up, ast.While) and child is not up.test:
             return False
         if isinstance(up, ast.If) and child is not up.test:
+            return False
+        if isinstance(up, ast.ExceptHandler | ast.match_case):
             return False
         child, up = up, parents.get(id(up))
     return True
@@ -3207,7 +3390,14 @@ def _py_collection_lookups(
             depth < MAX_HELPER_DEPTH
             and outer not in COLLECTION_TERMINALS | SINGLE_OR_MUTATION_CALLS | {"execute", "exec"}
         ):
-            found = _py_method_candidates(repo, rel, expr, fn, list(repo.iter_funcs(outer)))
+            locators = _py_method_candidate_locators(
+                repo, rel, expr, fn, list(repo.funcs.get(outer, ()))
+            )
+            found = [
+                (f_rel, f)
+                for f_rel, f_lineno, def_name in locators
+                if (f := repo.trees.node(f_rel, f_lineno, def_name, False)) is not None
+            ]
             if found:
                 got: list[_Lookup] = []
                 for f_rel, f in found:
@@ -3847,7 +4037,12 @@ def _is_body_container(expr) -> bool:
     )
 
 
-def _is_body_id_read(expr, body_vars: set[str], model_params: set[str]) -> bool:
+def _is_body_id_read(
+    expr,
+    body_vars: set[str],
+    model_params: set[str],
+    checked_ids: set[str] | frozenset = frozenset(),
+) -> bool:
     if isinstance(expr, ast.Subscript):
         holder, key = expr.value, expr.slice
     elif (
@@ -3862,6 +4057,7 @@ def _is_body_id_read(expr, body_vars: set[str], model_params: set[str]) -> bool:
             isinstance(expr, ast.Attribute)
             and isinstance(expr.value, ast.Name)
             and expr.value.id in model_params
+            and f"{expr.value.id}.{expr.attr}" not in checked_ids
             and bool(BODY_ID_KEY.search(expr.attr))
         )
     if _is_body_container(holder) or (isinstance(holder, ast.Name) and holder.id in body_vars):
@@ -3937,38 +4133,59 @@ def _py_body_ids(
     return ids, body_id_vars, body_vars, has_inline_id
 
 
+def _chain_filter_nodes(node: ast.AST) -> list[ast.AST]:
+    """Return AST nodes inside filter/lookup calls of a query chain, excluding write
+    payload arguments of `.values(...)` / `.update(...)`."""
+    nodes: list[ast.AST] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Call):
+        mname = _py_name(cur.func)
+        if mname not in ("values", "update") or (
+            mname == "update" and not isinstance(cur.func, ast.Attribute)
+        ):
+            nodes.extend(cur.args)
+            nodes.extend(kw.value for kw in cur.keywords)
+        cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+    return nodes
+
+
 def _uses_body_id_or_principal(
-    node, ids: set[str], principals: set[str], body_vars: set[str], model_params: set[str]
+    node,
+    ids: set[str],
+    principals: set[str],
+    body_vars: set[str],
+    model_params: set[str],
+    checked_ids: set[str] | frozenset = frozenset(),
 ) -> tuple[bool, bool]:
     """`(uses_id, uses_principal)` for a query call, treating caller-is-fallback
-    expressions (`or`, `if/else`, `.get(k, default)`) as untrusted IDs."""
+    expressions (`or`, `if/else`, `.get(k, default)`) as untrusted IDs and ignoring
+    audit-column write payloads in `.values(...)` / `.update(...)` for principal checks."""
     skip_fallback: set[int] = set()
     inline_id = False
-    principal_nodes = []
     for n in ast.walk(node):
         if (
             isinstance(n, ast.BoolOp)
             and isinstance(n.op, ast.Or)
-            and any(_is_body_id_read(v, body_vars, model_params) for v in n.values)
+            and any(_is_body_id_read(v, body_vars, model_params, checked_ids) for v in n.values)
         ):
             inline_id = True
             for v in n.values:
-                if not _is_body_id_read(v, body_vars, model_params):
+                if not _is_body_id_read(v, body_vars, model_params, checked_ids):
                     skip_fallback.update(id(sub) for sub in ast.walk(v))
         elif isinstance(n, ast.IfExp) and (
-            _is_body_id_read(n.body, body_vars, model_params)
-            or _is_body_id_read(n.orelse, body_vars, model_params)
+            _is_body_id_read(n.body, body_vars, model_params, checked_ids)
+            or _is_body_id_read(n.orelse, body_vars, model_params, checked_ids)
         ):
             inline_id = True
             for branch in (n.body, n.orelse):
-                if not _is_body_id_read(branch, body_vars, model_params):
+                if not _is_body_id_read(branch, body_vars, model_params, checked_ids):
                     skip_fallback.update(id(sub) for sub in ast.walk(branch))
         elif (
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "get"
             and n.args
-            and _is_body_id_read(n, body_vars, model_params)
+            and _is_body_id_read(n, body_vars, model_params, checked_ids)
         ):
             inline_id = True
             if len(n.args) >= 2:
@@ -3976,13 +4193,59 @@ def _uses_body_id_or_principal(
             for kw in n.keywords:
                 if kw.arg == "default":
                     skip_fallback.update(id(sub) for sub in ast.walk(kw.value))
-        elif _is_body_id_read(n, body_vars, model_params):
+        elif _is_body_id_read(n, body_vars, model_params, checked_ids):
             inline_id = True
-        if _is_principal_node(n, principals):
-            principal_nodes.append(n)
+    filter_nodes = _chain_filter_nodes(node)
+    principal_nodes = [
+        sub
+        for fnode in filter_nodes
+        for sub in ast.walk(fnode)
+        if _is_principal_node(sub, principals)
+    ]
     uses_id = inline_id or _uses(node, ids)
     uses_principal = any(id(n) not in skip_fallback for n in principal_nodes)
     return uses_id, uses_principal
+
+
+def _unwrap_await(expr):
+    while isinstance(expr, ast.Await):
+        expr = expr.value
+    return expr
+
+
+def _assign_target_value(stmt):
+    """Return `(target, value)` for a single-target Assign or AnnAssign with value, else `(None, None)`."""
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        return stmt.targets[0], stmt.value
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        return stmt.target, stmt.value
+    return None, None
+
+
+IDOR_CHAIN_TAILS = frozenset(
+    [
+        "delete",
+        "update",
+        "values",
+        "returning",
+        "limit",
+        "offset",
+        "with_for_update",
+        "options",
+        "order_by",
+    ]
+)
+IDOR_FILTER_HEADS = frozenset(
+    [
+        "filter",
+        "filter_by",
+        "where",
+        "get",
+        "get_or_404",
+        "get_object_or_404",
+        "select",
+    ]
+)
 
 
 def _py_lookups(
@@ -3996,6 +4259,7 @@ def _py_lookups(
     body_id_vars: frozenset | set = frozenset(),
     body_vars: frozenset | set = frozenset(),
     model_params: frozenset | set = frozenset(),
+    visiting: frozenset[tuple[str, int]] = frozenset(),
 ):
     """(open, returned, shape): the unscoped lookups keyed by `ids` in fn and in the
     repo functions it passes them to (by name, a few calls deep), those of them fn
@@ -4004,6 +4268,10 @@ def _py_lookups(
     principal value is in its query, or a principal value is compared with the record
     in a test that ends the request, directly or through a flag set from such a
     comparison (`allowed = note.owner_id == user.id`), also one a callee returns."""
+    fn_key = (rel, fn.lineno)
+    if fn_key in visiting:
+        return [], [], {}
+    visiting = visiting | {fn_key}
     ids, principals = set(ids), set(principals)
     records: dict[str, list[_Lookup]] = {}  # variable -> the lookups it holds
     checks: dict[str, list[_Lookup]] = {}  # flag variable -> the lookups it checks
@@ -4014,28 +4282,34 @@ def _py_lookups(
     body_vars_set = set(body_vars)
     model_params_set = set(model_params)
     for stmt in statements:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target = stmt.targets[0]
-            if isinstance(target, ast.Name):
-                if isinstance(stmt.value, ast.Compare | ast.BoolOp | ast.UnaryOp):
-                    continue  # a flag, not a value of the caller
-                if target.id in body_id_vars and _is_body_id_or_fallback(
-                    stmt.value, body_vars_set, model_params_set
-                ):
-                    continue  # caller-is-fallback id stays an untrusted id
-                if _uses(stmt.value, principals):
-                    principals.add(target.id)
-                elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
-                    ids.add(target.id)
-            elif isinstance(target, ast.Tuple) and _uses(stmt.value, principals):
-                # `check, rw = _get_check_for_user(request, code)`
-                principals |= {e.id for e in target.elts if isinstance(e, ast.Name)}
+        target, raw_val = _assign_target_value(stmt)
+        if target is None or raw_val is None:
+            continue
+        val = _unwrap_await(raw_val)
+        if isinstance(target, ast.Name):
+            if isinstance(val, ast.Compare | ast.BoolOp | ast.UnaryOp):
+                continue  # a flag, not a value of the caller
+            if target.id in body_id_vars and _is_body_id_or_fallback(
+                val, body_vars_set, model_params_set
+            ):
+                continue  # caller-is-fallback id stays an untrusted id
+            if _uses(val, principals):
+                principals.add(target.id)
+            elif _uses(val, ids) and not _py_chain_lookup(repo, val, models):
+                ids.add(target.id)
+        elif isinstance(target, ast.Tuple) and _uses(val, principals):
+            # `check, rw = _get_check_for_user(request, code)`
+            principals |= {e.id for e in target.elts if isinstance(e, ast.Name)}
     # A check of the id itself against the caller that ends the request scopes it
     # (`if current_user().id != id: abort(403)` before the lookup).
+    checked_ids: set[str] = set()
     for node in ast.walk(fn):
         ends = isinstance(node, ast.If) and (_py_ends(node.body) or _py_ends(node.orelse))
         if (ends or isinstance(node, ast.Assert)) and _uses(node.test, principals):
-            ids = {i for i in ids if not _uses(node.test, {i})}
+            removed = {i for i in ids if _uses(node.test, {i})}
+            checked_ids |= removed
+            ids -= removed
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
     # The whole `db.query(M).filter_by(...).first()` chain is one lookup: its outer call.
     calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
     nested = {id(c) for p in calls for c in ast.walk(p) if c is not p and isinstance(c, ast.Call)}
@@ -4043,21 +4317,26 @@ def _py_lookups(
         if _py_chain_lookup(repo, node, models):
             if id(node) not in nested:
                 has_id, has_principal = _uses_body_id_or_principal(
-                    node, ids, principals, body_vars_set, model_params_set
+                    node, ids, principals, body_vars_set, model_params_set, checked_ids
                 )
                 if has_id and not has_principal:
                     open_.append(
                         _Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip())
                     )
         elif depth < MAX_HELPER_DEPTH:
-            inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models, fn)
+            inner = _py_callee_lookups(
+                repo, rel, node, ids, principals, depth, models, fn, model_params, visiting
+            )
             if inner is not None:
                 open_ += inner[0]
-                for parent in ast.walk(fn):
-                    if isinstance(parent, ast.Return) and parent.value is node:
-                        returned += inner[1]
-                    elif isinstance(parent, ast.Assign) and parent.value is node:
-                        target = parent.targets[0]
+                parent = parents.get(id(node))
+                while isinstance(parent, ast.Await):
+                    parent = parents.get(id(parent))
+                if isinstance(parent, ast.Return) and _unwrap_await(parent.value) is node:
+                    returned += inner[1]
+                elif parent is not None:
+                    target, raw_val = _assign_target_value(parent)
+                    if target is not None and _unwrap_await(raw_val) is node:
                         if isinstance(target, ast.Name):
                             records.setdefault(target.id, []).extend(inner[1])
                         elif isinstance(target, ast.Tuple):
@@ -4067,24 +4346,105 @@ def _py_lookups(
                                 if isinstance(elt, ast.Name) and held:
                                     into = records if kind == "record" else checks
                                     into.setdefault(elt.id, []).extend(held)
+    # Track per-variable lookups in statement order so reusing `stmt` does not
+    # retroactively suppress an earlier unscoped query, and propagate through
+    # `row = await session.scalar(stmt)` / `res = await session.execute(stmt)` /
+    # `row = res.scalar_one_or_none()` and `scoped = base.where(...)`.
+    active_stmt: dict[str, list[_Lookup]] = {}
+    exec_vars: set[str] = set()
+    open_by_line = {(o.file, o.line): o for o in open_}
+    for stmt in statements:
+        target, raw_val = _assign_target_value(stmt)
+        if target is None or raw_val is None:
+            if isinstance(stmt, ast.Expr):
+                ev = _unwrap_await(stmt.value)
+                if isinstance(ev, ast.Call) and _py_name(ev.func) in (
+                    "execute",
+                    "exec",
+                    "scalar",
+                    "scalars",
+                ):
+                    for arg in ev.args:
+                        if isinstance(arg, ast.Name) and arg.id in active_stmt:
+                            exec_vars.add(arg.id)
+            continue
+        val = _unwrap_await(raw_val)
+        if isinstance(target, ast.Name):
+            held_here = (
+                [open_by_line[(rel, val.lineno)]]
+                if (rel, val.lineno) in open_by_line and _py_chain_lookup(repo, val, models)
+                else []
+            )
+            if held_here:
+                records.setdefault(target.id, []).extend(held_here)
+                active_stmt[target.id] = list(held_here)
+                continue
+            if isinstance(val, ast.Call):
+                root_expr, attrs = _chain_root_info(val)
+                cname = _py_name(val.func)
+                # Two-line refinement: `stmt = stmt.where(M.owner_id == user.id)` or
+                # `scoped = base.where(M.owner_id == user.id)` before execution.
+                if (
+                    isinstance(root_expr, ast.Name)
+                    and root_expr.id in active_stmt
+                    and root_expr.id not in exec_vars
+                    and any(a in ("where", "filter", "filter_by") for a in attrs)
+                ):
+                    filter_nodes = _chain_filter_nodes(val)
+                    has_filter_principal = any(
+                        _uses(fnode, principals - {root_expr.id, target.id})
+                        for fnode in filter_nodes
+                    )
+                    if has_filter_principal and _always_in_branch(
+                        stmt, val, parents, principals | records.keys() | checks.keys()
+                    ):
+                        scoped_held = active_stmt[root_expr.id]
+                        open_ = [o for o in open_ if o not in scoped_held]
+                        returned = [o for o in returned if o not in scoped_held]
+                        active_stmt.pop(target.id, None)
+                    else:
+                        active_stmt[target.id] = list(active_stmt[root_expr.id])
+                    continue
+                # `row = await session.scalar(stmt)` / `res = await session.execute(stmt)`
+                if cname in ("scalar", "scalars", "execute", "exec"):
+                    propagated: list[_Lookup] = []
+                    for arg in val.args:
+                        if isinstance(arg, ast.Name) and arg.id in active_stmt:
+                            propagated.extend(active_stmt[arg.id])
+                            exec_vars.add(arg.id)
+                    if propagated:
+                        records.setdefault(target.id, []).extend(propagated)
+                        active_stmt[target.id] = propagated
+                        continue
+                # `row = res.scalar_one_or_none()` / `res.first()`
+                if (
+                    isinstance(root_expr, ast.Name)
+                    and root_expr.id in active_stmt
+                    and cname
+                    in ("scalar_one", "scalar_one_or_none", "one", "one_or_none", "first", "all")
+                ):
+                    propagated = list(active_stmt[root_expr.id])
+                    records.setdefault(target.id, []).extend(propagated)
+                    active_stmt[target.id] = propagated
+                    continue
+        if isinstance(stmt, ast.Return):
+            continue
     for parent in ast.walk(fn):
-        if isinstance(parent, ast.Assign) and isinstance(parent.targets[0], ast.Name):
-            held = [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
-            if held and _py_chain_lookup(repo, parent.value, models):
-                records.setdefault(parent.targets[0].id, []).extend(held)
         if isinstance(parent, ast.Return) and parent.value is not None:
-            names = {n.id for n in ast.walk(parent.value) if isinstance(n, ast.Name)}
-            returned += [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
+            rval = _unwrap_await(parent.value)
+            names = {n.id for n in ast.walk(rval) if isinstance(n, ast.Name)}
+            returned += [o for o in open_ if (o.file, o.line) == (rel, rval.lineno)]
             returned += [o for v in names & records.keys() for o in records[v]]
-    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
     # A flag set from a comparison of a record with the caller checks that record.
     for node in ast.walk(fn):
-        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        target, raw_val = _assign_target_value(node)
+        if isinstance(target, ast.Name) and raw_val is not None:
+            val = _unwrap_await(raw_val)
             related = principals | records.keys() | checks.keys()
-            if _always(node, node.value, parents, related):
+            if _always(node, val, parents, related):
                 for var, held in records.items():
-                    if _uses(node.value, {var}) and _uses(node.value, principals - {var}):
-                        checks.setdefault(node.targets[0].id, []).extend(held)
+                    if _uses(val, {var}) and _uses(val, principals - {var}):
+                        checks.setdefault(target.id, []).extend(held)
     # A check on the record and the caller that can end the request scopes the record:
     # an if with either branch ending it, an assert, or a check call given both
     # (`ensure_owner(note, user)`, `authorize(user, note)`).
@@ -4170,18 +4530,27 @@ def _py_callee_lookups(
     depth: int,
     models: frozenset,
     caller=None,
+    model_params: set | frozenset = frozenset(),
+    visiting: frozenset[tuple[str, int]] = frozenset(),
 ):
-    """The lookups of a repo function called with a request id, by name: (open,
-    returned, shape) as _py_lookups gives them, or None when the call passes no id or
-    names no repo function. The arguments are matched to its parameters by position and
-    keyword; a parameter given a model class is that model inside (a generic
-    `_by_id(Memo, memo_id)` helper). A method call is followed only into the methods of
-    its receiver's class (_py_method_candidates)."""
-    if not _uses(call, ids):
+    """The lookups of a repo function called with a request id (or body-model param),
+    by name: (open, returned, shape) as _py_lookups gives them, or None when the call
+    passes no id/body-model or names no repo function. The arguments are matched to its
+    parameters by position and keyword; a parameter given a model class is that model
+    inside (a generic `_by_id(Memo, memo_id)` helper). A method call is followed only
+    into the methods of its receiver's class (_py_method_candidates)."""
+    if not _uses(call, ids | set(model_params)):
         return None
-    found = _py_method_candidates(
-        repo, rel, call, caller, list(repo.iter_funcs(_py_name(call.func)))
+    locators = _py_method_candidate_locators(
+        repo, rel, call, caller, list(repo.funcs.get(_py_name(call.func), ()))
     )
+    if not locators:
+        return None
+    found = []
+    for f_rel, f_lineno, def_name in locators:
+        f = repo.trees.node(f_rel, f_lineno, def_name, False)
+        if f is not None:
+            found.append((f_rel, f))
     if not found:
         return None
     open_, returned, shape = [], [], {}
@@ -4196,7 +4565,30 @@ def _py_callee_lookups(
         f_models = frozenset(
             p for p, a in bound.items() if isinstance(a, ast.Name) and a.id in repo.models | models
         )
-        got = _py_lookups(repo, f_rel, f, f_ids, f_principals, depth + 1, f_models)
+        f_model_params = frozenset(
+            p for p, a in bound.items() if isinstance(a, ast.Name) and a.id in model_params
+        )
+        f_body_ids, f_body_id_vars, f_body_vars, f_has_inline = (
+            _py_body_ids(f, set(f_model_params), f_principals)
+            if f_model_params
+            else (set(), set(), set(), False)
+        )
+        f_ids |= f_body_ids
+        if not (f_ids or f_has_inline or f_model_params):
+            continue
+        got = _py_lookups(
+            repo,
+            f_rel,
+            f,
+            f_ids,
+            f_principals,
+            depth + 1,
+            f_models,
+            body_id_vars=f_body_id_vars,
+            body_vars=f_body_vars,
+            model_params=f_model_params,
+            visiting=visiting,
+        )
         if f_models:
             # The call that names the model picks the record: report the lookup there,
             # so each caller of a generic helper is its own finding.
@@ -4213,6 +4605,153 @@ def _py_callee_lookups(
     return open_, returned, shape
 
 
+def _classes_from_binding(
+    repo: _PyRepo, node: ast.AST, param_classes: dict[str, set[str]] | None = None
+) -> set[str]:
+    """Resolve repo class names from an Assign or AnnAssign (including value-less
+    `x: Cls` and `self.x = param` where `param` is annotated)."""
+    found: set[str] = set()
+    raw_val = None
+    if isinstance(node, ast.AnnAssign):
+        c = _py_classes_for(repo, node.annotation)
+        if c:
+            found |= c
+        raw_val = node.value
+    elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+        raw_val = node.value
+    if raw_val is not None:
+        val = _unwrap_await(raw_val)
+        if isinstance(val, ast.Call) and _py_name(val.func) in repo.class_defs:
+            found.add(_py_name(val.func))
+        elif isinstance(val, ast.Name) and param_classes and val.id in param_classes:
+            found |= param_classes[val.id]
+    return found
+
+
+def _py_self_attr_classes(repo: _PyRepo, owner_cls: str, attr: str) -> set[str] | None:
+    """Resolve `self.<attr>`'s repo class(es) from annotations, constructor params, or
+    `self.<attr> = Cls(...)` on `owner_cls` or its base classes (cached on `_PyRepo`)."""
+    cache_key = (owner_cls, attr)
+    if cache_key in repo.self_attr_cache:
+        return repo.self_attr_cache[cache_key]
+    found: set[str] = set()
+    for cname in sorted(_py_with_bases(repo, {owner_cls})):
+        for _, cls in repo.iter_classes(cname):
+            for item in cls.body:
+                if (
+                    isinstance(item, ast.AnnAssign)
+                    and isinstance(item.target, ast.Name)
+                    and item.target.id == attr
+                ):
+                    found |= _classes_from_binding(repo, item)
+                elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    pclasses = {
+                        arg.arg: c
+                        for arg, _ in _py_params(item)
+                        if arg.annotation is not None
+                        and (c := _py_classes_for(repo, arg.annotation))
+                    }
+                    for node in _py_own_nodes(item):
+                        target = (
+                            node.target
+                            if isinstance(node, ast.AnnAssign)
+                            else node.targets[0]
+                            if isinstance(node, ast.Assign) and len(node.targets) == 1
+                            else None
+                        )
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                            and target.attr == attr
+                        ):
+                            found |= _classes_from_binding(repo, node, pclasses)
+    result = found or None
+    repo.self_attr_cache[cache_key] = result
+    return result
+
+
+def _py_method_candidate_locators(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
+    """Filter candidate `(rel, lineno, def_name)` locators before parsing any file."""
+    methods = [(r, ln, dn) for r, ln, dn in found if (r, ln) in repo.method_class]
+    plain = [(r, ln, dn) for r, ln, dn in found if (r, ln) not in repo.method_class]
+    if isinstance(call.func, ast.Name):
+        own = [(r, ln, dn) for r, ln, dn in plain if r == rel]
+        if own:
+            return own
+        target = repo.imports.get(rel, {}).get(call.func.id)
+        if target is None:
+            return plain
+        # imported: only from that module, so none for a library's function
+        module = target.rsplit(".", 1)[0]
+        return [(r, ln, dn) for r, ln, dn in plain if _same_module(repo.modules.get(r, ""), module)]
+    receiver = call.func.value
+    # A function outside a class runs from an attribute call only on a module the
+    # caller imports (`repo.fetch(db, i)`), and only from that module: `ledger.get(i)`
+    # on an object is never the module-level `get`.
+    dotted = _dotted(receiver)
+    root = repo.imports.get(rel, {}).get(dotted[0]) if dotted else None
+    module = ".".join([root, *dotted[1:]]) if root is not None else ""
+    plain = [(r, ln, dn) for r, ln, dn in plain if _same_module(repo.modules.get(r, ""), module)]
+    if not methods:
+        return plain
+    allowed = None
+    if isinstance(receiver, ast.Call) and _py_name(receiver.func) in repo.class_defs:
+        allowed = {_py_name(receiver.func)}
+    elif (
+        isinstance(receiver, ast.Name)
+        and receiver.id in ("self", "cls")
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = {repo.method_class[(rel, caller.lineno)]}
+    elif (
+        isinstance(receiver, ast.Attribute)
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id == "self"
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = _py_self_attr_classes(
+            repo, repo.method_class[(rel, caller.lineno)], receiver.attr
+        )
+    elif isinstance(receiver, ast.Name) and caller is not None:
+        for arg, _ in _py_params(caller):
+            if arg.arg == receiver.id and arg.annotation is not None:
+                allowed = _py_classes_for(repo, arg.annotation)
+        # `shelf = Shelf(conn)` or `shelf: Shelf` in the caller, then `shelf.get(i)`
+        for n in _py_own_nodes(caller):
+            target = (
+                n.target
+                if isinstance(n, ast.AnnAssign)
+                else n.targets[0]
+                if isinstance(n, ast.Assign) and len(n.targets) == 1
+                else None
+            )
+            if isinstance(target, ast.Name) and target.id == receiver.id:
+                c = _classes_from_binding(repo, n)
+                if c:
+                    allowed = (allowed or set()) | c
+    if allowed is not None:
+        if len(allowed) == 1:
+            root_cls = next(iter(allowed))
+            for cname in _py_base_chain(repo, root_cls):
+                hits = [
+                    (r, ln, dn) for r, ln, dn in methods if repo.method_class.get((r, ln)) == cname
+                ]
+                if hits:
+                    return plain + hits
+        allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
+    if allowed is None:
+        owners = {
+            repo.method_class[(r, ln)] for r, ln, _ in methods if (r, ln) in repo.method_class
+        }
+        return plain + (methods if len(owners) == 1 else [])
+    return plain + [
+        (r, ln, dn) for r, ln, dn in methods if repo.method_class.get((r, ln)) in allowed
+    ]
+
+
 def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
     """The functions a call by this name may run, narrowed so one file's helper or one
     class's method does not stand for every other by the same name (`store.get(id)`
@@ -4220,9 +4759,10 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
 
     A bare-name call (`_found(...)`) runs the function of that name in the caller's
     file; else, when the name is imported, the one in that module (none for a library);
-    else any. A method runs only in the receiver's class: one the caller annotates
-    (`vault: Vault`, or an Annotated alias of it) or builds (`Shelf(conn).get(i)`, or
-    `shelf = Shelf(conn)` first), with the classes it inherits from; for a
+    else any. A method runs only in the receiver's class: `self`/`cls` on the enclosing
+    class, `self.<attr>` assigned or annotated with a repo class, one the caller
+    annotates (`vault: Vault`, or an Annotated alias of it) or builds (`Shelf(conn).get(i)`,
+    or `shelf = Shelf(conn)` first), with the classes it inherits from; for a
     typing.Protocol, in any class defining all its methods. With none of these, only
     when one class alone defines a method by that name."""
     methods = [(r, f) for r, f in found if (r, f.lineno) in repo.method_class]
@@ -4250,20 +4790,49 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
     allowed = None
     if isinstance(receiver, ast.Call) and _py_name(receiver.func) in repo.class_defs:
         allowed = {_py_name(receiver.func)}
+    elif (
+        isinstance(receiver, ast.Name)
+        and receiver.id in ("self", "cls")
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = {repo.method_class[(rel, caller.lineno)]}
+    elif (
+        isinstance(receiver, ast.Attribute)
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id == "self"
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = _py_self_attr_classes(
+            repo, repo.method_class[(rel, caller.lineno)], receiver.attr
+        )
     elif isinstance(receiver, ast.Name) and caller is not None:
         for arg, _ in _py_params(caller):
             if arg.arg == receiver.id and arg.annotation is not None:
                 allowed = _py_classes_for(repo, arg.annotation)
-        # `shelf = Shelf(conn)` in the caller, then `shelf.get(i)`
-        for n in ast.walk(caller):
-            if (
-                isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == receiver.id for t in n.targets)
-                and isinstance(n.value, ast.Call)
-                and _py_name(n.value.func) in repo.class_defs
-            ):
-                allowed = (allowed or set()) | {_py_name(n.value.func)}
+        # `shelf = Shelf(conn)` or `shelf: Shelf` in the caller, then `shelf.get(i)`
+        for n in _py_own_nodes(caller):
+            target = (
+                n.target
+                if isinstance(n, ast.AnnAssign)
+                else n.targets[0]
+                if isinstance(n, ast.Assign) and len(n.targets) == 1
+                else None
+            )
+            if isinstance(target, ast.Name) and target.id == receiver.id:
+                c = _classes_from_binding(repo, n)
+                if c:
+                    allowed = (allowed or set()) | c
     if allowed is not None:
+        # Walk bases in declared BFS order and prefer the most-derived override when
+        # a single concrete receiver class is known.
+        if len(allowed) == 1:
+            root_cls = next(iter(allowed))
+            for cname in _py_base_chain(repo, root_cls):
+                hits = [(r, f) for r, f in methods if repo.method_class.get((r, f.lineno)) == cname]
+                if hits:
+                    return plain + hits
         allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
     if allowed is None:
         owners = {
@@ -4314,25 +4883,86 @@ def _same_module(module: str, imported: str) -> bool:
     return module == imported or module.endswith("." + imported) or imported.endswith("." + module)
 
 
+def _py_base_chain(repo: _PyRepo, start: str) -> list[str]:
+    """Return `start` and its repo base classes in BFS declaration order."""
+    order: list[str] = []
+    seen: set[str] = {start}
+    queue: list[str] = [start]
+    while queue:
+        cur = queue.pop(0)
+        order.append(cur)
+        for _, _, bases in repo.class_defs.get(cur, []):
+            for base in bases:
+                if base in repo.class_defs and base not in seen:
+                    seen.add(base)
+                    queue.append(base)
+    return order
+
+
 def _py_with_bases(repo: _PyRepo, names: set) -> set:
     """These repo classes and every repo class they inherit from, by name."""
-    out, todo = set(names), list(names)
-    while todo:
-        for _, _, bases in repo.class_defs.get(todo.pop(), []):
-            for base in bases:
-                if base in repo.class_defs and base not in out:
-                    out.add(base)
-                    todo.append(base)
+    out: set[str] = set()
+    for name in names:
+        out.update(_py_base_chain(repo, name))
     return out
 
 
 def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bool:
-    """Whether a call is an ORM read on an owned repo model: a LOOKUPS call whose chain
-    names one (`db.get(Note, i)`, `Note.query.get(i)`, `select(Note).where(...)`), or a
-    parameter that holds one (`models`)."""
-    if not (isinstance(node, ast.Call) and _py_name(node.func) in LOOKUPS):
+    """Whether a call is an ORM read or mutation on an owned repo model: a LOOKUPS call
+    or a mutation/modifier chain (`update(M).where(...).values(...)`,
+    `M.objects.filter(...).delete()`, `get_object_or_404(M, ...).delete()`,
+    `db.get(M, id).delete()`, `select(M).where(...).limit(1)`) whose receiver chain has
+    a filter/lookup head and names an owned model (or a parameter in `models`), or raw
+    SQL SELECT on an owned table."""
+    if not isinstance(node, ast.Call):
         return False
-    if any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node)):
+    outer = _py_name(node.func)
+    owned = repo.models | models
+    if outer not in LOOKUPS:
+        if outer not in IDOR_CHAIN_TAILS:
+            return False
+        root, attrs = _chain_root_info(node)
+        root_call = _py_name(root.func) if isinstance(root, ast.Call) else ""
+        has_head = root_call in IDOR_FILTER_HEADS or any(a in IDOR_FILTER_HEADS for a in attrs)
+        if not has_head:
+            return False
+        # Verify an owned model sits at the root (`M.objects...`) or in a query head
+        # (`select(M)`, `update(M)`, `delete(M)`, `db.query(M)`, `get_object_or_404(M, ...)`,
+        # `get_or_404(M, ...)`, `db.get(M, id)`), never inside arbitrary dict/cache args.
+        if isinstance(root, ast.Name) and root.id in owned:
+            return True
+        if isinstance(root, ast.Call):
+            if root_call in (
+                "select",
+                "update",
+                "delete",
+                "query",
+                "get_object_or_404",
+                "get_or_404",
+            ):
+                return any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(root))
+            if root_call == "get" and root.args and isinstance(root.args[0], ast.Name):
+                return root.args[0].id in owned
+        cur: ast.AST | None = node
+        while isinstance(cur, ast.Call):
+            cname = _py_name(cur.func)
+            if cur is not node:
+                if cname in (
+                    "select",
+                    "update",
+                    "delete",
+                    "query",
+                    "get_object_or_404",
+                    "get_or_404",
+                ):
+                    if any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(cur)):
+                        return True
+                elif cname == "get" and cur.args and isinstance(cur.args[0], ast.Name):
+                    if cur.args[0].id in owned:
+                        return True
+            cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+        return False
+    if any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(node)):
         return True
     # Raw SQL: `conn.execute("SELECT ... FROM invoices ...", (i,))`, or the fetch on it,
     # on a table that names an owner column (_sql_owned_tables). SQL held in a variable
@@ -4499,14 +5129,52 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
             continue
         seen.add(name)
         # When several functions share the name, a gate in any of them counts.
-        for f_rel, f in [d for n in names for d in repo.iter_funcs(n)]:
-            if _py_calls_gate(repo, f_rel, f, 0, set()):
+        for f_rel, f_lineno, def_name in [loc for n in names for loc in repo.funcs.get(n, ())]:
+            if _py_calls_gate_loc(repo, f_rel, f_lineno, 0, set()):
                 return True, None
+            f = repo.trees.node(f_rel, f_lineno, def_name, False)
+            if f is None:
+                continue
             gated, inner = _py_follow(repo, _py_param_deps(repo, f_rel, f), depth + 1, seen)
             if gated:
                 return True, None
             login = login or inner
     return False, login
+
+
+def _py_calls_gate_loc(
+    repo: _PyRepo,
+    rel: str,
+    lineno: int,
+    depth: int,
+    seen: set,
+    roles_only: bool = False,
+) -> bool:
+    """Walk precomputed gate summaries and callee names without re-parsing files."""
+    key = (rel, lineno)
+    if depth == 0 and not seen:
+        cache_key = (rel, lineno, roles_only)
+        cached = repo.calls_gate_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        res = _py_calls_gate_loc(repo, rel, lineno, 0, {"\0root"}, roles_only)
+        repo.calls_gate_cache[cache_key] = res
+        return res
+    gate_pair = repo.func_gate.get(key)
+    if gate_pair is None:
+        return False
+    if gate_pair[1 if roles_only else 0]:
+        return True
+    if depth >= MAX_HELPER_DEPTH:
+        return False
+    for cname in repo.func_callees.get(key, ()):
+        if cname in seen:
+            continue
+        seen.add(cname)
+        for f_rel, f_lineno, _ in repo.funcs.get(cname, ()):
+            if _py_calls_gate_loc(repo, f_rel, f_lineno, depth + 1, seen, roles_only):
+                return True
+    return False
 
 
 def _py_calls_gate(
@@ -4516,6 +5184,8 @@ def _py_calls_gate(
     calls deep: litellm's user_api_key_auth checks the route against the caller's role
     in a helper. When several functions share a name, a gate in any of them counts.
     With roles_only, a check of ownership or object access is not a gate."""
+    if (rel, fn.lineno) in repo.func_gate:
+        return _py_calls_gate_loc(repo, rel, fn.lineno, depth, seen, roles_only)
     if _py_has_gate(repo, rel, fn, roles_only):
         return True
     if depth >= MAX_HELPER_DEPTH:
@@ -4717,3 +5387,325 @@ def _py_str(node) -> str:
 
 def _py_kwarg_str(call, *names: str) -> str:
     return next((_py_str(k.value) for k in call.keywords if k.arg in names), "")
+
+
+TS_AUTHN_RULE = "ts-route-without-login"
+TS_PRIV_RULE = "ts-privileged-route-login-only"
+TS_UNSET_RULE = "ts-auth-skipped-when-secret-unset"
+TS_MCP_HTTP_RULE = "ts-mcp-http-without-auth"
+TS_AUTH_WORD = re.compile(
+    r"(?i)auth|jwt|login|api_?key|credential|password|secret|signature"
+    r"|permission|role|admin|verify|guard|protect|principal|identity"
+    r"|current_?user|bearer|check_?access|has_?access|can_?access|token(?!count)"
+)
+TS_MCP_PATH = re.compile(r"(?i)/(?:mcp|sse|messages?)(?:/|$)")
+
+
+def _ts_join_prefix(prefix: str, path: str) -> str:
+    p = (prefix or "").rstrip("/")
+    s = path if path.startswith("/") else f"/{path}"
+    if not p or p == "/":
+        return s
+    return f"{p}{s}"
+
+
+def _ts_prefix_matches(prefix: str | None, path: str) -> bool:
+    if prefix is None or prefix in ("", "/", "*"):
+        return True
+    norm = prefix.rstrip("/")
+    if norm.endswith("/*"):
+        base = norm[:-2]
+        return path == base or path.startswith(f"{base}/")
+    return path == norm or path.startswith(f"{norm}/")
+
+
+def scan_ts(root: Path, deadline: float | None = None) -> list[Finding]:
+    """Syntax-based JS/TS authorization checks for Express, Hono, Fastify, and
+    MCP HTTP servers (TS_AUTHN_RULE, TS_PRIV_RULE, TS_UNSET_RULE, TS_MCP_HTTP_RULE)."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    root = Path(root).resolve()
+    files = [f for f in opengrep.sources(root, {"typescript", "javascript"}) if not unshipped(f)]
+    if not files:
+        return []
+    try:
+        facts_map = resolve_ts.authz_facts(root, files)
+    except resolve_ts.ResolverError:
+        return []
+
+    by_file_name: dict[tuple[str, str], list[dict]] = {}
+    for rel, facts in sorted(facts_map.items()):
+        if not facts:
+            continue
+        for fn in facts.get("funcs", ()):
+            by_file_name.setdefault((rel, fn["name"]), []).append(fn)
+
+    def _mw_mentions_auth(cur_rel: str, name: str) -> bool:
+        if TS_AUTH_WORD.search(name):
+            return True
+        return any(fn.get("mentions_auth") for fn in by_file_name.get((cur_rel, name), ()))
+
+    def _mw_is_login(name: str) -> bool:
+        return bool(PY_LOGIN.search(name) or PRIV_CALL.search(name))
+
+    def _mw_is_priv(cur_rel: str, name: str) -> bool:
+        if PRIV_CALL.search(name):
+            return True
+        return any(fn.get("has_priv_gate") for fn in by_file_name.get((cur_rel, name), ()))
+
+    findings: list[Finding] = []
+    for rel, facts in sorted(facts_map.items()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if not facts:
+            continue
+        uses = sorted(facts.get("uses", ()), key=lambda u: u["line"])
+        routes = facts.get("routes", ())
+
+        # Map child router -> [use entries]
+        mounts: dict[str, list[dict]] = {}
+        global_auth_apps: set[str] = set()
+        for u in uses:
+            if u.get("mounted"):
+                mounts.setdefault(u["mounted"], []).append(u)
+            if (u.get("prefix") is None or u.get("prefix") in ("", "/", "*")) and not u.get(
+                "mounted"
+            ):
+                if u.get("has_auth_inline") or any(
+                    _mw_mentions_auth(rel, m) for m in u.get("mw_names", ())
+                ):
+                    global_auth_apps.add(u["target"])
+
+        def _resolve_root(
+            rname: str,
+            route_line: int,
+            route_path: str,
+            _uses=uses,
+            _mounts=mounts,
+            _seen: frozenset[str] = frozenset(),
+        ) -> list[tuple[str, str, list[str], bool, bool]]:
+            if rname in _seen:
+                return []
+            seen = _seen | {rname}
+            local_mw: list[str] = []
+            local_auth = False
+            local_priv = False
+            for u in _uses:
+                if u["target"] != rname or u.get("mounted") or u["line"] >= route_line:
+                    continue
+                if _ts_prefix_matches(u.get("prefix"), route_path):
+                    local_mw.extend(u.get("mw_names", ()))
+                    if u.get("has_auth_inline"):
+                        local_auth = True
+                    if u.get("has_priv_inline"):
+                        local_priv = True
+            parent_mounts = _mounts.get(rname, ())
+            if not parent_mounts:
+                return [(rname, route_path, local_mw, local_auth, local_priv)]
+            out: list[tuple[str, str, list[str], bool, bool]] = []
+            for m in parent_mounts:
+                full_path = _ts_join_prefix(m.get("prefix") or "", route_path)
+                p_mw = [*m.get("mw_names", ()), *local_mw]
+                p_auth = local_auth or bool(m.get("has_auth_inline"))
+                p_priv = local_priv or bool(m.get("has_priv_inline"))
+                for root_app, rpath, r_mw, r_auth, r_priv in _resolve_root(
+                    m["target"], m["line"], full_path, _seen=seen
+                ):
+                    out.append(
+                        (
+                            root_app,
+                            rpath,
+                            [*r_mw, *p_mw],
+                            r_auth or p_auth,
+                            r_priv or p_priv,
+                        )
+                    )
+            return out
+
+        by_app: dict[str, list[tuple[str, dict, str, list[str], bool, bool]]] = {}
+        app_route_auth: dict[str, list[tuple[str, bool, bool]]] = {}
+        for rt in routes:
+            for root_app, full_path, inherited_mw, inh_auth, inh_priv in _resolve_root(
+                rt["target"], rt["line"], rt["path"]
+            ):
+                chain_mw = [*inherited_mw, *rt.get("mw_names", ())]
+                by_app.setdefault(root_app, []).append(
+                    (rt["method"], rt, full_path, chain_mw, inh_auth, inh_priv)
+                )
+
+        for app_name, app_routes in sorted(by_app.items()):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            login_count = 0
+            open_routes: list[tuple[str, dict, str]] = []
+            for method, rt, full_path, chain_mw, inh_auth, inh_priv in app_routes:
+                h_name = rt.get("handler_name")
+                h_funcs = by_file_name.get((rel, h_name), ()) if h_name else ()
+                h_mentions_auth = bool(rt.get("handler_mentions_auth")) or any(
+                    fn.get("mentions_auth") for fn in h_funcs
+                )
+                h_priv_gate = (
+                    inh_priv
+                    or bool(rt.get("handler_has_priv_gate"))
+                    or any(fn.get("has_priv_gate") for fn in h_funcs)
+                    or any(_mw_is_priv(rel, m) for m in chain_mw)
+                )
+                h_reads_input = bool(rt.get("handler_reads_input")) or (
+                    bool(h_name) and any(fn.get("reads_input") for fn in h_funcs)
+                )
+                has_login = any(_mw_is_login(m) for m in chain_mw)
+                has_any_auth = (
+                    inh_auth
+                    or h_mentions_auth
+                    or has_login
+                    or any(_mw_mentions_auth(rel, m) for m in chain_mw)
+                )
+                segments = [
+                    s.lstrip("_").lower() for s in full_path.split("/") if s and s[0] not in ":*{"
+                ]
+                is_public = (
+                    method in ("OPTIONS", "HEAD")
+                    or not segments
+                    or any(PUBLIC_SEGMENT.match(s) for s in segments)
+                )
+                app_route_auth.setdefault(app_name, []).append((full_path, has_any_auth, is_public))
+                is_admin = any(s.startswith(("admin", "internal")) for s in segments) or bool(
+                    MARK_COMMENT.search(rt.get("comment") or "")
+                )
+                if is_admin and has_login and not h_priv_gate and h_reads_input:
+                    findings.append(
+                        Finding(
+                            rule=TS_PRIV_RULE,
+                            cwe="CWE-862",
+                            base_severity=Severity.medium,
+                            evidence_tier=EvidenceTier.pattern_only,
+                            source_kind=SourceKind.http_input,
+                            flow=[
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["line"],
+                                    snippet=rt["snippet"],
+                                    kind=StepKind.source,
+                                    note=f"{method} {full_path} has login middleware only",
+                                ),
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["handler_line"],
+                                    snippet=rt["handler_snippet"],
+                                    kind=StepKind.sink,
+                                    note="no role or privilege check found in route chain or handler",
+                                ),
+                            ],
+                            message=(
+                                f"{method} {full_path} looks privileged but checks login only. "
+                                "Add a role or permission check before acting on the request."
+                            ),
+                        )
+                    )
+                if is_public:
+                    continue
+                if has_login or h_priv_gate:
+                    login_count += 1
+                elif not has_any_auth:
+                    open_routes.append((method, rt, full_path))
+
+            if login_count >= 2 and login_count >= len(open_routes):
+                for method, rt, full_path in open_routes:
+                    findings.append(
+                        Finding(
+                            rule=TS_AUTHN_RULE,
+                            cwe="CWE-306",
+                            base_severity=Severity.medium,
+                            evidence_tier=EvidenceTier.pattern_only,
+                            source_kind=SourceKind.http_input,
+                            flow=[
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["handler_line"],
+                                    snippet=rt["handler_snippet"],
+                                    kind=StepKind.source,
+                                    note="handler takes requests with no login middleware or check",
+                                ),
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["line"],
+                                    snippet=rt["snippet"],
+                                    kind=StepKind.sink,
+                                    note=f"{method} {full_path} requires no login",
+                                ),
+                            ],
+                            message=(
+                                f"{method} {full_path} requires no login, while {login_count} "
+                                "other routes of this app do. Add the authentication middleware "
+                                "the other routes use if it is not meant to be public."
+                            ),
+                        )
+                    )
+
+        for gate in facts.get("unset_gates", ()):
+            findings.append(
+                Finding(
+                    rule=TS_UNSET_RULE,
+                    cwe="CWE-306",
+                    base_severity=Severity.medium,
+                    evidence_tier=EvidenceTier.pattern_only,
+                    source_kind=SourceKind.http_input,
+                    flow=[
+                        FlowStep(
+                            file=rel,
+                            line=gate["func_line"],
+                            snippet=gate["func_snippet"],
+                            kind=StepKind.source,
+                            note="auth check",
+                        ),
+                        FlowStep(
+                            file=rel,
+                            line=gate["if_line"],
+                            snippet=gate["if_snippet"],
+                            kind=StepKind.sink,
+                            note=f"{gate['secret_name']} defaults to empty and skips auth when unset",
+                        ),
+                    ],
+                    message=(
+                        f"Auth check skips verification when {gate['secret_name']} is unset or "
+                        "empty. Refuse requests or fail startup when the secret is not configured."
+                    ),
+                )
+            )
+
+        for listen in facts.get("mcp_listens", ()):
+            target = listen.get("target") or ""
+            if target in global_auth_apps:
+                continue
+            t_routes = app_route_auth.get(target, ())
+            mcp_routes = [r for r in t_routes if TS_MCP_PATH.search(r[0])]
+            if mcp_routes and all(r[1] for r in mcp_routes):
+                continue
+            if not mcp_routes:
+                non_public = [r for r in t_routes if not r[2]]
+                if non_public and all(r[1] for r in non_public):
+                    continue
+            findings.append(
+                Finding(
+                    rule=TS_MCP_HTTP_RULE,
+                    cwe="CWE-306",
+                    base_severity=Severity.medium,
+                    evidence_tier=EvidenceTier.pattern_only,
+                    source_kind=SourceKind.http_input,
+                    flow=[
+                        FlowStep(
+                            file=rel,
+                            line=listen["line"],
+                            snippet=listen["snippet"],
+                            kind=StepKind.sink,
+                            note=f"MCP HTTP server binds {listen['host']} with no auth check found",
+                        )
+                    ],
+                    message=(
+                        f"This MCP HTTP server binds to non-loopback host {listen['host']} with "
+                        "no authentication middleware or check found. Require authentication or "
+                        "bind to 127.0.0.1."
+                    ),
+                )
+            )
+    return findings

@@ -1,0 +1,86 @@
+# Go JWT decoded without verifying the signature. A sink is a token passed to
+# ParseUnverified, or to Parse/ParseWithClaims with a key function returning
+# jwt.UnsafeAllowNoneSignatureType.
+
+id: go-jwt-unverified
+language: go
+cwe: CWE-347
+base_severity: high
+sink_class: jwt
+source_kinds: [http_input, tool_param]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+message: >
+  This JWT is parsed without verifying its signature or while allowing the
+  unsigned "none" algorithm, so an attacker can forge arbitrary claims. Use
+  jwt.Parse or jwt.ParseWithClaims with a key function that checks the expected
+  signing method and returns a verification key.
+
+sinks:
+  - id: jwt-parse-unverified
+    reason: >
+      jwt.ParseUnverified and Parser.ParseUnverified decode the token payload
+      without checking its signature.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: jwt.ParseUnverified($T, ...)
+            - pattern: jwt.NewParser(...).ParseUnverified($T, ...)
+            - pattern: '($P : *jwt.Parser).ParseUnverified($T, ...)'
+            - pattern: '($P : jwt.Parser).ParseUnverified($T, ...)'
+            - patterns:
+                - pattern-inside: |
+                    $P := jwt.NewParser(...)
+                    ...
+                - pattern: $P.ParseUnverified($T, ...)
+        - focus-metavariable: $T
+
+  - id: jwt-allow-none-signature
+    reason: >
+      Returning jwt.UnsafeAllowNoneSignatureType from a key function disables
+      signature verification for tokens using the "none" algorithm.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: |
+                jwt.Parse($T, func(...) (...) {
+                  ...
+                  return jwt.UnsafeAllowNoneSignatureType, ...
+                }, ...)
+            - pattern: |
+                jwt.ParseWithClaims($T, $C, func(...) (...) {
+                  ...
+                  return jwt.UnsafeAllowNoneSignatureType, ...
+                }, ...)
+            - pattern: |
+                ($P : *jwt.Parser).Parse($T, func(...) (...) {
+                  ...
+                  return jwt.UnsafeAllowNoneSignatureType, ...
+                }, ...)
+            - pattern: |
+                ($P : *jwt.Parser).ParseWithClaims($T, $C, func(...) (...) {
+                  ...
+                  return jwt.UnsafeAllowNoneSignatureType, ...
+                }, ...)
+            - patterns:
+                - pattern-inside: |
+                    $KEY := jwt.UnsafeAllowNoneSignatureType
+                    ...
+                - pattern-either:
+                    - pattern: jwt.Parse($T, ...)
+                    - pattern: jwt.ParseWithClaims($T, ...)
+        - focus-metavariable: $T
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/jwt/http_jwt_unverified.go
+    - go/jwt/tool_mcp_go_jwt.go
+  safe:
+    - go/jwt/safe_jwt_verified.go
