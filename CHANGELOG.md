@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v2.1.0 (2026-12-26)
+
+- **Reconciled `feat/rowan-wave1-rules` (PR #152)**:
+  Shared scan deadlines across post-passes (`guards`, `authz` including
+  `scan_ts`, `secret_log`, `entries`), basedpyright cross-file wall-clock cap,
+  non-Python Opengrep deadline share, spec-driven Python prefilters (including
+  `py-mcp-token-verifier`), non-model archive member skipping in pickle checks,
+  13 taint classes across Go/Java/Kotlin/Python/TS, 10 opt-in checks,
+  Hono/Drizzle/TypeORM SQL expansions (deduplicated into `ts-hono-request`), and
+  the precision gate (`scripts/check_precision_gate.py`).
+
 - **Wave 19: JS/TS variable-array `CWE-88` guards, import-scoped `fsPromises.realpath`, and standalone validator near-misses**.
   Added `_ir_cwe88_var_array_guard()` in `rowan2/guards.py` backed by
   `decl`, `array_elems`, and single-use `arr_refs` extraction in
