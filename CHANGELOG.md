@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Wave 16: JS/TS authorization parity (`scan_ts`), `Hono`/`Fastify`/`node:http` sources, class-based TS MCP tools, `mssql`/`tedious` SQL sinks, and JWT fallback secret check**.
+  Added `authz.scan_ts()` backed by `rowan2/ts/extract.js` `mode: "authz"` and
+  `resolve_ts.authz_facts()` (sharing `_mode_facts()` and `parseFacts()` with
+  guard extraction) for `ts-route-without-login` (`CWE-306`),
+  `ts-privileged-route-login-only` (`CWE-862`),
+  `ts-auth-skipped-when-secret-unset` (`CWE-306`), and
+  `ts-mcp-http-without-auth` (`CWE-306`) across Express, Hono, Fastify, and
+  `node:http`/`serve` MCP servers. Scoped function lookup per file, kept
+  middleware ordering exact across mounted routers, tightened `TS_AUTH_WORD` and
+  `AUTHZ_WORD` to identifiers only (excluding `session`, bare `access`, and
+  `tokenCount`), required denying branches on privilege field checks, handled
+  shadowed secret params/locals, chained env defaults, nested `try`/`if`
+  blocks, Hono `await next()`/`c.text(..., 401)`, Fastify `reply.code(401)`,
+  array `method` routes, and multi-router `app.use(...)`. Added
+  `ts-hono-request`, `ts-node-http-request`, Fastify `route({ url, handler })`,
+  and `inputSchema`-scoped class-based MCP tool sources in `sources.yaml`.
+  Added `mssql`/`tedious` sinks (including callback form and `this.req.query`)
+  to `ts-sql-injection.yaml` and default-on `ts-jwt-fallback-secret`
+  (`CWE-798`) with strict import binding and split named/aliased import arms.
+
 - **Wave 15: `guarded_sinks` verification surface and redirect-following SSRF checks (`CWE-918`)**.
   Added `GuardedSink` and optional `ScanResult.guarded_sinks` (omitted from
   JSON when empty, regenerated `docs/schema/v2-finding.schema.json`) to emit

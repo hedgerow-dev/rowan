@@ -3683,3 +3683,288 @@ def test_collection_thermos_15_regressions(tmp_path):
     # IDOR/collection dedup on multi-line select():
     assert ("api.py", 110) in idor
     assert ("api.py", 111) not in coll
+
+
+def test_ts_route_without_login_and_middleware_order(tmp_path):
+    (tmp_path / "app.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/health", (req, res) => res.send("ok"));\n'
+        'app.get("/login", (req, res) => res.send("login"));\n'
+        'app.get("/open-before", (req, res) => res.json({ a: 1 }));\n'
+        'app.get("/p1", requireAuth, (req, res) => res.json({ a: 1 }));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.json({ a: 2 }));\n'
+        'app.use("/sub", requireAuth);\n'
+        'app.get("/sub/item", (req, res) => res.json({ a: 3 }));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "global_auth.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "app.use(requireAuth);\n"
+        'app.get("/a", (req, res) => res.send("a"));\n'
+        'app.get("/b", (req, res) => res.send("b"));\n'
+        'app.get("/c", (req, res) => res.send("c"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mostly_public.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/o1", (req, res) => res.send("1"));\n'
+        'app.get("/o2", (req, res) => res.send("2"));\n'
+        'app.get("/o3", (req, res) => res.send("3"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mounted.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "const router = express.Router();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'router.get("/secret", (req, res) => res.send("s"));\n'
+        'app.use("/api", requireAuth, router);\n'
+        'app.get("/a", requireAuth, (req, res) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (req, res) => res.send("b"));\n'
+        'app.get("/open", (req, res) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_app.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const hono = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'hono.use("/admin/*", authMw);\n'
+        'hono.get("/admin/a", (c) => c.text("a"));\n'
+        'hono.get("/admin/b", (c) => c.text("b"));\n'
+        'hono.get("/data", (c) => c.text("open"));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("app.ts", 6),
+        ("mounted.ts", 9),
+        ("hono_app.ts", 7),
+    }
+
+
+def test_ts_privileged_route_login_only(tmp_path):
+    (tmp_path / "routes.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function requireAdmin(req: any, res: any, next: any) { next(); }\n"
+        'app.delete("/admin/users/:id", requireAuth, (req, res) => {\n'
+        "  const id = req.params.id;\n"
+        "  res.json({ deleted: id });\n"
+        "});\n"
+        'app.delete("/admin/safe/:id", requireAuth, requireAdmin, (req, res) => {\n'
+        "  res.json({ deleted: req.params.id });\n"
+        "});\n"
+        'app.post("/admin/checked", requireAuth, (req: any, res: any) => {\n'
+        '  if (req.user.role !== "admin") return res.status(403).end();\n'
+        "  res.json(req.body);\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_PRIV_RULE]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("routes.ts", 5)]
+
+
+def test_ts_auth_skipped_when_secret_unset(tmp_path):
+    (tmp_path / "mw.ts").write_text(
+        'const API_KEY = process.env.API_KEY || "";\n'
+        'const SAFE_KEY = process.env.SAFE_KEY || "non-empty";\n'
+        "export function checkOpen(req: any, res: any, next: any) {\n"
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function checkIfBlock(req: any, res: any, next: any) {\n"
+        "  if (API_KEY) {\n"
+        '    if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  }\n"
+        "  next();\n"
+        "}\n"
+        "export function checkClosed(req: any, res: any, next: any) {\n"
+        '  if (!API_KEY) return res.status(500).end("misconfigured");\n'
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function checkDefault(req: any, res: any, next: any) {\n"
+        "  if (!SAFE_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== SAFE_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_UNSET_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [
+        ("mw.ts", 4),
+        ("mw.ts", 9),
+    ]
+
+
+def test_ts_mcp_http_without_auth(tmp_path):
+    (tmp_path / "open_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "loopback_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "127.0.0.1");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "authed_mcp.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "app.use(requireAuth);\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        'app.listen(3000, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_MCP_HTTP_RULE]
+    assert [(f.sink.file, f.sink.line) for f in findings] == [("open_mcp.ts", 5)]
+
+
+def test_ts_authz_round_19_regressions(tmp_path):
+    # Cross-file helper name collision: check() in file_a must not suppress file_b.
+    (tmp_path / "file_a.ts").write_text(
+        "export function check(req: any) { return Boolean(req.headers.authorization); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "file_b.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function check(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.send("2"));\n'
+        'app.get("/open", check, (req, res) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    # app.use(requireAuth) after routes must not suppress routes registered before it;
+    # session()/logAccess must not count as auth.
+    (tmp_path / "order_and_noise.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function session(opts: any) { return (req: any, res: any, next: any) => next(); }\n"
+        "function logAccess(req: any, res: any, next: any) { next(); }\n"
+        "app.use(session({}));\n"
+        'app.get("/before", logAccess, (req, res) => res.send("b"));\n'
+        'app.get("/p1", requireAuth, (req, res) => res.send("1"));\n'
+        'app.get("/p2", requireAuth, (req, res) => res.send("2"));\n'
+        "app.use(requireAuth);\n",
+        encoding="utf-8",
+    )
+    # Named handler in ts-privileged-route-login-only + non-denying role check.
+    (tmp_path / "priv.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function deleteUser(req: any, res: any) { res.json({ id: req.params.id }); }\n"
+        'app.delete("/admin/users/:id", requireAuth, deleteUser);\n'
+        'app.post("/admin/log", requireAuth, (req: any, res: any) => {\n'
+        '  if (req.user.role === "admin") console.log("admin");\n'
+        "  res.json(req.body);\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    # Unset gates: shadowed param/local must NOT fire; chained env, nested try/if,
+    # Hono await next() + c.text(..., 401), Fastify reply.code(401) MUST fire.
+    (tmp_path / "unset.ts").write_text(
+        'const API_KEY = process.env.API_KEY || "";\n'
+        "const CHAIN_KEY = process.env.A || process.env.B;\n"
+        "export function shadowedParam(API_KEY: string, req: any, res: any, next: any) {\n"
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function shadowedLocal(req: any, res: any, next: any) {\n"
+        '  const API_KEY = "configured";\n'
+        "  if (!API_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function chainedEnv(req: any, res: any, next: any) {\n"
+        "  if (!CHAIN_KEY) return next();\n"
+        '  if (req.headers["x-api-key"] !== CHAIN_KEY) return res.status(401).end();\n'
+        "  next();\n"
+        "}\n"
+        "export function nestedTry(req: any, res: any, next: any) {\n"
+        "  try {\n"
+        "    if (!API_KEY) return next();\n"
+        '    if (req.headers["x-api-key"] !== API_KEY) return res.status(401).end();\n'
+        "  } catch (e) {}\n"
+        "  next();\n"
+        "}\n"
+        "export async function honoMw(c: any, next: any) {\n"
+        "  if (!API_KEY) { await next(); return; }\n"
+        '  if (c.req.header("x-api-key") !== API_KEY) return c.text("no", 401);\n'
+        "  await next();\n"
+        "}\n"
+        "export async function fastifyMw(req: any, reply: any) {\n"
+        "  if (!API_KEY) return true;\n"
+        '  if (req.headers["x-api-key"] !== API_KEY) return reply.code(401).send("no");\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    # MCP HTTP: sessionIdGenerator + unrelated string literal + 1-arg app.listen(3000) +
+    # const HOST = "0.0.0.0" + Fastify host object; non-HTTP pgClient.listen() must NOT fire.
+    (tmp_path / "mcp_no_host.ts").write_text(
+        'import express from "express";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "const app = express();\n"
+        'const label = "secret sauce";\n'
+        "const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => label });\n"
+        "void transport;\n"
+        "app.listen(3000);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mcp_const_host.ts").write_text(
+        'import Fastify from "fastify";\n'
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        'const HOST = "0.0.0.0";\n'
+        "const app = Fastify();\n"
+        "const transport = new StreamableHTTPServerTransport({});\n"
+        "void transport;\n"
+        "app.listen({ port: 3000, host: HOST });\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mcp_pg_listen.ts").write_text(
+        'import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";\n'
+        "declare const pgClient: { listen: (port: number, host: string) => void };\n"
+        "void StreamableHTTPServerTransport;\n"
+        'pgClient.listen(5432, "0.0.0.0");\n',
+        encoding="utf-8",
+    )
+    findings = authz.scan_ts(tmp_path)
+    authn = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_AUTHN_RULE}
+    priv = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_PRIV_RULE}
+    unset = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_UNSET_RULE}
+    mcp = {(f.sink.file, f.sink.line) for f in findings if f.rule == authz.TS_MCP_HTTP_RULE}
+    assert ("file_b.ts", 7) in authn
+    assert ("order_and_noise.ts", 7) in authn
+    assert {("priv.ts", 5), ("priv.ts", 6)} <= priv
+    assert unset == {
+        ("unset.ts", 15),
+        ("unset.ts", 21),
+        ("unset.ts", 27),
+        ("unset.ts", 32),
+    }
+    assert mcp == {
+        ("mcp_no_host.ts", 7),
+        ("mcp_const_host.ts", 7),
+    }

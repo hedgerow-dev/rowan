@@ -2233,6 +2233,9 @@ sources:
                 - metavariable-regex:
                     metavariable: $METHOD
                     regex: ^(get|post|put|patch|delete|head|options|all|use)$
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler: ($REQ, ...) => {...}, ...})'
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler: function($REQ, ...) {...}, ...})'
+            - pattern-inside: '$APP.route({..., url: $U, ..., handler($REQ, ...) {...}, ...})'
             - patterns:
                 - pattern-either:
                     - pattern-inside: '($REQ: $T, ...) => {...}'
@@ -2326,6 +2329,132 @@ sources:
             - pattern: $CTX.request.headers
             - pattern: $CTX.cookies.get(...)
             - pattern: $CTX.get(...)
+
+  - id: ts-hono-request
+    kind: http_input
+    language: typescript
+    reason: >
+      Hono handlers read query parameters, route params, headers, bodies, URL
+      and path from c.req. Matching requires an import or require of "hono" (or
+      any "hono/*" subpath) in the same file, or an explicit Hono.Context type
+      annotation.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                import $X from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                import * as $X from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                import { ..., $X, ... } from "$MOD";
+                                ...
+                            - pattern-inside: |
+                                const $X = require("$MOD");
+                                ...
+                            - pattern-inside: |
+                                const { ..., $X, ... } = require("$MOD");
+                                ...
+                        - metavariable-regex:
+                            metavariable: $MOD
+                            regex: ^hono(/.*)?$
+                        - pattern-either:
+                            - patterns:
+                                - pattern-either:
+                                    - pattern-inside: $APP.$METHOD(..., ($C, ...) => {...})
+                                    - pattern-inside: $APP.$METHOD(..., function($C, ...) {...})
+                                - metavariable-regex:
+                                    metavariable: $METHOD
+                                    regex: ^(get|post|put|patch|delete|options|all|use|on)$
+                            - patterns:
+                                - pattern-either:
+                                    - pattern-inside: '($C: $T, ...) => {...}'
+                                    - pattern-inside: 'function $F($C: $T, ...) {...}'
+                                - metavariable-regex:
+                                    metavariable: $T
+                                    regex: ^(Hono\.)?Context\b
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: '($C: $T, ...) => {...}'
+                            - pattern-inside: 'function $F($C: $T, ...) {...}'
+                        - metavariable-regex:
+                            metavariable: $T
+                            regex: ^Hono\.Context\b
+        - pattern-either:
+            - pattern: $C.req.query(...)
+            - pattern: $C.req.queries(...)
+            - pattern: $C.req.param(...)
+            - pattern: $C.req.header(...)
+            - pattern: $C.req.json()
+            - pattern: $C.req.text()
+            - pattern: $C.req.parseBody()
+            - pattern: $C.req.formData()
+            - pattern: $C.req.arrayBuffer()
+            - pattern: $C.req.blob()
+            - pattern: $C.req.valid(...)
+            - pattern: $C.req.url
+            - pattern: $C.req.path
+            - pattern: $C.req.raw
+
+  - id: ts-node-http-request
+    kind: http_input
+    language: typescript
+    reason: >
+      Node core http/https createServer and "request" event listeners receive
+      an IncomingMessage whose url, headers, rawHeaders and trailers come from
+      the remote client. Matching requires an import or require of http, https,
+      node:http or node:https, or an explicit IncomingMessage type annotation.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $X from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $X from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        import { ..., $X, ... } from "$MOD";
+                        ...
+                    - pattern-inside: |
+                        const $X = require("$MOD");
+                        ...
+                    - pattern-inside: |
+                        const { ..., $X, ... } = require("$MOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MOD
+                    regex: ^(node:)?https?$
+                - pattern-either:
+                    - pattern-inside: createServer(($REQ, ...) => {...})
+                    - pattern-inside: createServer($OPTS, ($REQ, ...) => {...})
+                    - pattern-inside: createServer(function($REQ, ...) {...})
+                    - pattern-inside: createServer($OPTS, function($REQ, ...) {...})
+                    - pattern-inside: $HTTP.createServer(($REQ, ...) => {...})
+                    - pattern-inside: $HTTP.createServer($OPTS, ($REQ, ...) => {...})
+                    - pattern-inside: $HTTP.createServer(function($REQ, ...) {...})
+                    - pattern-inside: $HTTP.createServer($OPTS, function($REQ, ...) {...})
+                    - pattern-inside: $SERVER.on("request", ($REQ, ...) => {...})
+                    - pattern-inside: $SERVER.on("request", function($REQ, ...) {...})
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: '($REQ: $T, ...) => {...}'
+                    - pattern-inside: 'function $F($REQ: $T, ...) {...}'
+                - metavariable-regex:
+                    metavariable: $T
+                    regex: ^(https?\.)?IncomingMessage\b
+        - pattern-either:
+            - pattern: $REQ.url
+            - pattern: $REQ.headers
+            - pattern: $REQ.rawHeaders
+            - pattern: $REQ.trailers
 
   - id: ts-websocket-message
     kind: http_input
@@ -2444,10 +2573,14 @@ sources:
             - pattern-either:
                 - pattern: $S.$REG($NAME, ..., ({..., $P, ...}) => {...})
                 - pattern: '$S.$REG($NAME, ..., ({..., $P, ...}: $T) => {...})'
+                - pattern: $S.$REG($NAME, ..., function({..., $P, ...}, ...) {...})
+                - pattern: '$S.$REG($NAME, ..., function({..., $P, ...}: $T, ...) {...})'
                 - patterns:
                     - pattern-either:
                         - pattern: $S.$REG($NAME, ..., ($P, ...) => {...})
                         - pattern: '$S.$REG($NAME, ..., ($P: $T, ...) => {...})'
+                        - pattern: $S.$REG($NAME, ..., function($P, ...) {...})
+                        - pattern: '$S.$REG($NAME, ..., function($P: $T, ...) {...})'
                     - metavariable-regex:
                         metavariable: $P
                         regex: ^[A-Za-z_$][\w$]*$
@@ -2459,7 +2592,127 @@ sources:
             - pattern-either:
                 - pattern-inside: $S.setRequestHandler(CallToolRequestSchema, ($REQ, ...) => {...})
                 - pattern-inside: '$S.setRequestHandler(CallToolRequestSchema, ($REQ: $T, ...) => {...})'
+                - pattern-inside: $S.setRequestHandler(CallToolRequestSchema, function($REQ, ...) {...})
+                - pattern-inside: '$S.setRequestHandler(CallToolRequestSchema, function($REQ: $T, ...) {...})'
             - pattern: $REQ.params
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      inputSchema = ...;
+                      ...
+                    }
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      readonly inputSchema = ...;
+                      ...
+                    }
+                - pattern-inside: |
+                    class $CLS {
+                      ...
+                      get inputSchema() { ... }
+                      ...
+                    }
+            - pattern-either:
+                - pattern: |
+                    class $CLS {
+                      ...
+                      $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      async $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      public $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      public async $M({..., $P, ...}, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      $M({..., $P, ...}: $T, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - pattern: |
+                    class $CLS {
+                      ...
+                      async $M({..., $P, ...}: $T, ...) {
+                        ...
+                      }
+                      ...
+                    }
+                - patterns:
+                    - pattern-either:
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              $M($P, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              async $M($P, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              async $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                        - pattern: |
+                            class $CLS {
+                              ...
+                              public async $M($P: $T, ...) {
+                                ...
+                              }
+                              ...
+                            }
+                    - metavariable-regex:
+                        metavariable: $P
+                        regex: ^[A-Za-z_$][\w$]*$
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^(run|execute|call|handle)$
+            - focus-metavariable: $P
 
   - id: ts-ai-sdk-tool
     kind: tool_param

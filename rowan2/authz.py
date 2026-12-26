@@ -71,7 +71,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rowan2 import opengrep, stores
+from rowan2 import opengrep, resolve_ts, stores
 from rowan2.resolve_go import _Offsets, _parser, _text
 from rowan2.resolve_py import CallEdge, _dotted, _unsubscript
 from rowan2.schema import (
@@ -83,6 +83,7 @@ from rowan2.schema import (
     Severity,
     SourceKind,
     StepKind,
+    unshipped,
 )
 
 RULE = "go-gin-privileged-route-login-only"
@@ -4717,3 +4718,319 @@ def _py_str(node) -> str:
 
 def _py_kwarg_str(call, *names: str) -> str:
     return next((_py_str(k.value) for k in call.keywords if k.arg in names), "")
+
+
+TS_AUTHN_RULE = "ts-route-without-login"
+TS_PRIV_RULE = "ts-privileged-route-login-only"
+TS_UNSET_RULE = "ts-auth-skipped-when-secret-unset"
+TS_MCP_HTTP_RULE = "ts-mcp-http-without-auth"
+TS_AUTH_WORD = re.compile(
+    r"(?i)auth|jwt|login|api_?key|credential|password|secret|signature"
+    r"|permission|role|admin|verify|guard|protect|principal|identity"
+    r"|current_?user|bearer|check_?access|has_?access|can_?access|token(?!count)"
+)
+TS_MCP_PATH = re.compile(r"(?i)/(?:mcp|sse|messages?)(?:/|$)")
+
+
+def _ts_join_prefix(prefix: str, path: str) -> str:
+    p = (prefix or "").rstrip("/")
+    s = path if path.startswith("/") else f"/{path}"
+    if not p or p == "/":
+        return s
+    return f"{p}{s}"
+
+
+def _ts_prefix_matches(prefix: str | None, path: str) -> bool:
+    if prefix is None or prefix in ("", "/", "*"):
+        return True
+    norm = prefix.rstrip("/")
+    if norm.endswith("/*"):
+        base = norm[:-2]
+        return path == base or path.startswith(f"{base}/")
+    return path == norm or path.startswith(f"{norm}/")
+
+
+def scan_ts(root: Path) -> list[Finding]:
+    """Syntax-based JS/TS authorization checks for Express, Hono, Fastify, and
+    MCP HTTP servers (TS_AUTHN_RULE, TS_PRIV_RULE, TS_UNSET_RULE, TS_MCP_HTTP_RULE)."""
+    root = Path(root).resolve()
+    files = [f for f in opengrep.sources(root, {"typescript", "javascript"}) if not unshipped(f)]
+    if not files:
+        return []
+    try:
+        facts_map = resolve_ts.authz_facts(root, files)
+    except resolve_ts.ResolverError:
+        return []
+
+    by_file_name: dict[tuple[str, str], list[dict]] = {}
+    for rel, facts in sorted(facts_map.items()):
+        if not facts:
+            continue
+        for fn in facts.get("funcs", ()):
+            by_file_name.setdefault((rel, fn["name"]), []).append(fn)
+
+    def _mw_mentions_auth(cur_rel: str, name: str) -> bool:
+        if TS_AUTH_WORD.search(name):
+            return True
+        return any(fn.get("mentions_auth") for fn in by_file_name.get((cur_rel, name), ()))
+
+    def _mw_is_login(name: str) -> bool:
+        return bool(PY_LOGIN.search(name) or PRIV_CALL.search(name))
+
+    def _mw_is_priv(cur_rel: str, name: str) -> bool:
+        if PRIV_CALL.search(name):
+            return True
+        return any(fn.get("has_priv_gate") for fn in by_file_name.get((cur_rel, name), ()))
+
+    findings: list[Finding] = []
+    for rel, facts in sorted(facts_map.items()):
+        if not facts:
+            continue
+        uses = sorted(facts.get("uses", ()), key=lambda u: u["line"])
+        routes = facts.get("routes", ())
+
+        # Map child router -> [use entries]
+        mounts: dict[str, list[dict]] = {}
+        global_auth_apps: set[str] = set()
+        for u in uses:
+            if u.get("mounted"):
+                mounts.setdefault(u["mounted"], []).append(u)
+            if (u.get("prefix") is None or u.get("prefix") in ("", "/", "*")) and not u.get(
+                "mounted"
+            ):
+                if u.get("has_auth_inline") or any(
+                    _mw_mentions_auth(rel, m) for m in u.get("mw_names", ())
+                ):
+                    global_auth_apps.add(u["target"])
+
+        def _resolve_root(
+            rname: str,
+            route_line: int,
+            route_path: str,
+            _uses=uses,
+            _mounts=mounts,
+            _seen: frozenset[str] = frozenset(),
+        ) -> list[tuple[str, str, list[str], bool, bool]]:
+            if rname in _seen:
+                return []
+            seen = _seen | {rname}
+            local_mw: list[str] = []
+            local_auth = False
+            local_priv = False
+            for u in _uses:
+                if u["target"] != rname or u.get("mounted") or u["line"] >= route_line:
+                    continue
+                if _ts_prefix_matches(u.get("prefix"), route_path):
+                    local_mw.extend(u.get("mw_names", ()))
+                    if u.get("has_auth_inline"):
+                        local_auth = True
+                    if u.get("has_priv_inline"):
+                        local_priv = True
+            parent_mounts = _mounts.get(rname, ())
+            if not parent_mounts:
+                return [(rname, route_path, local_mw, local_auth, local_priv)]
+            out: list[tuple[str, str, list[str], bool, bool]] = []
+            for m in parent_mounts:
+                full_path = _ts_join_prefix(m.get("prefix") or "", route_path)
+                p_mw = [*m.get("mw_names", ()), *local_mw]
+                p_auth = local_auth or bool(m.get("has_auth_inline"))
+                p_priv = local_priv or bool(m.get("has_priv_inline"))
+                for root_app, rpath, r_mw, r_auth, r_priv in _resolve_root(
+                    m["target"], m["line"], full_path, _seen=seen
+                ):
+                    out.append(
+                        (
+                            root_app,
+                            rpath,
+                            [*r_mw, *p_mw],
+                            r_auth or p_auth,
+                            r_priv or p_priv,
+                        )
+                    )
+            return out
+
+        by_app: dict[str, list[tuple[str, dict, str, list[str], bool, bool]]] = {}
+        app_route_auth: dict[str, list[tuple[str, bool, bool]]] = {}
+        for rt in routes:
+            for root_app, full_path, inherited_mw, inh_auth, inh_priv in _resolve_root(
+                rt["target"], rt["line"], rt["path"]
+            ):
+                chain_mw = [*inherited_mw, *rt.get("mw_names", ())]
+                by_app.setdefault(root_app, []).append(
+                    (rt["method"], rt, full_path, chain_mw, inh_auth, inh_priv)
+                )
+
+        for app_name, app_routes in sorted(by_app.items()):
+            login_count = 0
+            open_routes: list[tuple[str, dict, str]] = []
+            for method, rt, full_path, chain_mw, inh_auth, inh_priv in app_routes:
+                h_name = rt.get("handler_name")
+                h_funcs = by_file_name.get((rel, h_name), ()) if h_name else ()
+                h_mentions_auth = bool(rt.get("handler_mentions_auth")) or any(
+                    fn.get("mentions_auth") for fn in h_funcs
+                )
+                h_priv_gate = (
+                    inh_priv
+                    or bool(rt.get("handler_has_priv_gate"))
+                    or any(fn.get("has_priv_gate") for fn in h_funcs)
+                    or any(_mw_is_priv(rel, m) for m in chain_mw)
+                )
+                h_reads_input = bool(rt.get("handler_reads_input")) or (
+                    bool(h_name) and any(fn.get("reads_input") for fn in h_funcs)
+                )
+                has_login = any(_mw_is_login(m) for m in chain_mw)
+                has_any_auth = (
+                    inh_auth
+                    or h_mentions_auth
+                    or has_login
+                    or any(_mw_mentions_auth(rel, m) for m in chain_mw)
+                )
+                segments = [
+                    s.lstrip("_").lower() for s in full_path.split("/") if s and s[0] not in ":*{"
+                ]
+                is_public = (
+                    method in ("OPTIONS", "HEAD")
+                    or not segments
+                    or any(PUBLIC_SEGMENT.match(s) for s in segments)
+                )
+                app_route_auth.setdefault(app_name, []).append((full_path, has_any_auth, is_public))
+                is_admin = any(s.startswith(("admin", "internal")) for s in segments) or bool(
+                    MARK_COMMENT.search(rt.get("comment") or "")
+                )
+                if is_admin and has_login and not h_priv_gate and h_reads_input:
+                    findings.append(
+                        Finding(
+                            rule=TS_PRIV_RULE,
+                            cwe="CWE-862",
+                            base_severity=Severity.medium,
+                            evidence_tier=EvidenceTier.pattern_only,
+                            source_kind=SourceKind.http_input,
+                            flow=[
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["line"],
+                                    snippet=rt["snippet"],
+                                    kind=StepKind.source,
+                                    note=f"{method} {full_path} has login middleware only",
+                                ),
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["handler_line"],
+                                    snippet=rt["handler_snippet"],
+                                    kind=StepKind.sink,
+                                    note="no role or privilege check found in route chain or handler",
+                                ),
+                            ],
+                            message=(
+                                f"{method} {full_path} looks privileged but checks login only. "
+                                "Add a role or permission check before acting on the request."
+                            ),
+                        )
+                    )
+                if is_public:
+                    continue
+                if has_login or h_priv_gate:
+                    login_count += 1
+                elif not has_any_auth:
+                    open_routes.append((method, rt, full_path))
+
+            if login_count >= 2 and login_count >= len(open_routes):
+                for method, rt, full_path in open_routes:
+                    findings.append(
+                        Finding(
+                            rule=TS_AUTHN_RULE,
+                            cwe="CWE-306",
+                            base_severity=Severity.medium,
+                            evidence_tier=EvidenceTier.pattern_only,
+                            source_kind=SourceKind.http_input,
+                            flow=[
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["handler_line"],
+                                    snippet=rt["handler_snippet"],
+                                    kind=StepKind.source,
+                                    note="handler takes requests with no login middleware or check",
+                                ),
+                                FlowStep(
+                                    file=rel,
+                                    line=rt["line"],
+                                    snippet=rt["snippet"],
+                                    kind=StepKind.sink,
+                                    note=f"{method} {full_path} requires no login",
+                                ),
+                            ],
+                            message=(
+                                f"{method} {full_path} requires no login, while {login_count} "
+                                "other routes of this app do. Add the authentication middleware "
+                                "the other routes use if it is not meant to be public."
+                            ),
+                        )
+                    )
+
+        for gate in facts.get("unset_gates", ()):
+            findings.append(
+                Finding(
+                    rule=TS_UNSET_RULE,
+                    cwe="CWE-306",
+                    base_severity=Severity.medium,
+                    evidence_tier=EvidenceTier.pattern_only,
+                    source_kind=SourceKind.http_input,
+                    flow=[
+                        FlowStep(
+                            file=rel,
+                            line=gate["func_line"],
+                            snippet=gate["func_snippet"],
+                            kind=StepKind.source,
+                            note="auth check",
+                        ),
+                        FlowStep(
+                            file=rel,
+                            line=gate["if_line"],
+                            snippet=gate["if_snippet"],
+                            kind=StepKind.sink,
+                            note=f"{gate['secret_name']} defaults to empty and skips auth when unset",
+                        ),
+                    ],
+                    message=(
+                        f"Auth check skips verification when {gate['secret_name']} is unset or "
+                        "empty. Refuse requests or fail startup when the secret is not configured."
+                    ),
+                )
+            )
+
+        for listen in facts.get("mcp_listens", ()):
+            target = listen.get("target") or ""
+            if target in global_auth_apps:
+                continue
+            t_routes = app_route_auth.get(target, ())
+            mcp_routes = [r for r in t_routes if TS_MCP_PATH.search(r[0])]
+            if mcp_routes and all(r[1] for r in mcp_routes):
+                continue
+            if not mcp_routes:
+                non_public = [r for r in t_routes if not r[2]]
+                if non_public and all(r[1] for r in non_public):
+                    continue
+            findings.append(
+                Finding(
+                    rule=TS_MCP_HTTP_RULE,
+                    cwe="CWE-306",
+                    base_severity=Severity.medium,
+                    evidence_tier=EvidenceTier.pattern_only,
+                    source_kind=SourceKind.http_input,
+                    flow=[
+                        FlowStep(
+                            file=rel,
+                            line=listen["line"],
+                            snippet=listen["snippet"],
+                            kind=StepKind.sink,
+                            note=f"MCP HTTP server binds {listen['host']} with no auth check found",
+                        )
+                    ],
+                    message=(
+                        f"This MCP HTTP server binds to non-loopback host {listen['host']} with "
+                        "no authentication middleware or check found. Require authentication or "
+                        "bind to 127.0.0.1."
+                    ),
+                )
+            )
+    return findings

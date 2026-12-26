@@ -117,22 +117,31 @@ def dependencies(root: Path) -> dict[str, str]:
     return _current(_DEPS.get(Path(root).resolve(), {}))
 
 
+def _mode_facts(root: Path, files: list[str], mode: str, label: str) -> dict[str, dict | None]:
+    if not files:
+        return {}
+    try:
+        out = json.loads(_run({"root": str(Path(root).resolve()), "files": files, "mode": mode}))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ResolverError(f"{label} failed: {exc}") from exc
+    if not isinstance(out, dict):
+        raise ResolverError(f"{label} failed: not an object")
+    return out
+
+
 def guard_facts(root: Path, files: list[str]) -> dict[str, dict | None]:
     """The extractor's guard mode: for each file, the form of its functions that
     rowan2.guards checks for early-exit guards, or None for a file that does not
     parse. Only parses, so it is quick and needs no call resolution. Every failure
     is raised as ResolverError."""
-    if not files:
-        return {}
-    try:
-        out = json.loads(
-            _run({"root": str(Path(root).resolve()), "files": files, "mode": "guards"})
-        )
-    except (OSError, ValueError, RecursionError) as exc:
-        raise ResolverError(f"guard facts failed: {exc}") from exc
-    if not isinstance(out, dict):
-        raise ResolverError("guard facts failed: not an object")
-    return out
+    return _mode_facts(root, files, "guards", "guard facts")
+
+
+def authz_facts(root: Path, files: list[str]) -> dict[str, dict | None]:
+    """The extractor's authz mode: syntax-only route, middleware, unset-secret,
+    and MCP listen facts for rowan2.authz.scan_ts(). Returns None for files that
+    do not parse. Every failure is raised as ResolverError."""
+    return _mode_facts(root, files, "authz", "authz facts")
 
 
 def _run(request: dict) -> bytes:

@@ -21,6 +21,7 @@ from rowan2 import (
 )
 from rowan2.authz import scan_go as scan_authz
 from rowan2.authz import scan_py as scan_authz_py
+from rowan2.authz import scan_ts as scan_authz_ts
 from rowan2.guards import filter_guarded, with_near_misses
 from rowan2.resolve_py import LangserverError, Resolver
 from rowan2.rules import OPENGREP_LANGUAGES, RuleSet, Sink
@@ -492,7 +493,12 @@ def _scan_dir(
             resolver.close()  # the tools' walk may have resolved more
     findings = with_near_misses(target, findings)
     if authz:
-        findings = [*findings, *scan_authz(target, go_edges), *scan_authz_py(target)]
+        findings = [
+            *findings,
+            *scan_authz(target, go_edges),
+            *scan_authz_py(target),
+            *scan_authz_ts(target),
+        ]
     findings = opengrep.with_source_assumptions(target, ruleset, findings, timeout)
     # How an attacker reaches each web finding's source, for validators (rowan2.entries).
     # Attach findings and guarded sinks in one pass so authz/MCP indexing runs once.

@@ -403,6 +403,7 @@ fixtures:
     - ts/command/llm_fetch_deepseek.ts
     - ts/command/http_ws_pty_spawn.ts
     - ts/command/http_spawn_program_name.ts
+    - ts/command/http_hono_fastify_node_http.ts
   safe:
     - ts/command/safe_execfile_array.ts
     - ts/command/safe_number_cast.ts
