@@ -64,6 +64,15 @@ class SafeCliRunner {
   runSsh(host: string) {
     return this._spawn("ssh", ["-o", "StrictHostKeyChecking=accept-new", "--", host, "uptime"]);
   }
+  runSshVarTerminator(host: string) {
+    const args = ["-o", "StrictHostKeyChecking=accept-new", "--", host, "uptime"];
+    return this._spawn("ssh", args);
+  }
+  runSshVarNoDash(host: string) {
+    if (host.startsWith("-")) throw new Error("bad host");
+    const args = ["-o", "StrictHostKeyChecking=accept-new", host, "uptime"];
+    return this._spawn("ssh", args);
+  }
   runNonCuratedVar(host: string) {
     const args = ["-c", "1", host];
     return this._spawn("ping", args);
@@ -78,6 +87,8 @@ app.get("/aliased-ssh-safe", (req, res) => {
   const r = new SafeCliRunner();
   const child = r.runSsh(String(req.query.host));
   child.stdout?.pipe(res);
+  r.runSshVarTerminator(String(req.query.host));
+  r.runSshVarNoDash(String(req.query.host));
   r.runNonCuratedVar(String(req.query.host));
   r.runOptionsVar(String(req.query.dir));
 });

@@ -4534,16 +4534,19 @@ def _call_name(call: ast.Call) -> str | None:
 # A file's form is {"lang", "funcs"}; each function is
 #   {"start", "end", "locals", "stores": [[name, line, nested]], "loops":
 #    [[start, end]], "body": [stmt], "params", "returns", "wrapped"?,
-#    "http_calls"?: [[line, {"var"} | {"obj", "text"}]], "obj_escapes"?: [name]}
+#    "http_calls"?: [[line, {"var"} | {"obj", "text"}]], "obj_escapes"?: [name],
+#    "arr_refs"?: {name: [line]}}
 # where a store is any write or declaration of a name (an element or property
 # write counts against its root name), `nested` marks one inside a closure, which
 # may run at any time, and a statement is
 #   {"line", "end", "blocks": [[stmt]], "assigns": [assign]} plus, for an if,
 #   "kind": "if", "test", "exits" (the then-branch's last statement leaves),
-#   "init" (Go's `if init; cond`), with blocks [then, else], and for a return,
+#   "init" (Go's `if init; cond`), with blocks [then, else], for a return,
 #   "kind": "return", "ret" ("false" for a value never true, "nil", "error" for
 #   one never nil, else "other"), "test" (the check the value is, or None), and
-#   optional TS/JS metadata "ret_text", "ret_var", "ret_abs", or "ret_obj_vars".
+#   optional TS/JS metadata "ret_text", "ret_var", "ret_abs", or "ret_obj_vars",
+#   and for a standalone validator call statement,
+#   "kind": "call_stmt", "name", "args" ([ident]).
 # "params" are the positional parameters (None for one that is not a plain name),
 # "returns" counts the function's own return statements, and "wrapped" marks a
 # function whose call may return something else than its body does: an async
@@ -4551,7 +4554,7 @@ def _call_name(call: ast.Call) -> str | None:
 # assigned (either may be replaced), or a Go function with named results or a
 # defer (a deferred call may change the results, or recover from the panic a
 # check exits with).
-# An assign is {"line", "targets", "value", "reads"?}, the value one of
+# An assign is {"line", "targets", "value", "reads"?, "decl"?, "array_elems"?}, the value one of
 # {"copy": name}, {"collapse": true, "abs"?, "reads"?} (realpath, path.resolve,
 # filepath.Clean and the like), {"rel": {"target", "base_reads", "base_root", "flavor"}}
 # (path.relative), {"base_sep": {"base", "abs", "reads", "expr"?}}, {"bare_root": true},
@@ -4895,9 +4898,74 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> tuple[str | N
         return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct, arity=arity)
 
     direct = _ir_sink_direct(flow[-1].snippet, var)
-    return _ir_guard(
+    kind, line = _ir_guard(
         func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct, tainted=tainted
     )
+    if not kind and finding.cwe == "CWE-88":
+        return _ir_cwe88_var_array_guard(func, var, sink_line, facts["lang"], helper, tainted)
+    return kind, line
+
+
+def _ir_cwe88_var_array_guard(
+    func: dict,
+    var: str,
+    sink_line: int,
+    lang: str,
+    helper,
+    tainted: frozenset[str],
+) -> tuple[str | None, int]:
+    """Prove a JS/TS variable argv array passed to a CWE-88 CLI sink is safe:
+    local single declaration, used only once at `sink_line` (no aliasing, escape,
+    or mutation), and either all elements before literal "--" are string literals
+    or every non-literal element before "--" passes a CWE-88 guard."""
+    if lang not in ("typescript", "javascript"):
+        return None, 0
+    if var in (func.get("params") or ()):
+        return None, 0
+    stores = [s for s in func.get("stores", ()) if s[0] == var]
+    if len(stores) != 1 or stores[0][2]:
+        return None, 0
+    if (func.get("arr_refs") or {}).get(var) != [sink_line]:
+        return None, 0
+    found, dominating = _ir_dominating(func["body"], sink_line)
+    if not found:
+        return None, 0
+    matches = [
+        a
+        for stmt in dominating
+        for a in stmt.get("assigns", ())
+        if var in a.get("targets", ())
+        and a.get("decl")
+        and a["line"] < sink_line
+        and "array_elems" in a
+    ]
+    if len(matches) != 1:
+        return None, 0
+    assign = matches[0]
+    elems = assign["array_elems"]
+    pre_term: list[dict] = []
+    for el in elems:
+        if el.get("lit") == "--":
+            if all(p.get("lit") is not None for p in pre_term):
+                return "option-terminator", assign["line"]
+            break
+        pre_term.append(el)
+    if any(el.get("other") for el in pre_term):
+        return None, 0
+    el_vars = list(dict.fromkeys(el["var"] for el in pre_term if el.get("var")))
+    if not el_vars:
+        return None, 0
+    first_kind: str | None = None
+    first_line = 0
+    for el_var in el_vars:
+        k, gl = _ir_guard(
+            func, el_var, assign["line"], "CWE-88", lang, helper, direct=True, tainted=tainted
+        )
+        if not k:
+            return None, 0
+        if first_kind is None:
+            first_kind, first_line = k, gl
+    return first_kind, first_line
 
 
 def _ir_return_is_non_nil_err(func: dict, ret: dict) -> bool:
@@ -5126,7 +5194,25 @@ def _ir_near_misses(facts: dict, finding: Finding) -> list[dict]:
 
     out: list[dict] = []
     seen_lines: set[int] = set()
+    seen_call_lines: set[int] = set()
+    var_root = _ir_root(var)
     for stmt in dominating:
+        if stmt.get("kind") == "call_stmt":
+            sline = stmt["line"]
+            sargs = stmt.get("args") or ()
+            if sline not in seen_call_lines and (var in sargs or var_root in sargs):
+                seen_call_lines.add(sline)
+                out.append(
+                    {
+                        "line": sline,
+                        "kind": "unrecognized-validator",
+                        "reason": (
+                            f"call to {stmt['name']}() at line {sline} was not "
+                            f"proven to guard '{var}'"
+                        ),
+                    }
+                )
+            continue
         if stmt.get("kind") != "if":
             continue
         line = stmt["line"]
@@ -5751,7 +5837,8 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
         return None
     # fs.readFile(3) reads file descriptor 3, so a number is no path guard in
     # TypeScript; Go's strconv.Atoi check leaves a digit string, which is.
-    if "type" in test and ctx.cwe != "CWE-918":
+    # For CWE-88, negative integers start with "-" and can act as CLI flags.
+    if "type" in test and ctx.cwe not in ("CWE-918", "CWE-88"):
         return "type" if ctx.cwe != "CWE-22" or ctx.lang == "go" else None
     return None
 

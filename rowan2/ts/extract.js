@@ -40,6 +40,7 @@ const GUARD_ABSOLUTE = new Set([
   "path.resolve", "path.posix.resolve", "fs.realpathSync", "fs.realpathSync.native",
   "realpathSync", "fs.promises.realpath", "fsp.realpath", "realpath",
 ]);
+const GUARD_VALIDATOR_CALL_RE = /^(?:validate|check|verify|assert|sanitize|ensure|guard)(?:[A-Z_]|$)/;
 const GUARD_RELATIVE = new Set(["path.relative", "path.posix.relative", "path.win32.relative"]);
 const GUARD_IS_ABS = new Set(["path.isAbsolute", "path.posix.isAbsolute", "path.win32.isAbsolute"]);
 const HTTP_ROUTING_KEYS = new Set([
@@ -138,20 +139,43 @@ function guardFile(sf) {
   // loads (`const PREFIX = ROOT + path.sep`) is read through like a literal.
   const constInits = new Map();
   const httpModules = new Set();
+  const fsPromisesModules = new Set();
   for (const st of sf.statements) {
-    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && /^(?:node:)?https?$/.test(st.moduleSpecifier.text)) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
       const clause = st.importClause;
-      if (clause?.name) httpModules.add(clause.name.text);
-      if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) httpModules.add(clause.namedBindings.name.text);
-      continue;
+      if (/^(?:node:)?https?$/.test(mod)) {
+        if (clause?.name) httpModules.add(clause.name.text);
+        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) httpModules.add(clause.namedBindings.name.text);
+        continue;
+      }
+      if (/^(?:node:)?fs\/promises$/.test(mod)) {
+        if (clause?.name) fsPromisesModules.add(clause.name.text);
+        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) fsPromisesModules.add(clause.namedBindings.name.text);
+        continue;
+      }
+      if (/^(?:node:)?fs$/.test(mod) && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          const orig = el.propertyName ? el.propertyName.text : el.name.text;
+          if (orig === "promises") fsPromisesModules.add(el.name.text);
+        }
+        continue;
+      }
     }
     if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
     for (const d of st.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(unwrap(d.initializer))) {
+      if (d.initializer && ts.isCallExpression(unwrap(d.initializer))) {
         const call = unwrap(d.initializer);
         if (ts.isIdentifier(call.expression) && call.expression.text === "require" && call.arguments.length === 1) {
           const mod = literalString(unwrap(call.arguments[0]));
-          if (mod && /^(?:node:)?https?$/.test(mod)) httpModules.add(d.name.text);
+          if (ts.isIdentifier(d.name) && mod && /^(?:node:)?https?$/.test(mod)) httpModules.add(d.name.text);
+          if (ts.isIdentifier(d.name) && mod && /^(?:node:)?fs\/promises$/.test(mod)) fsPromisesModules.add(d.name.text);
+          if (ts.isObjectBindingPattern(d.name) && mod && /^(?:node:)?fs$/.test(mod)) {
+            for (const el of d.name.elements) {
+              const orig = el.propertyName ? el.propertyName.getText(sf) : el.name.getText(sf);
+              if (orig === "promises" && ts.isIdentifier(el.name)) fsPromisesModules.add(el.name.text);
+            }
+          }
         }
       }
     }
@@ -668,17 +692,31 @@ function guardFile(sf) {
     return null;
   }
 
+  function isFsPromisesRealpath(e, scope) {
+    const c = unwrap(e.expression);
+    if (!ts.isPropertyAccessExpression(c) || c.name.text !== "realpath") return false;
+    const recv = unwrap(c.expression);
+    return (
+      ts.isIdentifier(recv) &&
+      fsPromisesModules.has(recv.text) &&
+      !(scope && scope.has(recv.text)) &&
+      !written.has(recv.text)
+    );
+  }
+  const isCollapse = (e, scope) => GUARD_COLLAPSE.has(calleeText(e)) || isFsPromisesRealpath(e, scope);
+  const isAbsolute = (e, scope) => GUARD_ABSOLUTE.has(calleeText(e)) || isFsPromisesRealpath(e, scope);
+
   function value(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
     if (ts.isIdentifier(e)) return { copy: e.text };
     if (isBareRoot(e, scope)) return { bare_root: true };
-    if (ts.isCallExpression(e) && GUARD_COLLAPSE.has(calleeText(e))) {
+    if (ts.isCallExpression(e) && isCollapse(e, scope)) {
       // path.join(base, "/etc/passwd") stays under base, so only a collapse of the
       // value alone is the same file as the value.
       const one = e.arguments.length === 1 && ts.isIdentifier(unwrap(e.arguments[0]));
       const out = { collapse: true, of: one ? unwrap(e.arguments[0]).text : null };
-      if (GUARD_ABSOLUTE.has(calleeText(e))) {
+      if (isAbsolute(e, scope)) {
         out.abs = true;
         out.reads = identReads(e);
       }
@@ -723,26 +761,44 @@ function guardFile(sf) {
     return test ? { slot: 0, nil: false, test } : null;
   }
 
+  function arrayElems(expr) {
+    const e = unwrap(expr);
+    if (!ts.isArrayLiteralExpression(e)) return null;
+    return e.elements.map((el) => {
+      const u = unwrap(el);
+      if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return { lit: u.text };
+      if (ts.isIdentifier(u)) return { var: u.text };
+      return { other: true };
+    });
+  }
+
   function assigns(node, scope) {
     const out = [];
     if (ts.isVariableStatement(node)) {
       for (const d of node.declarationList.declarations) {
         const targets = bindingNames(d.name);
         if (!targets.length) continue;
-        const v = d.initializer !== undefined && ts.isIdentifier(d.name) ? value(d.initializer, scope) : null;
+        const isIdent = ts.isIdentifier(d.name);
+        const v = d.initializer !== undefined && isIdent ? value(d.initializer, scope) : null;
         const reads = d.initializer !== undefined ? identReads(d.initializer) : [];
-        out.push({ line: lineOf(d), targets, value: v, reads });
+        const elems = d.initializer !== undefined && isIdent ? arrayElems(d.initializer) : null;
+        const entry = { line: lineOf(d), targets, value: v, reads, decl: true };
+        if (elems !== null) entry.array_elems = elems;
+        out.push(entry);
       }
     } else if (ts.isExpressionStatement(node) && isAssignment(node.expression)) {
       const e = node.expression;
       const targets = targetNames(e.left);
       const plain = e.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrap(e.left));
       if (targets.length) {
-        out.push({
+        const elems = plain ? arrayElems(e.right) : null;
+        const entry = {
           line: lineOf(node), targets,
           value: plain ? value(e.right, scope) : null,
           reads: identReads(e.right),
-        });
+        };
+        if (elems !== null) entry.array_elems = elems;
+        out.push(entry);
       }
     }
     return out;
@@ -776,7 +832,7 @@ function guardFile(sf) {
     if (ts.isIdentifier(v)) out.ret_var = v.text;
     else if (
       ts.isCallExpression(v) &&
-      GUARD_ABSOLUTE.has(calleeText(v)) &&
+      isAbsolute(v, scope) &&
       v.arguments.length === 1 &&
       ts.isIdentifier(unwrap(v.arguments[0]))
     ) {
@@ -834,6 +890,22 @@ function guardFile(sf) {
     if (ts.isSwitchStatement(node)) return { ...out, blocks: node.caseBlock.clauses.map((c) => block([...c.statements])) };
     if (ts.isLabeledStatement(node)) return { ...out, blocks: [block([node.statement])] };
     if (ts.isReturnStatement(node)) return { ...out, ...returned(node.expression, scope) };
+    if (ts.isExpressionStatement(node)) {
+      let expr = unwrap(node.expression);
+      while (ts.isAwaitExpression(expr)) expr = unwrap(expr.expression);
+      if (ts.isCallExpression(expr)) {
+        const callee = unwrap(expr.expression);
+        const shortName = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : "";
+        if (GUARD_VALIDATOR_CALL_RE.test(shortName)) {
+          const argIdents = [...new Set(expr.arguments.flatMap((a) => identReads(a)))];
+          return { ...out, kind: "call_stmt", name: shortName, args: argIdents };
+        }
+      }
+    }
     const found = assigns(node, scope);
     return found.length ? { ...out, assigns: found } : out;
   }
@@ -928,10 +1000,43 @@ function guardFile(sf) {
       (fn.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword || ts.isDecorator(m)) ||
       fn.asteriskToken !== undefined ||
       !fixedName(fn);
+    // Collect reference lines for local variables declared with array literals so CWE-88
+    // can prove the array is used only at the sink line (no aliasing, escape, or mutation).
+    const arrVars = new Set();
+    const collectArrVars = (list) => {
+      for (const s of list) {
+        for (const a of s.assigns || []) {
+          if (a.decl && a.array_elems) a.targets.forEach((t) => arrVars.add(t));
+        }
+        for (const b of s.blocks || []) collectArrVars(b);
+      }
+    };
+    collectArrVars(body);
+    const arrRefs = {};
+    if (arrVars.size > 0) {
+      const walkRefs = (n) => {
+        if (ts.isIdentifier(n) && arrVars.has(n.text)) {
+          const p = n.parent;
+          const isDecl = p && ts.isVariableDeclaration(p) && p.name === n;
+          const isParam = p && ts.isParameter(p) && p.name === n;
+          const isPropName =
+            p &&
+            (ts.isPropertyAccessExpression(p) ||
+              ts.isPropertyAssignment(p) ||
+              ts.isMethodDeclaration(p)) &&
+            p.name === n;
+          if (!isDecl && !isParam && !isPropName) {
+            (arrRefs[n.text] ||= []).push(lineOf(n));
+          }
+        }
+        n.forEachChild(walkRefs);
+      };
+      fn.body.forEachChild(walkRefs);
+    }
     return {
       start: lineOf(fn), end: endOf(fn), locals: [...new Set([...params, ...stores.map((s) => s[0])])],
       stores, loops, body, params: positional, returns, wrapped,
-      http_calls: httpCalls, obj_escapes: [...objEscapes],
+      http_calls: httpCalls, obj_escapes: [...objEscapes], arr_refs: arrRefs,
     };
   }
 

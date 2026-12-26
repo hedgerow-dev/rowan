@@ -2913,3 +2913,233 @@ def test_scan_emits_canonical_guarded_sinks_with_entries(tmp_path):
     assert single.guarded_sinks[0].guard_kind == "membership"
     assert single.guarded_sinks[0].guard_line == 8
     assert single.guarded_sinks[0].entries == []
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_cwe88_var_array_guards(tmp_path):
+    (tmp_path / "term.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        'app.get("/ok", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["-o", "StrictHostKeyChecking=accept-new", "--", host, "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "nodash.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        'app.get("/ok", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = ["-o", "StrictHostKeyChecking=accept-new", host, "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/before-term-guarded", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        "  const other = String(req.query.other);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = [host, "--", other];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    guarded = {(g.sink.file, g.sink.line): g.guard_kind for g in result.guarded_sinks}
+    assert guarded.get(("term.js", 7)) == "option-terminator"
+    assert guarded.get(("nodash.js", 8)) == "no-dash"
+    assert guarded.get(("nodash.js", 16)) == "no-dash"
+    assert result.findings == []
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_cwe88_var_array_escape_and_bypasses(tmp_path):
+    (tmp_path / "bad_cases.js").write_text(
+        'const express = require("express");\n'
+        'const { spawn } = require("node:child_process");\n'
+        "const app = express();\n"
+        "let outerArgs;\n"
+        "function addFlags(a) { return a; }\n"
+        'app.get("/before-term", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["-o", "x", host, "--", "uptime"];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-unshift", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        '  args.unshift("-o");\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-shift", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  args.shift();\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-push", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  if (host.startsWith("-")) return res.status(400).end();\n'
+        '  const args = ["-o", "x", host];\n'
+        "  args.push(String(req.query.extra));\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/mutated-index", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", "uptime"];\n'
+        "  args[0] = host;\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/reassigned", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  let args = ["--", host];\n'
+        '  args = ["-o", host];\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/partial-guard", (req, res) => {\n'
+        "  const a = String(req.query.a);\n"
+        "  const b = String(req.query.b);\n"
+        '  if (a.startsWith("-")) return res.status(400).end();\n'
+        "  const args = [a, b];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/template", (req, res) => {\n'
+        "  const x = String(req.query.x);\n"
+        '  if (x.startsWith("-")) return res.status(400).end();\n'
+        "  const args = [`--opt=${x}`];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/alias-escape", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  const alias = args;\n"
+        '  alias.unshift("-o");\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/delete-elem", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  delete args[0];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/helper-escape", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        "  addFlags(args);\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/reflect-assign", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  const args = ["--", host];\n'
+        '  Object.assign(args, ["-o"]);\n'
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/outer-scope", (req, res) => {\n'
+        "  const host = String(req.query.host);\n"
+        '  outerArgs = ["--", host];\n'
+        '  spawn("ssh", outerArgs);\n'
+        '  res.end("ok");\n'
+        "});\n"
+        'app.get("/neg-int", (req, res) => {\n'
+        "  const n = Number(req.query.n);\n"
+        "  if (!Number.isInteger(n)) return res.status(400).end();\n"
+        "  const args = [String(n)];\n"
+        '  spawn("ssh", args);\n'
+        '  res.end("ok");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    finding_lines = {f.sink.line for f in result.findings if f.sink.file == "bad_cases.js"}
+    for line in (9, 16, 23, 31, 38, 45, 53, 60, 68, 75, 82, 89, 95, 102):
+        assert line in finding_lines, f"expected bad_cases.js:{line} (got {sorted(finding_lines)})"
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_fspromises_realpath_and_shadowing(tmp_path):
+    ok_dir = tmp_path / "ok"
+    sh_dir = tmp_path / "shadowed"
+    ok_dir.mkdir()
+    sh_dir.mkdir()
+    (ok_dir / "realpath_ok.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        'const fsPromises = require("node:fs/promises");\n'
+        'const path = require("node:path");\n'
+        "const app = express();\n"
+        'const ROOT = "/srv/data";\n'
+        'app.get("/read", async (req, res) => {\n'
+        "  const filePath = String(req.query.file);\n"
+        "  const real = await fsPromises.realpath(filePath);\n"
+        "  const root = await fsPromises.realpath(ROOT);\n"
+        "  if (!real.startsWith(root + path.sep)) return res.status(403).end();\n"
+        '  res.send(fs.readFileSync(real, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    (sh_dir / "shadowed.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        'const path = require("node:path");\n'
+        "const app = express();\n"
+        'const ROOT = "/srv/data";\n'
+        'app.get("/read", async (req, res) => {\n'
+        "  const fsPromises = { realpath: async (p) => p };\n"
+        "  const filePath = String(req.query.file);\n"
+        "  const real = await fsPromises.realpath(filePath);\n"
+        "  const root = await fsPromises.realpath(ROOT);\n"
+        "  if (!real.startsWith(root + path.sep)) return res.status(403).end();\n"
+        '  res.send(fs.readFileSync(real, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    rules = load_rules()
+    r_ok = scan(ok_dir, rules, cache=False)
+    r_sh = scan(sh_dir, rules, cache=False)
+    assert ("realpath_ok.js", 12) in {(g.sink.file, g.sink.line) for g in r_ok.guarded_sinks}
+    assert r_ok.findings == []
+    assert ("shadowed.js", 12) in {(f.sink.file, f.sink.line) for f in r_sh.findings}
+
+
+@pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
+def test_ts_validator_near_miss(tmp_path):
+    (tmp_path / "validator_nm.js").write_text(
+        'const express = require("express");\n'
+        'const fs = require("node:fs");\n'
+        "const app = express();\n"
+        "function checkAuth(_r) {}\n"
+        "function validatePath(p) {\n"
+        '  if (p.includes("..")) throw new Error("bad");\n'
+        "}\n"
+        'app.get("/file", (req, res) => {\n'
+        "  checkAuth(req);\n"
+        "  const filePath = String(req.query.file);\n"
+        "  validatePath(filePath);\n"
+        '  res.send(fs.readFileSync(filePath, "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    nm_findings = [f for f in result.findings if f.sink.file == "validator_nm.js"]
+    assert len(nm_findings) == 1
+    notes = [s.note for s in nm_findings[0].flow if s.note and "unrecognized-validator" in s.note]
+    assert any("validatePath" in n for n in notes)
+    assert not any("checkAuth" in n for n in notes)

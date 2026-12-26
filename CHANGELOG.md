@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Wave 19: JS/TS variable-array `CWE-88` guards, import-scoped `fsPromises.realpath`, and standalone validator near-misses**.
+  Added `_ir_cwe88_var_array_guard()` in `rowan2/guards.py` backed by
+  `decl`, `array_elems`, and single-use `arr_refs` extraction in
+  `rowan2/ts/extract.js`: a local JS/TS variable argv array passed to a
+  `CWE-88` CLI sink is suppressed and recorded in `guarded_sinks` only when it
+  has a single local declaration, is referenced exclusively at the sink line
+  (blocking aliasing, `shift`/`unshift`/`push`, `delete`, index writes, helper
+  calls, and `Object.assign`/`Reflect` mutations without a mutator denylist),
+  and either places a literal `"--"` after literal elements or passes every
+  non-literal element before `"--"` through a `CWE-88` guard. Excluded
+  numeric `type` checks for `CWE-88` because negative integers start with
+  `"-"`. Scoped `fsPromises.realpath` collapse/absolute recognition in
+  `rowan2/ts/extract.js` to unshadowed `(node:)?fs/promises` or
+  `{ promises }` imports. Added `call_stmt` extraction and
+  `unrecognized-validator` near-miss notes in `_ir_near_misses()` for
+  standalone validator calls on the sink variable (or its root), using a
+  separate `seen_call_lines` set so same-line `if` diagnostics remain visible.
+
 - **Wave 18: Framework MCP Origin check (`CWE-346`), instance-aliased `child_process` (`CWE-78`/`CWE-88`), Pyodide embedded-interpreter sink (`CWE-94`), and JS/TS `req.user` authz FP fix**.
   Extended `ts-mcp-http-no-origin-check` from plain Node `createServer` to
   Express, Fastify, and Hono routes mounting `/mcp` or `/sse` (including
