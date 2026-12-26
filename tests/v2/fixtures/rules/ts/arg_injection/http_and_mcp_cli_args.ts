@@ -87,3 +87,40 @@ app.get("/signed-number", (req, res) => {
   const n = Number(req.query.n);
   res.send(execFileSync("curl", [String(n)]).toString()); // expect: http_input
 });
+
+class CliRunner {
+  _spawn: typeof spawn;
+  _execFileAsync: typeof execFileAsync;
+
+  constructor() {
+    this._spawn = spawn;
+    this._execFileAsync = execFileAsync;
+  }
+
+  runSsh(host: string, cmd: string) {
+    return this._spawn("ssh", ["-o", "StrictHostKeyChecking=accept-new", host, cmd]); // expect: http_input
+  }
+
+  async copyScp(localPath: string, host: string, remotePath: string) {
+    return this._execFileAsync("scp", [localPath, `${host}:${remotePath}`]); // expect: http_input
+  }
+
+  runSshVar(host: string) {
+    const args = ["-o", "StrictHostKeyChecking=accept-new", host, "uptime"];
+    return this._spawn("ssh", args); // expect: http_input
+  }
+}
+
+const runner = new CliRunner();
+app.get("/aliased-ssh", (req, res) => {
+  const child = runner.runSsh(String(req.query.host), "uptime");
+  child.stdout?.pipe(res);
+});
+app.get("/aliased-scp", async (req, res) => {
+  await runner.copyScp("/tmp/a", String(req.query.host), "/tmp/b");
+  res.end("ok");
+});
+app.get("/aliased-ssh-var", (req, res) => {
+  const child = runner.runSshVar(String(req.query.host));
+  child.stdout?.pipe(res);
+});

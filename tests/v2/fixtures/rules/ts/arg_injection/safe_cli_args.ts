@@ -55,3 +55,29 @@ app.get("/options-only", (req, res) => {
   execFile("git", opts);
   res.end("ok");
 });
+
+class SafeCliRunner {
+  _spawn: typeof spawn;
+  constructor() {
+    this._spawn = spawn;
+  }
+  runSsh(host: string) {
+    return this._spawn("ssh", ["-o", "StrictHostKeyChecking=accept-new", "--", host, "uptime"]);
+  }
+  runNonCuratedVar(host: string) {
+    const args = ["-c", "1", host];
+    return this._spawn("ping", args);
+  }
+  runOptionsVar(dir: string) {
+    const opts: any = { cwd: dir };
+    return this._spawn("ssh", opts);
+  }
+}
+
+app.get("/aliased-ssh-safe", (req, res) => {
+  const r = new SafeCliRunner();
+  const child = r.runSsh(String(req.query.host));
+  child.stdout?.pipe(res);
+  r.runNonCuratedVar(String(req.query.host));
+  r.runOptionsVar(String(req.query.dir));
+});

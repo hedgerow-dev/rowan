@@ -105,6 +105,140 @@ sinks:
                 - pattern-either:
                     - pattern: '$FUNC($CMD, ..., {..., shell: true, ...})'
                     - pattern: '$FUNC($PROG, [..., $CMD, ...], ..., {..., shell: true, ...})'
+            - patterns:
+                - &instance_spawn_binding
+                  pattern-either:
+                    - pattern-inside: |
+                        class $CLS {
+                          ...
+                          constructor(...) {
+                            ...
+                            this.$FIELD = child_process.$FUNC;
+                            ...
+                          }
+                          ...
+                        }
+                    - pattern-inside: |
+                        class $CLS {
+                          ...
+                          $FIELD = child_process.$FUNC;
+                          ...
+                        }
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $CP.$FUNC;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $CP.$FUNC;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import * as $CP from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                import $CP from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const $CP = require("node:child_process");
+                                ...
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $FUNC;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $FUNC;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { $FUNC } from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const { $FUNC } = require("node:child_process");
+                                ...
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $ALIAS;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $ALIAS;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { $FUNC as $ALIAS } from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const { $FUNC: $ALIAS } = require("node:child_process");
+                                ...
+                - pattern-either:
+                    - pattern: 'this.$FIELD($CMD, ..., {..., shell: true, ...}, ...)'
+                    - pattern: 'this.$FIELD($PROG, [..., $CMD, ...], ..., {..., shell: true, ...}, ...)'
+                    - patterns:
+                        - pattern-either:
+                            - pattern: 'this.$FIELD($CMD, ..., {..., shell: $SHELLPATH, ...}, ...)'
+                            - pattern: 'this.$FIELD($PROG, [..., $CMD, ...], ..., {..., shell: $SHELLPATH, ...}, ...)'
+                        - metavariable-regex:
+                            metavariable: $SHELLPATH
+                            regex: ^["'][^"']+["']$
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                const $OPTS = {..., shell: true, ...};
+                                ...
+                            - pattern-inside: |
+                                let $OPTS = {..., shell: true, ...};
+                                ...
+                            - pattern-inside: |
+                                var $OPTS = {..., shell: true, ...};
+                                ...
+                        - pattern-not-inside: |
+                            $OPTS.shell = false;
+                            ...
+                        - pattern-either:
+                            - pattern: this.$FIELD($CMD, ..., $OPTS, ...)
+                            - pattern: this.$FIELD($PROG, [..., $CMD, ...], $OPTS, ...)
+                    - patterns:
+                        - pattern-inside: |
+                            $OPTS.shell = true;
+                            ...
+                        - pattern-not-inside: |
+                            $OPTS.shell = false;
+                            ...
+                        - pattern-either:
+                            - pattern: this.$FIELD($CMD, ..., $OPTS, ...)
+                            - pattern: this.$FIELD($PROG, [..., $CMD, ...], $OPTS, ...)
         - metavariable-regex:
             metavariable: $FUNC
             regex: ^(spawn|spawnSync|execFile|execFileSync)$
@@ -140,6 +274,9 @@ sinks:
                         const { $FUNC } = require("node:child_process");
                         ...
                 - pattern: $FUNC($SHELL, [$FLAG, $CMD, ...], ...)
+            - patterns:
+                - *instance_spawn_binding
+                - pattern: this.$FIELD($SHELL, [$FLAG, $CMD, ...], ...)
         - metavariable-regex:
             metavariable: $FUNC
             regex: ^(spawn|spawnSync|execFile|execFileSync)$
@@ -190,6 +327,9 @@ sinks:
                         const { $FUNC: $ALIAS } = require("node:child_process");
                         ...
                 - pattern: $ALIAS($CMD, ...)
+            - patterns:
+                - *instance_spawn_binding
+                - pattern: this.$FIELD($CMD, ...)
         - metavariable-regex:
             metavariable: $FUNC
             regex: ^(spawn|spawnSync|execFile|execFileSync)$
@@ -404,6 +544,7 @@ fixtures:
     - ts/command/http_ws_pty_spawn.ts
     - ts/command/http_spawn_program_name.ts
     - ts/command/http_hono_fastify_node_http.ts
+    - ts/command/http_instance_spawn.ts
   safe:
     - ts/command/safe_execfile_array.ts
     - ts/command/safe_number_cast.ts
@@ -411,3 +552,4 @@ fixtures:
     - ts/command/safe_fetch_own_route.ts
     - ts/command/safe_open_lookalikes.ts
     - ts/command/safe_ws_pty_and_ipc.ts
+    - ts/command/safe_instance_spawn.ts

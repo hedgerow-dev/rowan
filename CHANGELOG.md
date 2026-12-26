@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Wave 18: Framework MCP Origin check (`CWE-346`), instance-aliased `child_process` (`CWE-78`/`CWE-88`), Pyodide embedded-interpreter sink (`CWE-94`), and JS/TS `req.user` authz FP fix**.
+  Extended `ts-mcp-http-no-origin-check` from plain Node `createServer` to
+  Express, Fastify, and Hono routes mounting `/mcp` or `/sse` (including
+  subpaths and trailing slashes, 1- to 3-arg named handlers) with
+  `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` or
+  `SSEServerTransport`, without suppressing on static-key middleware names,
+  bare `cors()`, `enableDnsRebindingProtection: false`, or `console.log`.
+  Added class-field and constructor instance-alias bindings (`this.$FIELD = ...`
+  and `$FIELD = ...`, including aliased imports and promisified `execFile`) to
+  `ts-arg-injection` (`CWE-88`, both inline array and variable `args`) and
+  `ts-command-injection` (`CWE-78`, covering `spawn-shell-true` with
+  `const`/`let`/`var` options, string `shell` paths, callback trailing args,
+  and `opts.shell = false`, plus `spawn-shell-interpreter` and
+  `spawn-program-name`). Added `pyodide-run-python` (`CWE-94`) to
+  `ts-code-execution`, binding the receiver to `loadPyodide(...)`, `.then()`,
+  or dynamic `import("pyodide")` without flagging unrelated objects or
+  type-only imports. Updated `rowan2/ts/extract.js` `nodeMentionsAuth` to
+  recognize non-optional `req.user` / `request.user` / `ctx.user` / `c.user`
+  reads and uncoalesced Hono `c.get("user")` (excluding assignment LHS,
+  optional chaining, and Express header lookup `req.get("user")`).
+
 - **Wave 17: Graduated Origin checks (`CWE-346`), MCP `TokenVerifier` source, OOP FastMCP authz, async/mutation multi-hop IDOR, and whole-object secret logging (`CWE-532`)**.
   Graduated `py-origin-prefix-check`, `ts-origin-prefix-check`, and
   `ts-mcp-http-no-origin-check` from `--more-checks` to default-on; hardened

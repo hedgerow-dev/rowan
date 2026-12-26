@@ -4233,3 +4233,76 @@ def test_idor_round_20b_regressions(tmp_path):
     assert ("routes.py", 26) not in got  # scoped = base.where(Note.owner_id == user.id)
     assert ("routes.py", 42) not in got  # checked body.owner_id
     assert ("svc.py", 5) not in got  # SafeSubSvc overrides BaseSvc._fetch
+
+
+def test_ts_route_reading_req_user_not_flagged(tmp_path):
+    (tmp_path / "express_user.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        'app.get("/a", requireAuth, (req: any, res: any) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (req: any, res: any) => res.send("b"));\n'
+        'app.get("/discover", (req: any, res: any) => {\n'
+        "  res.json({ dir: req.user.directories });\n"
+        "});\n"
+        'app.get("/profile", (request: any, res: any) => {\n'
+        "  res.json({ id: request.user.id });\n"
+        "});\n"
+        'app.get("/open", (_req: any, res: any) => res.send("open"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_user.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const app = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'app.use("/admin/*", authMw);\n'
+        'app.get("/admin/a", (c) => c.text("a"));\n'
+        'app.get("/admin/b", (c) => c.text("b"));\n'
+        'app.get("/me", (c: any) => c.json({ user: c.get("user") }));\n'
+        'app.get("/leak", (c) => c.text("open"));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("express_user.ts", 12),
+        ("hono_user.ts", 8),
+    }
+
+
+def test_ts_route_user_round_21_regressions(tmp_path):
+    # Optional-auth middleware assigning req.user without refusing must NOT silence open routes.
+    # Express req.get("user") (header), optional-chained req.user?.id, and coalesced c.get("user")
+    # must remain flagged.
+    (tmp_path / "opt_auth.ts").write_text(
+        'import express from "express";\n'
+        "const app = express();\n"
+        "function requireAuth(req: any, res: any, next: any) { next(); }\n"
+        "function tryParseCookie(_req: any) { return null; }\n"
+        "app.use((req: any, _res: any, next: any) => { req.user = tryParseCookie(req); next(); });\n"
+        'app.get("/a", requireAuth, (_req: any, res: any) => res.send("a"));\n'
+        'app.get("/b", requireAuth, (_req: any, res: any) => res.send("b"));\n'
+        'app.get("/c", requireAuth, (_req: any, res: any) => res.send("c"));\n'
+        'app.get("/hdr", (req: any, res: any) => res.json({ u: req.get("user") }));\n'
+        'app.get("/opt", (req: any, res: any) => res.json({ by: req.user?.id ?? "anon" }));\n'
+        'app.get("/leak", (_req: any, res: any) => res.send("leak"));\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "hono_opt.ts").write_text(
+        'import { Hono } from "hono";\n'
+        "const app = new Hono();\n"
+        "const authMw = async (c: any, next: any) => await next();\n"
+        'app.use("/admin/*", authMw);\n'
+        'app.get("/admin/a", (c) => c.text("a"));\n'
+        'app.get("/admin/b", (c) => c.text("b"));\n'
+        'app.get("/maybe", (c: any) => c.json({ user: c.get("user") ?? null }));\n',
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_ts(tmp_path) if f.rule == authz.TS_AUTHN_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert got == {
+        ("opt_auth.ts", 9),
+        ("opt_auth.ts", 10),
+        ("opt_auth.ts", 11),
+        ("hono_opt.ts", 7),
+    }

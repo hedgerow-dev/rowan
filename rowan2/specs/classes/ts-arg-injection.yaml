@@ -123,6 +123,195 @@ sinks:
                 - pattern-not: $EF($BIN, [..., "--", $ARG, ...], ...)
                 - pattern-not: $EF($BIN, [..., "--", ..., $ARG, ...], ...)
                 - pattern-not: '$EF($BIN, ..., {..., shell: true, ...})'
+            - patterns:
+                - &instance_cp_binding
+                  pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $CFN;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $CFN;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { $CFN } from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const { $CFN } = require("node:child_process");
+                                ...
+                        - metavariable-regex:
+                            metavariable: $CFN
+                            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $ALIAS;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $ALIAS;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import { $CFN as $ALIAS } from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const { $CFN: $ALIAS } = require("node:child_process");
+                                ...
+                        - metavariable-regex:
+                            metavariable: $CFN
+                            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $CFN;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $CFN;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                const $CFN = $PROMISIFY(child_process.execFile);
+                                ...
+                            - patterns:
+                                - pattern-inside: |
+                                    import * as $CP from "node:child_process";
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY($CP.execFile);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    import $CP from "node:child_process";
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY($CP.execFile);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    const $CP = require("node:child_process");
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY($CP.execFile);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    import { execFile } from "node:child_process";
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY(execFile);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    const { execFile } = require("node:child_process");
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY(execFile);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    import { execFile as $ALIAS } from "node:child_process";
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY($ALIAS);
+                                    ...
+                            - patterns:
+                                - pattern-inside: |
+                                    const { execFile: $ALIAS } = require("node:child_process");
+                                    ...
+                                - pattern-inside: |
+                                    const $CFN = $PROMISIFY($ALIAS);
+                                    ...
+                        - metavariable-regex:
+                            metavariable: $PROMISIFY
+                            regex: ^(util\.)?promisify$
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = child_process.$FUNC;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = child_process.$FUNC;
+                                  ...
+                                }
+                        - metavariable-regex:
+                            metavariable: $FUNC
+                            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  constructor(...) {
+                                    ...
+                                    this.$FIELD = $CP.$FUNC;
+                                    ...
+                                  }
+                                  ...
+                                }
+                            - pattern-inside: |
+                                class $CLS {
+                                  ...
+                                  $FIELD = $CP.$FUNC;
+                                  ...
+                                }
+                        - pattern-either:
+                            - pattern-inside: |
+                                import * as $CP from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                import $CP from "node:child_process";
+                                ...
+                            - pattern-inside: |
+                                const $CP = require("node:child_process");
+                                ...
+                        - metavariable-regex:
+                            metavariable: $FUNC
+                            regex: ^(spawn|spawnSync|execFile|execFileSync)$
+                - pattern: this.$FIELD($BIN, [..., $ARG, ...], ...)
+                - pattern-not: this.$FIELD($BIN, [..., "--", $ARG, ...], ...)
+                - pattern-not: this.$FIELD($BIN, [..., "--", ..., $ARG, ...], ...)
+                - pattern-not: 'this.$FIELD($BIN, ..., {..., shell: true, ...})'
         - metavariable-regex:
             metavariable: $BIN
             regex: ^["']((/usr(/local)?|/opt/homebrew)?/bin/)?(git|kubectl|curl|ssh|scp|tar|rsync|find|openssl)["']$
@@ -242,6 +431,14 @@ sinks:
                 - pattern-not: $EF($BIN, (...) => ..., ...)
                 - pattern-not: '$EF($BIN, function(...) { ... }, ...)'
                 - pattern-not: '$EF($BIN, ..., {..., shell: true, ...})'
+            - patterns:
+                - *instance_cp_binding
+                - pattern: this.$FIELD($BIN, $ARGS, ...)
+                - pattern-not: this.$FIELD($BIN, [...], ...)
+                - pattern-not: this.$FIELD($BIN, {...}, ...)
+                - pattern-not: this.$FIELD($BIN, (...) => ..., ...)
+                - pattern-not: 'this.$FIELD($BIN, function(...) { ... }, ...)'
+                - pattern-not: 'this.$FIELD($BIN, ..., {..., shell: true, ...})'
         - pattern-not-inside: |
             const $ARGS = { ... };
             ...

@@ -1050,6 +1050,21 @@ function authzFile(sf) {
     }
     return null;
   };
+  const AUTHZ_PRINCIPAL_RECV = new Set(["req", "request", "ctx", "c"]);
+  const isAssignLhs = (node) => {
+    const p = node.parent;
+    return (
+      p &&
+      ts.isBinaryExpression(p) &&
+      p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      p.left === node
+    );
+  };
+  const isOptionalUserRead = (node) => {
+    if (node.questionDotToken) return true;
+    const p = node.parent;
+    return p && ts.isPropertyAccessExpression(p) && p.expression === node && Boolean(p.questionDotToken);
+  };
   const nodeMentionsAuth = (node) => {
     let found = false;
     const walk = (n) => {
@@ -1057,6 +1072,39 @@ function authzFile(sf) {
       if (ts.isIdentifier(n) && AUTHZ_WORD.test(n.text)) {
         found = true;
         return;
+      }
+      if (
+        ts.isPropertyAccessExpression(n) &&
+        n.name.text === "user" &&
+        ts.isIdentifier(n.expression) &&
+        AUTHZ_PRINCIPAL_RECV.has(n.expression.text) &&
+        !isAssignLhs(n) &&
+        !isOptionalUserRead(n)
+      ) {
+        found = true;
+        return;
+      }
+      // Restrict .get("user") to Hono's `c`: Express req.get("user") reads a spoofable header.
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "get" &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "c" &&
+        n.arguments.length >= 1 &&
+        strLit(n.arguments[0]) === "user"
+      ) {
+        const p = n.parent;
+        const isCoalesced =
+          p &&
+          ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+          p.left === n;
+        if (!isCoalesced) {
+          found = true;
+          return;
+        }
       }
       n.forEachChild(walk);
     };

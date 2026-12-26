@@ -1,168 +1,250 @@
-# A plain Node HTTP server that answers MCP on /mcp or /sse and never reads the
-# Origin header or a credential. Bound to 127.0.0.1 it is still reachable from any
-# web page the user opens: a text/plain POST needs no CORS preflight, so the page
-# can call tools (the MCP spec says servers must check Origin).
+# An HTTP server that answers MCP on /mcp or /sse and never validates the
+# Origin/Host header or a caller credential. Bound to 127.0.0.1 it is still
+# reachable from any web page the user opens: a text/plain POST needs no CORS
+# preflight, and DNS rebinding routes an attacker origin to loopback (the MCP
+# spec requires servers to validate Origin).
 #
-# Matched: createServer (from node:http, http, node:https, or https, called bare
-# or on the module, with or without options first) given an inline callback or a
-# same-file named handler whose text names "/mcp" or "/sse" and never mentions
-# origin, authorization, auth, bearer or token, so an Origin check or credential in
-# a helper (isOriginAllowed(req), checkAuth(req)) keeps it clean.
+# Two shapes are matched:
+# 1. Plain Node createServer (from node:http, http, node:https, or https) with
+#    an inline callback or same-file named handler serving /mcp or /sse.
+# 2. Framework routes (Express, Fastify, Hono) mounting /mcp or /sse with
+#    @modelcontextprotocol/sdk StreamableHTTPServerTransport or
+#    SSEServerTransport without enableDnsRebindingProtection: true or an
+#    enforcing Origin/Host/Authorization check.
 
 id: ts-mcp-http-no-origin-check
 language: typescript
 cwe: CWE-346
 base_severity: medium
 reason: >
-  The handler serves MCP over HTTP and reads neither the Origin header nor a
-  credential, so a browser page can drive its tools.
+  The handler serves MCP over HTTP and validates neither the Origin/Host header
+  nor a caller credential, so a browser page can drive its tools.
 message: >
-  This HTTP server answers MCP on /mcp or /sse without checking the Origin header or
-  a credential, so any web page the user opens can call its tools, even on 127.0.0.1.
-  Refuse a request whose Origin is present and not in an allowed set (403), or require
-  a token.
+  This HTTP server answers MCP on /mcp or /sse without validating the Origin or
+  Host header or requiring a caller credential, so any web page the user opens
+  can call its tools, even on 127.0.0.1. Enable DNS rebinding protection,
+  refuse unexpected Origin/Host headers (403), or require caller auth.
+
 opengrep:
-  patterns:
-    - pattern-either:
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    import $HTTP from "$HMOD";
+  pattern-either:
+    - patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $HTTP from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $HTTP from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const $HTTP = require("$HMOD");
+                        ...
+                - pattern-either:
+                    - pattern: $HTTP.createServer($ARG)
+                    - pattern: $HTTP.createServer($OPTS, $ARG)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { ..., createServer, ... } from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const { ..., createServer, ... } = require("$HMOD");
+                        ...
+                - pattern-not-inside: |
+                    import { ..., createServer as $ALIAS, ... } from "$HMOD";
                     ...
-                - pattern-inside: |
-                    import * as $HTTP from "$HMOD";
+                - pattern-not-inside: |
+                    const { ..., createServer: $ALIAS, ... } = require("$HMOD");
                     ...
-                - pattern-inside: |
-                    const $HTTP = require("$HMOD");
-                    ...
-            - pattern-either:
-                - pattern: $HTTP.createServer($ARG)
-                - pattern: $HTTP.createServer($OPTS, $ARG)
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    import { ..., createServer, ... } from "$HMOD";
-                    ...
-                - pattern-inside: |
-                    const { ..., createServer, ... } = require("$HMOD");
-                    ...
-            - pattern-not-inside: |
-                import { ..., createServer as $ALIAS, ... } from "$HMOD";
+                - pattern-either:
+                    - pattern: createServer($ARG)
+                    - pattern: createServer($OPTS, $ARG)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { ..., createServer as $CS, ... } from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const { ..., createServer: $CS, ... } = require("$HMOD");
+                        ...
+                - pattern-either:
+                    - pattern: $CS($ARG)
+                    - pattern: $CS($OPTS, $ARG)
+        - metavariable-regex:
+            metavariable: $HMOD
+            regex: ^(?:node:)?https?$
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $F($ARG)
+                    - pattern: $F($OPTS, $ARG)
+                - metavariable-regex:
+                    metavariable: $ARG
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        const $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        let $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        var $ARG = $HANDLER;
+                        ...
+                - metavariable-regex:
+                    metavariable: $HANDLER
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*?(?:=>|\bfunction\b).*?["'`]/mcp["'`]
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        function $ARG($REQ, $RES) {
+                          $...BODY
+                        }
+                        ...
+                    - pattern-inside: |
+                        ...
+                        function $ARG($REQ, $RES) {
+                          $...BODY
+                        }
+                - metavariable-regex:
+                    metavariable: $...BODY
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $M from "$MCPMOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $M from "$MCPMOD";
+                        ...
+                    - pattern-inside: |
+                        import { ..., $M, ... } from "$MCPMOD";
+                        ...
+                    - pattern-inside: |
+                        const $M = require("$MCPMOD");
+                        ...
+                    - pattern-inside: |
+                        const { ..., $M, ... } = require("$MCPMOD");
+                        ...
+                - metavariable-regex:
+                    metavariable: $MCPMOD
+                    regex: (?i)(?:@modelcontextprotocol/sdk|fastmcp)
+                - pattern-either:
+                    - patterns:
+                        - pattern-either:
+                            - pattern: $F($ARG)
+                            - pattern: $F($OPTS, $ARG)
+                        - metavariable-regex:
+                            metavariable: $ARG
+                            regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                const $ARG = $HANDLER;
+                                ...
+                            - pattern-inside: |
+                                let $ARG = $HANDLER;
+                                ...
+                            - pattern-inside: |
+                                var $ARG = $HANDLER;
+                                ...
+                        - metavariable-regex:
+                            metavariable: $HANDLER
+                            regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*?(?:=>|\bfunction\b).*?["'`]/sse["'`]
+                    - patterns:
+                        - pattern-either:
+                            - pattern-inside: |
+                                function $ARG($REQ, $RES) {
+                                  $...BODY
+                                }
+                                ...
+                            - pattern-inside: |
+                                ...
+                                function $ARG($REQ, $RES) {
+                                  $...BODY
+                                }
+                        - metavariable-regex:
+                            metavariable: $...BODY
+                            regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
+    - patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import $M from "$MCPMOD";
                 ...
-            - pattern-not-inside: |
-                const { ..., createServer: $ALIAS, ... } = require("$HMOD");
+            - pattern-inside: |
+                import * as $M from "$MCPMOD";
                 ...
-            - pattern-either:
-                - pattern: createServer($ARG)
-                - pattern: createServer($OPTS, $ARG)
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    import { ..., createServer as $CS, ... } from "$HMOD";
-                    ...
-                - pattern-inside: |
-                    const { ..., createServer: $CS, ... } = require("$HMOD");
-                    ...
-            - pattern-either:
-                - pattern: $CS($ARG)
-                - pattern: $CS($OPTS, $ARG)
-    - metavariable-regex:
-        metavariable: $HMOD
-        regex: ^(?:node:)?https?$
-    - pattern-either:
-        - patterns:
-            - pattern-either:
-                - pattern: $F($ARG)
-                - pattern: $F($OPTS, $ARG)
-            - metavariable-regex:
-                metavariable: $ARG
-                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    const $ARG = $HANDLER;
-                    ...
-                - pattern-inside: |
-                    let $ARG = $HANDLER;
-                    ...
-                - pattern-inside: |
-                    var $ARG = $HANDLER;
-                    ...
-            - metavariable-regex:
-                metavariable: $HANDLER
-                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*(?:=>|\bfunction\b).*["'`]/mcp["'`]
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    function $ARG($REQ, $RES) {
-                      $...BODY
-                    }
-                    ...
-                - pattern-inside: |
-                    ...
-                    function $ARG($REQ, $RES) {
-                      $...BODY
-                    }
-            - metavariable-regex:
-                metavariable: $...BODY
-                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
-        - patterns:
-            - pattern-either:
-                - pattern-inside: |
-                    import $M from "$MCPMOD";
-                    ...
-                - pattern-inside: |
-                    import * as $M from "$MCPMOD";
-                    ...
-                - pattern-inside: |
-                    import { ..., $M, ... } from "$MCPMOD";
-                    ...
-                - pattern-inside: |
-                    const $M = require("$MCPMOD");
-                    ...
-                - pattern-inside: |
-                    const { ..., $M, ... } = require("$MCPMOD");
-                    ...
-            - metavariable-regex:
-                metavariable: $MCPMOD
-                regex: (?i)(?:@modelcontextprotocol/sdk|fastmcp)
-            - pattern-either:
-                - patterns:
-                    - pattern-either:
-                        - pattern: $F($ARG)
-                        - pattern: $F($OPTS, $ARG)
-                    - metavariable-regex:
-                        metavariable: $ARG
-                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
-                - patterns:
-                    - pattern-either:
-                        - pattern-inside: |
-                            const $ARG = $HANDLER;
-                            ...
-                        - pattern-inside: |
-                            let $ARG = $HANDLER;
-                            ...
-                        - pattern-inside: |
-                            var $ARG = $HANDLER;
-                            ...
-                    - metavariable-regex:
-                        metavariable: $HANDLER
-                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*(?:=>|\bfunction\b).*["'`]/sse["'`]
-                - patterns:
-                    - pattern-either:
-                        - pattern-inside: |
-                            function $ARG($REQ, $RES) {
-                              $...BODY
-                            }
-                            ...
-                        - pattern-inside: |
-                            ...
-                            function $ARG($REQ, $RES) {
-                              $...BODY
-                            }
-                    - metavariable-regex:
-                        metavariable: $...BODY
-                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
+            - pattern-inside: |
+                import { ..., $M, ... } from "$MCPMOD";
+                ...
+            - pattern-inside: |
+                const $M = require("$MCPMOD");
+                ...
+            - pattern-inside: |
+                const { ..., $M, ... } = require("$MCPMOD");
+                ...
+        - metavariable-regex:
+            metavariable: $MCPMOD
+            regex: (?i)@modelcontextprotocol/sdk
+        - pattern-either:
+            - pattern: $APP.$METHOD($PATH, $ARG)
+            - pattern: $APP.$METHOD($PATH, ..., $ARG)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(post|get|all|use)$
+        - metavariable-regex:
+            metavariable: $PATH
+            regex: ^["'`](?:/[^"'`]*)?/(?:mcp|sse)/?["'`]$
+        # Suppress only restrictive cors({ origin: <allowlist> }), never bare cors() or origin: true/"*".
+        - pattern-not-inside: |
+            $APP.use(cors({ origin: $ALLOWED }));
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, cors({ origin: $ALLOWED }));
+            ...
+        - pattern-not: $APP.$METHOD($PATH, ..., validateOrigin(...), ...)
+        - pattern-not: $APP.$METHOD($PATH, ..., checkOrigin(...), ...)
+        - pattern-not: $APP.$METHOD($PATH, ..., isOriginAllowed(...), ...)
+        - pattern-not: $APP.$METHOD($PATH, ..., verifyOrigin(...), ...)
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $APP.$METHOD($PATH, $ARG)
+                    - pattern: $APP.$METHOD($PATH, ..., $ARG)
+                - metavariable-regex:
+                    metavariable: $ARG
+                    regex: &fw_unguarded_re (?s)^(?!.*(?i:enableDnsRebindingProtection\s*:\s*true|allowedHosts\s*:\s*\[[^\]]|allowedOrigins\s*:\s*\[(?![^\]]*["']\*["'])[^\]]|checkOrigin|validateOrigin|isOriginAllowed|verifyOrigin|headers\??\.authorization|headers\??\[['"]authorization['"]\]|headers\??\[['"]x-api-key['"]\]|if\s*\([^)]*(?:headers\??\.origin|headers\??\[['"]origin['"]\]|(?:get|header)\(['"]origin['"]\))|headers\??\.origin\s*[!=]==?|headers\??\[['"]origin['"]\]\s*[!=]==?)).*?(?:StreamableHTTPServerTransport|SSEServerTransport)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        const $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        let $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        var $ARG = $HANDLER;
+                        ...
+                - metavariable-regex:
+                    metavariable: $HANDLER
+                    regex: *fw_unguarded_re
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        function $ARG(...) {
+                          $...BODY
+                        }
+                        ...
+                    - pattern-inside: |
+                        ...
+                        function $ARG(...) {
+                          $...BODY
+                        }
+                - metavariable-regex:
+                    metavariable: $...BODY
+                    regex: *fw_unguarded_re
   paths:
     exclude:
       - "*.test.*"
@@ -174,5 +256,7 @@ opengrep:
 fixtures:
   vulnerable:
     - checks/mcp_http_no_origin.js
+    - checks/mcp_framework_no_origin.js
   safe:
     - checks/safe_mcp_http.js
+    - checks/safe_mcp_framework.js

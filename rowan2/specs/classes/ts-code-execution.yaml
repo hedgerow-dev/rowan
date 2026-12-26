@@ -99,6 +99,62 @@ sinks:
         - pattern: require($NAME)
         - focus-metavariable: $NAME
 
+  - id: pyodide-run-python
+    reason: >
+      Pyodide runs Python code in-process via runPython or runPythonAsync.
+      Passing LLM output or request data into it enables arbitrary Python
+      execution and, depending on loaded packages and host bindings, SSRF
+      or data exfiltration even behind regex blocklists.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $PY = await loadPyodide(...);
+                    ...
+                - pattern-either:
+                    - pattern: $PY.runPython($CODE, ...)
+                    - pattern: $PY.runPythonAsync($CODE, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        loadPyodide(...).then(($PY) => { ... });
+                    - pattern-inside: |
+                        loadPyodide(...).then(($PY) => $BODY);
+                    - pattern-inside: |
+                        $P.loadPyodide(...).then(($PY) => ...);
+                - pattern-either:
+                    - pattern: $PY.runPython($CODE, ...)
+                    - pattern: $PY.runPythonAsync($CODE, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        const { ..., loadPyodide, ... } = await import("pyodide");
+                        ...
+                    - pattern-inside: |
+                        const { ..., loadPyodide: $LP, ... } = await import("pyodide");
+                        ...
+                    - pattern-inside: |
+                        const { ..., loadPyodide, ... } = require("pyodide");
+                        ...
+                    - pattern-inside: |
+                        const { ..., loadPyodide: $LP, ... } = require("pyodide");
+                        ...
+                    - pattern-inside: |
+                        import { ..., loadPyodide as $LP, ... } from "pyodide";
+                        ...
+                - pattern-either:
+                    - pattern-inside: |
+                        $PY = await loadPyodide(...);
+                        ...
+                    - pattern-inside: |
+                        $PY = await $LP(...);
+                        ...
+                - pattern-either:
+                    - pattern: $PY.runPython($CODE, ...)
+                    - pattern: $PY.runPythonAsync($CODE, ...)
+        - focus-metavariable: $CODE
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `// expect: <source_kind>`.
 fixtures:
@@ -107,6 +163,8 @@ fixtures:
     - ts/code/tool_mcp_vm.ts
     - ts/code/tool_ai_sdk_function.ts
     - ts/code/llm_ai_sdk_eval.ts
+    - ts/code/llm_pyodide_exec.ts
   safe:
     - ts/code/safe_json_parse.ts
     - ts/code/safe_timer_callback.ts
+    - ts/code/safe_pyodide_literal.ts
