@@ -1049,12 +1049,21 @@ class _Repo:
 
 
 class _Lsp:
-    def __init__(self, exe: Path, root: Path, python: Path | None, keep_open: bool = False):
+    def __init__(
+        self,
+        exe: Path,
+        root: Path,
+        python: Path | None,
+        keep_open: bool = False,
+        budget_s: float | None = None,
+    ):
         self.root, self.python = root, python
         # Files stay open once opened. Pyright sometimes answers nothing at a call in a
         # file opened again after a close (a loop variable's method, on the resolver's
         # fixtures), so a server asked about one file more than once keeps it open.
         self.keep_open = keep_open
+        self.budget_s = budget_s
+        self.deadline = None if budget_s is None else time.monotonic() + budget_s
         self.open: set[Path] = set()
         self.proc = subprocess.Popen(  # noqa: S603 (the langserver binary, no shell)
             [str(exe), "--stdio"],
@@ -1155,8 +1164,20 @@ class _Lsp:
         self._kill()
         return LangserverError(f"basedpyright-langserver gave no answer for {STALL_SECONDS}s")
 
+    def _check_budget(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            self._kill()
+            raise LangserverError(
+                f"basedpyright-langserver exceeded cross-file time budget ({int(self.budget_s or 0)}s)"
+            )
+
     def request(self, method: str, params: dict | None) -> int:
-        if not self.window.acquire(timeout=STALL_SECONDS):
+        self._check_budget()
+        acquire_timeout = float(STALL_SECONDS)
+        if self.deadline is not None:
+            acquire_timeout = max(0.0, min(acquire_timeout, self.deadline - time.monotonic()))
+        if not self.window.acquire(timeout=acquire_timeout):
+            self._check_budget()
             raise self._stuck()
         if self.dead:
             raise LangserverError(f"basedpyright-langserver {self.error}")
@@ -1172,11 +1193,16 @@ class _Lsp:
                 while i not in self.replies:
                     if self.dead:
                         raise LangserverError(f"basedpyright-langserver {self.error}")
-                    if deadline is not None and time.monotonic() > deadline:
+                    self._check_budget()
+                    now = time.monotonic()
+                    if deadline is not None and now > deadline:
                         raise LangserverError("basedpyright-langserver stopped answering")
-                    if time.monotonic() - self.progress > STALL_SECONDS:
+                    if now - self.progress > STALL_SECONDS:
                         raise self._stuck()
-                    self.cv.wait(1)
+                    wait_s = 1.0
+                    if self.deadline is not None:
+                        wait_s = max(0.01, min(wait_s, self.deadline - now))
+                    self.cv.wait(wait_s)
             return [self.replies.pop(i).get("result") for i in ids]
 
     def notify(self, method: str, params: dict | None) -> None:
@@ -1201,6 +1227,7 @@ class _Lsp:
 
     def definitions(self, queries: list[tuple[Path, int, int]]) -> list[list[dict]]:
         """Pipelined textDocument/definition at each (file, 1-based line, UTF-16 col)."""
+        self._check_budget()
         # Pyright answers only for open files, and a file closed before its answers come back
         # gets none. So each file stays open until its last answer arrives; keeping every
         # file open instead costs far more memory on a large repo.
@@ -1457,7 +1484,13 @@ class Resolver:
     LangserverError.
     """
 
-    def __init__(self, root: Path, python: Path | None = None, cache: bool = True):
+    def __init__(
+        self,
+        root: Path,
+        python: Path | None = None,
+        cache: bool = True,
+        budget_s: float | None = None,
+    ):
         try:
             self.root = Path(root).resolve()
             self.exe = find_langserver()
@@ -1465,6 +1498,8 @@ class Resolver:
         except (OSError, ValueError, LookupError, TypeError) as exc:
             raise _failed(exc) from exc
         self.python, self.cache = python, cache
+        self.budget_s = budget_s
+        self.deadline = None if budget_s is None else time.monotonic() + budget_s
         self.done: dict[int, list[CallEdge]] = {}  # site index -> its edges
         self.extra: dict[int, list[CallEdge]] = {}  # site index -> its override edges
         self.classes: _Classes | None = None  # built when asked
@@ -1644,7 +1679,18 @@ class Resolver:
         if rest:
             try:
                 if self.lsp is None and _needs_lsp((self.repo.sites[i] for i in rest), self.repo):
-                    self.lsp = _Lsp(self.exe, self.root, self.python, keep_open=True)
+                    rem = (
+                        None
+                        if self.deadline is None
+                        else max(0.0, self.deadline - time.monotonic())
+                    )
+                    self.lsp = _Lsp(
+                        self.exe,
+                        self.root,
+                        self.python,
+                        keep_open=True,
+                        budget_s=rem,
+                    )
                     self.lsp.start()
                 found = _answer(self.lsp, self.repo, [self.repo.sites[i] for i in rest])
             except LangserverError:

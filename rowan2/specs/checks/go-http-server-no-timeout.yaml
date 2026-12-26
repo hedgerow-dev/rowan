@@ -1,0 +1,38 @@
+# Go net/http server started without ReadHeaderTimeout or ReadTimeout.
+# Opt in (--more-checks) until measured on real repositories.
+
+id: go-http-server-no-timeout
+language: go
+cwe: CWE-400
+base_severity: medium
+opt_in: true
+provenance:
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+  - upstream: dgryski/semgrep-go
+    license: MIT
+    url: https://github.com/dgryski/semgrep-go
+reason: >
+  An HTTP server without ReadHeaderTimeout or ReadTimeout is vulnerable to
+  slow-client resource exhaustion (Slowloris).
+message: >
+  This Go HTTP server does not configure ReadHeaderTimeout or ReadTimeout.
+  Construct an http.Server with explicit timeouts before calling ListenAndServe.
+opengrep:
+  pattern-either:
+    - pattern: http.ListenAndServe(...)
+    - pattern: http.ListenAndServeTLS(...)
+    - patterns:
+        - pattern: |
+            http.Server{...}
+        - pattern-not: |
+            http.Server{..., ReadHeaderTimeout: $T, ...}
+        - pattern-not: |
+            http.Server{..., ReadTimeout: $T, ...}
+
+fixtures:
+  vulnerable:
+    - checks/http_server_no_timeout.go
+  safe:
+    - checks/safe_http_server.go

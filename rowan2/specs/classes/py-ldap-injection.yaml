@@ -1,0 +1,87 @@
+# Python LDAP injection. A sink is the filter argument handed to python-ldap
+# (search_s, search_ext_s, search_st, search_ext) or ldap3 (Connection.search).
+# Untrusted input built into a search filter can rewrite its boolean logic,
+# letting a caller bypass authentication or enumerate directory entries.
+
+id: py-ldap-injection
+language: python
+cwe: CWE-90
+base_severity: high
+sink_class: ldap
+source_kinds: [http_input, tool_param]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: PyCQA/bandit
+    license: Apache-2.0
+    url: https://github.com/PyCQA/bandit
+message: >
+  Untrusted input is built into an LDAP search filter, so special characters
+  such as *, ( and ) can alter the query logic. Escape values with
+  ldap.filter.escape_filter_chars or ldap3.utils.conv.escape_filter_chars.
+
+sinks:
+  - id: python-ldap-search
+    reason: >
+      python-ldap's search_s, search_ext_s, search_st and search_ext take the
+      LDAP filter as their third positional argument or filterstr=. The
+      receiver must be bound to ldap.initialize(...) or named like an LDAP
+      connection.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-inside: |
+                    $CONN = ldap.initialize(...)
+                    ...
+                - pattern-either:
+                    - pattern: $CONN.$METHOD($BASE, $SCOPE, $FILTER, ...)
+                    - pattern: $CONN.$METHOD(..., filterstr=$FILTER, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: $CONN.$METHOD($BASE, $SCOPE, $FILTER, ...)
+                    - pattern: $CONN.$METHOD(..., filterstr=$FILTER, ...)
+                - metavariable-regex:
+                    metavariable: $CONN
+                    regex: (?i)^(.*[._])?(ldap|ldap_?conn|ldap_?client)$
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(search_s|search_ext_s|search_st|search_ext)$
+        - focus-metavariable: $FILTER
+
+  - id: ldap3-search
+    reason: >
+      ldap3's Connection.search takes the LDAP filter as its second positional
+      argument or search_filter=. The receiver must be bound to
+      ldap3.Connection(...) or named like an LDAP connection.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        $CONN = ldap3.Connection(...)
+                        ...
+                    - pattern-inside: |
+                        with ldap3.Connection(...) as $CONN:
+                          ...
+                - pattern-either:
+                    - pattern: $CONN.search($BASE, $FILTER, ...)
+                    - pattern: $CONN.search(..., search_filter=$FILTER, ...)
+            - pattern: ldap3.Connection(...).search($BASE, $FILTER, ...)
+            - pattern: ldap3.Connection(...).search(..., search_filter=$FILTER, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern: $CONN.search($BASE, $FILTER, ...)
+                    - pattern: $CONN.search(..., search_filter=$FILTER, ...)
+                - metavariable-regex:
+                    metavariable: $CONN
+                    regex: (?i)^(.*[._])?(ldap|ldap3?|ldap_?conn|ldap_?client)$
+        - focus-metavariable: $FILTER
+
+fixtures:
+  vulnerable:
+    - py/ldap/http_flask_ldap.py
+  safe:
+    - py/ldap/safe_ldap.py

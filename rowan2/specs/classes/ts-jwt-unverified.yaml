@@ -1,0 +1,135 @@
+# TypeScript and JavaScript JWT decoded without verifying its signature.
+# A sink is the token argument of a decode call that skips signature
+# verification, or a verify call whose algorithms list allows "none".
+# Attackers can forge arbitrary claims (such as admin role or another user
+# id) when the signature is not verified.
+#
+# Request input and tool arguments are the sources: reading an unverified
+# token the service just minted itself is not an attack.
+
+id: ts-jwt-unverified
+language: typescript
+cwe: CWE-347
+base_severity: high
+sink_class: jwt
+source_kinds: [http_input, tool_param]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: AikidoSec/opengrep-rules
+    license: MIT
+    url: https://github.com/AikidoSec/opengrep-rules
+message: >
+  This JWT is decoded without verifying its signature or accepts the "none"
+  algorithm, so anyone can forge its claims. Verify tokens with a key and an
+  explicit allowlist such as algorithms: ["HS256"] or jose.jwtVerify.
+
+sinks:
+  - id: jsonwebtoken-decode
+    reason: >
+      jsonwebtoken's decode method parses the JWT payload without checking
+      its signature. Matches calls on a receiver named jwt or jsonwebtoken,
+      or on an import from the "jsonwebtoken" package.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $JWT.decode($T, ...)
+                - metavariable-regex:
+                    metavariable: $JWT
+                    regex: ^(?i)(jsonwebtoken|jwt)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $JWT from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        import * as $JWT from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        const $JWT = require("jsonwebtoken");
+                        ...
+                - pattern: $JWT.decode($T, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import {..., decode, ...} from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        const {..., decode, ...} = require("jsonwebtoken");
+                        ...
+                - pattern: decode($T, ...)
+        - focus-metavariable: $T
+
+  - id: jose-decode-jwt
+    reason: >
+      jose's decodeJwt returns the token claims without verifying the
+      signature; jose.jwtVerify is the verified equivalent.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: jose.decodeJwt($T, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import * as $JOSE from "jose";
+                        ...
+                    - pattern-inside: |
+                        import $JOSE from "jose";
+                        ...
+                    - pattern-inside: |
+                        const $JOSE = require("jose");
+                        ...
+                - pattern: $JOSE.decodeJwt($T, ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import {..., decodeJwt, ...} from "jose";
+                        ...
+                    - pattern-inside: |
+                        const {..., decodeJwt, ...} = require("jose");
+                        ...
+                - pattern: decodeJwt($T, ...)
+        - focus-metavariable: $T
+
+  - id: jsonwebtoken-alg-none
+    reason: >
+      Calling verify with "none" in the algorithms array lets an attacker
+      supply an unsigned token and pass verification.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: '$JWT.verify($T, $K, {..., algorithms: [..., "none", ...], ...}, ...)'
+                - metavariable-regex:
+                    metavariable: $JWT
+                    regex: ^(?i)(jsonwebtoken|jwt)$
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $JWT from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        import * as $JWT from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        const $JWT = require("jsonwebtoken");
+                        ...
+                - pattern: '$JWT.verify($T, $K, {..., algorithms: [..., "none", ...], ...}, ...)'
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import {..., verify, ...} from "jsonwebtoken";
+                        ...
+                    - pattern-inside: |
+                        const {..., verify, ...} = require("jsonwebtoken");
+                        ...
+                - pattern: 'verify($T, $K, {..., algorithms: [..., "none", ...], ...}, ...)'
+        - focus-metavariable: $T
+
+fixtures:
+  vulnerable:
+    - ts/jwt/http_express_jwt.ts
+  safe:
+    - ts/jwt/safe_jwt_verify.ts

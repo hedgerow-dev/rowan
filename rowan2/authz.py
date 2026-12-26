@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import ast
 import re
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,13 +181,17 @@ class _Repo:
         return (edge.callee_file, node) if node is not None else None
 
 
-def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
+def scan_go(root: Path, edges: list[CallEdge], deadline: float | None = None) -> list[Finding]:
     """The rule's findings for the Go files under root, given rowan2.resolve_go's edges."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     root = Path(root).resolve()
     repo = _Repo(root, edges)
     by_origin: list[tuple[tuple[str, int], list[_Route]]] = []
     called: set[tuple[str, int]] = set()
     for rel, tree in sorted(repo.trees.items()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         # A test's router is not what is deployed.
         if rel.endswith("_test.go") or GIN not in "\n".join(repo.lines[rel]):
             continue
@@ -201,6 +206,8 @@ def scan_go(root: Path, edges: list[CallEdge]) -> list[Finding]:
     # passes it the engine) is reported only if every way leaves the route unguarded.
     verdicts: dict[tuple[str, int], list[Finding | None]] = {}
     for route in routes:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         verdicts.setdefault((route.file, route.line), []).append(_check(repo, route))
     return [found[0] for _, found in sorted(verdicts.items()) if all(found)]
 
@@ -783,6 +790,9 @@ class _PyRepo:
     route_files: set[str] = field(default_factory=set)
     resource_files: set[str] = field(default_factory=set)
     self_attr_cache: dict[tuple[str, str], set[str] | None] = field(default_factory=dict)
+    func_gate: dict[tuple[str, int], tuple[bool, bool]] = field(default_factory=dict)
+    func_callees: dict[tuple[str, int], tuple[str, ...]] = field(default_factory=dict)
+    calls_gate_cache: dict[tuple[str, int, bool], bool] = field(default_factory=dict)
 
     def iter_funcs(self, name: str):
         for rel, lineno, def_name in self.funcs.get(name, ()):
@@ -797,9 +807,13 @@ class _PyRepo:
                 yield rel, node
 
 
-def scan_py(root: Path) -> list[Finding]:
+def scan_py(root: Path, deadline: float | None = None) -> list[Finding]:
     """The rule's findings for the FastAPI, Starlette, Flask, and Django apps under root."""
-    repo = _py_repo(root)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    repo = _py_repo(root, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     repo.models = _py_owned(repo.model_info)
     findings = []
     idor_seen: set[tuple[str, int]] = set()
@@ -811,6 +825,8 @@ def scan_py(root: Path) -> list[Finding]:
     # Bucket routes per mount context by its own root app so separate apps are never pooled.
     app_states: dict[tuple[str, str], dict[tuple[str, int], list]] = {}
     for rel, fn, d_rel, deco, key, method, path, extra in _py_handlers(repo):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         contexts = _py_contexts_with_roots(repo, key)
         router = repo.routers[key]
         if router.kind != "django":
@@ -851,15 +867,16 @@ def scan_py(root: Path) -> list[Finding]:
                 if pos not in idor_seen and pos not in collection_seen:
                     collection_seen.add(pos)
                     findings.append(f)
-    for f in _py_django_class_views(repo):
-        pos = (f.sink.file, f.sink.line)
-        if f.rule == COLLECTION_RULE:
-            if pos not in idor_seen and pos not in collection_seen:
-                collection_seen.add(pos)
+    if deadline is None or time.monotonic() < deadline:
+        for f in _py_django_class_views(repo):
+            pos = (f.sink.file, f.sink.line)
+            if f.rule == COLLECTION_RULE:
+                if pos not in idor_seen and pos not in collection_seen:
+                    collection_seen.add(pos)
+                    findings.append(f)
+            elif pos not in idor_seen:
+                idor_seen.add(pos)
                 findings.append(f)
-        elif pos not in idor_seen:
-            idor_seen.add(pos)
-            findings.append(f)
     # A handler is open only if every place it is mounted leaves it open within its app.
     open_seen: set[tuple[str, int]] = set()
     for bkey in sorted(app_states):
@@ -873,7 +890,11 @@ def scan_py(root: Path) -> list[Finding]:
                 if ident not in open_seen:
                     open_seen.add(ident)
                     findings.append(_py_open_finding(repo, *route, logins))
-    return findings + _py_mcp_findings(repo) + _py_unset_secret_findings(repo)
+    if deadline is None or time.monotonic() < deadline:
+        findings += _py_mcp_findings(repo)
+    if deadline is None or time.monotonic() < deadline:
+        findings += _py_unset_secret_findings(repo)
+    return findings
 
 
 def _py_router_var(expr, cls_name: str | None = None) -> str | None:
@@ -890,7 +911,9 @@ def _py_router_var(expr, cls_name: str | None = None) -> str | None:
 
 
 def py_routes(
-    root: Path, trees: dict[str, ast.Module] | None = None
+    root: Path,
+    trees: dict[str, ast.Module] | None = None,
+    deadline: float | None = None,
 ) -> list[tuple[str, int, str, str, str]]:
     """(file, def line, "fastapi" or "flask", method, full path) for each route handler
     under root, once for each place its router is mounted. The method is as _py_route
@@ -898,7 +921,11 @@ def py_routes(
     `trees`: files the caller has already parsed, by path, used instead of a second
     parse (rowan2.stores holds every file's tree, and two copies of a large repo's
     trees do not fit in memory)."""
-    repo = _py_repo(root, trees, with_lines=False)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    repo = _py_repo(root, trees, with_lines=False, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     out = []
     for rel, fn, _, _, key, method, path, _ in _py_handlers(repo):
         for prefix, _ in _py_contexts(repo, key, 0):
@@ -1176,7 +1203,11 @@ def _record_py_hints(repo: _PyRepo, rel: str, data: bytes) -> None:
 
 
 def _py_repo(
-    root: Path, parsed: dict[str, ast.Module] | None = None, *, with_lines: bool = True
+    root: Path,
+    parsed: dict[str, ast.Module] | None = None,
+    *,
+    with_lines: bool = True,
+    deadline: float | None = None,
 ) -> _PyRepo:
     """The FastAPI and Flask apps under root: their routers and where each is mounted.
     When `with_lines` is false, files already in `parsed` reuse that tree without
@@ -1221,6 +1252,8 @@ def _py_repo(
         else:
             to_parse = []
         for rel in to_parse:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             data = opengrep.read_source(root / rel, root)
             if data is None:
                 continue
@@ -1242,6 +1275,8 @@ def _py_repo(
         repo.route_files &= repo.parsed_files
     else:
         for rel in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if not with_lines and parsed and rel in parsed:
                 tree = parsed[rel]
                 repo.sql_write_files.add(rel)
@@ -1281,6 +1316,7 @@ def _py_repo(
 def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     imports = repo.imports.setdefault(rel, {})
     hooks: list[tuple[str, ast.AST]] = []
+    func_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     list_vars: dict[str, list[ast.AST]] = {}
     pending_mw: list[tuple[tuple[str, str], ast.AST]] = []
 
@@ -1294,6 +1330,7 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
             for a in node.names:
                 imports[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            func_nodes.append(node)
             repo.funcs.setdefault(node.name, []).append((rel, node.lineno, node.name))
             for deco in node.decorator_list:
                 rvar = (
@@ -1418,6 +1455,21 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
     for router_var, hook in hooks:
         if (rel, router_var) in repo.routers:
             repo.routers[(rel, router_var)].deps.append((rel, hook))
+    # Precompute gate flags and callees after repo.imports[rel] is complete so
+    # _py_calls_gate avoids re-parsing files during route analysis.
+    for fn in func_nodes:
+        key = (rel, fn.lineno)
+        repo.func_gate[key] = (
+            _py_has_gate(repo, rel, fn, False),
+            _py_has_gate(repo, rel, fn, True),
+        )
+        callees: dict[str, None] = {}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Call):
+                cname = _py_name(sub.func)
+                if cname:
+                    callees.setdefault(cname, None)
+        repo.func_callees[key] = tuple(callees)
 
 
 def _py_router_keys(
@@ -3338,7 +3390,14 @@ def _py_collection_lookups(
             depth < MAX_HELPER_DEPTH
             and outer not in COLLECTION_TERMINALS | SINGLE_OR_MUTATION_CALLS | {"execute", "exec"}
         ):
-            found = _py_method_candidates(repo, rel, expr, fn, list(repo.iter_funcs(outer)))
+            locators = _py_method_candidate_locators(
+                repo, rel, expr, fn, list(repo.funcs.get(outer, ()))
+            )
+            found = [
+                (f_rel, f)
+                for f_rel, f_lineno, def_name in locators
+                if (f := repo.trees.node(f_rel, f_lineno, def_name, False)) is not None
+            ]
             if found:
                 got: list[_Lookup] = []
                 for f_rel, f in found:
@@ -4200,6 +4259,7 @@ def _py_lookups(
     body_id_vars: frozenset | set = frozenset(),
     body_vars: frozenset | set = frozenset(),
     model_params: frozenset | set = frozenset(),
+    visiting: frozenset[tuple[str, int]] = frozenset(),
 ):
     """(open, returned, shape): the unscoped lookups keyed by `ids` in fn and in the
     repo functions it passes them to (by name, a few calls deep), those of them fn
@@ -4208,6 +4268,10 @@ def _py_lookups(
     principal value is in its query, or a principal value is compared with the record
     in a test that ends the request, directly or through a flag set from such a
     comparison (`allowed = note.owner_id == user.id`), also one a callee returns."""
+    fn_key = (rel, fn.lineno)
+    if fn_key in visiting:
+        return [], [], {}
+    visiting = visiting | {fn_key}
     ids, principals = set(ids), set(principals)
     records: dict[str, list[_Lookup]] = {}  # variable -> the lookups it holds
     checks: dict[str, list[_Lookup]] = {}  # flag variable -> the lookups it checks
@@ -4261,7 +4325,7 @@ def _py_lookups(
                     )
         elif depth < MAX_HELPER_DEPTH:
             inner = _py_callee_lookups(
-                repo, rel, node, ids, principals, depth, models, fn, model_params
+                repo, rel, node, ids, principals, depth, models, fn, model_params, visiting
             )
             if inner is not None:
                 open_ += inner[0]
@@ -4467,6 +4531,7 @@ def _py_callee_lookups(
     models: frozenset,
     caller=None,
     model_params: set | frozenset = frozenset(),
+    visiting: frozenset[tuple[str, int]] = frozenset(),
 ):
     """The lookups of a repo function called with a request id (or body-model param),
     by name: (open, returned, shape) as _py_lookups gives them, or None when the call
@@ -4476,9 +4541,16 @@ def _py_callee_lookups(
     into the methods of its receiver's class (_py_method_candidates)."""
     if not _uses(call, ids | set(model_params)):
         return None
-    found = _py_method_candidates(
-        repo, rel, call, caller, list(repo.iter_funcs(_py_name(call.func)))
+    locators = _py_method_candidate_locators(
+        repo, rel, call, caller, list(repo.funcs.get(_py_name(call.func), ()))
     )
+    if not locators:
+        return None
+    found = []
+    for f_rel, f_lineno, def_name in locators:
+        f = repo.trees.node(f_rel, f_lineno, def_name, False)
+        if f is not None:
+            found.append((f_rel, f))
     if not found:
         return None
     open_, returned, shape = [], [], {}
@@ -4515,6 +4587,7 @@ def _py_callee_lookups(
             body_id_vars=f_body_id_vars,
             body_vars=f_body_vars,
             model_params=f_model_params,
+            visiting=visiting,
         )
         if f_models:
             # The call that names the model picks the record: report the lookup there,
@@ -4596,6 +4669,87 @@ def _py_self_attr_classes(repo: _PyRepo, owner_cls: str, attr: str) -> set[str] 
     result = found or None
     repo.self_attr_cache[cache_key] = result
     return result
+
+
+def _py_method_candidate_locators(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
+    """Filter candidate `(rel, lineno, def_name)` locators before parsing any file."""
+    methods = [(r, ln, dn) for r, ln, dn in found if (r, ln) in repo.method_class]
+    plain = [(r, ln, dn) for r, ln, dn in found if (r, ln) not in repo.method_class]
+    if isinstance(call.func, ast.Name):
+        own = [(r, ln, dn) for r, ln, dn in plain if r == rel]
+        if own:
+            return own
+        target = repo.imports.get(rel, {}).get(call.func.id)
+        if target is None:
+            return plain
+        # imported: only from that module, so none for a library's function
+        module = target.rsplit(".", 1)[0]
+        return [(r, ln, dn) for r, ln, dn in plain if _same_module(repo.modules.get(r, ""), module)]
+    receiver = call.func.value
+    # A function outside a class runs from an attribute call only on a module the
+    # caller imports (`repo.fetch(db, i)`), and only from that module: `ledger.get(i)`
+    # on an object is never the module-level `get`.
+    dotted = _dotted(receiver)
+    root = repo.imports.get(rel, {}).get(dotted[0]) if dotted else None
+    module = ".".join([root, *dotted[1:]]) if root is not None else ""
+    plain = [(r, ln, dn) for r, ln, dn in plain if _same_module(repo.modules.get(r, ""), module)]
+    if not methods:
+        return plain
+    allowed = None
+    if isinstance(receiver, ast.Call) and _py_name(receiver.func) in repo.class_defs:
+        allowed = {_py_name(receiver.func)}
+    elif (
+        isinstance(receiver, ast.Name)
+        and receiver.id in ("self", "cls")
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = {repo.method_class[(rel, caller.lineno)]}
+    elif (
+        isinstance(receiver, ast.Attribute)
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id == "self"
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = _py_self_attr_classes(
+            repo, repo.method_class[(rel, caller.lineno)], receiver.attr
+        )
+    elif isinstance(receiver, ast.Name) and caller is not None:
+        for arg, _ in _py_params(caller):
+            if arg.arg == receiver.id and arg.annotation is not None:
+                allowed = _py_classes_for(repo, arg.annotation)
+        # `shelf = Shelf(conn)` or `shelf: Shelf` in the caller, then `shelf.get(i)`
+        for n in _py_own_nodes(caller):
+            target = (
+                n.target
+                if isinstance(n, ast.AnnAssign)
+                else n.targets[0]
+                if isinstance(n, ast.Assign) and len(n.targets) == 1
+                else None
+            )
+            if isinstance(target, ast.Name) and target.id == receiver.id:
+                c = _classes_from_binding(repo, n)
+                if c:
+                    allowed = (allowed or set()) | c
+    if allowed is not None:
+        if len(allowed) == 1:
+            root_cls = next(iter(allowed))
+            for cname in _py_base_chain(repo, root_cls):
+                hits = [
+                    (r, ln, dn) for r, ln, dn in methods if repo.method_class.get((r, ln)) == cname
+                ]
+                if hits:
+                    return plain + hits
+        allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
+    if allowed is None:
+        owners = {
+            repo.method_class[(r, ln)] for r, ln, _ in methods if (r, ln) in repo.method_class
+        }
+        return plain + (methods if len(owners) == 1 else [])
+    return plain + [
+        (r, ln, dn) for r, ln, dn in methods if repo.method_class.get((r, ln)) in allowed
+    ]
 
 
 def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
@@ -4975,14 +5129,52 @@ def _py_follow(repo: _PyRepo, deps: list, depth: int, seen: set) -> tuple[bool, 
             continue
         seen.add(name)
         # When several functions share the name, a gate in any of them counts.
-        for f_rel, f in [d for n in names for d in repo.iter_funcs(n)]:
-            if _py_calls_gate(repo, f_rel, f, 0, set()):
+        for f_rel, f_lineno, def_name in [loc for n in names for loc in repo.funcs.get(n, ())]:
+            if _py_calls_gate_loc(repo, f_rel, f_lineno, 0, set()):
                 return True, None
+            f = repo.trees.node(f_rel, f_lineno, def_name, False)
+            if f is None:
+                continue
             gated, inner = _py_follow(repo, _py_param_deps(repo, f_rel, f), depth + 1, seen)
             if gated:
                 return True, None
             login = login or inner
     return False, login
+
+
+def _py_calls_gate_loc(
+    repo: _PyRepo,
+    rel: str,
+    lineno: int,
+    depth: int,
+    seen: set,
+    roles_only: bool = False,
+) -> bool:
+    """Walk precomputed gate summaries and callee names without re-parsing files."""
+    key = (rel, lineno)
+    if depth == 0 and not seen:
+        cache_key = (rel, lineno, roles_only)
+        cached = repo.calls_gate_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        res = _py_calls_gate_loc(repo, rel, lineno, 0, {"\0root"}, roles_only)
+        repo.calls_gate_cache[cache_key] = res
+        return res
+    gate_pair = repo.func_gate.get(key)
+    if gate_pair is None:
+        return False
+    if gate_pair[1 if roles_only else 0]:
+        return True
+    if depth >= MAX_HELPER_DEPTH:
+        return False
+    for cname in repo.func_callees.get(key, ()):
+        if cname in seen:
+            continue
+        seen.add(cname)
+        for f_rel, f_lineno, _ in repo.funcs.get(cname, ()):
+            if _py_calls_gate_loc(repo, f_rel, f_lineno, depth + 1, seen, roles_only):
+                return True
+    return False
 
 
 def _py_calls_gate(
@@ -4992,6 +5184,8 @@ def _py_calls_gate(
     calls deep: litellm's user_api_key_auth checks the route against the caller's role
     in a helper. When several functions share a name, a gate in any of them counts.
     With roles_only, a check of ownership or object access is not a gate."""
+    if (rel, fn.lineno) in repo.func_gate:
+        return _py_calls_gate_loc(repo, rel, fn.lineno, depth, seen, roles_only)
     if _py_has_gate(repo, rel, fn, roles_only):
         return True
     if depth >= MAX_HELPER_DEPTH:
@@ -5225,9 +5419,11 @@ def _ts_prefix_matches(prefix: str | None, path: str) -> bool:
     return path == norm or path.startswith(f"{norm}/")
 
 
-def scan_ts(root: Path) -> list[Finding]:
+def scan_ts(root: Path, deadline: float | None = None) -> list[Finding]:
     """Syntax-based JS/TS authorization checks for Express, Hono, Fastify, and
     MCP HTTP servers (TS_AUTHN_RULE, TS_PRIV_RULE, TS_UNSET_RULE, TS_MCP_HTTP_RULE)."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     root = Path(root).resolve()
     files = [f for f in opengrep.sources(root, {"typescript", "javascript"}) if not unshipped(f)]
     if not files:
@@ -5259,6 +5455,8 @@ def scan_ts(root: Path) -> list[Finding]:
 
     findings: list[Finding] = []
     for rel, facts in sorted(facts_map.items()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if not facts:
             continue
         uses = sorted(facts.get("uses", ()), key=lambda u: u["line"])
@@ -5336,6 +5534,8 @@ def scan_ts(root: Path) -> list[Finding]:
                 )
 
         for app_name, app_routes in sorted(by_app.items()):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             login_count = 0
             open_routes: list[tuple[str, dict, str]] = []
             for method, rt, full_path, chain_mw, inh_auth, inh_priv in app_routes:

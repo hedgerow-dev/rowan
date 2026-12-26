@@ -1,0 +1,70 @@
+# Kotlin open redirect. A sink is the target URL sent in a Servlet
+# sendRedirect call, a Spring redirect view ("redirect:" + url, string
+# template "redirect:$url", or RedirectView(url)), or Ktor's
+# call.respondRedirect(url). Only HTTP request input is a source.
+
+id: kotlin-open-redirect
+language: kotlin
+cwe: CWE-601
+base_severity: medium
+sink_class: redirect
+source_kinds: [http_input]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: gitlab-org/security-products/sast-rules
+    license: Apache-2.0
+    url: https://gitlab.com/gitlab-org/security-products/sast-rules
+message: >
+  The redirect target comes from the HTTP request, allowing a crafted link to
+  send users to an external site. Redirect only to fixed internal paths or
+  validate the target against an allowlist of hosts.
+
+sinks:
+  - id: servlet-send-redirect
+    reason: >
+      HttpServletResponse.sendRedirect sends its argument verbatim as the
+      Location header, including external origins.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: '($RES: HttpServletResponse).sendRedirect($URL)'
+            - patterns:
+                - pattern: $RES.sendRedirect($URL)
+                - metavariable-regex:
+                    metavariable: $RES
+                    regex: (?i)^(resp|response|httpServletResponse)$
+        - focus-metavariable: $URL
+
+  - id: spring-redirect-view
+    reason: >
+      Spring MVC treats a returned "redirect:" string or RedirectView target
+      as a redirect Location header.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: return "redirect:" + $URL
+            - pattern: return "redirect:${$URL}"
+            - pattern: ModelAndView("redirect:" + $URL, ...)
+            - pattern: ModelAndView("redirect:${$URL}", ...)
+            - pattern: RedirectView($URL, ...)
+        - focus-metavariable: $URL
+
+  - id: ktor-respond-redirect
+    reason: >
+      Ktor's call.respondRedirect sends its URL argument verbatim as the
+      Location header.
+    opengrep:
+      patterns:
+        - pattern: $CALL.respondRedirect($URL, ...)
+        - metavariable-regex:
+            metavariable: $CALL
+            regex: ^call$
+        - focus-metavariable: $URL
+
+fixtures:
+  vulnerable:
+    - kotlin/redirect/http_spring_ktor_redirect.kt
+  safe:
+    - kotlin/redirect/safe_redirect.kt

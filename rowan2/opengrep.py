@@ -1147,100 +1147,25 @@ def _parse(part: dict, rules: dict, root: Path | None = None) -> tuple:
 
 
 _TAINT_ONLY_KEYS = ("by-side-effect", "exact")
-_PY_SOURCE_HINTS: dict[SourceKind, tuple[frozenset[str], re.Pattern[bytes]]] = {
-    SourceKind.credential: (
-        frozenset({"py-credential-value"}),
-        re.compile(
-            rb"(?i)(?:password|passwd|secret|api_?key|private_?key|(?:access|refresh|auth|id|bearer)_?token)"
-        ),
-    ),
-    SourceKind.weak_random: (
-        frozenset({"py-weak-random", "py-unkeyed-hash-derivation"}),
-        re.compile(
-            rb"\b(?:random|uuid|hashlib|md5|sha1|sha224|sha256|sha384|sha512|blake2b|blake2s)\b"
-        ),
-    ),
-    SourceKind.exception: (
-        frozenset({"py-broad-exception"}),
-        re.compile(rb"\b(?:Exception|BaseException|traceback|exc_info)\b"),
-    ),
-    SourceKind.file: (
-        frozenset({"py-hf-hub-download"}),
-        re.compile(rb"\b(?:hf_hub_download|snapshot_download)\b"),
-    ),
-    SourceKind.tool_param: (
-        frozenset(
-            {
-                "py-langchain-tool-decorator",
-                "py-function-tool-decorator",
-                "py-tool-schema-dispatch",
-                "py-langchain-basetool-run",
-                "py-mcp-server-tool",
-                "py-pydantic-ai-tool",
-            }
-        ),
-        re.compile(
-            rb"(?:langchain|crewai|function_tool|fastmcp|\bmcp\b|pydantic_ai|input_schema|['\"]parameters['\"])"
-        ),
-    ),
-    SourceKind.llm_output: (
-        frozenset(
-            {
-                "py-openai-chat-completion",
-                "py-anthropic-messages",
-                "py-langchain-invoke",
-                "py-openai-agents-runner",
-                "py-pydantic-ai-run",
-                "py-google-adk-runner",
-                "py-claude-agent-sdk",
-                "py-openai-responses",
-                "py-anthropic-messages-stream",
-                "py-litellm-completion",
-                "py-ollama-chat",
-                "py-llm-http-endpoint",
-                "py-google-genai",
-                "py-bedrock-runtime",
-                "py-cohere-chat",
-            }
-        ),
-        re.compile(
-            rb"(?:\b(?:completions|max_tokens|invoke|ainvoke|Runner|pydantic_ai|adk|claude_agent_sdk|openai|anthropic|litellm|ollama|genai|cohere)\b|bedrock-runtime|/api/(?:chat|generate)|/chat/completions|/(?:v1|beta)/completions|/v1/responses|/v1/messages)"
-        ),
-    ),
-    SourceKind.http_input: (
-        frozenset(
-            {
-                "py-flask-request",
-                "py-fastapi-route-param",
-                "py-starlette-request",
-                "py-django-request",
-                "py-flask-request-body",
-                "py-quart-request",
-                "py-django-request-files",
-                "py-fastapi-upload-file",
-                "py-http-server-handler",
-                "py-fastapi-body-model",
-                "py-flask-request-param",
-                "py-gradio-handler",
-                "py-streamlit-widget",
-                "py-chainlit-on-message",
-                "py-drf-request",
-                "py-django-request-body",
-                "py-python-multipart-on-file",
-                "py-aiohttp-web-request",
-                "py-tornado-request-handler",
-                "py-sanic-request",
-                "py-bottle-request",
-                "py-litestar-request",
-                "py-falcon-request",
-                "py-mcp-token-verifier",
-            }
-        ),
-        re.compile(
-            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer|multipart|python_multipart|create_form_parser|parse_form|FormParser|aiohttp|tornado|sanic|bottle|litestar|falcon|TokenVerifier)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
-        ),
-    ),
-}
+
+
+def python_source_hints(ruleset: RuleSet) -> dict[SourceKind, re.Pattern[bytes]]:
+    """Build combined byte-prefilter regexes per SourceKind from Python source specs.
+
+    If any Python source in a kind omits `prefilter`, that kind is omitted so no
+    candidate files are skipped."""
+    by_kind: dict[SourceKind, list[str | None]] = {}
+    for s in ruleset.sources:
+        if s.language == "python":
+            by_kind.setdefault(s.kind, []).append(s.prefilter)
+    hints: dict[SourceKind, re.Pattern[bytes]] = {}
+    for kind, patterns in by_kind.items():
+        if not patterns or any(not p for p in patterns):
+            continue
+        unique = dict.fromkeys(p.encode("utf-8") for p in patterns if p)
+        joined = b"|".join(b"(?:" + p + b")" for p in unique)
+        hints[kind] = re.compile(b"(?:" + joined + b")")
+    return hints
 
 
 def _python_source_kind_rules(ruleset: RuleSet, kinds: set[SourceKind]) -> list[dict]:
@@ -1357,8 +1282,15 @@ def scan(
         if other_misses:
             rules_file = tmp_dir / "rules.yaml"
             rules_file.write_text(run_yaml, encoding="utf-8")
+            # Cap non-Python share when Python files are also waiting so one language cannot starve the other.
+            if py_misses and timeout > 0:
+                now = time.monotonic()
+                share = max(15.0, (deadline - now) * len(other_misses) / max(1, len(misses)))
+                other_deadline = min(deadline, now + share)
+            else:
+                other_deadline = deadline
             for batch in _batches(other_misses, MAX_BATCH_FILES):
-                left = deadline - time.monotonic()
+                left = min(deadline, other_deadline) - time.monotonic()
                 try:
                     out = _run(binary, rules_file, root, batch, left, jobs) if left > 0 else None
                 except subprocess.TimeoutExpired:
@@ -1421,15 +1353,8 @@ def scan(
                 }
             # Stage 1b: byte-prefilter each Python SourceKind once per file, then discover sources.
             if needed_kinds and file_parts:
-                actual_ids_by_kind: dict[SourceKind, set[str]] = {}
-                for s in ruleset.sources:
-                    if s.language == "python":
-                        actual_ids_by_kind.setdefault(s.kind, set()).add(s.id)
-                active_hints: dict[SourceKind, re.Pattern[bytes]] = {}
-                for kind in needed_kinds:
-                    spec = _PY_SOURCE_HINTS.get(kind)
-                    if spec is not None and actual_ids_by_kind.get(kind, set()) == spec[0]:
-                        active_hints[kind] = spec[1]
+                all_hints = python_source_hints(ruleset)
+                active_hints = {k: all_hints[k] for k in needed_kinds if k in all_hints}
                 candidates_by_kind: dict[SourceKind, list[str]] = {k: [] for k in needed_kinds}
                 for rel in sorted(file_parts):
                     data = read_source(root / rel, root) if active_hints else None

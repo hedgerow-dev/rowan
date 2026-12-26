@@ -3015,15 +3015,8 @@ class _Walk:
         if not files:
             return []
         if self.language == "python" and len(files) > 10:
-            actual_ids_by_kind: dict[SourceKind, set[str]] = {}
-            for s in self.ruleset.sources:
-                if s.language == "python":
-                    actual_ids_by_kind.setdefault(s.kind, set()).add(s.id)
-            active_hints: dict[SourceKind, re.Pattern[bytes]] = {}
-            for kind in kinds:
-                spec = opengrep._PY_SOURCE_HINTS.get(kind)
-                if spec is not None and actual_ids_by_kind.get(kind, set()) == spec[0]:
-                    active_hints[kind] = spec[1]
+            all_hints = opengrep.python_source_hints(self.ruleset)
+            active_hints = {k: all_hints[k] for k in kinds if k in all_hints}
             cands_by_kind: dict[SourceKind, list[str]] = {k: [] for k in kinds}
             for rel in files:
                 data = opengrep.read_source(self.root / rel, self.root) if active_hints else None

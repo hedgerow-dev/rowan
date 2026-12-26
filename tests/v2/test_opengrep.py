@@ -502,16 +502,32 @@ def test_two_stage_python_routes_only_matched_files_and_keeps_findings(tmp_path,
 
 
 def test_py_source_hints_cover_all_python_sources():
-    from rowan2.rules import load_rules
+    from rowan2.rules import Source, load_rules
+    from rowan2.schema import SourceKind
 
     rs = load_rules()
-    actual: dict = {}
-    for s in rs.sources:
-        if s.language == "python":
-            actual.setdefault(s.kind, set()).add(s.id)
-    assert set(opengrep._PY_SOURCE_HINTS) == set(actual)
-    for kind, ids in actual.items():
-        assert opengrep._PY_SOURCE_HINTS[kind][0] == ids
+    py_sources = [s for s in rs.sources if s.language == "python"]
+    assert py_sources
+    for s in py_sources:
+        assert s.prefilter and s.prefilter.strip(), f"{s.id} is missing a prefilter"
+
+    hints = opengrep.python_source_hints(rs)
+    expected_kinds = {s.kind for s in py_sources}
+    assert set(hints) == expected_kinds
+
+    # If any Python source in a kind omits prefilter, that kind falls back (is omitted).
+    extra = Source(
+        id="py-no-prefilter-test",
+        kind=SourceKind.http_input,
+        language="python",
+        reason="fallback test",
+        opengrep={"pattern": "example.request"},
+        prefilter=None,
+    )
+    rs_fallback = rs.model_copy(update={"sources": [*rs.sources, extra]})
+    hints_fallback = opengrep.python_source_hints(rs_fallback)
+    assert SourceKind.http_input not in hints_fallback
+    assert set(hints_fallback) == expected_kinds - {SourceKind.http_input}
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")

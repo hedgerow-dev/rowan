@@ -4306,3 +4306,69 @@ def test_ts_route_user_round_21_regressions(tmp_path):
         ("opt_auth.ts", 11),
         ("hono_opt.ts", 7),
     }
+
+
+def test_py_callee_lookups_skips_parsing_unrelated_method_files(tmp_path, monkeypatch):
+    (tmp_path / "svc_a.py").write_text(
+        "class Alpha:\n    def get(self, item_id):\n        return item_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_b.py").write_text(
+        "class Beta:\n    def get(self, item_id):\n        return item_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "def handler(store, item_id):\n    return store.get(item_id)\n",
+        encoding="utf-8",
+    )
+    repo = authz._py_repo(tmp_path)
+    parsed: list[str] = []
+    real_node = repo.trees.node
+
+    def spy_node(rel, lineno, name, is_class):
+        parsed.append(rel)
+        return real_node(rel, lineno, name, is_class)
+
+    monkeypatch.setattr(repo.trees, "node", spy_node)
+    app_tree = repo.trees["app.py"]
+    fn = app_tree.body[0]
+    call = fn.body[0].value
+    assert (
+        authz._py_callee_lookups(repo, "app.py", call, {"item_id"}, set(), 0, frozenset(), fn)
+        is None
+    )
+    assert parsed == []
+
+
+def test_py_calls_gate_uses_precomputed_summary_and_respects_deadline(tmp_path, monkeypatch):
+    (tmp_path / "helpers.py").write_text(
+        "def check_role(user):\n"
+        "    if not user.is_admin:\n"
+        "        raise PermissionError()\n"
+        "def step_one(user):\n"
+        "    return check_role(user)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from helpers import step_one\n"
+        "app = FastAPI()\n"
+        "def get_current_user():\n"
+        "    return step_one(None)\n"
+        "@app.get('/admin/items', dependencies=[Depends(get_current_user)])\n"
+        "def admin_items(q: str):\n"
+        "    return q\n",
+        encoding="utf-8",
+    )
+    repo = authz._py_repo(tmp_path)
+    parsed: list[str] = []
+    real_node = repo.trees.node
+
+    def spy_node(rel, lineno, name, is_class):
+        parsed.append(rel)
+        return real_node(rel, lineno, name, is_class)
+
+    monkeypatch.setattr(repo.trees, "node", spy_node)
+    assert authz._py_calls_gate_loc(repo, "app.py", 4, 0, set()) is True
+    assert parsed == []
+    assert authz.scan_py(tmp_path, deadline=0.0) == []

@@ -3143,3 +3143,17 @@ def test_ts_validator_near_miss(tmp_path):
     notes = [s.note for s in nm_findings[0].flow if s.note and "unrecognized-validator" in s.note]
     assert any("validatePath" in n for n in notes)
     assert not any("checkAuth" in n for n in notes)
+
+
+def test_filter_guarded_and_with_near_misses_respect_deadline(tmp_path):
+    from rowan2.guards import with_near_misses
+
+    (tmp_path / "app.py").write_text(
+        "import os\ndef f(x):\n    if x != 'ok':\n        return\n    os.system(x)\n",
+        encoding="utf-8",
+    )
+    f = _finding("app.py", 2, "x", 5, "x", "CWE-78")
+    kept, suppressed = filter_guarded(tmp_path, [f], deadline=0.0)
+    assert kept == [f]
+    assert suppressed == []
+    assert with_near_misses(tmp_path, [f], deadline=0.0) == [f]

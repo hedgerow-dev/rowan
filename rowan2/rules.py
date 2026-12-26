@@ -9,11 +9,12 @@ is a setting check instead: one Opengrep search rule, no source, whose results a
 pattern-only findings (medium at most).
 """
 
+import re
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from rowan2.schema import Severity, SourceKind
 from rowan2.stores import Store, load_stores
@@ -77,6 +78,12 @@ class _Spec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class Provenance(_Spec):
+    upstream: Text
+    license: Literal["MIT", "Apache-2.0"]
+    url: Text
+
+
 class Source(_Spec):
     id: Id
     kind: SourceKind
@@ -87,6 +94,20 @@ class Source(_Spec):
     # depends on how the program is run (a model name that is usually the operator's own
     # flag). Each flow from it then carries it as an assumption, one level down.
     assumes: Text | None = None
+    # Byte-level regex used to prefilter Python files before running Opengrep source search.
+    prefilter: Text | None = None
+    provenance: list[Provenance] = []
+
+    @field_validator("prefilter")
+    @classmethod
+    def _validate_prefilter(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            re.compile(value.encode("utf-8"))
+        except re.error as err:
+            raise ValueError(f"invalid prefilter regex: {err}") from err
+        return value
 
 
 class Sanitizer(_Spec):
@@ -95,6 +116,7 @@ class Sanitizer(_Spec):
     clears: Annotated[list[Text], Field(min_length=1)]
     reason: Text
     opengrep: Pattern
+    provenance: list[Provenance] = []
 
 
 class Sink(_Spec):
@@ -131,6 +153,7 @@ class BugClass(_Spec):
     message: Text
     sinks: Annotated[list[Sink], Field(min_length=1)]
     fixtures: Fixtures
+    provenance: list[Provenance] = []
 
 
 class Check(_Spec):
@@ -147,6 +170,7 @@ class Check(_Spec):
     fixtures: Fixtures
     # Still being measured on real code: run only with `rowan scan --more-checks`.
     opt_in: bool = False
+    provenance: list[Provenance] = []
 
 
 class RuleSet(_Spec):

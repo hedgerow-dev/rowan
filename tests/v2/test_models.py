@@ -250,3 +250,23 @@ def test_an_unreadable_directory_does_not_stop_model_discovery(tmp_path):
         assert models.discover_models(tmp_path) == ["model.pkl"]
     finally:
         locked.chmod(0o755)
+
+
+def test_zip_with_js_member_does_not_trigger_pickle_fp(tmp_path):
+    import zipfile
+
+    zip_path = tmp_path / "lambda_function_payload.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("index.js", 'exports.handler = async () => { console.log("Hello.World"); };\n')
+    findings, coverage = models.scan_models(tmp_path)
+    assert findings == []
+    assert coverage.files_parsed == 1
+
+
+def test_scan_models_respects_deadline(tmp_path):
+    import time
+
+    _write(tmp_path, "a.pkl", INST_PAYLOAD)
+    findings, coverage = models.scan_models(tmp_path, deadline=time.monotonic() - 1.0)
+    assert findings == []
+    assert coverage.bounds_hit >= 1

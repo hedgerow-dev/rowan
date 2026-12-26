@@ -40,7 +40,7 @@ sinks:
             regex: ^(query|execute)$
         - metavariable-regex:
             metavariable: $DB
-            regex: (?i)^(.*[._])?(pool|client|db|database|conn|connection|sequelize|knex|pg|mysql|sql|tx|trx|transaction|datasource|data_source|queryrunner|query_runner|entitymanager|entity_manager|manager)$
+            regex: ^(?:(?i:.*[._])?(?i:pool|client|db|database|conn|connection|sequelize|knex|pg|mysql|sql|tx|trx|transaction|datasource|data_source|queryrunner|query_runner|entitymanager|entity_manager|manager|em|typeorm|repo|repository)|.*[a-z0-9](?:DataSource|QueryRunner|EntityManager|Repository|TypeORM|Repo|Pool|Client|Db|Database|Connection|Conn))$
         - pattern-not: $X.req.query(...)
         - focus-metavariable: $SQL
 
@@ -60,7 +60,7 @@ sinks:
                     - pattern: $K.schema.raw($SQL, ...)
                 - metavariable-regex:
                     metavariable: $K
-                    regex: (?i)^(.*[._])?(knex|db|database|trx|tx|transaction|client|sql)$
+                    regex: (?i)^(.*[._])?(knex|db|database|trx|tx|transaction|client|sql|drizzle)$
             - patterns:
                 - pattern: $Q.$METHOD($SQL, ...)
                 - metavariable-regex:
@@ -188,6 +188,7 @@ fixtures:
   vulnerable:
     - ts/sql/http_express_pg.ts
     - ts/sql/http_next_prisma.ts
+    - ts/sql/http_hono_drizzle_typeorm.ts
     - ts/sql/tool_ai_sdk_pool.ts
     - ts/sql/tool_mcp_knex.ts
     - ts/sql/llm_openai_text_to_sql.ts
@@ -198,3 +199,4 @@ fixtures:
     - ts/sql/safe_number_cast.ts
     - ts/sql/safe_unrelated_receivers.ts
     - ts/sql/safe_mssql_parameterized.ts
+    - ts/sql/safe_hono_parameterized.ts

@@ -12,7 +12,7 @@ language: go
 cwe: CWE-22
 base_severity: high
 sink_class: path
-source_kinds: [http_input, tool_param, llm_output]
+source_kinds: [http_input, tool_param, llm_output, file]
 message: >
   Untrusted input is used as a file path. Keep only the file name
   (filepath.Base), or resolve the joined path and check it stays inside the
@@ -75,7 +75,9 @@ fixtures:
     - go/path/tool_mcp_sdk_writefile.go
     - go/path/llm_openai_readfile.go
     - go/path/http_clean_not_rooted.go
+    - go/path/file_zip_tar_slip.go
   safe:
     - go/path/safe_filepath_base.go
     - go/path/safe_constant_path.go
     - go/path/safe_filepath_clean_rooted.go
+    - go/path/safe_zip_tar_extract.go

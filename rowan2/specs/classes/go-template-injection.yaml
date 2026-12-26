@@ -1,0 +1,49 @@
+# Go server-side template injection (SSTI). A sink is untrusted text parsed as
+# template source by text/template or html/template. Data passed to Execute is
+# safe (values are not parsed as template directives) and is not reported.
+
+id: go-template-injection
+language: go
+cwe: CWE-1336
+base_severity: critical
+sink_class: template
+source_kinds: [http_input, tool_param, llm_output]
+provenance:
+  - upstream: github/codeql
+    license: MIT
+    url: https://github.com/github/codeql
+  - upstream: securego/gosec
+    license: Apache-2.0
+    url: https://github.com/securego/gosec
+message: >
+  Untrusted input is parsed as Go template source. Keep template text fixed in
+  code or embedded files and pass untrusted values as data to Execute instead.
+
+sinks:
+  - id: go-template-parse
+    reason: >
+      text/template and html/template Parse compile their argument as template
+      source. Untrusted input there can invoke methods on the data object or
+      exfiltrate sensitive fields, or disable escaping expectations.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: template.New(...).Parse($T)
+            - pattern: template.New(...). ... .Parse($T)
+            - pattern: '($TPL : *template.Template).Parse($T)'
+            - patterns:
+                - pattern-inside: |
+                    $TPL := template.New(...)
+                    ...
+                - pattern: $TPL.Parse($T)
+        - focus-metavariable: $T
+
+# Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
+# each expected sink line with `// expect: <source_kind>`.
+fixtures:
+  vulnerable:
+    - go/ssti/http_text_html_template.go
+    - go/ssti/tool_mcp_go_template.go
+    - go/ssti/llm_openai_template.go
+  safe:
+    - go/ssti/safe_literal_template.go

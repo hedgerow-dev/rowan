@@ -21,3 +21,16 @@ identifiers from the GitHub Advisory Database record each links to, and their
 function names were read by Hedgerow from that advisory.
 Malicious-package (MAL-*) records from the OpenSSF Malicious Packages project are
 not used.
+
+Rule Provenance and Third-Party Notices
+
+Certain rule specifications in rowan2/specs/ derive source, sink, or sanitizer
+concepts from the following permissively licensed upstream projects:
+
+- github/codeql (MIT License), https://github.com/github/codeql
+- dgryski/semgrep-go (MIT License), https://github.com/dgryski/semgrep-go
+- AikidoSec/opengrep-rules (MIT License), https://github.com/AikidoSec/opengrep-rules
+- gitlab-org/security-products/sast-rules (MIT and Apache-2.0 subset only),
+  https://gitlab.com/gitlab-org/security-products/sast-rules
+- PyCQA/bandit (Apache-2.0 License), https://github.com/PyCQA/bandit
+- securego/gosec (Apache-2.0 License), https://github.com/securego/gosec

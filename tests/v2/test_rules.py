@@ -190,6 +190,57 @@ def test_duplicate_ids_rejected(tmp_path):
         load_rules(root)
 
 
+def test_invalid_prefilter_rejected(tmp_path):
+    root = _minimal_rules(tmp_path)
+    _edit(
+        root / "sources.yaml",
+        "    opengrep: {pattern: flask.request.args}\n",
+        "    opengrep: {pattern: flask.request.args}\n    prefilter: '[unclosed'\n",
+    )
+    with pytest.raises(ValidationError, match="prefilter"):
+        load_rules(root)
+
+
+def test_spec_licenses_and_notice_sync():
+    specs_dir = Path(__file__).resolve().parents[2] / "rowan2" / "specs"
+    notice_path = Path(__file__).resolve().parents[2] / "rowan2" / "data" / "NOTICE.txt"
+    notice_text = notice_path.read_text(encoding="utf-8")
+
+    # Word-bounded regexes so ordinary auth vocabulary (e.g. `Authorization: Bearer`)
+    # does not false-positive on the banned Bearer security tool name.
+    banned_text_re = re.compile(
+        r"\b(?:gpl|lgpl|agpl|commons clause|semgrep rules license|findsecbugs|flawfinder"
+        r"|nodejsscan|trail of bits|decurity|trufflehog|cc-by-nc|elv2)\b"
+        r"|\bbearer\s+(?:rules?|sast|cli|scanner|security)\b|github\.com/bearer\b",
+        re.IGNORECASE,
+    )
+    banned_provenance_re = re.compile(
+        r"\b(?:gpl|lgpl|agpl|commons clause|semgrep rules license|semgrep registry"
+        r"|opengrep rules|findsecbugs|flawfinder|nodejsscan|trail of bits|decurity"
+        r"|bearer|trufflehog|cc-by-nc|elv2)\b",
+        re.IGNORECASE,
+    )
+
+    for yaml_path in sorted(specs_dir.rglob("*.yaml")):
+        text = yaml_path.read_text(encoding="utf-8")
+        match = banned_text_re.search(text)
+        assert match is None, f"banned license/source token {match.group(0)!r} in {yaml_path}"
+
+    rules = load_rules(fixtures=FIXTURES_DIR, opt_in=True)
+    for entry in [*rules.sources, *rules.sanitizers, *rules.classes, *rules.checks]:
+        for prov in entry.provenance:
+            assert prov.license in {"MIT", "Apache-2.0"}, (
+                f"{entry.id} has disallowed license {prov.license!r}"
+            )
+            bad = banned_provenance_re.search(f"{prov.upstream} {prov.url}")
+            assert bad is None, (
+                f"{entry.id} provenance names banned source {bad.group(0)!r}: {prov.upstream}"
+            )
+            assert prov.upstream in notice_text, (
+                f"{entry.id} upstream {prov.upstream!r} is missing from NOTICE.txt"
+            )
+
+
 # ── Generator ────────────────────────────────────────────────────────────
 
 
