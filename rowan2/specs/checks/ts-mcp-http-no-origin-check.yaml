@@ -1,38 +1,175 @@
-# A plain Node HTTP server that answers MCP on /mcp and never reads the Origin header
-# or a credential. Bound to 127.0.0.1 it is still reachable from any web page the user
-# opens: a text/plain POST needs no CORS preflight, so the page can call tools (the MCP
-# spec says servers must check Origin). Opt in (--more-checks) until measured.
+# A plain Node HTTP server that answers MCP on /mcp or /sse and never reads the
+# Origin header or a credential. Bound to 127.0.0.1 it is still reachable from any
+# web page the user opens: a text/plain POST needs no CORS preflight, so the page
+# can call tools (the MCP spec says servers must check Origin).
 #
-# Matched: createServer (from node:http or https, called bare or on the module, with or
-# without options first) given an
-# inline handler whose text names the path "/mcp" and never mentions origin,
-# authorization, auth, bearer or token, so an Origin check or credential in a helper
-# (isOriginAllowed(req), checkAuth(req)) keeps it clean. Not matched: a handler passed
-# by name, and Express or SDK transports (not covered yet).
+# Matched: createServer (from node:http, http, node:https, or https, called bare
+# or on the module, with or without options first) given an inline callback or a
+# same-file named handler whose text names "/mcp" or "/sse" and never mentions
+# origin, authorization, auth, bearer or token, so an Origin check or credential in
+# a helper (isOriginAllowed(req), checkAuth(req)) keeps it clean.
 
 id: ts-mcp-http-no-origin-check
 language: typescript
 cwe: CWE-346
 base_severity: medium
-opt_in: true
 reason: >
   The handler serves MCP over HTTP and reads neither the Origin header nor a
   credential, so a browser page can drive its tools.
 message: >
-  This HTTP server answers MCP on /mcp without checking the Origin header or a
-  credential, so any web page the user opens can call its tools, even on 127.0.0.1.
+  This HTTP server answers MCP on /mcp or /sse without checking the Origin header or
+  a credential, so any web page the user opens can call its tools, even on 127.0.0.1.
   Refuse a request whose Origin is present and not in an allowed set (403), or require
   a token.
 opengrep:
   patterns:
     - pattern-either:
-        - pattern: createServer($CB)
-        - pattern: $HTTP.createServer($CB)
-        - pattern: createServer($OPTS, $CB)
-        - pattern: $HTTP.createServer($OPTS, $CB)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $HTTP from "$HMOD";
+                    ...
+                - pattern-inside: |
+                    import * as $HTTP from "$HMOD";
+                    ...
+                - pattern-inside: |
+                    const $HTTP = require("$HMOD");
+                    ...
+            - pattern-either:
+                - pattern: $HTTP.createServer($ARG)
+                - pattern: $HTTP.createServer($OPTS, $ARG)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import { ..., createServer, ... } from "$HMOD";
+                    ...
+                - pattern-inside: |
+                    const { ..., createServer, ... } = require("$HMOD");
+                    ...
+            - pattern-not-inside: |
+                import { ..., createServer as $ALIAS, ... } from "$HMOD";
+                ...
+            - pattern-not-inside: |
+                const { ..., createServer: $ALIAS, ... } = require("$HMOD");
+                ...
+            - pattern-either:
+                - pattern: createServer($ARG)
+                - pattern: createServer($OPTS, $ARG)
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import { ..., createServer as $CS, ... } from "$HMOD";
+                    ...
+                - pattern-inside: |
+                    const { ..., createServer: $CS, ... } = require("$HMOD");
+                    ...
+            - pattern-either:
+                - pattern: $CS($ARG)
+                - pattern: $CS($OPTS, $ARG)
     - metavariable-regex:
-        metavariable: $CB
-        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
+        metavariable: $HMOD
+        regex: ^(?:node:)?https?$
+    - pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $F($ARG)
+                - pattern: $F($OPTS, $ARG)
+            - metavariable-regex:
+                metavariable: $ARG
+                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    const $ARG = $HANDLER;
+                    ...
+                - pattern-inside: |
+                    let $ARG = $HANDLER;
+                    ...
+                - pattern-inside: |
+                    var $ARG = $HANDLER;
+                    ...
+            - metavariable-regex:
+                metavariable: $HANDLER
+                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*(?:=>|\bfunction\b).*["'`]/mcp["'`]
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    function $ARG($REQ, $RES) {
+                      $...BODY
+                    }
+                    ...
+                - pattern-inside: |
+                    ...
+                    function $ARG($REQ, $RES) {
+                      $...BODY
+                    }
+            - metavariable-regex:
+                metavariable: $...BODY
+                regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/mcp["'`]
+        - patterns:
+            - pattern-either:
+                - pattern-inside: |
+                    import $M from "$MCPMOD";
+                    ...
+                - pattern-inside: |
+                    import * as $M from "$MCPMOD";
+                    ...
+                - pattern-inside: |
+                    import { ..., $M, ... } from "$MCPMOD";
+                    ...
+                - pattern-inside: |
+                    const $M = require("$MCPMOD");
+                    ...
+                - pattern-inside: |
+                    const { ..., $M, ... } = require("$MCPMOD");
+                    ...
+            - metavariable-regex:
+                metavariable: $MCPMOD
+                regex: (?i)(?:@modelcontextprotocol/sdk|fastmcp)
+            - pattern-either:
+                - patterns:
+                    - pattern-either:
+                        - pattern: $F($ARG)
+                        - pattern: $F($OPTS, $ARG)
+                    - metavariable-regex:
+                        metavariable: $ARG
+                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            const $ARG = $HANDLER;
+                            ...
+                        - pattern-inside: |
+                            let $ARG = $HANDLER;
+                            ...
+                        - pattern-inside: |
+                            var $ARG = $HANDLER;
+                            ...
+                    - metavariable-regex:
+                        metavariable: $HANDLER
+                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*(?:=>|\bfunction\b).*["'`]/sse["'`]
+                - patterns:
+                    - pattern-either:
+                        - pattern-inside: |
+                            function $ARG($REQ, $RES) {
+                              $...BODY
+                            }
+                            ...
+                        - pattern-inside: |
+                            ...
+                            function $ARG($REQ, $RES) {
+                              $...BODY
+                            }
+                    - metavariable-regex:
+                        metavariable: $...BODY
+                        regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
+  paths:
+    exclude:
+      - "*.test.*"
+      - "*.spec.*"
+      - tests
+      - test
+      - __tests__
 
 fixtures:
   vulnerable:

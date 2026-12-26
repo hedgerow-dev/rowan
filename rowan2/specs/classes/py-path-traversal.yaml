@@ -351,6 +351,7 @@ fixtures:
     - path/http_flask_upload_save.py
     - path/http_quart_upload.py
     - path/http_python_multipart_upload.py
+    - path/http_mcp_token_verifier.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_python_multipart_upload.py

@@ -1664,6 +1664,35 @@ sources:
               - pattern: $NAME
               - pattern-not: '"..."'
 
+  - id: py-mcp-token-verifier
+    kind: http_input
+    language: python
+    reason: >
+      An MCP SDK or FastMCP TokenVerifier subclass receives the raw bearer token
+      from the HTTP Authorization header in verify_token(self, token). Untrusted
+      HTTP callers control that string completely, so using it as a file path,
+      command, or query without validation is exploitable.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                class $CLS(..., mcp.server.auth.provider.TokenVerifier, ...):
+                  ...
+            - pattern-inside: |
+                class $CLS(..., fastmcp.server.auth.TokenVerifier, ...):
+                  ...
+            - pattern-inside: |
+                class $CLS(..., fastmcp.server.auth.auth.TokenVerifier, ...):
+                  ...
+        - pattern-either:
+            - pattern: |
+                def verify_token(self, $TOK, ...):
+                  ...
+            - pattern: |
+                def verify_token(self, $TOK: $TYPE, ...):
+                  ...
+        - focus-metavariable: $TOK
+
   - id: py-mcp-server-tool
     kind: tool_param
     language: python

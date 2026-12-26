@@ -3968,3 +3968,268 @@ def test_ts_authz_round_19_regressions(tmp_path):
         ("mcp_no_host.ts", 7),
         ("mcp_const_host.ts", 7),
     }
+
+
+def test_mcp_self_attr_and_param_default_host(tmp_path):
+    (tmp_path / "oop_server.py").write_text(
+        "import os\n"
+        "from fastmcp import FastMCP\n"
+        "class AgentServer:\n"
+        "    def __init__(self):\n"
+        "        self.mcp_server = FastMCP('agent')\n"
+        "    def serve(self, host: str = '0.0.0.0', transport: str = 'http'):\n"
+        "        self.mcp_server.run(transport=transport, host=host)\n"
+        "    def serve_safe(self, host: str = '127.0.0.1'):\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_caller_choice(self, host: str):\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_cond_branch(self, host: str = '127.0.0.1', public: bool = False):\n"
+        "        if public:\n"
+        "            host = '0.0.0.0'\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "    def serve_req_fallback(self, host: str):\n"
+        "        if not host:\n"
+        "            host = '0.0.0.0'\n"
+        "        self.mcp_server.run(transport='http', host=host)\n"
+        "class OrEnvServer:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('or-env')\n"
+        "    def start(self):\n"
+        "        host = os.getenv('MCP_HOST') or '0.0.0.0'\n"
+        "        self.mcp.run(transport='sse', host=host)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_server.py").write_text(
+        "import uvicorn\n"
+        "from oop_server import AgentServer\n"
+        "class SubServer(AgentServer):\n"
+        "    def launch(self):\n"
+        "        self.mcp_server.run(transport='http', host='0.0.0.0')\n"
+        "    def launch_uvicorn(self):\n"
+        "        self.app = self.mcp_server.http_app()\n"
+        "        uvicorn.run(self.app, host='0.0.0.0')\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.MCP_HTTP_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [
+        ("oop_server.py", 7),
+        ("oop_server.py", 25),
+        ("sub_server.py", 5),
+        ("sub_server.py", 8),
+    ]
+
+
+def test_idor_async_mutations_self_methods_and_stmt_refinement(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class ThreadORM:\n"
+        "    __tablename__ = 'threads'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    meta = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "service.py").write_text(
+        "from sqlalchemy import delete, select, update\n"
+        "from models import ThreadORM\n"
+        "class OtherService:\n"
+        "    async def _prepare(self, session, thread_id):\n"
+        "        return None\n"
+        "class OtherRepo:\n"
+        "    async def update_thread_metadata(self, session, thread_id, meta):\n"
+        "        return None\n"
+        "    async def delete_thread(self, session, thread_id):\n"
+        "        return None\n"
+        "class ThreadRepo:\n"
+        "    async def update_thread_metadata(self, session, thread_id, meta):\n"
+        "        stmt = update(ThreadORM).where(ThreadORM.id == thread_id).values(meta=meta)\n"
+        "        return await session.execute(stmt)\n"
+        "    async def fetch_thread(self, session, thread_id):\n"
+        "        stmt = select(ThreadORM).where(ThreadORM.id == thread_id).limit(1)\n"
+        "        return await session.scalar(stmt)\n"
+        "    async def delete_thread(self, session, thread_id):\n"
+        "        stmt = delete(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "        return await session.execute(stmt)\n"
+        "class RunService:\n"
+        "    def __init__(self, repo: ThreadRepo):\n"
+        "        self.repo = repo\n"
+        "    async def _prepare(self, session, thread_id, meta):\n"
+        "        return await self.repo.update_thread_metadata(session, thread_id, meta)\n"
+        "    async def create_run(self, session, body, user):\n"
+        "        return await self._prepare(session, body.thread_id, 'x')\n"
+        "    async def get_checked(self, session, thread_id, user):\n"
+        "        row = await self.repo.fetch_thread(session, thread_id)\n"
+        "        if row.owner_id != user.id:\n"
+        "            raise PermissionError('denied')\n"
+        "        return row\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "from pydantic import BaseModel\n"
+        "from sqlalchemy import select\n"
+        "from models import ThreadORM\n"
+        "from service import RunService, ThreadRepo\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "class RunCreate(BaseModel):\n"
+        "    thread_id: int\n"
+        "@app.post('/runs')\n"
+        "async def create_run_ep(body: RunCreate, session=None, user=Depends(get_current_user)):\n"
+        "    svc = RunService(ThreadRepo())\n"
+        "    return await svc.create_run(session, body, user)\n"
+        "@app.get('/threads/{thread_id}')\n"
+        "async def checked_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    svc = RunService(ThreadRepo())\n"
+        "    return await svc.get_checked(session, thread_id, user)\n"
+        "@app.delete('/threads/{thread_id}')\n"
+        "async def delete_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    repo: ThreadRepo = ThreadRepo()\n"
+        "    return await repo.delete_thread(session, thread_id)\n"
+        "@app.get('/refined/{thread_id}')\n"
+        "async def refined_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "    stmt = stmt.where(ThreadORM.owner_id == user.id)\n"
+        "    return await session.scalar(stmt)\n"
+        "@app.get('/cond-refined/{thread_id}')\n"
+        "async def cond_refined_ep(thread_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(ThreadORM).where(ThreadORM.id == thread_id)\n"
+        "    if user.prefers_mine_only:\n"
+        "        stmt = stmt.where(ThreadORM.owner_id == user.id)\n"
+        "    return await session.scalar(stmt)\n"
+        "@app.post('/cache/{thread_id}')\n"
+        "async def cache_update_ep(thread_id: int, user=Depends(get_current_user)):\n"
+        "    cache = {}\n"
+        "    payload = {thread_id: 'v'}\n"
+        "    cache.update({'model': ThreadORM, 'id': payload.get(thread_id)})\n"
+        "    return cache\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.IDOR_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert (
+        ("service.py", 13) in got
+    )  # 3-hop async create_run -> _prepare -> self.repo.update_thread_metadata (disambiguated vs OtherRepo)
+    assert ("service.py", 19) in got  # delete(ThreadORM).where(...) via ThreadRepo
+    assert (
+        "routes.py",
+        29,
+    ) in got  # conditional stmt refinement under user.prefers_mine_only must NOT suppress
+    assert ("service.py", 16) not in got  # get_checked awaits fetch_thread and checks row.owner_id
+    assert ("routes.py", 24) not in got  # refined_ep unconditionally scopes stmt with owner_id
+    assert (
+        "routes.py",
+        37,
+    ) not in got  # dict cache.update({... payload.get(thread_id)}) is NOT an ORM query
+
+
+def test_mcp_base_order_and_multi_or_env_host(tmp_path):
+    (tmp_path / "bases.py").write_text(
+        "import os\n"
+        "from fastmcp import FastMCP\n"
+        "class AlphaBase:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('unauth')\n"
+        "class ZetaAuthBase(AlphaBase):\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('auth', auth=object())\n"
+        "class SubAuthed(ZetaAuthBase):\n"
+        "    def start(self):\n"
+        "        self.mcp.run(transport='http', host='0.0.0.0')\n"
+        "class MultiEnv:\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('multi')\n"
+        "    def start(self):\n"
+        "        host = os.getenv('A', '').strip() or os.getenv('B') or '0.0.0.0'\n"
+        "        self.mcp.run(transport='http', host=host)\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.MCP_HTTP_RULE]
+    assert sorted((f.sink.file, f.sink.line) for f in findings) == [("bases.py", 17)]
+
+
+def test_idor_round_20b_regressions(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "class Note:\n"
+        "    __tablename__ = 'notes'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    owner_id = Column(Integer)\n"
+        "    updated_by = Column(Integer)\n"
+        "    meta = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc.py").write_text(
+        "from sqlalchemy import select\n"
+        "from models import Note\n"
+        "class BaseSvc:\n"
+        "    async def _fetch(self, session, note_id, user):\n"
+        "        return await session.scalar(select(Note).where(Note.id == note_id))\n"
+        "class SafeSubSvc(BaseSvc):\n"
+        "    async def _fetch(self, session, note_id, user):\n"
+        "        return await session.scalar(\n"
+        "            select(Note).where(Note.id == note_id, Note.owner_id == user.id)\n"
+        "        )\n"
+        "    async def run(self, session, note_id, user):\n"
+        "        return await self._fetch(session, note_id, user)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from fastapi import FastAPI, Depends, HTTPException\n"
+        "from pydantic import BaseModel\n"
+        "from sqlalchemy import select, update\n"
+        "from models import Note\n"
+        "from svc import SafeSubSvc\n"
+        "app = FastAPI()\n"
+        "def get_current_user(): return {'id': 1}\n"
+        "class PatchBody(BaseModel):\n"
+        "    owner_id: int\n"
+        "@app.post('/audit/{note_id}')\n"
+        "async def audit_update(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = update(Note).where(Note.id == note_id).values(updated_by=user.id)\n"
+        "    return await session.execute(stmt)\n"
+        "@app.get('/scalar-one/{note_id}')\n"
+        "async def scalar_one_ep(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    return (await session.execute(select(Note).where(Note.id == note_id))).scalar_one_or_none()\n"
+        "@app.get('/same-fn-check/{note_id}')\n"
+        "async def same_fn_check(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Note).where(Note.id == note_id).limit(1)\n"
+        "    row = await session.scalar(stmt)\n"
+        "    if row.owner_id != user.id:\n"
+        "        raise HTTPException(403)\n"
+        "    return row\n"
+        "@app.get('/new-var-scoped/{note_id}')\n"
+        "async def new_var_scoped(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    base = select(Note).where(Note.id == note_id)\n"
+        "    scoped = base.where(Note.owner_id == user.id)\n"
+        "    return await session.scalar(scoped)\n"
+        "@app.get('/reuse-stmt/{note_id}')\n"
+        "async def reuse_stmt(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    stmt = select(Note).where(Note.id == note_id)\n"
+        "    await session.execute(stmt)\n"
+        "    stmt = select(Note).where(Note.owner_id == user.id)\n"
+        "    return await session.execute(stmt)\n"
+        "@app.delete('/del-get/{note_id}')\n"
+        "def del_get(note_id: int, db=None, user=Depends(get_current_user)):\n"
+        "    return db.get(Note, note_id).delete()\n"
+        "@app.post('/checked-body')\n"
+        "def checked_body(body: PatchBody, db=None, user=Depends(get_current_user)):\n"
+        "    if body.owner_id != user.id:\n"
+        "        raise HTTPException(403)\n"
+        "    return db.query(Note).filter_by(owner_id=body.owner_id).first()\n"
+        "@app.get('/override/{note_id}')\n"
+        "async def override_ep(note_id: int, session=None, user=Depends(get_current_user)):\n"
+        "    svc = SafeSubSvc()\n"
+        "    return await svc.run(session, note_id, user)\n",
+        encoding="utf-8",
+    )
+    findings = [f for f in authz.scan_py(tmp_path) if f.rule == authz.IDOR_RULE]
+    got = {(f.sink.file, f.sink.line) for f in findings}
+    assert ("routes.py", 12) in got  # .values(updated_by=user.id) does NOT scope
+    assert ("routes.py", 16) in got  # (await session.execute(...)).scalar_one_or_none()
+    assert ("routes.py", 31) in got  # earlier unscoped stmt executed before reuse
+    assert ("routes.py", 37) in got  # db.get(Note, note_id).delete()
+    assert ("routes.py", 19) not in got  # same-fn check on row from session.scalar(stmt)
+    assert ("routes.py", 26) not in got  # scoped = base.where(Note.owner_id == user.id)
+    assert ("routes.py", 42) not in got  # checked body.owner_id
+    assert ("svc.py", 5) not in got  # SafeSubSvc overrides BaseSvc._fetch

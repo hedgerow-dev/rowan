@@ -17,6 +17,7 @@ from rowan2 import (
     opengrep,
     resolve_go,
     resolve_ts,
+    secret_log,
     stores,
 )
 from rowan2.authz import scan_go as scan_authz
@@ -130,10 +131,11 @@ def _scan(
         dep_findings, dep_coverage = deps.scan_deps(target, None, sca)
         if dep_coverage is not None:
             coverage["dependencies"] = dep_coverage
+        secret_log_findings = secret_log.scan_py(target.parent, [target.name], skip_unshipped=False)
         single = ScanResult(
             **{
                 **dict(result),
-                "findings": [*kept, *dep_findings],
+                "findings": [*kept, *secret_log_findings, *dep_findings],
                 "coverage": coverage,
                 "guarded_sinks": _build_guarded_sinks(
                     [r[0] for r in guarded_records], guarded_records
@@ -492,6 +494,7 @@ def _scan_dir(
         if resolver is not None:
             resolver.close()  # the tools' walk may have resolved more
     findings = with_near_misses(target, findings)
+    findings = [*findings, *secret_log.scan_py(target, by_lang["python"])]
     if authz:
         findings = [
             *findings,

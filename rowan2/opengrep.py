@@ -1233,10 +1233,11 @@ _PY_SOURCE_HINTS: dict[SourceKind, tuple[frozenset[str], re.Pattern[bytes]]] = {
                 "py-bottle-request",
                 "py-litestar-request",
                 "py-falcon-request",
+                "py-mcp-token-verifier",
             }
         ),
         re.compile(
-            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer|multipart|python_multipart|create_form_parser|parse_form|FormParser|aiohttp|tornado|sanic|bottle|litestar|falcon)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
+            rb"(?:\b(?:flask|werkzeug|quart|django|rest_framework|gradio|streamlit|chainlit|UploadFile|Request|BaseHTTPServer|SimpleHTTPServer|multipart|python_multipart|create_form_parser|parse_form|FormParser|aiohttp|tornado|sanic|bottle|litestar|falcon|TokenVerifier)\b|\.(?:GET|POST|FILES)\b|(?:import|from)\s+http\b|@[^\n]*\.(?:get|post|put|patch|delete|api_route)\b)"
         ),
     ),
 }

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Wave 17: Graduated Origin checks (`CWE-346`), MCP `TokenVerifier` source, OOP FastMCP authz, async/mutation multi-hop IDOR, and whole-object secret logging (`CWE-532`)**.
+  Graduated `py-origin-prefix-check`, `ts-origin-prefix-check`, and
+  `ts-mcp-http-no-origin-check` from `--more-checks` to default-on; hardened
+  prefix/substring filters with `$ARG` metavariable regexes covering 2-arg
+  calls and trivial scheme/delimiter literals; gated `ts-mcp-http-no-origin-check`
+  on `http`/`https`/`node:http`/`node:https` imports and widened it to `/sse`,
+  `const`/`let`/`var` handlers, and `function` declarations. Added
+  `py-mcp-token-verifier` (`http_input`) in `sources.yaml` (and synced
+  `_PY_SOURCE_HINTS`) for MCP SDK and FastMCP `TokenVerifier.verify_token`.
+  Extended `authz.py` `py-mcp-http-without-auth` to class-scoped `self.<attr>`
+  FastMCP servers (including cross-file subclasses and `self.<app> =
+  self.<attr>.http_app()`), parameter-default hosts (respecting branch
+  reassignment and required caller-chosen params), and `os.getenv(...) or
+  "..."` defaults. Extended `py-object-without-owner-check` to unwrap `await`
+  and `AnnAssign`, catch ORM mutation/modifier chains (`.delete()`, `.update()`,
+  `.values()`, `.returning()`, `.limit()`, etc.) via receiver-chain inspection,
+  handle unconditional 2-line `stmt = stmt.where(...)` refinement via
+  `_always_in_branch`, propagate FastAPI body-model params into helpers, and
+  resolve `self.<method>` and cached `self.<attr>.<method>` disambiguation.
+  Added `rowan2/secret_log.py` (`py-secret-object-in-log`, `CWE-532`) with a
+  two-phase byte prefilter, lazy line reading, transitive nested-model and
+  inheritance tracking (separating `repr` vs `dump` visibility and rejecting
+  third-party/qualified class collisions and `type`/`Callable` annotations),
+  and support for `SecretStr`/`SecretBytes`,
+  `Annotated[..., Field(repr=False)]`, `Literal[...]`, `repr=False`/`exclude=True`,
+  and custom `__repr__`/`__str__`. Also gated `ts-mcp-http-no-origin-check` `/sse`
+  on MCP imports, used `focus-metavariable` in `py-mcp-token-verifier`,
+  excluded audit-column `.values(...)` payloads and propagated `scalar`/`execute`
+  records in IDOR, and ordered `self.<attr>` FastMCP inheritance via BFS.
+
 - **Wave 16: JS/TS authorization parity (`scan_ts`), `Hono`/`Fastify`/`node:http` sources, class-based TS MCP tools, `mssql`/`tedious` SQL sinks, and JWT fallback secret check**.
   Added `authz.scan_ts()` backed by `rowan2/ts/extract.js` `mode: "authz"` and
   `resolve_ts.authz_facts()` (sharing `_mode_facts()` and `parseFacts()` with

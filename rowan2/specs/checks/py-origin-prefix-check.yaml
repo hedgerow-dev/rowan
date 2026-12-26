@@ -1,22 +1,19 @@
 # Python Origin or Referer header checked by prefix or substring. A server that only
 # takes requests from its own pages, or a local MCP server that refuses web pages,
 # lets "http://localhost.attacker.example" through a startswith("http://localhost")
-# check, so any web page can send it requests (CSRF, DNS rebinding). Opt in
-# (--more-checks) until measured.
+# check, so any web page can send it requests (CSRF, DNS rebinding).
 #
 # Matched: .startswith(...) on a value named origin or referer (or read by that header
 # name), and `x in origin` (a substring test). Not matched: a value whose name only
 # contains the word (allowed_origins, origin_map) or an attribute partway through
 # (repo.remotes.origin.url), so `origin in allowed_origins`, an
-# exact membership test, stays clean; and a startswith on a bare scheme
-# ("http://", "https://", or both as a tuple), which checks only the scheme. Test
-# files are skipped.
+# exact membership test, stays clean; and format or scheme checks (bare "http://",
+# "https://", "://", "/", ".", "*", ",", whitespace). Test files are skipped.
 
 id: py-origin-prefix-check
 language: python
 cwe: CWE-346
 base_severity: medium
-opt_in: true
 reason: >
   A prefix or substring test on an Origin or Referer accepts any longer value that
   starts with or contains an allowed one, such as http://localhost.attacker.example.
@@ -28,18 +25,17 @@ message: >
 opengrep:
   patterns:
     - pattern-either:
-        - pattern: $O.startswith(...)
-        - pattern: $S in $O
+        - pattern: $O.startswith($ARG, ...)
+        - pattern: $ARG in $O
+        - pattern: $ARG not in $O
     - metavariable-regex:
         metavariable: $O
         # The value itself: a name ending in the word, or a header read by that name.
         # Not an attribute partway through (repo.remotes.origin.url).
         regex: (?i)(.*?(origin|referr?er)$|.*["'](origin|referr?er)["'])
-    - pattern-not: $O.startswith("http://")
-    - pattern-not: $O.startswith("https://")
-    - pattern-not: $O.startswith("http")
-    - pattern-not: $O.startswith("https")
-    - pattern-not: $O.startswith(("http://", "https://"))
+    - metavariable-regex:
+        metavariable: $ARG
+        regex: ^(?!(?:b?["'](?:(?:https?|wss?)(?::\/\/)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|(?:\\[nr])+)["']|\(\s*b?["'](?:https?|wss?)(?::\/\/)?["']\s*,\s*b?["'](?:https?|wss?)(?::\/\/)?["']\s*,?\s*\))$)
   paths:
     exclude:
       - "test*.py"

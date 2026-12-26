@@ -782,6 +782,7 @@ class _PyRepo:
     secret_refuse_files: set[str] = field(default_factory=set)
     route_files: set[str] = field(default_factory=set)
     resource_files: set[str] = field(default_factory=set)
+    self_attr_cache: dict[tuple[str, str], set[str] | None] = field(default_factory=dict)
 
     def iter_funcs(self, name: str):
         for rel, lineno, def_name in self.funcs.get(name, ()):
@@ -1365,7 +1366,7 @@ def _py_index(repo: _PyRepo, rel: str, tree, includes: list) -> None:
                 list_vars[target.id] = list(value.elts)
             rvar = _py_router_var(target, cls_name)
             if rvar is not None:
-                if isinstance(target, ast.Name) and _py_mcp_app(value):
+                if _py_mcp_app(value):
                     repo.mcp_app_files.add(rel)
                 ctor = _py_name(value.func) if isinstance(value, ast.Call) else ""
                 if ctor in ROUTERS:
@@ -1789,36 +1790,65 @@ CHECK_WORD = re.compile(
 )
 
 
+def _iter_scoped_nodes(tree: ast.AST):
+    """Yield `(node, cls_name, scope)` in pre-order across `tree`, tracking enclosing
+    class and function scopes without nested closures."""
+    stack: list[tuple[ast.AST, str | None, ast.AST | None]] = [(tree, None, None)]
+    while stack:
+        node, cls_name, scope = stack.pop()
+        yield node, cls_name, scope
+        next_cls = node.name if isinstance(node, ast.ClassDef) else cls_name
+        next_scope = (
+            None
+            if isinstance(node, ast.ClassDef)
+            else node
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            else scope
+        )
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append((child, next_cls, next_scope))
+
+
 def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
     """FastMCP servers (MCP SDK or fastmcp) served over HTTP on a literal non-loopback
     host with no auth argument (MCP_HTTP_RULE), and their custom write routes, which the
     server's auth never covers, whose handler shows no auth check (MCP_ROUTE_RULE). Both
     libraries bind 127.0.0.1 unless told otherwise; a host read from config is reported
     only by its literal default (`os.getenv("HOST", "0.0.0.0")`), also through a config
-    object's attribute (_py_config_value). Auth left None unless a branch sets it ships
-    off. A custom route counts on any receiver, as a decorator or a call
-    (`x.custom_route(path, methods)(handler)`), when its handler is a function found by
-    name or through a dict table. Low-level servers wired by hand are in
-    _py_mcp_lowlevel_findings. An app with a middleware that refuses requests is skipped
-    (_py_refusing_middleware)."""
+    object's attribute (_py_config_value) or an enclosing function parameter default.
+    Auth left None unless a branch sets it ships off. Both plain variables and
+    class-scoped `self.<attr> = FastMCP(...)` servers are tracked. A custom route counts
+    on any receiver, as a decorator or a call (`x.custom_route(path, methods)(handler)`),
+    when its handler is a function found by name or through a dict table. Low-level
+    servers wired by hand are in _py_mcp_lowlevel_findings. An app with a middleware that
+    refuses requests is skipped (_py_refusing_middleware)."""
     if not repo.mcp_files:
         return []
-    servers = {}  # (file, var) -> FastMCP(...) call
+    servers: dict[tuple[str, str], ast.Call] = {}  # (file, var or Cls.self.attr) -> FastMCP(...)
+    server_scopes: dict[tuple[str, str], ast.AST | None] = {}
     for rel in sorted(repo.mcp_files):
-        tree = repo.trees[rel]
-        for node in ast.walk(tree):
+        for node, cls_name, scope in _iter_scoped_nodes(repo.trees[rel]):
+            target, value = _assign_target_value(node)
             if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and isinstance(node.value, ast.Call)
-                and _py_name(node.value.func) == "FastMCP"
+                target is not None
+                and isinstance(value, ast.Call)
+                and _py_name(value.func) == "FastMCP"
             ):
-                servers[(rel, node.targets[0].id)] = node.value
+                var = _py_router_var(target, cls_name)
+                if var is not None and (isinstance(target, ast.Name) or cls_name is not None):
+                    servers[(rel, var)] = value
+                    server_scopes[(rel, var)] = scope
     if _py_auth_middleware(repo, refusing=True):
         return []
     findings = _py_mcp_lowlevel_findings(repo)
-    server_vars = {var for _, var in servers}
+    server_vars = {var for _, var in servers if ".self." not in var}
+    owner_classes = {var.split(".self.", 1)[0] for _, var in servers if ".self." in var}
+    sub_class_files: set[str] = set()
+    if owner_classes:
+        for cname, defs in repo.class_defs.items():
+            if _py_with_bases(repo, {cname}) & owner_classes:
+                sub_class_files.update(c_rel for c_rel, _, _ in defs)
     serve_files = (
         sorted(repo.mcp_files)
         if not servers
@@ -1827,19 +1857,32 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
             for rel in sorted(repo.parsed_files)
             if rel in repo.mcp_files
             or rel in repo.mcp_app_files
+            or rel in sub_class_files
             or any(t.rsplit(".", 1)[-1] in server_vars for t in repo.imports.get(rel, {}).values())
         ]
     )
     for rel in serve_files:
-        tree = repo.trees[rel]
-        apps = {}  # `app = mcp.http_app(...)` -> the http_app call
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                if isinstance(node.targets[0], ast.Name) and _py_mcp_app(node.value):
-                    apps[node.targets[0].id] = node.value
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                served = _py_mcp_served(repo, servers, rel, node, apps) if servers else None
+        scoped = list(_iter_scoped_nodes(repo.trees[rel]))
+        apps: dict[str, ast.Call] = {}  # var or Cls.self.attr -> http_app call
+        for node, cls_name, _ in scoped:
+            target, value = _assign_target_value(node)
+            if target is not None and _py_mcp_app(value):
+                var = _py_router_var(target, cls_name)
+                if var is not None and (isinstance(target, ast.Name) or cls_name is not None):
+                    apps[var] = value
+        for node, cls_name, scope in scoped:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for deco in node.decorator_list:
+                    if _py_custom_route(deco):
+                        f = _py_mcp_route_finding(repo, rel, deco, rel, node)
+                        if f is not None:
+                            findings.append(f)
+            elif isinstance(node, ast.Call):
+                served = (
+                    _py_mcp_served(repo, servers, server_scopes, rel, node, apps, cls_name, scope)
+                    if servers
+                    else None
+                )
                 if served is not None:
                     key, host = served
                     findings.append(_py_mcp_http_finding(repo, servers, key, rel, node, host))
@@ -1848,12 +1891,8 @@ def _py_mcp_findings(repo: _PyRepo) -> list[Finding]:
                     handler = _py_handler_fn(repo, rel, node.args[0])
                     if handler is not None:
                         f = _py_mcp_route_finding(repo, rel, node.func, *handler)
-                        findings += [f] if f else []
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                for deco in node.decorator_list:
-                    if _py_custom_route(deco):
-                        f = _py_mcp_route_finding(repo, rel, deco, rel, node)
-                        findings += [f] if f else []
+                        if f is not None:
+                            findings.append(f)
     return findings
 
 
@@ -1924,17 +1963,21 @@ def _py_scope(tree, node):
 
 
 def _py_local_value(tree, scope, expr):
-    """What a plain name is bound to: once in scope's own body, else once at the top of
-    the file. Any other expression is returned as it is; None when the name is bound
-    more than once or not at all, or is a parameter of scope (the caller chooses it)."""
+    """What a plain name is bound to: for a parameter of scope, its default when never
+    reassigned in scope (None when reassigned or when the parameter has no default,
+    since the caller or branch chooses it); otherwise a single local assignment in
+    scope, else a single top-level module binding. Any other expression is returned as
+    it is."""
     if not isinstance(expr, ast.Name):
         return expr
-    if scope is not None and any(
-        a.arg == expr.id
-        for a in [*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs]
-    ):
-        return None
-    values = (_py_bindings(scope, expr.id) if scope else []) or _py_top_bindings(tree, expr.id)
+    if scope is not None:
+        local = _py_bindings(scope, expr.id)
+        for arg, default in _py_params(scope):
+            if arg.arg == expr.id:
+                return None if local else default
+        if local:
+            return local[0] if len(local) == 1 else None
+    values = _py_top_bindings(tree, expr.id)
     return values[0] if len(values) == 1 else None
 
 
@@ -2151,8 +2194,24 @@ def _py_mcp_app(node) -> bool:
     )
 
 
-def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr):
-    """The FastMCP server key an expression names: local, or imported by name."""
+def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr, cls_name: str | None = None):
+    """The FastMCP server key an expression names: local, `self.<attr>` on the
+    enclosing class (or an inherited base class), or imported by name."""
+    if (
+        cls_name is not None
+        and isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "self"
+    ):
+        direct = (rel, _py_router_var(expr, cls_name))
+        if direct in servers:
+            return direct
+        for base in _py_base_chain(repo, cls_name):
+            want = f"{base}.self.{expr.attr}"
+            for key in sorted(servers):
+                if key[1] == want:
+                    return key
+        return None
     if not isinstance(expr, ast.Name):
         return None
     if (rel, expr.id) in servers:
@@ -2164,17 +2223,28 @@ def _py_mcp_server(repo: _PyRepo, servers: dict, rel: str, expr):
     return next((k for k in servers if k[1] == var and _py_in_module(repo, k[0], module)), None)
 
 
-def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps: dict):
+def _py_mcp_served(
+    repo: _PyRepo,
+    servers: dict,
+    server_scopes: dict,
+    rel: str,
+    call: ast.Call,
+    apps: dict,
+    cls_name: str | None = None,
+    scope: ast.AST | None = None,
+):
     """(server key, host) when this call serves an unauthenticated FastMCP server over
     HTTP on a literal non-loopback host, else None."""
     func = call.func
     if not isinstance(func, ast.Attribute):
         return None
     host_rel = rel  # the file the host expression is written in
+    host_scope = scope
     if func.attr == "run" and isinstance(func.value, ast.Name) and func.value.id == "uvicorn":
         app = call.args[0] if call.args else None
-        if isinstance(app, ast.Name):
-            app = apps.get(app.id)
+        app_var = _py_router_var(app, cls_name) if app is not None else None
+        if app_var is not None and (isinstance(app, ast.Name) or cls_name is not None):
+            app = apps.get(app_var)
         if not _py_mcp_app(app):
             return None
         middleware = _py_kwarg(app, "middleware")
@@ -2182,22 +2252,28 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
             AUTH_WORD.search(_py_name(n)) for n in ast.walk(middleware)
         ):
             return None
-        key = _py_mcp_server(repo, servers, rel, app.func.value)
+        key = _py_mcp_server(repo, servers, rel, app.func.value, cls_name)
         if key is None:
             return None
         host = _py_kwarg(call, "host")
     elif func.attr in MCP_RUNS:
-        key = _py_mcp_server(repo, servers, rel, func.value)
+        key = _py_mcp_server(repo, servers, rel, func.value, cls_name)
         if key is None:
             return None
         given = _py_kwarg(call, "transport") or (call.args[0] if call.args else None)
+        if given is not None:
+            given = _py_local_value(repo.trees[rel], scope, given)
         resolved = None if given is None else _py_config_value(repo, rel, given)
         transport = _py_shipped_str(resolved) or MCP_RUNS[func.attr]
         if transport not in MCP_HTTP_TRANSPORTS:
             return None
         host = _py_kwarg(call, "host")
         if host is None:
-            host, host_rel = _py_kwarg(servers[key], "host"), key[0]
+            host, host_rel, host_scope = (
+                _py_kwarg(servers[key], "host"),
+                key[0],
+                server_scopes.get(key),
+            )
     else:
         return None
     if any(
@@ -2211,6 +2287,9 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
         return None
     if host is None:
         return None  # the libraries' and uvicorn's default, 127.0.0.1
+    host = _py_local_value(repo.trees[host_rel], host_scope, host)
+    if host is None:
+        return None
     host = _py_shipped_str(_py_config_value(repo, host_rel, host))
     if host is None:
         return None  # read from config with no literal default: not shown
@@ -2218,9 +2297,10 @@ def _py_mcp_served(repo: _PyRepo, servers: dict, rel: str, call: ast.Call, apps:
 
 
 def _py_shipped_str(expr) -> str | None:
-    """A string setting's shipped value: a literal, or the literal default of an
-    environment read (`os.getenv("HOST", "0.0.0.0")`), either one through .lower() or
-    .strip(). None when it has none."""
+    """A string setting's shipped value: a literal, the literal default of an
+    environment read (`os.getenv("HOST", "0.0.0.0")` or `os.getenv("A") or
+    os.getenv("B") or "0.0.0.0"`), either one through .lower() or .strip().
+    None when it has none."""
     while (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -2228,6 +2308,23 @@ def _py_shipped_str(expr) -> str | None:
         and not expr.args
     ):
         expr = expr.func.value
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or) and len(expr.values) >= 2:
+        for val in expr.values[:-1]:
+            if _py_shipped_str(val) not in (None, ""):
+                return _py_shipped_str(val)
+            unwrapped = val
+            while (
+                isinstance(unwrapped, ast.Call)
+                and isinstance(unwrapped.func, ast.Attribute)
+                and unwrapped.func.attr in ("lower", "strip")
+                and not unwrapped.args
+            ):
+                unwrapped = unwrapped.func.value
+            if not (
+                isinstance(unwrapped, ast.Call) and _py_name(unwrapped.func) in ("getenv", "get")
+            ):
+                return None
+        return _py_shipped_str(expr.values[-1])
     if isinstance(expr, ast.Call) and _py_name(expr.func) in ("getenv", "get"):
         expr = expr.args[1] if len(expr.args) > 1 else _py_kwarg(expr, "default")
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -2664,8 +2761,8 @@ BODY_CONTAINERS = frozenset(
 LOOKUPS = frozenset(
     [
         "get", "get_or_404", "first_or_404", "one", "one_or_none", "first", "all", "scalar",
-        "scalars", "filter", "filter_by", "where", "get_one", "execute", "exec",
-        "get_object_or_404", "fetchone", "fetchall", "fetchmany",
+        "scalar_one", "scalar_one_or_none", "scalars", "filter", "filter_by", "where",
+        "get_one", "execute", "exec", "get_object_or_404", "fetchone", "fetchall", "fetchmany",
     ]
 )  # fmt: skip
 _NON_PRINCIPAL_CALLS = (
@@ -2733,6 +2830,32 @@ def _py_route_auth_state(
     return True, principals, non_dep_params
 
 
+_SCALAR_ANNOTATIONS = frozenset(
+    ["str", "int", "float", "bool", "bytes", "UUID", "Decimal", "date", "datetime", "Any", "None"]
+)
+
+
+def _is_scalar_annotation(ann) -> bool:
+    if ann is None:
+        return False
+    if isinstance(ann, ast.Subscript):
+        head = _py_name(ann.value)
+        if head == "Literal":
+            return True
+        if head == "Annotated":
+            first = ann.slice.elts[0] if isinstance(ann.slice, ast.Tuple) else ann.slice
+            return _is_scalar_annotation(first)
+        if head in ("Optional", "Union"):
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            return bool(elts) and all(_is_scalar_annotation(e) for e in elts)
+        return False
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _is_scalar_annotation(ann.left) and _is_scalar_annotation(ann.right)
+    if isinstance(ann, ast.Constant) and ann.value is None:
+        return True
+    return _py_name(ann) in _SCALAR_ANNOTATIONS
+
+
 def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Finding]:
     """The record lookups of one route that a request value keys and that the caller's
     identity never scopes (docs/v2/idor.md)."""
@@ -2751,12 +2874,16 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
             arg.arg not in ("self", "cls", "db", "session", "conn", "request")
             and arg.arg not in principals
             and _py_name(arg.annotation) not in NOT_INPUT
+            and not _is_scalar_annotation(arg.annotation)
         ):
             model_params.add(arg.arg)
     body_ids, body_id_vars, body_vars, has_inline_id = _py_body_ids(fn, model_params, principals)
     ids |= body_ids
     if not ids and not has_inline_id:
-        return []
+        if not model_params or not any(
+            isinstance(n, ast.Call) and _uses(n, model_params) for n in ast.walk(fn)
+        ):
+            return []
     open_, _, _ = _py_lookups(
         repo,
         rel,
@@ -2766,7 +2893,7 @@ def _py_idor(repo: _PyRepo, rel, fn, deco, method, path, ctx_deps) -> list[Findi
         0,
         body_id_vars=body_id_vars,
         body_vars=body_vars,
-        model_params=model_params,
+        model_params=frozenset(model_params),
     )
     who = ", ".join(sorted(ids)) if ids else "a request id"
     source = FlowStep(
@@ -3106,8 +3233,9 @@ def _dedup_lookups(lookups: list[_Lookup]) -> list[_Lookup]:
 
 
 def _always_in_branch(node, expr, parents: dict, related: set) -> bool:
-    """Like `_always`, but only treats an enclosing `if` as always-executed if its test
-    checks an ownership filter (not a user preference flag like `user.prefers_mine_only`)."""
+    """Like `_always`, but rejects any enclosing `if`, `except`, `match` case, or loop
+    so conditional refinements (`if user.prefers_mine_only: stmt = stmt.where(...)`)
+    never count as unconditional."""
     for b in ast.walk(expr):
         if isinstance(b, ast.BoolOp) and isinstance(b.op, ast.And):
             if not all(_uses(v, related) for v in b.values):
@@ -3119,6 +3247,8 @@ def _always_in_branch(node, expr, parents: dict, related: set) -> bool:
         if isinstance(up, ast.While) and child is not up.test:
             return False
         if isinstance(up, ast.If) and child is not up.test:
+            return False
+        if isinstance(up, ast.ExceptHandler | ast.match_case):
             return False
         child, up = up, parents.get(id(up))
     return True
@@ -3848,7 +3978,12 @@ def _is_body_container(expr) -> bool:
     )
 
 
-def _is_body_id_read(expr, body_vars: set[str], model_params: set[str]) -> bool:
+def _is_body_id_read(
+    expr,
+    body_vars: set[str],
+    model_params: set[str],
+    checked_ids: set[str] | frozenset = frozenset(),
+) -> bool:
     if isinstance(expr, ast.Subscript):
         holder, key = expr.value, expr.slice
     elif (
@@ -3863,6 +3998,7 @@ def _is_body_id_read(expr, body_vars: set[str], model_params: set[str]) -> bool:
             isinstance(expr, ast.Attribute)
             and isinstance(expr.value, ast.Name)
             and expr.value.id in model_params
+            and f"{expr.value.id}.{expr.attr}" not in checked_ids
             and bool(BODY_ID_KEY.search(expr.attr))
         )
     if _is_body_container(holder) or (isinstance(holder, ast.Name) and holder.id in body_vars):
@@ -3938,38 +4074,59 @@ def _py_body_ids(
     return ids, body_id_vars, body_vars, has_inline_id
 
 
+def _chain_filter_nodes(node: ast.AST) -> list[ast.AST]:
+    """Return AST nodes inside filter/lookup calls of a query chain, excluding write
+    payload arguments of `.values(...)` / `.update(...)`."""
+    nodes: list[ast.AST] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Call):
+        mname = _py_name(cur.func)
+        if mname not in ("values", "update") or (
+            mname == "update" and not isinstance(cur.func, ast.Attribute)
+        ):
+            nodes.extend(cur.args)
+            nodes.extend(kw.value for kw in cur.keywords)
+        cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+    return nodes
+
+
 def _uses_body_id_or_principal(
-    node, ids: set[str], principals: set[str], body_vars: set[str], model_params: set[str]
+    node,
+    ids: set[str],
+    principals: set[str],
+    body_vars: set[str],
+    model_params: set[str],
+    checked_ids: set[str] | frozenset = frozenset(),
 ) -> tuple[bool, bool]:
     """`(uses_id, uses_principal)` for a query call, treating caller-is-fallback
-    expressions (`or`, `if/else`, `.get(k, default)`) as untrusted IDs."""
+    expressions (`or`, `if/else`, `.get(k, default)`) as untrusted IDs and ignoring
+    audit-column write payloads in `.values(...)` / `.update(...)` for principal checks."""
     skip_fallback: set[int] = set()
     inline_id = False
-    principal_nodes = []
     for n in ast.walk(node):
         if (
             isinstance(n, ast.BoolOp)
             and isinstance(n.op, ast.Or)
-            and any(_is_body_id_read(v, body_vars, model_params) for v in n.values)
+            and any(_is_body_id_read(v, body_vars, model_params, checked_ids) for v in n.values)
         ):
             inline_id = True
             for v in n.values:
-                if not _is_body_id_read(v, body_vars, model_params):
+                if not _is_body_id_read(v, body_vars, model_params, checked_ids):
                     skip_fallback.update(id(sub) for sub in ast.walk(v))
         elif isinstance(n, ast.IfExp) and (
-            _is_body_id_read(n.body, body_vars, model_params)
-            or _is_body_id_read(n.orelse, body_vars, model_params)
+            _is_body_id_read(n.body, body_vars, model_params, checked_ids)
+            or _is_body_id_read(n.orelse, body_vars, model_params, checked_ids)
         ):
             inline_id = True
             for branch in (n.body, n.orelse):
-                if not _is_body_id_read(branch, body_vars, model_params):
+                if not _is_body_id_read(branch, body_vars, model_params, checked_ids):
                     skip_fallback.update(id(sub) for sub in ast.walk(branch))
         elif (
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "get"
             and n.args
-            and _is_body_id_read(n, body_vars, model_params)
+            and _is_body_id_read(n, body_vars, model_params, checked_ids)
         ):
             inline_id = True
             if len(n.args) >= 2:
@@ -3977,13 +4134,59 @@ def _uses_body_id_or_principal(
             for kw in n.keywords:
                 if kw.arg == "default":
                     skip_fallback.update(id(sub) for sub in ast.walk(kw.value))
-        elif _is_body_id_read(n, body_vars, model_params):
+        elif _is_body_id_read(n, body_vars, model_params, checked_ids):
             inline_id = True
-        if _is_principal_node(n, principals):
-            principal_nodes.append(n)
+    filter_nodes = _chain_filter_nodes(node)
+    principal_nodes = [
+        sub
+        for fnode in filter_nodes
+        for sub in ast.walk(fnode)
+        if _is_principal_node(sub, principals)
+    ]
     uses_id = inline_id or _uses(node, ids)
     uses_principal = any(id(n) not in skip_fallback for n in principal_nodes)
     return uses_id, uses_principal
+
+
+def _unwrap_await(expr):
+    while isinstance(expr, ast.Await):
+        expr = expr.value
+    return expr
+
+
+def _assign_target_value(stmt):
+    """Return `(target, value)` for a single-target Assign or AnnAssign with value, else `(None, None)`."""
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        return stmt.targets[0], stmt.value
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        return stmt.target, stmt.value
+    return None, None
+
+
+IDOR_CHAIN_TAILS = frozenset(
+    [
+        "delete",
+        "update",
+        "values",
+        "returning",
+        "limit",
+        "offset",
+        "with_for_update",
+        "options",
+        "order_by",
+    ]
+)
+IDOR_FILTER_HEADS = frozenset(
+    [
+        "filter",
+        "filter_by",
+        "where",
+        "get",
+        "get_or_404",
+        "get_object_or_404",
+        "select",
+    ]
+)
 
 
 def _py_lookups(
@@ -4015,28 +4218,34 @@ def _py_lookups(
     body_vars_set = set(body_vars)
     model_params_set = set(model_params)
     for stmt in statements:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target = stmt.targets[0]
-            if isinstance(target, ast.Name):
-                if isinstance(stmt.value, ast.Compare | ast.BoolOp | ast.UnaryOp):
-                    continue  # a flag, not a value of the caller
-                if target.id in body_id_vars and _is_body_id_or_fallback(
-                    stmt.value, body_vars_set, model_params_set
-                ):
-                    continue  # caller-is-fallback id stays an untrusted id
-                if _uses(stmt.value, principals):
-                    principals.add(target.id)
-                elif _uses(stmt.value, ids) and not _py_chain_lookup(repo, stmt.value, models):
-                    ids.add(target.id)
-            elif isinstance(target, ast.Tuple) and _uses(stmt.value, principals):
-                # `check, rw = _get_check_for_user(request, code)`
-                principals |= {e.id for e in target.elts if isinstance(e, ast.Name)}
+        target, raw_val = _assign_target_value(stmt)
+        if target is None or raw_val is None:
+            continue
+        val = _unwrap_await(raw_val)
+        if isinstance(target, ast.Name):
+            if isinstance(val, ast.Compare | ast.BoolOp | ast.UnaryOp):
+                continue  # a flag, not a value of the caller
+            if target.id in body_id_vars and _is_body_id_or_fallback(
+                val, body_vars_set, model_params_set
+            ):
+                continue  # caller-is-fallback id stays an untrusted id
+            if _uses(val, principals):
+                principals.add(target.id)
+            elif _uses(val, ids) and not _py_chain_lookup(repo, val, models):
+                ids.add(target.id)
+        elif isinstance(target, ast.Tuple) and _uses(val, principals):
+            # `check, rw = _get_check_for_user(request, code)`
+            principals |= {e.id for e in target.elts if isinstance(e, ast.Name)}
     # A check of the id itself against the caller that ends the request scopes it
     # (`if current_user().id != id: abort(403)` before the lookup).
+    checked_ids: set[str] = set()
     for node in ast.walk(fn):
         ends = isinstance(node, ast.If) and (_py_ends(node.body) or _py_ends(node.orelse))
         if (ends or isinstance(node, ast.Assert)) and _uses(node.test, principals):
-            ids = {i for i in ids if not _uses(node.test, {i})}
+            removed = {i for i in ids if _uses(node.test, {i})}
+            checked_ids |= removed
+            ids -= removed
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
     # The whole `db.query(M).filter_by(...).first()` chain is one lookup: its outer call.
     calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
     nested = {id(c) for p in calls for c in ast.walk(p) if c is not p and isinstance(c, ast.Call)}
@@ -4044,21 +4253,26 @@ def _py_lookups(
         if _py_chain_lookup(repo, node, models):
             if id(node) not in nested:
                 has_id, has_principal = _uses_body_id_or_principal(
-                    node, ids, principals, body_vars_set, model_params_set
+                    node, ids, principals, body_vars_set, model_params_set, checked_ids
                 )
                 if has_id and not has_principal:
                     open_.append(
                         _Lookup(rel, node.lineno, repo.lines[rel][node.lineno - 1].strip())
                     )
         elif depth < MAX_HELPER_DEPTH:
-            inner = _py_callee_lookups(repo, rel, node, ids, principals, depth, models, fn)
+            inner = _py_callee_lookups(
+                repo, rel, node, ids, principals, depth, models, fn, model_params
+            )
             if inner is not None:
                 open_ += inner[0]
-                for parent in ast.walk(fn):
-                    if isinstance(parent, ast.Return) and parent.value is node:
-                        returned += inner[1]
-                    elif isinstance(parent, ast.Assign) and parent.value is node:
-                        target = parent.targets[0]
+                parent = parents.get(id(node))
+                while isinstance(parent, ast.Await):
+                    parent = parents.get(id(parent))
+                if isinstance(parent, ast.Return) and _unwrap_await(parent.value) is node:
+                    returned += inner[1]
+                elif parent is not None:
+                    target, raw_val = _assign_target_value(parent)
+                    if target is not None and _unwrap_await(raw_val) is node:
                         if isinstance(target, ast.Name):
                             records.setdefault(target.id, []).extend(inner[1])
                         elif isinstance(target, ast.Tuple):
@@ -4068,24 +4282,105 @@ def _py_lookups(
                                 if isinstance(elt, ast.Name) and held:
                                     into = records if kind == "record" else checks
                                     into.setdefault(elt.id, []).extend(held)
+    # Track per-variable lookups in statement order so reusing `stmt` does not
+    # retroactively suppress an earlier unscoped query, and propagate through
+    # `row = await session.scalar(stmt)` / `res = await session.execute(stmt)` /
+    # `row = res.scalar_one_or_none()` and `scoped = base.where(...)`.
+    active_stmt: dict[str, list[_Lookup]] = {}
+    exec_vars: set[str] = set()
+    open_by_line = {(o.file, o.line): o for o in open_}
+    for stmt in statements:
+        target, raw_val = _assign_target_value(stmt)
+        if target is None or raw_val is None:
+            if isinstance(stmt, ast.Expr):
+                ev = _unwrap_await(stmt.value)
+                if isinstance(ev, ast.Call) and _py_name(ev.func) in (
+                    "execute",
+                    "exec",
+                    "scalar",
+                    "scalars",
+                ):
+                    for arg in ev.args:
+                        if isinstance(arg, ast.Name) and arg.id in active_stmt:
+                            exec_vars.add(arg.id)
+            continue
+        val = _unwrap_await(raw_val)
+        if isinstance(target, ast.Name):
+            held_here = (
+                [open_by_line[(rel, val.lineno)]]
+                if (rel, val.lineno) in open_by_line and _py_chain_lookup(repo, val, models)
+                else []
+            )
+            if held_here:
+                records.setdefault(target.id, []).extend(held_here)
+                active_stmt[target.id] = list(held_here)
+                continue
+            if isinstance(val, ast.Call):
+                root_expr, attrs = _chain_root_info(val)
+                cname = _py_name(val.func)
+                # Two-line refinement: `stmt = stmt.where(M.owner_id == user.id)` or
+                # `scoped = base.where(M.owner_id == user.id)` before execution.
+                if (
+                    isinstance(root_expr, ast.Name)
+                    and root_expr.id in active_stmt
+                    and root_expr.id not in exec_vars
+                    and any(a in ("where", "filter", "filter_by") for a in attrs)
+                ):
+                    filter_nodes = _chain_filter_nodes(val)
+                    has_filter_principal = any(
+                        _uses(fnode, principals - {root_expr.id, target.id})
+                        for fnode in filter_nodes
+                    )
+                    if has_filter_principal and _always_in_branch(
+                        stmt, val, parents, principals | records.keys() | checks.keys()
+                    ):
+                        scoped_held = active_stmt[root_expr.id]
+                        open_ = [o for o in open_ if o not in scoped_held]
+                        returned = [o for o in returned if o not in scoped_held]
+                        active_stmt.pop(target.id, None)
+                    else:
+                        active_stmt[target.id] = list(active_stmt[root_expr.id])
+                    continue
+                # `row = await session.scalar(stmt)` / `res = await session.execute(stmt)`
+                if cname in ("scalar", "scalars", "execute", "exec"):
+                    propagated: list[_Lookup] = []
+                    for arg in val.args:
+                        if isinstance(arg, ast.Name) and arg.id in active_stmt:
+                            propagated.extend(active_stmt[arg.id])
+                            exec_vars.add(arg.id)
+                    if propagated:
+                        records.setdefault(target.id, []).extend(propagated)
+                        active_stmt[target.id] = propagated
+                        continue
+                # `row = res.scalar_one_or_none()` / `res.first()`
+                if (
+                    isinstance(root_expr, ast.Name)
+                    and root_expr.id in active_stmt
+                    and cname
+                    in ("scalar_one", "scalar_one_or_none", "one", "one_or_none", "first", "all")
+                ):
+                    propagated = list(active_stmt[root_expr.id])
+                    records.setdefault(target.id, []).extend(propagated)
+                    active_stmt[target.id] = propagated
+                    continue
+        if isinstance(stmt, ast.Return):
+            continue
     for parent in ast.walk(fn):
-        if isinstance(parent, ast.Assign) and isinstance(parent.targets[0], ast.Name):
-            held = [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
-            if held and _py_chain_lookup(repo, parent.value, models):
-                records.setdefault(parent.targets[0].id, []).extend(held)
         if isinstance(parent, ast.Return) and parent.value is not None:
-            names = {n.id for n in ast.walk(parent.value) if isinstance(n, ast.Name)}
-            returned += [o for o in open_ if (o.file, o.line) == (rel, parent.value.lineno)]
+            rval = _unwrap_await(parent.value)
+            names = {n.id for n in ast.walk(rval) if isinstance(n, ast.Name)}
+            returned += [o for o in open_ if (o.file, o.line) == (rel, rval.lineno)]
             returned += [o for v in names & records.keys() for o in records[v]]
-    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
     # A flag set from a comparison of a record with the caller checks that record.
     for node in ast.walk(fn):
-        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        target, raw_val = _assign_target_value(node)
+        if isinstance(target, ast.Name) and raw_val is not None:
+            val = _unwrap_await(raw_val)
             related = principals | records.keys() | checks.keys()
-            if _always(node, node.value, parents, related):
+            if _always(node, val, parents, related):
                 for var, held in records.items():
-                    if _uses(node.value, {var}) and _uses(node.value, principals - {var}):
-                        checks.setdefault(node.targets[0].id, []).extend(held)
+                    if _uses(val, {var}) and _uses(val, principals - {var}):
+                        checks.setdefault(target.id, []).extend(held)
     # A check on the record and the caller that can end the request scopes the record:
     # an if with either branch ending it, an assert, or a check call given both
     # (`ensure_owner(note, user)`, `authorize(user, note)`).
@@ -4171,14 +4466,15 @@ def _py_callee_lookups(
     depth: int,
     models: frozenset,
     caller=None,
+    model_params: set | frozenset = frozenset(),
 ):
-    """The lookups of a repo function called with a request id, by name: (open,
-    returned, shape) as _py_lookups gives them, or None when the call passes no id or
-    names no repo function. The arguments are matched to its parameters by position and
-    keyword; a parameter given a model class is that model inside (a generic
-    `_by_id(Memo, memo_id)` helper). A method call is followed only into the methods of
-    its receiver's class (_py_method_candidates)."""
-    if not _uses(call, ids):
+    """The lookups of a repo function called with a request id (or body-model param),
+    by name: (open, returned, shape) as _py_lookups gives them, or None when the call
+    passes no id/body-model or names no repo function. The arguments are matched to its
+    parameters by position and keyword; a parameter given a model class is that model
+    inside (a generic `_by_id(Memo, memo_id)` helper). A method call is followed only
+    into the methods of its receiver's class (_py_method_candidates)."""
+    if not _uses(call, ids | set(model_params)):
         return None
     found = _py_method_candidates(
         repo, rel, call, caller, list(repo.iter_funcs(_py_name(call.func)))
@@ -4197,7 +4493,29 @@ def _py_callee_lookups(
         f_models = frozenset(
             p for p, a in bound.items() if isinstance(a, ast.Name) and a.id in repo.models | models
         )
-        got = _py_lookups(repo, f_rel, f, f_ids, f_principals, depth + 1, f_models)
+        f_model_params = frozenset(
+            p for p, a in bound.items() if isinstance(a, ast.Name) and a.id in model_params
+        )
+        f_body_ids, f_body_id_vars, f_body_vars, f_has_inline = (
+            _py_body_ids(f, set(f_model_params), f_principals)
+            if f_model_params
+            else (set(), set(), set(), False)
+        )
+        f_ids |= f_body_ids
+        if not (f_ids or f_has_inline or f_model_params):
+            continue
+        got = _py_lookups(
+            repo,
+            f_rel,
+            f,
+            f_ids,
+            f_principals,
+            depth + 1,
+            f_models,
+            body_id_vars=f_body_id_vars,
+            body_vars=f_body_vars,
+            model_params=f_model_params,
+        )
         if f_models:
             # The call that names the model picks the record: report the lookup there,
             # so each caller of a generic helper is its own finding.
@@ -4214,6 +4532,72 @@ def _py_callee_lookups(
     return open_, returned, shape
 
 
+def _classes_from_binding(
+    repo: _PyRepo, node: ast.AST, param_classes: dict[str, set[str]] | None = None
+) -> set[str]:
+    """Resolve repo class names from an Assign or AnnAssign (including value-less
+    `x: Cls` and `self.x = param` where `param` is annotated)."""
+    found: set[str] = set()
+    raw_val = None
+    if isinstance(node, ast.AnnAssign):
+        c = _py_classes_for(repo, node.annotation)
+        if c:
+            found |= c
+        raw_val = node.value
+    elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+        raw_val = node.value
+    if raw_val is not None:
+        val = _unwrap_await(raw_val)
+        if isinstance(val, ast.Call) and _py_name(val.func) in repo.class_defs:
+            found.add(_py_name(val.func))
+        elif isinstance(val, ast.Name) and param_classes and val.id in param_classes:
+            found |= param_classes[val.id]
+    return found
+
+
+def _py_self_attr_classes(repo: _PyRepo, owner_cls: str, attr: str) -> set[str] | None:
+    """Resolve `self.<attr>`'s repo class(es) from annotations, constructor params, or
+    `self.<attr> = Cls(...)` on `owner_cls` or its base classes (cached on `_PyRepo`)."""
+    cache_key = (owner_cls, attr)
+    if cache_key in repo.self_attr_cache:
+        return repo.self_attr_cache[cache_key]
+    found: set[str] = set()
+    for cname in sorted(_py_with_bases(repo, {owner_cls})):
+        for _, cls in repo.iter_classes(cname):
+            for item in cls.body:
+                if (
+                    isinstance(item, ast.AnnAssign)
+                    and isinstance(item.target, ast.Name)
+                    and item.target.id == attr
+                ):
+                    found |= _classes_from_binding(repo, item)
+                elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    pclasses = {
+                        arg.arg: c
+                        for arg, _ in _py_params(item)
+                        if arg.annotation is not None
+                        and (c := _py_classes_for(repo, arg.annotation))
+                    }
+                    for node in _py_own_nodes(item):
+                        target = (
+                            node.target
+                            if isinstance(node, ast.AnnAssign)
+                            else node.targets[0]
+                            if isinstance(node, ast.Assign) and len(node.targets) == 1
+                            else None
+                        )
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                            and target.attr == attr
+                        ):
+                            found |= _classes_from_binding(repo, node, pclasses)
+    result = found or None
+    repo.self_attr_cache[cache_key] = result
+    return result
+
+
 def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
     """The functions a call by this name may run, narrowed so one file's helper or one
     class's method does not stand for every other by the same name (`store.get(id)`
@@ -4221,9 +4605,10 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
 
     A bare-name call (`_found(...)`) runs the function of that name in the caller's
     file; else, when the name is imported, the one in that module (none for a library);
-    else any. A method runs only in the receiver's class: one the caller annotates
-    (`vault: Vault`, or an Annotated alias of it) or builds (`Shelf(conn).get(i)`, or
-    `shelf = Shelf(conn)` first), with the classes it inherits from; for a
+    else any. A method runs only in the receiver's class: `self`/`cls` on the enclosing
+    class, `self.<attr>` assigned or annotated with a repo class, one the caller
+    annotates (`vault: Vault`, or an Annotated alias of it) or builds (`Shelf(conn).get(i)`,
+    or `shelf = Shelf(conn)` first), with the classes it inherits from; for a
     typing.Protocol, in any class defining all its methods. With none of these, only
     when one class alone defines a method by that name."""
     methods = [(r, f) for r, f in found if (r, f.lineno) in repo.method_class]
@@ -4251,20 +4636,49 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
     allowed = None
     if isinstance(receiver, ast.Call) and _py_name(receiver.func) in repo.class_defs:
         allowed = {_py_name(receiver.func)}
+    elif (
+        isinstance(receiver, ast.Name)
+        and receiver.id in ("self", "cls")
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = {repo.method_class[(rel, caller.lineno)]}
+    elif (
+        isinstance(receiver, ast.Attribute)
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id == "self"
+        and caller is not None
+        and (rel, caller.lineno) in repo.method_class
+    ):
+        allowed = _py_self_attr_classes(
+            repo, repo.method_class[(rel, caller.lineno)], receiver.attr
+        )
     elif isinstance(receiver, ast.Name) and caller is not None:
         for arg, _ in _py_params(caller):
             if arg.arg == receiver.id and arg.annotation is not None:
                 allowed = _py_classes_for(repo, arg.annotation)
-        # `shelf = Shelf(conn)` in the caller, then `shelf.get(i)`
-        for n in ast.walk(caller):
-            if (
-                isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == receiver.id for t in n.targets)
-                and isinstance(n.value, ast.Call)
-                and _py_name(n.value.func) in repo.class_defs
-            ):
-                allowed = (allowed or set()) | {_py_name(n.value.func)}
+        # `shelf = Shelf(conn)` or `shelf: Shelf` in the caller, then `shelf.get(i)`
+        for n in _py_own_nodes(caller):
+            target = (
+                n.target
+                if isinstance(n, ast.AnnAssign)
+                else n.targets[0]
+                if isinstance(n, ast.Assign) and len(n.targets) == 1
+                else None
+            )
+            if isinstance(target, ast.Name) and target.id == receiver.id:
+                c = _classes_from_binding(repo, n)
+                if c:
+                    allowed = (allowed or set()) | c
     if allowed is not None:
+        # Walk bases in declared BFS order and prefer the most-derived override when
+        # a single concrete receiver class is known.
+        if len(allowed) == 1:
+            root_cls = next(iter(allowed))
+            for cname in _py_base_chain(repo, root_cls):
+                hits = [(r, f) for r, f in methods if repo.method_class.get((r, f.lineno)) == cname]
+                if hits:
+                    return plain + hits
         allowed = _py_with_bases(repo, allowed)  # a method it inherits runs too
     if allowed is None:
         owners = {
@@ -4315,25 +4729,86 @@ def _same_module(module: str, imported: str) -> bool:
     return module == imported or module.endswith("." + imported) or imported.endswith("." + module)
 
 
+def _py_base_chain(repo: _PyRepo, start: str) -> list[str]:
+    """Return `start` and its repo base classes in BFS declaration order."""
+    order: list[str] = []
+    seen: set[str] = {start}
+    queue: list[str] = [start]
+    while queue:
+        cur = queue.pop(0)
+        order.append(cur)
+        for _, _, bases in repo.class_defs.get(cur, []):
+            for base in bases:
+                if base in repo.class_defs and base not in seen:
+                    seen.add(base)
+                    queue.append(base)
+    return order
+
+
 def _py_with_bases(repo: _PyRepo, names: set) -> set:
     """These repo classes and every repo class they inherit from, by name."""
-    out, todo = set(names), list(names)
-    while todo:
-        for _, _, bases in repo.class_defs.get(todo.pop(), []):
-            for base in bases:
-                if base in repo.class_defs and base not in out:
-                    out.add(base)
-                    todo.append(base)
+    out: set[str] = set()
+    for name in names:
+        out.update(_py_base_chain(repo, name))
     return out
 
 
 def _py_chain_lookup(repo: _PyRepo, node, models: frozenset = frozenset()) -> bool:
-    """Whether a call is an ORM read on an owned repo model: a LOOKUPS call whose chain
-    names one (`db.get(Note, i)`, `Note.query.get(i)`, `select(Note).where(...)`), or a
-    parameter that holds one (`models`)."""
-    if not (isinstance(node, ast.Call) and _py_name(node.func) in LOOKUPS):
+    """Whether a call is an ORM read or mutation on an owned repo model: a LOOKUPS call
+    or a mutation/modifier chain (`update(M).where(...).values(...)`,
+    `M.objects.filter(...).delete()`, `get_object_or_404(M, ...).delete()`,
+    `db.get(M, id).delete()`, `select(M).where(...).limit(1)`) whose receiver chain has
+    a filter/lookup head and names an owned model (or a parameter in `models`), or raw
+    SQL SELECT on an owned table."""
+    if not isinstance(node, ast.Call):
         return False
-    if any(isinstance(n, ast.Name) and n.id in repo.models | models for n in ast.walk(node)):
+    outer = _py_name(node.func)
+    owned = repo.models | models
+    if outer not in LOOKUPS:
+        if outer not in IDOR_CHAIN_TAILS:
+            return False
+        root, attrs = _chain_root_info(node)
+        root_call = _py_name(root.func) if isinstance(root, ast.Call) else ""
+        has_head = root_call in IDOR_FILTER_HEADS or any(a in IDOR_FILTER_HEADS for a in attrs)
+        if not has_head:
+            return False
+        # Verify an owned model sits at the root (`M.objects...`) or in a query head
+        # (`select(M)`, `update(M)`, `delete(M)`, `db.query(M)`, `get_object_or_404(M, ...)`,
+        # `get_or_404(M, ...)`, `db.get(M, id)`), never inside arbitrary dict/cache args.
+        if isinstance(root, ast.Name) and root.id in owned:
+            return True
+        if isinstance(root, ast.Call):
+            if root_call in (
+                "select",
+                "update",
+                "delete",
+                "query",
+                "get_object_or_404",
+                "get_or_404",
+            ):
+                return any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(root))
+            if root_call == "get" and root.args and isinstance(root.args[0], ast.Name):
+                return root.args[0].id in owned
+        cur: ast.AST | None = node
+        while isinstance(cur, ast.Call):
+            cname = _py_name(cur.func)
+            if cur is not node:
+                if cname in (
+                    "select",
+                    "update",
+                    "delete",
+                    "query",
+                    "get_object_or_404",
+                    "get_or_404",
+                ):
+                    if any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(cur)):
+                        return True
+                elif cname == "get" and cur.args and isinstance(cur.args[0], ast.Name):
+                    if cur.args[0].id in owned:
+                        return True
+            cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+        return False
+    if any(isinstance(n, ast.Name) and n.id in owned for n in ast.walk(node)):
         return True
     # Raw SQL: `conn.execute("SELECT ... FROM invoices ...", (i,))`, or the fetch on it,
     # on a table that names an owner column (_sql_owned_tables). SQL held in a variable

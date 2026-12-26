@@ -21,3 +21,21 @@ export function callbackHost(): string {
   const origin = window.location.origin;
   return origin.includes("://localhost") ? origin.replace("://localhost", "://127.0.0.1") : origin;
 }
+
+export function formatChecks(origin: string, corsConfig: { origin: string | string[] }, reqOrigin: string): boolean {
+  let localOrigin = window.location.origin;
+  const { origin: pageOrigin } = window.location;
+  const corsOk = Array.isArray(corsConfig.origin) && corsConfig.origin.includes(reqOrigin);
+  return (
+    corsOk ||
+    origin.includes("://") ||
+    origin.includes("\r\n") ||
+    origin.indexOf("://", 0) > 0 ||
+    origin.indexOf(":") > 0 ||
+    origin.includes("http://") ||
+    origin.startsWith("/") ||
+    origin.startsWith("ws://") ||
+    localOrigin.startsWith("http://localhost") ||
+    pageOrigin.startsWith("http://localhost")
+  );
+}

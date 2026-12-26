@@ -27,3 +27,16 @@ def from_github(remote) -> bool:
 
 def web_scheme(origin: str) -> bool:
     return origin.startswith(("http://", "https://"))
+
+
+def format_checks(origin: str) -> bool:
+    return (
+        "://" in origin
+        or "\r\n" in origin
+        or ":" in origin
+        or "//" in origin
+        or origin.startswith("/")
+        or origin.startswith("ws://")
+        or origin.startswith(("https://", "http://"))
+        or origin.startswith(("http", "https"))
+    )
