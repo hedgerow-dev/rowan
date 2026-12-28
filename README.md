@@ -19,12 +19,13 @@ path. It reads your files. It never runs your code and never uploads it.
 You need **Python 3.10 or newer** and [pipx](https://pipx.pypa.io) (on macOS:
 `brew install pipx`, then `pipx ensurepath`, then open a new terminal).
 
-**1. Install Rowan** (once). Rowan 2 is not on PyPI yet: the `rowan-sast` package
-there is the old Rowan (0.4). Install from a copy of this repository:
+**1. Install Rowan** (once):
 
 ```bash
-pipx install /path/to/rowan-v2
+pipx install rowan-sast
 ```
+
+With uv: `uv tool install rowan-sast`. Add `[mcp]` (`pipx install "rowan-sast[mcp]"`) for the coding-agent MCP server.
 
 **2. Install the scan engine** (once), then check that everything works:
 
@@ -81,7 +82,8 @@ Reports can contain source code: review them before sharing.
 | Python | Command, SQL and NoSQL injection, path traversal, SSRF, code execution, unsafe deserialization, template injection, XSS, XXE, open redirect, and the agent trust boundary (untrusted text reaching a model that can call privileged tools) |
 | TypeScript and JavaScript | The same injection classes, plus prototype pollution |
 | Go | Command and SQL injection, path traversal, SSRF; admin routes any logged-in user can call |
-| Web routes (pattern matches, medium at most; `--no-authz` turns off) | FastAPI, Flask and Django: admin routes any logged-in user can call, and records read or changed by an id without checking who owns them; FastAPI and Flask: a route with no login in an app whose other routes require one; MCP (FastMCP, or a low-level server wired by hand): a server on HTTP with no auth, and FastMCP custom write routes with no auth check; any app: an auth check skipped while its secret is unset, where the secret ships empty |
+| Web routes (pattern matches, medium at most; `--no-authz` turns off) | FastAPI, Flask, Django, Express, Hono and Fastify: admin routes any logged-in user can call, and routes with no login in an app whose other routes require one; Python also checks records read or changed by an id without checking who owns them; MCP (Python and TypeScript): servers on HTTP with no auth, custom write routes with no auth check, and missing Origin checks; any app: an auth check skipped while its secret is unset, where the secret ships empty |
+| Secrets and logging | Whole-object secret logging in Python (Pydantic models and dataclasses) |
 | Java and Kotlin | Injection, path traversal, SSRF, deserialization, template and code execution, within one file |
 | Model files | Pickle, PyTorch, GGUF, safetensors, Keras, ONNX, TensorFlow and more, via [Hayward](https://github.com/hedgerow-dev/hayward) |
 | Dependencies | With `--sca`: known CVEs from osv.dev, whether your code calls the vulnerable function, and whether untrusted input reaches it |

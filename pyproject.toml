@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rowan-sast"
-version = "2.1.0"
+version = "2.1.1"
 description = "Open-source SAST scanner using Opengrep's taint analysis engine"
 readme = "README.md"
 license = "MIT"
@@ -36,6 +36,11 @@ dependencies = [
     "tree-sitter>=0.23,<1.0",
     "tree-sitter-go>=0.23,<1.0",
 ]
+
+[project.urls]
+Homepage = "https://hedgerow.dev/rowan"
+Source = "https://github.com/hedgerow-dev/rowan"
+Issues = "https://github.com/hedgerow-dev/rowan/issues"
 
 [project.optional-dependencies]
 dev = [

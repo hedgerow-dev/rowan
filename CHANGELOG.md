@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.1.1 (2026-12-28)
+
+- Published Rowan v2 on `hedgerow-dev/rowan` (`main`), preserving v1 on branch `v1`.
+- Added `[project.urls]` (`Homepage`, `Source`, `Issues`) to `pyproject.toml`.
+- Updated install instructions and repository URLs in `README.md`, `docs/v2/getting-started.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `action.yml` for PyPI (`rowan-sast`).
+- Preserved `.github/workflows/pinfold.yml` from `hedgerow-dev/rowan`.
+- Removed internal-only audit, triage, and backlog notes from `docs/v2/`.
+
 ## v2.1.0 (2026-12-26)
 
 - **Reconciled `feat/rowan-wave1-rules` (PR #152)**:

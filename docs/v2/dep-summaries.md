@@ -7,16 +7,16 @@ Status: built 2026-11-03 (rowan2.summaries, rowan2.deps._through_libraries), not
 Rowan resolves the repo's own calls. When the vulnerable function of a dependency is
 only called by another installed library (httpx calls anyio's `connect_tcp`), the repo
 calls nothing vulnerable directly, so since #72 such a CVE reports
-`dependency_may_call` and stays at full severity. That is honest, but on the mini on
-2026-11-02 it covered 328 of 441 not-checked CVEs: reachability now helps only for
-packages a repo uses directly.
+`dependency_may_call` and stays at full severity. That is honest, but in internal
+benchmarking (2026-11-02) it covered 328 of 441 not-checked CVEs: reachability now
+helps only for packages a repo uses directly.
 
 Measured in the spike (spikes/transitive-2026-11-02/RESULTS.md):
 
 * Rowan's resolver, run over a library's installed code, traced httpx's public
   `AsyncClient.get/post/send/...` down to `anyio.connect_tcp` in 2 s, through httpcore's
   backend classes (override edges), with no unresolved calls.
-* Run naively over every library that imports anyio in ai-red's environment at once:
+* Run naively over every library that imports anyio in a 296-package Python environment at once:
   4 minutes, 2.2 GB. So: one library at a time, cached.
 * The lockfile's dependency graph misses real users (httpcore imports anyio without
   declaring it), so users are found by their imports.
@@ -76,7 +76,7 @@ A path through a library is resolved calls, so `called` keeps its tier
 do in the pack's callgraph entries, but make the symbol low confidence. Severity rules
 are unchanged.
 
-Measured on the mini, ai-red's environment (296 packages), 2026-11-03, with no
+Measured on a 296-package Python environment, 2026-11-03, with no
 budget: a cold scan took 55 minutes (production Rowan: 10.7) at 2.3 GB, a warm one
 3.3 minutes; 191 summaries at about 14 s each. 37 CVEs moved from
 `dependency_may_call` to `no_resolved_call` and one to `called`.
@@ -91,12 +91,12 @@ the cache either.
 Packages are walked cheapest first: by how many of their direct importers need the
 resolver, then by their most severe advisory. Ordered most severe first, the budget
 went to packages with many importers (Pillow), was spent part-way through their walks,
-and settled nothing (ai-red, 2026-11-04: 22.5 minutes cold, no CVE settled). A package
+and settled nothing (2026-11-04: 22.5 minutes cold, no CVE settled). A package
 the budget stops stays `dependency_may_call` and counts as a bound hit in the
 `dependencies` coverage. Each vulnerable package is walked once for all its
 advisories.
 
-The budget of 40 was chosen from a curve (ai-red, 2026-11-05, cheapest first, budget
+The budget of 40 was chosen from a curve (2026-11-05, cheapest first, budget
 raised to 80 and logged per package). Every package that settled did so within 36
 summaries (ecdsa, oauthlib, pyasn1, langchain, plus four that needed none). The next
 44 went to fsspec, anyio, pyjwt and filelock, none of which settled (anyio alone took
@@ -124,5 +124,5 @@ cache; a cold one took 41 minutes, measured before it).
 4. Levels up to the repo, new symbols, reachability codes. Check: positive and negative
    controls with two-level stub chains, and an incomplete one.
 5. Cache. Check: a second scan computes no summary (counted), same output.
-6. Measure on the mini (cold and warm, ai-red and blackthorn), then deploy and compare
+6. Measure cold and warm runs on representative repositories, then compare
    the not-checked count with 441.

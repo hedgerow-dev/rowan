@@ -5,20 +5,20 @@ agent tool's arguments, stored data) reaches something dangerous, such as a shel
 command or a database query. It shows the path the input takes. The same code
 always gives the same report, and every report says what Rowan could not read.
 
-> **Preview** (`rowan-sast 2.0.0`). The command is `rowan`. Treat each problem as a
+> **Alpha** (`rowan-sast 2.1.1`). The command is `rowan`. Treat each problem as a
 > lead to check, and a clean report as "nothing found", not "safe".
 
 ## 1. Install
 
-You need Python 3.10 or newer. v2 is not on PyPI yet; install it from the v2
-checkout we shared with you (branch `main`). From inside that checkout:
+You need Python 3.10 or newer. Install Rowan from PyPI:
 
 ```bash
-pipx install ".[mcp]"
+pipx install "rowan-sast[mcp]"
 ```
 
-With uv instead: `uv tool install ".[mcp]"`. The `mcp` extra is for the agent
-server (section 6). Then install the Opengrep engine and check the setup:
+With uv instead: `uv tool install "rowan-sast[mcp]"`. Drop `[mcp]` if you do not
+need the coding-agent server (section 6). Then install the Opengrep engine and check
+the setup:
 
 ```bash
 rowan install-engine
@@ -342,7 +342,7 @@ tasks).
 - Hardcoded secrets.
 - AI model replies fetched with aiohttp or urllib, or from a URL kept only in another
   module's settings.
-- v1 features: baselines, HTML reports and `hunt`. They stay in v1 (`rowan-sast` 0.4.x).
+- v1 features: baselines, HTML reports and `hunt`. They stay in v1 (`rowan-sast` 0.4.x, git branch `v1`).
 
 ## 8. Troubleshooting
 
@@ -355,4 +355,4 @@ tasks).
 | MCP refuses a path | Use an absolute path inside `ROWAN_MCP_ROOTS`; restart the server after changing its config. |
 | Exit code 2 | Read stderr: bad arguments, or the engine failed. The scan is not complete. |
 
-Report problems and surprises to us directly; that is what the preview is for.
+Report problems or false positives on GitHub Issues: https://github.com/hedgerow-dev/rowan/issues.

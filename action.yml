@@ -49,7 +49,7 @@ runs:
         REF: ${{ inputs.ref }}
       run: |
         if [ -n "$REF" ]; then
-          pip install "rowan-sast @ git+https://github.com/hedgerow-dev/rowan-v2@${REF}"
+          pip install "rowan-sast @ git+https://github.com/hedgerow-dev/rowan@${REF}"
         else
           pip install "$GITHUB_ACTION_PATH"
         fi

@@ -7,7 +7,7 @@ reaches a dangerous call. It never runs the scanned code.
 ## Setup (once)
 
 ```bash
-pipx install ".[mcp]"     # from a checkout of this repo (or: uv tool install ".[mcp]")
+pipx install "rowan-sast[mcp]"  # or: uv tool install "rowan-sast[mcp]"
 rowan install-engine      # downloads Opengrep, checked against a built-in hash
 rowan self-test           # expect three [OK] lines; exit 1 means setup is broken
 ```

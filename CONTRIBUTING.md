@@ -3,8 +3,8 @@
 ## Setup
 
 ```bash
-git clone https://github.com/hedgerow-dev/rowan-v2.git
-cd rowan-v2
+git clone https://github.com/hedgerow-dev/rowan.git
+cd rowan
 uv sync --extra dev --extra mcp
 ```
 
