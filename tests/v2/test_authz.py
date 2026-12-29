@@ -4372,3 +4372,43 @@ def test_py_calls_gate_uses_precomputed_summary_and_respects_deadline(tmp_path, 
     assert authz._py_calls_gate_loc(repo, "app.py", 4, 0, set()) is True
     assert parsed == []
     assert authz.scan_py(tmp_path, deadline=0.0) == []
+
+
+def test_py_collection_lookups_handles_call_and_subscript_callees(tmp_path):
+    (tmp_path / "app.py").write_text(
+        "from fastapi import FastAPI, Depends\n"
+        "app = FastAPI()\n"
+        "def get_current_user():\n"
+        "    return {'id': 1}\n"
+        "def get_fetcher():\n"
+        "    return lambda item_id: []\n"
+        "dispatch = {'a': lambda item_id: []}\n"
+        "@app.get('/items/{item_id}')\n"
+        "def read_chained(item_id: int, user=Depends(get_current_user)):\n"
+        "    return get_fetcher()(item_id)\n"
+        "@app.get('/dispatch/{kind}/{item_id}')\n"
+        "def read_subscript(kind: str, item_id: int, user=Depends(get_current_user)):\n"
+        "    return dispatch[kind](item_id)\n",
+        encoding="utf-8",
+    )
+    findings = authz.scan_py(tmp_path)
+    assert isinstance(findings, list)
+    # Also directly exercise _py_method_candidate_locators and _py_method_candidates
+    # when `found` is non-empty and call.func is an ast.Call or ast.Subscript.
+    import ast as _ast
+
+    repo = authz._py_repo(tmp_path)
+    chained = _ast.parse("get_fetcher()(item_id)").body[0].value
+    sub_call = _ast.parse("dispatch[kind](item_id)").body[0].value
+    caller = _ast.parse("def f(): pass").body[0]
+    for call_node in (chained, sub_call):
+        assert (
+            authz._py_method_candidate_locators(
+                repo, "app.py", call_node, caller, [("app.py", 1, "dummy")]
+            )
+            == []
+        )
+        assert (
+            authz._py_method_candidates(repo, "app.py", call_node, caller, [("app.py", caller)])
+            == []
+        )

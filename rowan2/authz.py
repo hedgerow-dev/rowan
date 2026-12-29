@@ -4673,6 +4673,8 @@ def _py_self_attr_classes(repo: _PyRepo, owner_cls: str, attr: str) -> set[str] 
 
 def _py_method_candidate_locators(repo: _PyRepo, rel: str, call, caller, found: list) -> list:
     """Filter candidate `(rel, lineno, def_name)` locators before parsing any file."""
+    if not found:
+        return []
     methods = [(r, ln, dn) for r, ln, dn in found if (r, ln) in repo.method_class]
     plain = [(r, ln, dn) for r, ln, dn in found if (r, ln) not in repo.method_class]
     if isinstance(call.func, ast.Name):
@@ -4685,6 +4687,8 @@ def _py_method_candidate_locators(repo: _PyRepo, rel: str, call, caller, found: 
         # imported: only from that module, so none for a library's function
         module = target.rsplit(".", 1)[0]
         return [(r, ln, dn) for r, ln, dn in plain if _same_module(repo.modules.get(r, ""), module)]
+    if not isinstance(call.func, ast.Attribute):
+        return []
     receiver = call.func.value
     # A function outside a class runs from an attribute call only on a module the
     # caller imports (`repo.fetch(db, i)`), and only from that module: `ledger.get(i)`
@@ -4765,6 +4769,8 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
     or `shelf = Shelf(conn)` first), with the classes it inherits from; for a
     typing.Protocol, in any class defining all its methods. With none of these, only
     when one class alone defines a method by that name."""
+    if not found:
+        return []
     methods = [(r, f) for r, f in found if (r, f.lineno) in repo.method_class]
     plain = [(r, f) for r, f in found if (r, f.lineno) not in repo.method_class]
     if isinstance(call.func, ast.Name):
@@ -4777,6 +4783,8 @@ def _py_method_candidates(repo: _PyRepo, rel: str, call, caller, found: list) ->
         # imported: only from that module, so none for a library's function
         module = target.rsplit(".", 1)[0]
         return [(r, f) for r, f in plain if _same_module(repo.modules.get(r, ""), module)]
+    if not isinstance(call.func, ast.Attribute):
+        return []
     receiver = call.func.value
     # A function outside a class runs from an attribute call only on a module the
     # caller imports (`repo.fetch(db, i)`), and only from that module: `ledger.get(i)`
