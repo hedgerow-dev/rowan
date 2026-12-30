@@ -249,6 +249,14 @@ class SCAPass:
         """The full OSV record of an advisory check_manifest loaded, or None."""
         return self._vuln_cache.get(vuln_id)
 
+    _BENIGN_REQ_OPTION_RE = re.compile(
+        r"^(?:"
+        r"(?:--(?:index-url|extra-index-url|find-links|trusted-host|only-binary|no-binary)|-[if])"
+        r"(?:=|\s+)\S+"
+        r"|--(?:prefer-binary|pre|no-index|require-hashes)"
+        r")(?:\s+#.*)?$"
+    )
+
     @staticmethod
     def _declares_no_dependencies(dep_file: Path, content: str | None) -> bool:
         """True when the manifest parsed cleanly and simply lists nothing to check.
@@ -263,7 +271,9 @@ class SCAPass:
         with nothing extracted (config-only ``pyproject.toml``, workspace
         ``Cargo.toml``, empty ``uv.lock``/``poetry.lock``/``Cargo.lock``),
         any ``requirements*.txt`` whose non-empty lines are only comments or
-        pip option/include flags (``-r``, ``-c``, ``-i``, ``-e``), any XML
+        benign pip options (not includes, constraints, or editables like
+        ``-r``, ``--requirement``, ``-c``, ``--constraint``, ``-e``, or
+        ``--editable``), any XML
         manifest that parses but lists nothing (a BOM ``pom.xml`` with only
         ``dependencyManagement``, javalin-bom; a ``.csproj`` with only a
         ``FrameworkReference``, bitwarden), and a Gradle build file with
@@ -285,7 +295,9 @@ class SCAPass:
             return isinstance(SCAPass._load_toml(content), dict)
         if dep_file.name.endswith(".txt") and "requirements" in dep_file.name.lower():
             return all(
-                not stripped or stripped.startswith(("#", "-"))
+                not stripped
+                or stripped.startswith("#")
+                or bool(SCAPass._BENIGN_REQ_OPTION_RE.match(stripped))
                 for stripped in (
                     line.strip() for line in re.sub(r"\\\r?\n", " ", content).splitlines()
                 )

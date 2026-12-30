@@ -1737,6 +1737,13 @@ def test_malformed_dependency_file_is_not_parsed(tmp_path):
         ("Cargo.toml", "[workspace\nmembers = []"),
         ("uv.lock", "version = [\n"),
         ("requirements.txt", "not a valid requirement $$$\n"),
+        ("requirements.txt", "-r base.txt\n"),
+        ("requirements.txt", "--requirement=base.txt\n"),
+        ("requirements.txt", "-c constraints.txt\n"),
+        ("requirements.txt", "--constraint constraints.txt\n"),
+        ("requirements.txt", "-e git+https://example.com/repo.git#egg=pkg\n"),
+        ("requirements.txt", "--editable .\n"),
+        ("requirements.txt", "--index-url https://pypi.org/simple -r base.txt\n"),
     ],
 )
 def test_malformed_toml_and_requirements_still_fail(tmp_path, name, content):
@@ -1756,10 +1763,22 @@ def test_malformed_toml_and_requirements_still_fail(tmp_path, name, content):
         ("poetry.lock", '[metadata]\nlock-version = "2.0"\n'),
         ("Cargo.lock", "version = 3\n"),
         ("Pipfile", '[source]\nurl = "https://pypi.org/simple"\n'),
-        # comment/flag-only requirements files (includes, constraints, index, editable)
+        # comment and benign pip-option-only requirements files
         (
             "requirements.txt",
-            "# base requirements\n-r base.txt\n-c constraints.txt\n-i https://pypi.org/simple\n-e .\n",
+            "# base requirements\n"
+            "--index-url https://pypi.org/simple\n"
+            "--extra-index-url=https://example.com/simple\n"
+            "--find-links ./wheels\n"
+            "--trusted-host example.com\n"
+            "--only-binary :all:\n"
+            "--no-binary foo\n"
+            "--prefer-binary\n"
+            "--pre\n"
+            "--no-index # offline\n"
+            "--require-hashes\n"
+            "-i https://pypi.org/simple\n"
+            "-f ./wheels\n",
         ),
         (
             "requirements-dev.txt",
