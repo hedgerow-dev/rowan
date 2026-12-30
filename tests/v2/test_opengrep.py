@@ -252,7 +252,7 @@ def test_find_opengrep_lookup_priority_order(tmp_path, monkeypatch):
     )
     local_bin = _fake_version_binary(tmp_path / ".local" / "bin" / "opengrep", "echo 2.0.1")
     other_managed = _fake_version_binary(
-        default_prefix("v2.2.0") / "bin" / "opengrep", "echo 2.2.0"
+        default_prefix("v2.99.0") / "bin" / "opengrep", "echo 2.99.0"
     )
     older_managed = _fake_version_binary(
         default_prefix("v2.0.5") / "bin" / "opengrep", "echo 2.0.5"

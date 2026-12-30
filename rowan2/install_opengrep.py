@@ -5,7 +5,7 @@
 Usage (via the CLI):
     rowan install-engine                      # the pinned version, hash-verified
     rowan install-engine --prefix /usr/local
-    rowan install-engine --version v2.1.0    # any other tag needs cosign
+    rowan install-engine --version v2.2.0    # any other tag needs cosign
     rowan install-engine --version latest
     rowan install-engine --allow-unverified   # NOT recommended
 
@@ -76,17 +76,17 @@ _COSIGN_IDENTITY_REGEXP = (
 
 
 # The engine version installed by default, and the SHA-256 of each release
-# asset Rowan selects. Verified 2026-12-10: every hash equals GitHub's recorded
+# asset Rowan selects. Verified 2026-12-30: every hash equals GitHub's recorded
 # asset digest, and every asset passed `cosign verify-blob` against Opengrep's
 # release workflow identity (logged in Rekor). Bump the version and all five
 # hashes together, re-verifying each signature.
-PINNED_VERSION = "v2.1.0"
+PINNED_VERSION = "v2.2.0"
 PINNED_SHA256: dict[str, str] = {
-    "opengrep_osx_arm64": "0beb60121c3f1702c0aee34c0a7ca02599902f16676f54e4a95f317838f19bdd",
-    "opengrep_osx_x86": "4009b6fa5c45e027835b54837eedf7aa5ea7d778c77a9f98f27cfbc463b2a0da",
-    "opengrep_windows_x86.zip": "de250811f7209619e4fdafff55e5f13cb24a70c9cb0ea86435c2c92393ea04ab",
-    "opengrep_linux_aarch64": "3abfc87d66f208efd143a1b408d489af934cea7d9968ab1f37dca001f9886092",
-    "opengrep_linux_x86": "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974",
+    "opengrep_osx_arm64": "d7883ca87e3f6370cf3c86719ac478c688bbc91a6a959b52ed513b4e55f26618",
+    "opengrep_osx_x86": "764387bef0eab6ce0ce211c4e7c515530a772c1bd08c28e6863963bbe77035fc",
+    "opengrep_windows_x86.zip": "2e48572b683226f2ee4aa76dfc00e58118499e133a595c8bd2dd86c7aeac940c",
+    "opengrep_linux_aarch64": "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca",
+    "opengrep_linux_x86": "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74",
 }
 
 
