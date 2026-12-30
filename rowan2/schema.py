@@ -330,6 +330,11 @@ class LanguageCoverage(_Frozen):
         "drops the step it was for, which can be a whole round of the walk, so findings "
         "through calls may be missing. The steps they drop are in bounds_hit too.",
     )
+    skipped_reason: str | None = Field(
+        default=None,
+        description="Why this coverage entry was intentionally not analyzed (for example "
+        "'offline_network_disabled' when --sca was omitted), rather than failing to parse.",
+    )
 
     @model_validator(mode="after")
     def _sort(self):
@@ -338,6 +343,13 @@ class LanguageCoverage(_Frozen):
             self, "unmodelled_packages", dict(sorted(self.unmodelled_packages.items()))
         )
         return self
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_skipped_reason(self, handler):
+        data = handler(self)
+        if data.get("skipped_reason") is None:
+            data.pop("skipped_reason", None)
+        return data
 
 
 def _sort_key(f: Finding) -> tuple:

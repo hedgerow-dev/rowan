@@ -7,9 +7,10 @@ v2 findings here. Its EPSS, typosquat, install-hook and phantom-dependency check
 not vendored.
 
 Checking sends package names and versions to osv.dev, so it runs only when asked
-(`rowan scan --sca`). Without it the manifests are found and listed by name in the
-`dependencies` coverage entry as not analyzed: nothing is parsed and nothing touches
-the network. With it, a manifest that cannot be parsed is a coverage gap.
+(`rowan scan --sca`). Without it the `dependencies` coverage entry records
+`skipped_reason="offline_network_disabled"` with zero parsed or failed files:
+nothing is parsed and nothing touches the network. With it, a manifest that cannot
+be parsed is a coverage gap.
 
 An advisory's vulnerable functions come from rowan2.vulndata when it is installed,
 else from what the OSV record holds (`_symbols`): the symbols it lists for the package
@@ -194,8 +195,9 @@ def scan_deps(
     ts_flows: Flows | None = None,
 ) -> tuple[list[Finding], LanguageCoverage | None]:
     """Findings and the `dependencies` coverage entry (None when there are no
-    manifests). `network=False` reads nothing: every manifest is listed as not
-    analyzed. `resolver` answers the reachability questions for Python packages, and
+    manifests). `network=False` reads nothing: returns `files_parsed=0`,
+    `files_failed=0`, `failed_files=[]`, and `skipped_reason="offline_network_disabled"`.
+    `resolver` answers the reachability questions for Python packages, and
     `go_edges` (rowan2.resolve_go) for Go modules, and `ts_edges` (rowan2.resolve_ts)
     for npm packages; None means no call is resolved. `flows` answers the
     exploitability question for Python, `go_flows` for Go and `ts_flows` for npm; None
@@ -204,7 +206,14 @@ def scan_deps(
     if not files:
         return [], None
     if not network:
-        return [], _coverage(files, set(files))
+        return [], LanguageCoverage(
+            files_parsed=0,
+            files_failed=0,
+            calls_unresolved=0,
+            bounds_hit=0,
+            failed_files=[],
+            skipped_reason="offline_network_disabled",
+        )
     sca = SCAPass(scan_root=root)  # bounds v1's gradle.properties walk
     kept = _prefer_lockfiles(sca, root, files)
 

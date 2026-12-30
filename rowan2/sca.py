@@ -259,17 +259,37 @@ class SCAPass:
         with no dependencies to check. Covers the shapes seen on real repos:
         any JSON manifest that loads as an object but lists nothing (gogs'
         bare ``package.json``, bitwarden's ``packages.lock.json`` with an
-        empty framework map), any XML manifest that parses but lists nothing
-        (a BOM ``pom.xml`` with only ``dependencyManagement``, javalin-bom; a
-        ``.csproj`` with only a ``FrameworkReference``, bitwarden), and a Gradle build file with
+        empty framework map), any TOML manifest or lockfile that parses cleanly
+        with nothing extracted (config-only ``pyproject.toml``, workspace
+        ``Cargo.toml``, empty ``uv.lock``/``poetry.lock``/``Cargo.lock``),
+        any ``requirements*.txt`` whose non-empty lines are only comments or
+        pip option/include flags (``-r``, ``-c``, ``-i``, ``-e``), any XML
+        manifest that parses but lists nothing (a BOM ``pom.xml`` with only
+        ``dependencyManagement``, javalin-bom; a ``.csproj`` with only a
+        ``FrameworkReference``, bitwarden), and a Gradle build file with
         no quoted ``group:artifact`` coordinate at all (ktor-samples: only
         version-catalog aliases, which are checked via libs.versions.toml).
-        Other manifests keep the conservative "unparsed" status.
+        Other manifests and malformed files keep the conservative "unparsed"
+        status.
         """
         if content is None:
             return False
         if dep_file.name in ("build.gradle", "build.gradle.kts"):
             return not SCAPass._GRADLE_COORDINATE_RE.search(content)
+        if dep_file.suffix == ".toml" or dep_file.name in (
+            "uv.lock",
+            "poetry.lock",
+            "Cargo.lock",
+            "Pipfile",
+        ):
+            return isinstance(SCAPass._load_toml(content), dict)
+        if dep_file.name.endswith(".txt") and "requirements" in dep_file.name.lower():
+            return all(
+                not stripped or stripped.startswith(("#", "-"))
+                for stripped in (
+                    line.strip() for line in re.sub(r"\\\r?\n", " ", content).splitlines()
+                )
+            )
         if dep_file.suffix == ".json":
             try:
                 return isinstance(json.loads(content), dict)

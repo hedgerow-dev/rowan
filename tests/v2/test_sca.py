@@ -1733,8 +1733,38 @@ def test_malformed_dependency_file_is_not_parsed(tmp_path):
 @pytest.mark.parametrize(
     ("name", "content"),
     [
+        ("pyproject.toml", '[project\nname = "broken"'),
+        ("Cargo.toml", "[workspace\nmembers = []"),
+        ("uv.lock", "version = [\n"),
+        ("requirements.txt", "not a valid requirement $$$\n"),
+    ],
+)
+def test_malformed_toml_and_requirements_still_fail(tmp_path, name, content):
+    p = _write(tmp_path, name, content)
+    assert SCAPass(scan_root=tmp_path).check_manifest(p) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
         # gogs: valid JSON with nothing to check is not a parse failure
         ("package.json", '{"name": "gogs", "private": true}'),
+        # config-only TOML manifests and empty/workspace lockfiles
+        ("pyproject.toml", '[tool.ruff]\nline-length = 100\n[project]\nname = "demo"\n'),
+        ("Cargo.toml", '[workspace]\nmembers = ["crates/a"]\n'),
+        ("uv.lock", 'version = 1\nrequires-python = ">=3.11"\n'),
+        ("poetry.lock", '[metadata]\nlock-version = "2.0"\n'),
+        ("Cargo.lock", "version = 3\n"),
+        ("Pipfile", '[source]\nurl = "https://pypi.org/simple"\n'),
+        # comment/flag-only requirements files (includes, constraints, index, editable)
+        (
+            "requirements.txt",
+            "# base requirements\n-r base.txt\n-c constraints.txt\n-i https://pypi.org/simple\n-e .\n",
+        ),
+        (
+            "requirements-dev.txt",
+            "--index-url \\\n  https://pypi.org/simple\n# comment\n",
+        ),
         # bitwarden/server: packages.lock.json with an empty framework map
         ("packages.lock.json", '{"version": 1, "dependencies": {"net10.0": {}}}'),
         # bitwarden/server: a csproj with only a FrameworkReference

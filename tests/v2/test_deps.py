@@ -346,15 +346,16 @@ def test_without_sca_nothing_touches_the_network(tmp_path, no_network):
     findings, coverage = deps.scan_deps(_repo(tmp_path, CALLS_LOAD), None, network=False)
     assert findings == []
     assert coverage.files_parsed == 0
-    assert coverage.failed_files == ["requirements.txt"]
+    assert coverage.files_failed == 0
+    assert coverage.failed_files == []
+    assert coverage.skipped_reason == "offline_network_disabled"
 
 
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_cli_without_sca_says_dependencies_were_not_checked(tmp_path, no_network):
     result = CliRunner().invoke(main, ["scan", str(_repo(tmp_path, SAFE_LOAD))])
     assert result.exit_code == 0, result.output
-    assert "dependencies: 0 parsed, 1 failed or skipped" in result.output
-    assert "not analyzed: requirements.txt" in result.output
+    assert "dependencies: skipped (offline_network_disabled)" in result.output
     assert "--sca checks them on osv.dev" in result.output
 
 
@@ -462,7 +463,30 @@ def test_a_hostile_lockfile_is_not_read_without_sca(tmp_path, no_network, lock):
     (tmp_path / "package-lock.json").write_text(lock)
     findings, coverage = deps.scan_deps(tmp_path, None, network=False)
     assert findings == []
-    assert coverage.failed_files == ["package-lock.json", "package.json"]
+    assert coverage.files_parsed == 0
+    assert coverage.files_failed == 0
+    assert coverage.failed_files == []
+    assert coverage.skipped_reason == "offline_network_disabled"
+
+
+def test_config_only_toml_and_flag_only_requirements_are_not_failed(tmp_path, no_network):
+    (tmp_path / "pyproject.toml").write_text('[tool.ruff]\nline-length = 100\n')
+    (tmp_path / "requirements.txt").write_text("# base\n-r base.txt\n-c constr.txt\n-e .\n")
+    findings, coverage = deps.scan_deps(tmp_path, None, network=True)
+    assert findings == []
+    assert coverage.files_parsed == 2
+    assert coverage.files_failed == 0
+    assert coverage.failed_files == []
+    assert coverage.skipped_reason is None
+
+
+def test_malformed_pyproject_toml_still_fails(tmp_path, no_network):
+    (tmp_path / "pyproject.toml").write_text('[project\nname = "broken"')
+    findings, coverage = deps.scan_deps(tmp_path, None, network=True)
+    assert findings == []
+    assert coverage.files_parsed == 0
+    assert coverage.files_failed == 1
+    assert coverage.failed_files == ["pyproject.toml"]
 
 
 @pytest.mark.parametrize("lock", ["[]", "[" * 100_000 + "]" * 100_000], ids=["empty", "deep"])

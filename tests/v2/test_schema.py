@@ -745,3 +745,31 @@ def test_guarded_sinks_canonical_merge_and_omit_when_empty():
     )
     assert to_canonical_json(r_ab) == to_canonical_json(r_ba)
     assert len(r_ab.guarded_sinks) == 2
+
+
+def test_language_coverage_skipped_reason_round_trips_and_omits_when_none():
+    default_cov = LanguageCoverage(
+        files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=0
+    )
+    assert "skipped_reason" not in default_cov.model_dump(mode="json")
+
+    skipped_cov = LanguageCoverage(
+        files_parsed=0,
+        files_failed=0,
+        calls_unresolved=0,
+        bounds_hit=0,
+        failed_files=[],
+        skipped_reason="offline_network_disabled",
+    )
+    result = make_result([], coverage={"dependencies": skipped_cov})
+    text = to_canonical_json(result)
+    doc = json.loads(text)
+    jsonschema.Draft202012Validator(export_schema.build_schema()).validate(doc)
+    assert doc["coverage"]["dependencies"]["skipped_reason"] == "offline_network_disabled"
+    assert to_canonical_json(ScanResult.model_validate_json(text)) == text
+
+    sarif = to_sarif(result)
+    sarif_cov = sarif["runs"][0]["properties"]["coverage"]["dependencies"]
+    assert sarif_cov["skipped_reason"] == "offline_network_disabled"
+    assert sarif_cov["files_failed"] == 0
+    assert sarif_cov["failed_files"] == []

@@ -393,6 +393,19 @@
           "title": "Runs Timed Out",
           "type": "integer"
         },
+        "skipped_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why this coverage entry was intentionally not analyzed (for example 'offline_network_disabled' when --sca was omitted), rather than failing to parse.",
+          "title": "Skipped Reason"
+        },
         "unmodelled_packages": {
           "additionalProperties": {
             "minimum": 0,

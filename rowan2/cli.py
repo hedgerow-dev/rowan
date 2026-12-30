@@ -180,6 +180,9 @@ def _text(result: ScanResult, note: str | None = None) -> str:
             lines.extend(_render_group(group, rep))
     lines.append("Coverage:")
     for lang, cov in result.coverage.items():
+        if cov.skipped_reason:
+            lines.append(f"  {lang}: skipped ({cov.skipped_reason})")
+            continue
         if not (cov.files_parsed or cov.files_failed or cov.failed_files):
             continue  # nothing of this language in the scan
         timed_out = (
