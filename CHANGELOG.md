@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v2.1.2 (2026-12-30)
+
+- Bumped the pinned Opengrep engine from `v2.1.0` to `v2.2.0` (verified SHA-256 hashes and cosign signatures for all five release targets).
+
 ## v2.1.1 (2026-12-28)
 
 - Published Rowan v2 on `hedgerow-dev/rowan` (`main`), preserving v1 on branch `v1`.
