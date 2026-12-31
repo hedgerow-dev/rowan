@@ -748,9 +748,7 @@ def test_guarded_sinks_canonical_merge_and_omit_when_empty():
 
 
 def test_language_coverage_skipped_reason_round_trips_and_omits_when_none():
-    default_cov = LanguageCoverage(
-        files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=0
-    )
+    default_cov = LanguageCoverage(files_parsed=1, files_failed=0, calls_unresolved=0, bounds_hit=0)
     assert "skipped_reason" not in default_cov.model_dump(mode="json")
 
     skipped_cov = LanguageCoverage(

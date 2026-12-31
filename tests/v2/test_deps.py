@@ -470,7 +470,7 @@ def test_a_hostile_lockfile_is_not_read_without_sca(tmp_path, no_network, lock):
 
 
 def test_config_only_toml_and_flag_only_requirements_are_not_failed(tmp_path, no_network):
-    (tmp_path / "pyproject.toml").write_text('[tool.ruff]\nline-length = 100\n')
+    (tmp_path / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n")
     (tmp_path / "requirements.txt").write_text(
         "# base\n--index-url https://pypi.org/simple\n--no-index\n"
     )
