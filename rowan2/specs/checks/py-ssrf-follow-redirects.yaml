@@ -1,0 +1,56 @@
+# Python httpx request with explicit follow_redirects=True on a non-literal URL.
+# httpx disables redirects by default, so passing follow_redirects=True with a
+# dynamic URL lets any 3xx response redirect the server-side client to an
+# internal host (for example 169.254.169.254 or 127.0.0.1).
+
+id: py-ssrf-follow-redirects
+language: python
+cwe: CWE-918
+base_severity: medium
+reason: >
+  Explicit follow_redirects=True on an httpx request whose URL is not a constant
+  literal allows 3xx redirects to internal or loopback addresses.
+message: >
+  This httpx request explicitly enables follow_redirects=True on a dynamic URL,
+  so a 3xx response can redirect to an internal address (such as 169.254.169.254
+  or 127.0.0.1). Disable automatic redirects (follow_redirects=False) or
+  validate every redirect target's resolved IP against private/link-local ranges.
+opengrep:
+  pattern-either:
+    - patterns:
+        - pattern-either:
+            - pattern: httpx.$METHOD($URL, ..., follow_redirects=True, ...)
+            - pattern: httpx.$METHOD(..., url=$URL, ..., follow_redirects=True, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(get|post|put|patch|delete|head|options)$
+        - pattern-not: httpx.$METHOD("...", ...)
+        - pattern-not: httpx.$METHOD(..., url="...", ...)
+    - patterns:
+        - pattern-either:
+            - pattern-inside: |
+                async with httpx.AsyncClient(...) as $C:
+                  ...
+            - pattern-inside: |
+                with httpx.Client(...) as $C:
+                  ...
+            - pattern-inside: |
+                $C = httpx.AsyncClient(...)
+                ...
+            - pattern-inside: |
+                $C = httpx.Client(...)
+                ...
+        - pattern-either:
+            - pattern: $C.$METHOD($URL, ..., follow_redirects=True, ...)
+            - pattern: $C.$METHOD(..., url=$URL, ..., follow_redirects=True, ...)
+        - metavariable-regex:
+            metavariable: $METHOD
+            regex: ^(get|post|put|patch|delete|head|options)$
+        - pattern-not: $C.$METHOD("...", ...)
+        - pattern-not: $C.$METHOD(..., url="...", ...)
+
+fixtures:
+  vulnerable:
+    - checks/ssrf_follow_redirects.py
+  safe:
+    - checks/safe_ssrf_follow_redirects.py

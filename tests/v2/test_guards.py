@@ -3882,3 +3882,49 @@ def test_py_pathlib_chained_and_resolve_containment_helpers(tmp_path):
     assert 28 in lines
     assert 32 in lines
     assert 34 in lines
+
+
+def test_py_ssrf_isdigit_in_url_path_after_base_is_guarded(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+    (tmp_path / "app.py").write_text(
+        "import httpx\n"
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "BASE = 'https://orders.example.com/v1'\n"
+        "@app.get('/orders/{order_id}')\n"
+        "async def get_order(order_id: str):\n"
+        "    if not order_id.isdigit():\n"
+        "        raise ValueError('bad')\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        return await client.get(f\"{BASE.rstrip('/')}/orders/{order_id}\")\n"
+        "@app.get('/raw/{host}')\n"
+        "async def get_raw(host: str):\n"
+        "    if not host.isdigit():\n"
+        "        raise ValueError('bad')\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        return await client.get(f'http://{host}/api')\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    ssrf_lines = sorted(f.sink.line for f in res.findings if f.rule.startswith("py-ssrf."))
+    assert 10 not in ssrf_lines
+    assert 16 in ssrf_lines
+
+
+def test_py_ssrf_follow_redirects_dynamic_url_flagged(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+    (tmp_path / "web.py").write_text(
+        "import httpx\n"
+        "async def fetch_dynamic(url: str) -> str:\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        return (await client.get(url, follow_redirects=True)).text\n"
+        "async def fetch_safe(url: str) -> str:\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        return (await client.get(url, follow_redirects=False)).text\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    redir_lines = sorted(f.sink.line for f in res.findings if f.rule == "py-ssrf-follow-redirects")
+    assert redir_lines == [4]

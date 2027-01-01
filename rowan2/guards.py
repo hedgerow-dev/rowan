@@ -3305,6 +3305,7 @@ def _ctx_before(
         prefixes = frozenset()
     else:
         prefixes = frozenset()
+    url_path_only = cwe == "CWE-918" and _in_url_path_after_base(func, sink_line, names)
     return _Ctx(
         names,
         collapsed,
@@ -3321,6 +3322,7 @@ def _ctx_before(
         absolute,
         tainted,
         prefixes,
+        url_path_only,
     )
 
 
@@ -3887,6 +3889,9 @@ class _Ctx:
     tainted: frozenset[str] = frozenset()
     # Local names assigned once from `base + os.sep` or `os.path.join(base, "")`.
     prefixes: frozenset[str] = frozenset()
+    # For CWE-918: True when every sink URL reference to `names` lies in an f-string
+    # path component strictly after a base URL expression and literal "/".
+    url_path_only: bool = False
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -3942,7 +3947,7 @@ def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
     # A number or a word is still a host: http://2130706433/ is 127.0.0.1, and
     # "localhost" is alphanumeric. open(3) reads file descriptor 3, so a check
     # that the value is a number does not confine a path; a digit string does.
-    if ctx.cwe != "CWE-918" and _type_shape(test, names, ctx.cwe != "CWE-22"):
+    if (ctx.cwe != "CWE-918" or ctx.url_path_only) and _type_shape(test, names, ctx.cwe != "CWE-22"):
         return "type"
     if _helper_predicate(test, ctx):
         return "helper"
@@ -4748,6 +4753,57 @@ def _imported_name(tree: ast.Module, module: str, local: str) -> str | None:
                 if (alias.asname or alias.name) == local:
                     return alias.name
     return None
+
+
+def _in_url_path_after_base(func: ast.AST, sink_line: int, names: set[str]) -> bool:
+    """True when an HTTP call at `sink_line` uses `names` only inside an f-string
+    path component strictly after a base URL expression and a literal '/'."""
+    def _is_path_only_fstring(expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.JoinedStr) or not expr.values:
+            return False
+        seen_base = False
+        seen_path_sep = False
+        used_tainted = False
+        for i, part in enumerate(expr.values):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                text = part.value
+                if not seen_base and _URL_PREFIX.match(text):
+                    seen_base = True
+                    seen_path_sep = True
+                elif seen_base and "/" in text:
+                    seen_path_sep = True
+                elif i == 0 and text and "://" in text:
+                    seen_base = True
+            elif isinstance(part, ast.FormattedValue):
+                part_names = _load_names(part.value)
+                if part_names & names:
+                    if not seen_path_sep:
+                        return False
+                    used_tainted = True
+                elif i == 0:
+                    seen_base = True
+                elif not seen_base:
+                    return False
+        return used_tainted
+
+    matched = False
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (node.lineno <= sink_line <= (node.end_lineno or node.lineno)):
+            continue
+        url_args: list[ast.expr] = []
+        if node.args:
+            url_args.append(node.args[0])
+        for kw in node.keywords:
+            if kw.arg == "url":
+                url_args.append(kw.value)
+        for uarg in url_args:
+            if uarg.lineno <= sink_line <= (uarg.end_lineno or uarg.lineno) and (_load_names(uarg) & names):
+                if not _is_path_only_fstring(uarg):
+                    return False
+                matched = True
+    return matched
 
 
 def _type_shape(call: ast.Call, names: set[str], numbers: bool = True) -> bool:
