@@ -5,7 +5,7 @@ agent tool's arguments, stored data) reaches something dangerous, such as a shel
 command or a database query. It shows the path the input takes. The same code
 always gives the same report, and every report says what Rowan could not read.
 
-> **Alpha** (`rowan-sast 2.1.2`). The command is `rowan`. Treat each problem as a
+> **Alpha** (`rowan-sast 2.2.0`). The command is `rowan`. Treat each problem as a
 > lead to check, and a clean report as "nothing found", not "safe".
 
 ## 1. Install

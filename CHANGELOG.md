@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.2.0 (2027-01-01)
+
+- Added Java and Kotlin cross-file call resolution (`rowan2/resolve_jvm.py`) and JVM guard extraction (`rowan2/guards_jvm.py`), backed by `tree-sitter-java` and `tree-sitter-kotlin`.
+- Added sinks for Playwright (`goto`), WebSockets (`connect`), `anyio` subprocesses, `psycopg` SQL composition, and Python file loaders (PIL, pypdf, python-docx, OmegaConf, soundfile, pyarrow).
+- Added sanitizers across Python, TypeScript/JavaScript, Go, Java, and Kotlin (chained `pathlib` `.name`/`.stem`/`.suffix`, `.resolve()` containment checks, ORM/serializer lookups, scalar/UUID/hex/URL helpers).
+- Hardened guards for Python fixed-key dict and schema unpacking, multi-parameter TypeScript/JavaScript/Go cross-file path helpers, traversal regexes, and derived literal `Set`s.
+- Fixed `authz` non-attribute `call.func` handling, SCA empty/offline manifest classification, and Opengrep `.resolve()` containment sanitizer shadowing.
+
 ## v2.1.2 (2026-12-30)
 
 - Bumped the pinned Opengrep engine from `v2.1.0` to `v2.2.0` (verified SHA-256 hashes and cosign signatures for all five release targets).
