@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v2.2.1 (2027-01-01)
+
+- Added cross-file JavaScript/TypeScript MCP tool handler resolution for `server.tool(...)`, `server.registerTool(...)`, and `server.setRequestHandler(CallToolRequestSchema, ...)` when handlers are passed by identifier or object property.
+- Extended `ts-mcp-http-no-origin-check` to match Node `server.on("request", ...)` / `addListener("request", ...)` listeners, and suppressed false positives for `createMcpExpressApp(...)` and sibling `app.use(...)` auth/origin middleware.
+- Added `py-ssrf-follow-redirects` check for `httpx` calls with `follow_redirects=True` and guarded digit path segments in SSRF checks.
+
 ## v2.2.0 (2027-01-01)
 
 - Added Java and Kotlin cross-file call resolution (`rowan2/resolve_jvm.py`) and JVM guard extraction (`rowan2/guards_jvm.py`), backed by `tree-sitter-java` and `tree-sitter-kotlin`.

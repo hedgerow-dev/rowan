@@ -283,10 +283,16 @@ def _well_formed(tables: dict, files: set[str]) -> bool:
 
 
 def _ts_rows(table: dict) -> bool:
-    """Validate the TypeScript/JavaScript-only `objects` and `fn_fields` tables."""
+    """Validate the TypeScript/JavaScript-only `objects`, `fn_fields`, and `mcp_sources` tables."""
     objects = table.get("objects")
     fn_fields = table.get("fn_fields")
+    mcp_sources = table.get("mcp_sources")
     if not isinstance(objects, list) or not isinstance(fn_fields, list):
+        return False
+    if mcp_sources is not None and not (
+        isinstance(mcp_sources, list)
+        and all(isinstance(s, list) and len(s) == 2 and type(s[0]) is int and type(s[1]) is int for s in mcp_sources)
+    ):
         return False
     for row in objects:
         if not (

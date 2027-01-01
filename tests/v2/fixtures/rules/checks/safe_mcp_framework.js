@@ -62,3 +62,24 @@ export function startAuthHeaderChecked(getMcpServer, port, apiKey) {
   });
   app.listen(port, "127.0.0.1");
 }
+
+export function startSiblingBearerMiddleware(getMcpServer, port, bearerAuthMiddleware) {
+  const app = express();
+  app.use("/mcp", bearerAuthMiddleware);
+  app.post("/mcp", async (req, res) => {
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    await getMcpServer().connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  });
+  app.listen(port, "127.0.0.1");
+}
+
+export function startMcpExpressAppHelper(getMcpServer, port, createMcpExpressApp) {
+  const app = createMcpExpressApp({ host: "127.0.0.1", allowedHosts: ["127.0.0.1"] });
+  app.post("/mcp", async (req, res) => {
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    await getMcpServer().connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  });
+  app.listen(port, "127.0.0.1");
+}

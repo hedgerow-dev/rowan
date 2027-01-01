@@ -37,3 +37,11 @@ export function startFunctionDecl(handler, port) {
   }
   createServer(onMcp).listen(port, "127.0.0.1"); // expect: check
 }
+
+export function startOnRequestListener(handler, port) {
+  const srv = createServer();
+  srv.on("request", (req, res) => { // expect: check
+    if (req.url === "/sse") handler(req, res);
+  });
+  srv.listen(port, "127.0.0.1");
+}

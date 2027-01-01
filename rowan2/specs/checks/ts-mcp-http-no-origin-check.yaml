@@ -6,11 +6,13 @@
 #
 # Two shapes are matched:
 # 1. Plain Node createServer (from node:http, http, node:https, or https) with
-#    an inline callback or same-file named handler serving /mcp or /sse.
+#    an inline callback, same-file named handler, or .on("request", ...)
+#    listener serving /mcp or /sse.
 # 2. Framework routes (Express, Fastify, Hono) mounting /mcp or /sse with
 #    @modelcontextprotocol/sdk StreamableHTTPServerTransport or
-#    SSEServerTransport without enableDnsRebindingProtection: true or an
-#    enforcing Origin/Host/Authorization check.
+#    SSEServerTransport without createMcpExpressApp, enableDnsRebindingProtection:
+#    true, a sibling auth/origin app.use middleware, or an enforcing
+#    Origin/Host/Authorization check.
 
 id: ts-mcp-http-no-origin-check
 language: typescript
@@ -170,6 +172,96 @@ opengrep:
                             regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/sse["'`]
     - patterns:
         - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import $HTTP from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        import * as $HTTP from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const $HTTP = require("$HMOD");
+                        ...
+                - pattern-inside: |
+                    const $SRV = $HTTP.createServer(...);
+                    ...
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { ..., createServer, ... } from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const { ..., createServer, ... } = require("$HMOD");
+                        ...
+                - pattern-not-inside: |
+                    import { ..., createServer as $ALIAS, ... } from "$HMOD";
+                    ...
+                - pattern-not-inside: |
+                    const { ..., createServer: $ALIAS, ... } = require("$HMOD");
+                    ...
+                - pattern-inside: |
+                    const $SRV = createServer(...);
+                    ...
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import { ..., createServer as $CS, ... } from "$HMOD";
+                        ...
+                    - pattern-inside: |
+                        const { ..., createServer: $CS, ... } = require("$HMOD");
+                        ...
+                - pattern-inside: |
+                    const $SRV = $CS(...);
+                    ...
+        - metavariable-regex:
+            metavariable: $HMOD
+            regex: ^(?:node:)?https?$
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern: $SRV.on("request", $ARG)
+                    - pattern: $SRV.addListener("request", $ARG)
+                - metavariable-regex:
+                    metavariable: $ARG
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/(?:mcp|sse)["'`]
+            - patterns:
+                - pattern-either:
+                    - pattern: $SRV.on("request", $ARG)
+                    - pattern: $SRV.addListener("request", $ARG)
+                - pattern-either:
+                    - pattern-inside: |
+                        const $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        let $ARG = $HANDLER;
+                        ...
+                    - pattern-inside: |
+                        var $ARG = $HANDLER;
+                        ...
+                - metavariable-regex:
+                    metavariable: $HANDLER
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*?(?:=>|\bfunction\b).*?["'`]/(?:mcp|sse)["'`]
+            - patterns:
+                - pattern-either:
+                    - pattern: $SRV.on("request", $ARG)
+                    - pattern: $SRV.addListener("request", $ARG)
+                - pattern-either:
+                    - pattern-inside: |
+                        function $ARG($REQ, $RES) {
+                          $...BODY
+                        }
+                        ...
+                    - pattern-inside: |
+                        ...
+                        function $ARG($REQ, $RES) {
+                          $...BODY
+                        }
+                - metavariable-regex:
+                    metavariable: $...BODY
+                    regex: (?s)^(?!.*(?i:origin|auth|bearer|token)).*["'`]/(?:mcp|sse)["'`]
+    - patterns:
+        - pattern-either:
             - pattern-inside: |
                 import $M from "$MCPMOD";
                 ...
@@ -203,6 +295,83 @@ opengrep:
             ...
         - pattern-not-inside: |
             $APP.use($PATH, cors({ origin: $ALLOWED }));
+            ...
+        # Suppress createMcpExpressApp(...) which enables localhost/allowlist DNS rebinding protection.
+        - pattern-not-inside: |
+            const $APP = createMcpExpressApp();
+            ...
+        - pattern-not-inside: |
+            const $APP = createMcpExpressApp({ ..., host: $H, ... });
+            ...
+        - pattern-not-inside: |
+            const $APP = createMcpExpressApp({ ..., allowedHosts: $AH, ... });
+            ...
+        - pattern-not-inside: |
+            let $APP = createMcpExpressApp({ ..., allowedHosts: $AH, ... });
+            ...
+        # Suppress sibling app.use auth/origin middleware protecting the same app or route path.
+        - pattern-not-inside: |
+            $APP.use($PATH, ($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers.authorization
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, ($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers["authorization"]
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, ($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers.origin
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, ($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers["x-api-key"]
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use(($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers.authorization
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use(($REQ, $RES, $NEXT) => {
+              ...
+              $REQ.headers.origin
+              ...
+            });
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, bearerAuthMiddleware);
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, bearerAuth);
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, bearerAuth(...));
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, authMiddleware);
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, requireAuth(...));
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, validateOrigin(...));
+            ...
+        - pattern-not-inside: |
+            $APP.use($PATH, checkOrigin(...));
             ...
         - pattern-not: $APP.$METHOD($PATH, ..., validateOrigin(...), ...)
         - pattern-not: $APP.$METHOD($PATH, ..., checkOrigin(...), ...)

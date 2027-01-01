@@ -48,3 +48,12 @@ export function startPlainNonMcpSse(port) {
     }
   }).listen(port, "127.0.0.1");
 }
+
+export function startOnRequestChecked(handler, port) {
+  const srv = http.createServer();
+  srv.on("request", (req, res) => {
+    if (!ALLOWED.has(req.headers.origin)) return res.writeHead(403).end();
+    if (req.url === "/mcp") handler(req, res);
+  });
+  srv.listen(port, "127.0.0.1");
+}

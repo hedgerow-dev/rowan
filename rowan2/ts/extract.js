@@ -2269,6 +2269,7 @@ function unwrap(expr) {
 const files = [];
 const sites = []; // {fileRel, table, node, token, caller, line, col}
 const declared = new Map(); // function-like node -> {file, qualname, line}
+const fnMeta = new Map(); // `${file}\0${qualname}` -> {node, sf, off, table}
 const classes = new Map(); // class node -> {file, qualname, line} of its implicit constructor
 const byName = new Map(); // name -> [declared entries], for the name-match fallback
 const kinds = new Set(); // repo class and interface declarations, for subclass overrides
@@ -2279,6 +2280,7 @@ const MODEL_CALLS = new Set([
   "toolRunner",
 ]);
 const modelCalls = []; // {table, node, off}: the calls the tools table describes (Agent tools)
+const mcpHandlerExprs = []; // handler expressions passed to MCP server.tool/registerTool/setRequestHandler
 
 function unwrapParens(expr) {
   while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
@@ -2946,7 +2948,7 @@ for (const rel of input.files) {
   const module = moduleName(rel);
   const table = {
     file: rel, funcs: [], params: [], variadic: [], calls: [], returns: [], spans: [], stores: [], tools: [],
-    objects: [], fn_fields: [],
+    objects: [], fn_fields: [], mcp_sources: [],
   };
   const fnNodes = [];
   const callKeys = new Map();
@@ -2981,6 +2983,7 @@ for (const rel of input.files) {
     fnNodes.push([node, qualname]);
     const entry = { file: rel, qualname, line };
     declared.set(node, entry);
+    fnMeta.set(`${rel}\0${qualname}`, { node, sf, off, table });
     if (functionName(node) !== null) {
       if (!byName.has(name)) byName.set(name, []);
       byName.get(name).push(entry);
@@ -3093,6 +3096,22 @@ for (const rel of input.files) {
     else key = off.lineCol(callee.getStart(sf));
     const tokenText = token === null ? null : token.text;
     if (MODEL_CALLS.has(tokenText)) modelCalls.push({ table, node, off });
+    if (ts.isPropertyAccessExpression(callee) && !ts.isNewExpression(node)) {
+      const mArgs = node.arguments ?? [];
+      if ((tokenText === "tool" || tokenText === "registerTool") && mArgs.length >= 2 && stringOf(mArgs[0]) !== null) {
+        const handlerArg = strip(mArgs[mArgs.length - 1]);
+        if (!isFunctionLike(handlerArg)) mcpHandlerExprs.push(handlerArg);
+      } else if (tokenText === "setRequestHandler" && mArgs.length >= 2) {
+        const schemaArg = strip(mArgs[0]);
+        const isCallTool =
+          (ts.isIdentifier(schemaArg) && schemaArg.text === "CallToolRequestSchema") ||
+          (ts.isPropertyAccessExpression(schemaArg) && schemaArg.name.text === "CallToolRequestSchema");
+        if (isCallTool) {
+          const handlerArg = strip(mArgs[1]);
+          if (!isFunctionLike(handlerArg)) mcpHandlerExprs.push(handlerArg);
+        }
+      }
+    }
     callKeys.set(node, key);
     table.calls.push([
       off.byte(node.getStart(sf)), off.byte(node.getEnd()), key[0], key[1], tokenText, receiver, args, star,
@@ -3292,6 +3311,57 @@ for (const call of modelCalls) {
   call.table.tools.push([
     ...call.off.lineCol(call.node.getStart(sf)), ...call.off.lineCol(call.node.getEnd()), tools,
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-file MCP tool handlers
+// ---------------------------------------------------------------------------
+
+function resolveMcpHandler(expr) {
+  const direct = toolFunctions(expr, 0);
+  if (direct.length) return direct;
+  const s = strip(expr);
+  if (ts.isPropertyAccessExpression(s)) {
+    const out = [];
+    for (const d of declarations(s.name)) {
+      const t = target(d, s.name.text, false);
+      if (t !== null && t.inRepo) out.push(t);
+    }
+    return out;
+  }
+  return [];
+}
+
+const mcpSeen = new Map(); // table -> Set("start:end")
+for (const expr of mcpHandlerExprs) {
+  for (const entry of resolveMcpHandler(expr)) {
+    const meta = fnMeta.get(`${entry.file}\0${entry.qualname}`);
+    if (meta === undefined) continue;
+    const { node: fn, sf, off, table } = meta;
+    const firstParam = fn.parameters.find((p) => !(ts.isIdentifier(p.name) && p.name.text === "this"));
+    if (firstParam === undefined) continue;
+    if (!mcpSeen.has(table)) mcpSeen.set(table, new Set());
+    const seen = mcpSeen.get(table);
+    const pushSpan = (s, e) => {
+      const k = `${s}:${e}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        table.mcp_sources.push([s, e]);
+      }
+    };
+    pushSpan(off.byte(firstParam.getStart(sf)), off.byte(firstParam.getEnd()));
+    pushSpan(off.byte(firstParam.name.getStart(sf)), off.byte(firstParam.name.getEnd()));
+    if (ts.isObjectBindingPattern(firstParam.name)) {
+      for (const el of firstParam.name.elements) {
+        if (ts.isIdentifier(el.name)) {
+          pushSpan(off.byte(el.name.getStart(sf)), off.byte(el.name.getEnd()));
+        }
+      }
+    }
+  }
+}
+for (const table of files) {
+  table.mcp_sources.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 }
 
 // ---------------------------------------------------------------------------

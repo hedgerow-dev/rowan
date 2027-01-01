@@ -3343,6 +3343,10 @@ class _Walk:
                 if matched:
                     self.kinds.setdefault(at, set()).update(matched)
             self.extra_call_names |= extra_calls
+        if self.language in ("typescript", "javascript") and SourceKind.tool_param in kinds:
+            for rel, table in self.tables.items():
+                for start, end in table.get("mcp_sources", ()):
+                    self.kinds.setdefault((rel, start, end), set()).add(SourceKind.tool_param)
         if not self.kinds:
             return []  # no real source anywhere, so no chain can start
         return files

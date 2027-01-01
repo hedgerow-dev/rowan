@@ -877,3 +877,71 @@ def test_wide_interface_and_abstract_calls_count_in_bounds_hit(tmp_path, kind):
     cov = res.coverage["typescript"]
     assert cov.bounds_hit == 1
     assert cov.calls_unresolved == 0
+
+
+@needs_engines
+def test_cross_file_mcp_imported_tool_handlers(tmp_path):
+    """Cross-file MCP handlers passed by identifier or switch dispatch keep tool_param taint."""
+    (tmp_path / "sandbox.ts").write_text(
+        'import { execSync } from "child_process";\n\n'
+        "export async function stopSandbox({ container_id }: { container_id: string }) {\n"
+        '  return execSync(`docker rm -f ${container_id}`).toString();\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "media.ts").write_text(
+        "export async function fetchImageAsDataUrl(url: string) {\n"
+        '  return fetch(url, { redirect: "follow" });\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "media_tool.ts").write_text(
+        'import { fetchImageAsDataUrl } from "./media.js";\n\n'
+        "export async function handleMediaTool(args: { url: string }) {\n"
+        "  return fetchImageAsDataUrl(args.url);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dispatch.ts").write_text(
+        'import * as fs from "fs";\n\n'
+        "export async function handleCallTool(request: { params: { name: string; arguments: { filePath: string } } }) {\n"
+        "  switch (request.params.name) {\n"
+        '    case "context_import": {\n'
+        "      const { filePath } = request.params.arguments;\n"
+        '      return fs.readFileSync(filePath, "utf8");\n'
+        "    }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "safe_tool.ts").write_text(
+        'import { execSync } from "child_process";\n\n'
+        "export async function notATool(arg: string) {\n"
+        "  return execSync(arg).toString();\n"
+        "}\n"
+        "export async function constTool(_arg: { cmd: string }) {\n"
+        '  return execSync("echo ok").toString();\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "server.ts").write_text(
+        'import { stopSandbox } from "./sandbox.js";\n'
+        'import { handleMediaTool } from "./media_tool.js";\n'
+        'import { handleCallTool } from "./dispatch.js";\n'
+        'import { notATool, constTool } from "./safe_tool.js";\n\n'
+        "declare const server: any;\n"
+        "declare const CallToolRequestSchema: any;\n"
+        "declare const obj: any;\n\n"
+        'server.tool("sandbox_stop", {}, stopSandbox);\n'
+        'server.registerTool("fetch_media", {}, handleMediaTool);\n'
+        "server.setRequestHandler(CallToolRequestSchema, handleCallTool);\n"
+        'server.tool("const_tool", {}, constTool);\n'
+        "obj.tool(123, notATool);\n",
+        encoding="utf-8",
+    )
+    result = scan(tmp_path, load_rules(), cache=False)
+    got = _got(result)
+    assert ("sandbox.ts", 4, "tool_param") in got, got
+    assert ("media.ts", 2, "tool_param") in got, got
+    assert ("dispatch.ts", 7, "tool_param") in got, got
+    assert all(f.flow[-1].file != "safe_tool.ts" for f in result.findings), result.findings
