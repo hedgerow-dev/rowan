@@ -548,14 +548,16 @@ def test_kotlin_discovery_takes_sources_and_scripts(tmp_path):
 
 
 @needs_opengrep
-def test_java_and_kotlin_calls_are_reported_not_followed(tmp_path):
-    # Neither language has a call resolver, so no call in a directory scan is
-    # followed. Counted by name and parenthesis, a declaration counts too.
+def test_java_and_kotlin_use_jvm_resolver(tmp_path):
     _write(tmp_path, "App.kt", 'fun main() {\n    helper(1)\n    println("x")\n}\n')
     _write(tmp_path, "A.java", "class A {\n    void f() {\n        g();\n    }\n}\n")
-    cov = scan(tmp_path, load_rules()).coverage
-    assert (cov["kotlin"].files_parsed, cov["kotlin"].calls_unresolved) == (1, 3)
-    assert (cov["java"].files_parsed, cov["java"].calls_unresolved) == (1, 2)
+    result = scan(tmp_path, load_rules())
+    assert "tree-sitter-java" in result.engine_version
+    assert "tree-sitter-kotlin" in result.engine_version
+    assert result.coverage["kotlin"].files_parsed == 1
+    assert result.coverage["java"].files_parsed == 1
+    assert result.coverage["kotlin"].calls_unresolved == 0
+    assert result.coverage["java"].calls_unresolved == 0
 
 
 def test_go_vendor_skipped_only_beside_go_mod(tmp_path):

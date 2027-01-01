@@ -495,6 +495,52 @@ sinks:
                             regex: ^(get|post|put|patch|delete|head|options|request)$
         - focus-metavariable: $URL
 
+  - id: websockets-connect
+    reason: >
+      websockets.connect() opens an outbound WebSocket handshake to the given
+      URI, allowing SSRF against internal ws:// or wss:// services when the
+      URI is attacker-controlled.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: websockets.connect($URL, ...)
+            - pattern: websockets.connect(..., uri=$URL, ...)
+            - pattern: websockets.client.connect($URL, ...)
+            - pattern: websockets.client.connect(..., uri=$URL, ...)
+            - pattern: websockets.asyncio.client.connect($URL, ...)
+            - pattern: websockets.asyncio.client.connect(..., uri=$URL, ...)
+            - pattern: websockets.sync.client.connect($URL, ...)
+            - pattern: websockets.sync.client.connect(..., uri=$URL, ...)
+        - focus-metavariable: $URL
+
+  - id: playwright-goto
+    reason: >
+      Playwright's page.goto() navigates a headless browser controlled by the
+      server to the given URL, allowing SSRF against internal HTTP services
+      or local file:// URLs when the target URL is attacker-controlled.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import playwright
+                ...
+            - pattern-inside: |
+                import playwright.sync_api
+                ...
+            - pattern-inside: |
+                import playwright.async_api
+                ...
+            - pattern-inside: |
+                from playwright.sync_api import $NAME
+                ...
+            - pattern-inside: |
+                from playwright.async_api import $NAME
+                ...
+        - pattern-either:
+            - pattern: $PAGE.goto($URL, ...)
+            - pattern: $PAGE.goto(..., url=$URL, ...)
+        - focus-metavariable: $URL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -513,6 +559,8 @@ fixtures:
     - ssrf/llm_claude_agent_sdk_fetch.py
     - ssrf/http_variable_base.py
     - ssrf/http_response_from_tainted_url.py
+    - ssrf/http_websockets_connect.py
+    - ssrf/http_playwright_goto.py
     - ssrf/http_tainted_container_index.py
     - ssrf/http_module_beside_local_shadow.py
     - ssrf/http_class_attribute_template.py
@@ -530,6 +578,8 @@ fixtures:
     - ssrf/tool_http_clients.py
     - py/ssrf/http_tornado_aiohttp_litestar.py
   safe:
+    - ssrf/safe_playwright_goto.py
+    - ssrf/safe_non_playwright_goto.py
     - ssrf/safe_tool_name_dict_not_schema.py
     - ssrf/safe_http_clients_fixed_host.py
     - ssrf/safe_tool_schema_fixed_url.py

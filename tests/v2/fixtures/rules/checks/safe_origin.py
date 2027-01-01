@@ -37,6 +37,10 @@ def format_checks(origin: str) -> bool:
         or "//" in origin
         or origin.startswith("/")
         or origin.startswith("ws://")
+        or origin.startswith("https:")
+        or "#" in origin
+        or "\\" in origin
+        or "?" in origin
         or origin.startswith(("https://", "http://"))
         or origin.startswith(("http", "https"))
     )

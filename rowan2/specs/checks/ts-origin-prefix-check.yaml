@@ -25,16 +25,26 @@ opengrep:
   patterns:
     - pattern-either:
         - pattern: $O.startsWith($ARG, ...)
-        - pattern: $O.includes($ARG, ...)
         - pattern: $O.indexOf($ARG, ...)
         - pattern: $O?.startsWith($ARG, ...)
-        - pattern: $O?.includes($ARG, ...)
         - pattern: $O?.indexOf($ARG, ...)
+        - patterns:
+            - pattern-either:
+                - pattern: $O.includes($ARG, ...)
+                - pattern: $O?.includes($ARG, ...)
+            # Exclude allowlist membership checks such as optsOrigin.includes(origin).
+            - metavariable-regex:
+                metavariable: $ARG
+                regex: (?i)^(?!(?:(?:req|request)\.(?:headers\.)?)?(?:req_?|request_?|client_?|header_?)?(?:origin|referr?er)$)
     - metavariable-regex:
         metavariable: $O
         # The value itself: a name ending in the word, or a header read by that name.
         # Not an attribute partway through (repo.remotes.origin.url).
         regex: (?i)(.*?(origin|referr?er)$|.*["'](origin|referr?er)["'])
+    - metavariable-regex:
+        metavariable: $O
+        # Exclude array literals such as ['rpId', 'rpName', 'origin'].includes(field).
+        regex: ^(?![\s\n]*\[)
     # The page's own origin, not a request header.
     - metavariable-regex:
         metavariable: $O
@@ -98,7 +108,7 @@ opengrep:
     - pattern-not-inside: Array.isArray($O) && ...
     - metavariable-regex:
         metavariable: $ARG
-        regex: ^(?!["'`](?:(?:https?|wss?)(?::\/\/)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|(?:\\[nr])+)["'`]$)
+        regex: ^(?!["'`](?:(?:https?|wss?)(?::\/\/|:)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|(?:\\[nr])+)["'`]$)
   paths:
     exclude:
       - "*.test.*"

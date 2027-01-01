@@ -28,4 +28,14 @@ class LoginController {
     public RedirectView bounce(@RequestParam("target") String target) {
         return new RedirectView(target); // expect: http_input
     }
+
+    @GetMapping("/bypasses")
+    public void bypasses(
+            @RequestParam("next") String next,
+            HttpServletResponse response) throws IOException {
+        String base = "https://app.example.com";
+        response.sendRedirect("/" + next); // expect: http_input
+        response.sendRedirect(base + "/" + next); // expect: http_input
+        response.sendRedirect(next + "/orders/"); // expect: http_input
+    }
 }

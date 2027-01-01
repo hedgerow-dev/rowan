@@ -5,11 +5,12 @@
 #
 # Matched: Flask request.args, Django request.GET and Starlette or FastAPI
 # request.query_params read by a credential's name (access_token, api_key,
-# auth_token, session_id, jwt, id_token), and a FastAPI parameter of that name
+# auth_token, session_token, jwt, id_token), and a FastAPI parameter of that name
 # declared with Query(). Also matched: a bare "token" query parameter when the
 # same function reads an Authorization header (header-or-query fallback). Not
 # matched: a bare "token" or "code" with no Authorization header read (one-time
-# reset/verification links and OAuth callbacks).
+# reset/verification links and OAuth callbacks), and bare "session_id" / "sid"
+# (chat, audit, and MCP SSE correlation IDs).
 
 id: py-token-in-url
 language: python
@@ -40,7 +41,7 @@ opengrep:
                 - focus-metavariable: $NAME
         - metavariable-regex:
             metavariable: $NAME
-            regex: (?i)^["']?(access_?token|api_?key|apikey|auth_?token|bearer|jwt|id_?token|session(_?id|_?token)?|sid)["']?$
+            regex: (?i)^["']?(access_?token|api_?key|apikey|auth_?token|bearer|jwt|id_?token|session_?token)["']?$
     - patterns:
         - pattern-either:
             - pattern-inside: |

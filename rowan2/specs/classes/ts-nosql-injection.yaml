@@ -15,8 +15,8 @@
 #
 # Not seen: a global express-mongo-sanitize middleware or Mongoose's
 # sanitizeFilter option, both set up in another module, which strip $ keys
-# before the handler runs. A typeof check that rejects non-strings is a guard
-# for rowan2.guards, which does not model it yet.
+# before the handler runs. Early-exit typeof x === "string" checks are modeled
+# in rowan2.guards for CWE-943.
 
 id: ts-nosql-injection
 language: typescript

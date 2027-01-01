@@ -42,3 +42,10 @@ def greet(request):
 @api.get("/welcome")
 def welcome(name: str):
     return HTMLResponse(f"<h1>Welcome {html.escape(name)}</h1>")
+
+
+@app.get("/page")
+def page():
+    num = int(request.args["page"])
+    rate = float(request.args["rate"])
+    return f"<p>Page {num} ({rate})</p>"

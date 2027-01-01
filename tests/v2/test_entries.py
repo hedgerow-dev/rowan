@@ -644,3 +644,41 @@ def test_a_tool_param_source_already_at_the_parameter_is_unchanged(tmp_path):
     f = finding(("t.py", 1, "x"), sink=("t.py", 2), kind=SourceKind.tool_param)
     (out,) = entries.attach(tmp_path, [f])
     assert out.flow == f.flow
+
+
+def test_unparseable_route_like_python_file_does_not_crash_py_routes(tmp_path):
+    """Regression test for Phase 1 KeyError crashes (cookiecutter-flask, Flask-AppBuilder,
+    adminset): unparseable .py files matching route hints must be skipped before hint sets."""
+    write(
+        tmp_path,
+        {
+            "app.py": """\
+                from fastapi import FastAPI
+                app = FastAPI()
+
+                @app.get("/ok")
+                def ok():
+                    return {"ok": True}
+                """,
+            "{{cookiecutter.app_name}}/{{cookiecutter.app_name}}/app.py": """\
+                from flask import Flask
+                app = Flask(__name__)
+
+                @app.route("/x")
+                def x():
+                    return "{{cookiecutter.title}}"
+                    if {% if True %}: pass
+                """,
+            "bin/legacy.py": """\
+                @app.route("/y")
+                def y():
+                    print "python2 syntax error"
+                """,
+        },
+    )
+    from rowan2 import authz
+
+    routes = authz.py_routes(tmp_path)
+    assert any(path == "/ok" for _, _, _, _, path in routes)
+    f = finding(("app.py", 5, "ok"), sink=("app.py", 6))
+    assert entries.attach(tmp_path, [f]) is not None

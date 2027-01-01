@@ -61,7 +61,7 @@ sinks:
                 - pattern: $MODEL(**$DATA)
                 - metavariable-regex:
                     metavariable: $MODEL
-                    regex: ^(?!HTTPException$|JSONResponse$|Response$|RedirectResponse$|StreamingResponse$|FileResponse$|PlainTextResponse$|HTMLResponse$|ValidationError$|ValueError$|RuntimeError$|TypeError$|KeyError$|Exception$|Path$|PurePosixPath$|PurePath$|URL$|Query$|Body$|Header$|Cookie$|Field$|Depends$|FastAPI$|APIRouter$|Flask$|Blueprint$|CORSMiddleware$|BaseModel$|SimpleNamespace$|Namespace$|Config$|Settings$|Options$|Params$|Args$|Client$|Session$|Request$|Headers$|Cookies$|Message$|Event$|Error$|Logger$|Dict$|List$|Set$|Tuple$|NamedTuple$|TypedDict$|Enum$|IntEnum$|StrEnum$)[A-Z][A-Za-z0-9_]*$
+                    regex: ^(?!HTTPException$|JSONResponse$|Response$|RedirectResponse$|StreamingResponse$|FileResponse$|PlainTextResponse$|HTMLResponse$|ValidationError$|ValueError$|RuntimeError$|TypeError$|KeyError$|Exception$|Path$|PurePosixPath$|PurePath$|URL$|Query$|Body$|Header$|Cookie$|Field$|Depends$|FastAPI$|APIRouter$|Flask$|Blueprint$|CORSMiddleware$|BaseModel$|SimpleNamespace$|Namespace$|Config$|Settings$|Options$|Params$|Args$|Client$|Session$|Request$|Headers$|Cookies$|Message$|Event$|Error$|Logger$|Dict$|List$|Set$|Tuple$|NamedTuple$|TypedDict$|Enum$|IntEnum$|StrEnum$|.*(?:Response|Result|Data|DTO|Schema|Payload|Output|Metrics|Summary|Snapshot|Stats|Status|Config|Settings|Options|Params|Request|Event|Message|Error|Exception|Form|Serializer|Filter|Spec)$)[A-Z][A-Za-z0-9_]*$
         - focus-metavariable: $DATA
 
   - id: privilege-field-write

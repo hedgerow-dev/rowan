@@ -13,5 +13,8 @@ app.get("/item", async (req, res) => {
   await fetch(`${BASE}?q=${x}`);
   await fetch(`http://localhost:${process.env.PORT || 3001}/api/${x}`);
   await fetch(`${JINA_PREFIX}${x}`);
+  const path = "/v2/code/diff";
+  const params = new URLSearchParams({ q: x });
+  await fetch(new URL(`${BASE}${path}?${params}`));
   res.send("ok");
 });

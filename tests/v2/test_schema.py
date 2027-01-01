@@ -191,6 +191,9 @@ def _flow_in(*files, base=S.critical, tier=TAINT):
         "pkg/handler_test.go",
         "web/api.test.ts",
         "web/api.spec.tsx",
+        "src/test/java/com/app/FooTest.java",
+        "src/test/java/com/app/FooIT.java",
+        "src/main/kotlin/com/app/FooTest.kt",
         "conftest.py",
     ],
 )
@@ -212,6 +215,9 @@ def test_a_flow_wholly_in_test_example_script_or_docs_code_is_capped_at_low(path
         "src/specs/routes.ts",
         "pkg/attest.go",
         "app/test.py",
+        "src/main/java/com/app/Contest.java",
+        "src/main/java/com/app/AUDIT.java",
+        "src/main/kotlin/com/app/QuerySpec.kt",
     ],
 )
 def test_shipped_paths_keep_their_severity(path):

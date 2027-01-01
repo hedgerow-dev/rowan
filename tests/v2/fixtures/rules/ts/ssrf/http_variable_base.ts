@@ -26,5 +26,6 @@ app.get("/fetch", async (req, res) => {
   await fetch(`http://localhost:${process.env.PORT || 3001}@${x}/api`); // expect: http_input
   await fetch(`http://a:b:${process.env.PORT}/api/${x}`); // expect: http_input
   await fetch(`${FIXED_NO_SLASH}${x}`); // expect: http_input
+  await fetch(new URL(`${BASE}${x}?q=1`)); // expect: http_input
   res.send("ok");
 });

@@ -37,3 +37,9 @@ async def async_stream(request):
     hdr = request.headers.get("authorization")
     tok = request.query_params.get("token")  # expect: check
     return {"ok": bool(hdr or tok)}
+
+
+@api.get("/sess")
+async def sess(request):
+    tok = request.query_params.get("session_token")  # expect: check
+    return {"ok": bool(tok)}

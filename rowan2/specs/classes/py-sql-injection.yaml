@@ -68,6 +68,20 @@ sinks:
             - pattern: sqlalchemy.sql.text($SQL, ...)
         - focus-metavariable: $SQL
 
+  - id: psycopg-sql
+    reason: >
+      psycopg.sql.SQL() and psycopg2.sql.SQL() mark a string as literal SQL;
+      formatting untrusted input into it is executed as written. Use
+      sql.Identifier() or sql.Literal() for dynamic SQL parts.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: psycopg.sql.SQL($SQL, ...)
+            - pattern: psycopg.sql.SQL(..., string=$SQL, ...)
+            - pattern: psycopg2.sql.SQL($SQL, ...)
+            - pattern: psycopg2.sql.SQL(..., string=$SQL, ...)
+        - focus-metavariable: $SQL
+
   - id: django-raw-sql
     reason: >
       Django's Manager.raw() and the RawSQL expression run their first
@@ -124,6 +138,7 @@ fixtures:
     - sql/http_sqlalchemy_built_text.py
     - sql/http_fastapi_body_model.py
     - sql/tool_async_db_queries.py
+    - sql/http_psycopg_sql.py
   safe:
     - sql/safe_parameterized.py
     - sql/safe_constant_query.py

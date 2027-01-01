@@ -157,7 +157,10 @@ _UNSHIPPED_DIR = re.compile(
     re.IGNORECASE,
 )
 # Files named as tests by their language's own convention, wherever they sit.
-_TEST_FILE = re.compile(r"test_.+\.py|.+_test\.(py|go)|conftest\.py|.+\.(test|spec)\.[cm]?[jt]sx?")
+_TEST_FILE = re.compile(
+    r"test_.+\.py|.+_test\.(py|go)|conftest\.py|.+\.(test|spec)\.[cm]?[jt]sx?"
+    r"|.+(?:Test|Tests)\.(?:java|kt)|.+[a-z0-9]IT\.java"
+)
 
 
 def unshipped(path: str) -> bool:

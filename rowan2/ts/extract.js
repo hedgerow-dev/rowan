@@ -134,6 +134,9 @@ function guardFile(sf) {
 
   const consts = new Map(); // module-level const -> string value, or null
   const colls = new Set(); // module-level consts holding an array or Set of literals
+  const constObjLits = new Set(); // module-level consts holding plain literal objects/arrays
+  const constObjLitPos = new Map(); // constObjLit name -> declaration pos
+  const derivedColls = new Map(); // coll name -> { obj, pos }
   const regexes = new Map(); // module-level consts holding a regex literal -> [pattern, flags]
   // Each module-level const's initializer, so a base built from constants when the module
   // loads (`const PREFIX = ROOT + path.sep`) is read through like a literal.
@@ -180,14 +183,26 @@ function guardFile(sf) {
       }
     }
     // An exported array, Set or regex can be changed by any importer.
+    // Record literal-object consts even when exported so an unexported
+    // derived Set/array initialized synchronously at module load can read them.
     const exported = (st.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
     for (const d of st.declarationList.declarations) {
       if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue;
       const init = unwrap(d.initializer);
       consts.set(d.name.text, literalString(init));
       constInits.set(d.name.text, init);
+      if (literalObj(init)) {
+        constObjLits.add(d.name.text);
+        constObjLitPos.set(d.name.text, d.pos);
+      }
       if (exported) continue;
-      if (literalCollection(init)) colls.add(d.name.text);
+      const derived = literalCollectionObjRef(init);
+      if (literalCollection(init)) {
+        colls.add(d.name.text);
+      } else if (derived !== null) {
+        colls.add(d.name.text);
+        derivedColls.set(d.name.text, { obj: derived, pos: d.pos });
+      }
       if (ts.isRegularExpressionLiteral(init)) regexes.set(d.name.text, splitRegex(init.text));
     }
   }
@@ -228,31 +243,160 @@ function guardFile(sf) {
     if (count > 1) {
       consts.delete(name);
       colls.delete(name);
+      constObjLits.delete(name);
+      constObjLitPos.delete(name);
+      derivedColls.delete(name);
       regexes.delete(name);
       httpModules.delete(name);
     }
   }
 
-  // A collection or regex the file uses other than by reading it is not a
-  // constant: written, handed to a call, copied, or declared again (a local of
-  // the same name hides which one a use means).
+  // A collection, literal object or regex the file uses other than by reading
+  // it is not a constant: written, handed to a call, copied, or declared again
+  // (a local of the same name hides which one a use means).
+  const isArrayFromArg = (n, parent) =>
+    ts.isCallExpression(parent) &&
+    parent.arguments.length === 1 &&
+    parent.arguments[0] === n &&
+    calleeText(parent) === "Array.from";
+  const isArraySpread = (n, parent) =>
+    ts.isSpreadElement(parent) &&
+    parent.expression === n &&
+    parent.parent &&
+    ts.isArrayLiteralExpression(parent.parent);
+  const MUTATING_METHODS = new Set([
+    "push", "pop", "shift", "unshift", "splice", "sort", "reverse",
+    "fill", "copyWithin", "set", "delete", "clear",
+  ]);
+  const SAFE_CHAIN_METHODS = new Set([
+    "flat", "map", "filter", "join", "slice", "concat", "reduce",
+    "every", "some", "includes", "indexOf", "find",
+  ]);
+  const SAFE_PRIMITIVE_TERMINALS = new Set(["join", "every", "some", "includes", "indexOf"]);
+  const SAFE_CALLBACK_METHODS = new Set([
+    "join", "map", "filter", "slice", "concat", "flat", "includes",
+    "indexOf", "find", "every", "some", "reduce", "toLowerCase",
+    "toUpperCase", "trim", "startsWith", "endsWith", "replace", "split", "toString",
+  ]);
+  const isPureCallback = (fnNode) => {
+    if (!isFunctionLike(fnNode) || !fnNode.body) return false;
+    let pure = true;
+    const walkCb = (x) => {
+      if (!pure) return;
+      if (isAssignment(x) || ts.isDeleteExpression(x)) {
+        pure = false;
+        return;
+      }
+      if (
+        (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) &&
+        (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        pure = false;
+        return;
+      }
+      if (ts.isCallExpression(x)) {
+        if (!ts.isPropertyAccessExpression(x.expression)) {
+          pure = false;
+          return;
+        }
+        const mName = x.expression.name.text;
+        if (MUTATING_METHODS.has(mName) || !SAFE_CALLBACK_METHODS.has(mName)) {
+          pure = false;
+          return;
+        }
+      }
+      x.forEachChild(walkCb);
+    };
+    walkCb(fnNode.body);
+    return pure;
+  };
+  const isTypeWrapper = (node) =>
+    ts.isParenthesizedExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertionExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    (ts.isSatisfiesExpression && ts.isSatisfiesExpression(node));
+  const isPureObjRead = (n, parent) => {
+    if (!ts.isCallExpression(parent) || parent.arguments.length !== 1 || parent.arguments[0] !== n) {
+      return false;
+    }
+    const fn = calleeText(parent);
+    if (fn === "Object.keys") return true;
+    if (fn !== "Object.values" && fn !== "Object.entries") return false;
+    let cur = parent;
+    let lastTerminal = null;
+    while (cur.parent) {
+      const p = cur.parent;
+      if (isTypeWrapper(p)) {
+        cur = p;
+        continue;
+      }
+      if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
+        const name = p.name.text;
+        if (name === "length") {
+          lastTerminal = "length";
+          return true;
+        }
+        if (SAFE_CHAIN_METHODS.has(name) && p.parent && ts.isCallExpression(p.parent) && p.parent.expression === p) {
+          for (const arg of p.parent.arguments) {
+            const u = unwrap(arg);
+            if (isFunctionLike(u)) {
+              if (!isPureCallback(u)) return false;
+            } else if (!isLitScalar(u) && !ts.isNumericLiteral(u)) {
+              return false;
+            }
+          }
+          lastTerminal = name;
+          cur = p.parent;
+          if (SAFE_PRIMITIVE_TERMINALS.has(name)) return true;
+          continue;
+        }
+        return false;
+      }
+      if (
+        ts.isNewExpression(p) &&
+        ts.isIdentifier(p.expression) &&
+        p.expression.text === "Set" &&
+        p.arguments &&
+        p.arguments.length === 1 &&
+        p.arguments[0] === cur
+      ) {
+        return lastTerminal === "flat" || lastTerminal === "map" || lastTerminal === "filter";
+      }
+      return false;
+    }
+    return false;
+  };
+
   const visitUses = (n) => {
-    if (ts.isIdentifier(n) && (colls.has(n.text) || regexes.has(n.text))) {
+    if (ts.isIdentifier(n) && (colls.has(n.text) || regexes.has(n.text) || constObjLits.has(n.text))) {
       const parent = n.parent;
       const declaration = ts.isVariableDeclaration(parent) && parent.name === n && outermost(n) === null;
       if (!declaration) {
-        const reads = colls.has(n.text) ? GUARD_COLL_READS : GUARD_REGEX_READS;
-        const propRead = ts.isPropertyAccessExpression(parent) && parent.expression === n && reads.has(parent.name.text);
-        const matchArg = regexes.has(n.text) && ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === n && ts.isPropertyAccessExpression(unwrap(parent.expression)) && unwrap(parent.expression).name.text === "match";
-        if (!propRead && !matchArg) {
-          colls.delete(n.text);
-          regexes.delete(n.text);
+        if (colls.has(n.text) || regexes.has(n.text)) {
+          const reads = colls.has(n.text) ? GUARD_COLL_READS : GUARD_REGEX_READS;
+          const propRead = ts.isPropertyAccessExpression(parent) && parent.expression === n && reads.has(parent.name.text);
+          const matchArg = regexes.has(n.text) && ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === n && ts.isPropertyAccessExpression(unwrap(parent.expression)) && unwrap(parent.expression).name.text === "match";
+          const safeCollRead = colls.has(n.text) && (isArrayFromArg(n, parent) || isArraySpread(n, parent));
+          if (!propRead && !matchArg && !safeCollRead) {
+            colls.delete(n.text);
+            regexes.delete(n.text);
+          }
+        }
+        if (constObjLits.has(n.text) && !isPureObjRead(n, parent)) {
+          constObjLits.delete(n.text);
         }
       }
     }
     n.forEachChild(visitUses);
   };
   sf.forEachChild(visitUses);
+  for (const [collName, info] of derivedColls) {
+    const objPos = constObjLitPos.get(info.obj);
+    if (!constObjLits.has(info.obj) || objPos === undefined || objPos >= info.pos) {
+      colls.delete(collName);
+    }
+  }
 
   function constName(name, scope) {
     return consts.has(name) && !scope.has(name);
@@ -263,15 +407,62 @@ function guardFile(sf) {
     return null;
   }
 
-  function literalCollection(e) {
+  function isLitScalar(x) {
+    return ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x) || ts.isNumericLiteral(x);
+  }
+
+  function isLitArray(e) {
+    return ts.isArrayLiteralExpression(e) && e.elements.every(isLitScalar);
+  }
+
+  function literalObj(e) {
+    e = unwrap(e);
+    if (!ts.isObjectLiteralExpression(e)) return false;
+    return e.properties.every((p) => {
+      if (!ts.isPropertyAssignment(p)) return false;
+      const v = unwrap(p.initializer);
+      return isLitScalar(v) || isLitArray(v);
+    });
+  }
+
+  function unwrapSetAndFlat(e) {
+    e = unwrap(e);
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Set") {
-      if (!e.arguments || e.arguments.length !== 1) return false;
+      if (!e.arguments || e.arguments.length !== 1) return null;
       e = unwrap(e.arguments[0]);
     }
-    return (
-      ts.isArrayLiteralExpression(e) &&
-      e.elements.every((x) => ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x) || ts.isNumericLiteral(x))
-    );
+    if (
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(unwrap(e.expression)) &&
+      unwrap(e.expression).name.text === "flat" &&
+      (e.arguments.length === 0 || (e.arguments.length === 1 && ts.isNumericLiteral(unwrap(e.arguments[0])) && unwrap(e.arguments[0]).text === "1"))
+    ) {
+      e = unwrap(unwrap(e.expression).expression);
+    }
+    return e;
+  }
+
+  function literalCollectionObjRef(e) {
+    const inner = unwrapSetAndFlat(e);
+    if (!inner || !ts.isCallExpression(inner) || inner.arguments.length !== 1) return null;
+    const fn = calleeText(inner);
+    if (fn !== "Object.values" && fn !== "Object.keys") return null;
+    const arg = unwrap(inner.arguments[0]);
+    if (ts.isIdentifier(arg) && constObjLits.has(arg.text)) return arg.text;
+    return null;
+  }
+
+  function literalCollection(e) {
+    const inner = unwrapSetAndFlat(e);
+    if (!inner) return false;
+    if (isLitArray(inner)) return true;
+    if (ts.isCallExpression(inner) && inner.arguments.length === 1) {
+      const fn = calleeText(inner);
+      if (fn === "Object.values" || fn === "Object.keys") {
+        return literalObj(inner.arguments[0]);
+      }
+    }
+    return false;
   }
 
   function splitRegex(text) {
@@ -573,6 +764,12 @@ function guardFile(sf) {
           const leaf = { type: true, s: { name: inner.text } };
           return equal ? leaf : { not: leaf };
         }
+        if (ts.isTypeOfExpression(of) && ts.isStringLiteral(kind) && kind.text === "string") {
+          const s = subject(of.expression);
+          if (s === null || s.collapsed || s.host) return null;
+          const leaf = { string_type: true, s };
+          return equal ? leaf : { not: leaf };
+        }
         // u.protocol or new URL(x).protocol: only named as a near miss, never a guard.
         if (ts.isPropertyAccessExpression(of) && of.name.text === "protocol") {
           const url = unwrap(of.expression);
@@ -709,8 +906,19 @@ function guardFile(sf) {
   function value(e, scope, depth = 0) {
     e = unwrap(e);
     if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
-    if (ts.isIdentifier(e)) return { copy: e.text };
     if (isBareRoot(e, scope)) return { bare_root: true };
+    if (
+      ts.isStringLiteral(e) ||
+      ts.isNoSubstitutionTemplateLiteral(e) ||
+      ts.isNumericLiteral(e) ||
+      e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword
+    ) {
+      return { const: true };
+    }
+    if (ts.isIdentifier(e)) {
+      return constName(e.text, scope) ? { copy: e.text, const: true } : { copy: e.text };
+    }
     if (ts.isCallExpression(e) && isCollapse(e, scope)) {
       // path.join(base, "/etc/passwd") stays under base, so only a collapse of the
       // value alone is the same file as the value.

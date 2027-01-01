@@ -3,6 +3,7 @@ package fixtures.redirect
 import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import java.util.UUID
 import javax.servlet.http.HttpServletResponse
 import org.springframework.stereotype.Controller
 import org.springframework.web.bind.annotation.GetMapping
@@ -24,6 +25,18 @@ class SafeRedirectController {
     @GetMapping("/bounce")
     fun bounce(@RequestParam("target") target: String): RedirectView {
         return RedirectView("/welcome")
+    }
+
+    @GetMapping("/safe-prefixes")
+    fun safePrefixes(
+        @RequestParam("id") id: String,
+        response: HttpServletResponse,
+    ) {
+        val base = System.getenv("APP_BASE") ?: "https://app.example.com"
+        response.sendRedirect("/users/" + id)
+        response.sendRedirect("/users/$id")
+        response.sendRedirect(base + "?next=" + id)
+        response.sendRedirect(UUID.fromString(id).toString())
     }
 }
 

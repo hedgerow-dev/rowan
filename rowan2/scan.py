@@ -18,6 +18,7 @@ from rowan2 import (
     models,
     opengrep,
     resolve_go,
+    resolve_jvm,
     resolve_ts,
     secret_log,
     stores,
@@ -353,6 +354,8 @@ def _scan_dir(
     py_edges = None
     go_edges: list = []
     go_tables: dict[str, dict] = {}
+    jvm_edges: list = []
+    jvm_tables: dict[str, dict] = {}
     if use_crossfile:
         if any(by_lang[lang] for lang in TS_LANGUAGES):
             try:
@@ -384,21 +387,37 @@ def _scan_dir(
         go_edges, go_tables = resolve_go.resolve_calls(target, cache=cache)
         if go_edges:
             versions.append(f"tree-sitter-go {resolve_go.version()}")
-        # Java and Kotlin have no call resolver: the in-file scan is all they get.
-        for lang in ("java", "kotlin"):
-            gaps[lang] = crossfile.count_calls(target, opengrep.sources(target, {lang}))
+        jvm_files = opengrep.sources(target, {"java", "kotlin"})
+        if jvm_files:
+            try:
+                jvm_edges, jvm_tables = resolve_jvm.resolve_calls(target, cache=cache)
+            except resolve_jvm.ResolverError:
+                for lang in ("java", "kotlin"):
+                    gaps[lang] = crossfile.count_calls(target, opengrep.sources(target, {lang}))
+            else:
+                versions.append(resolve_jvm.version())
 
     # Calls into repo code are followed by the cross-file layer, in-file scan included.
     # Each language's rules get that language's opaque calls as sanitizers.
+    java_exts = opengrep.EXTENSIONS["java"]
+    kt_exts = opengrep.EXTENSIONS["kotlin"]
+    java_edges = [e for e in jvm_edges if e.file.endswith(java_exts)]
+    kt_edges = [e for e in jvm_edges if e.file.endswith(kt_exts)]
     py_opaque = crossfile.opaque_calls(target, py_edges, ruleset) if py_edges is not None else set()
     ts_opaque = set()
     if ts_edges is not None:
         ts_opaque = crossfile.opaque_calls(target, ts_edges, ruleset, "typescript")
     go_opaque = crossfile.opaque_calls(target, go_edges, ruleset, "go") if go_edges else set()
+    java_opaque = (
+        crossfile.opaque_calls(target, java_edges, ruleset, "java") if java_edges else set()
+    )
+    kt_opaque = crossfile.opaque_calls(target, kt_edges, ruleset, "kotlin") if kt_edges else set()
     sanitizers = {
         "python": crossfile.opaque_sanitizers(py_opaque) if use_crossfile else [],
         "typescript": crossfile.opaque_sanitizers(ts_opaque, "typescript") if use_crossfile else [],
         "go": crossfile.opaque_sanitizers(go_opaque, "go") if use_crossfile else [],
+        "java": crossfile.opaque_sanitizers(java_opaque, "java") if use_crossfile else [],
+        "kotlin": crossfile.opaque_sanitizers(kt_opaque, "kotlin") if use_crossfile else [],
     }
     py_source_files: dict[SourceKind, set[str]] | None = None
     if search is not None and ("source search",) not in search.bounded:
@@ -468,6 +487,31 @@ def _scan_dir(
             target, ruleset, go_edges, result.findings, go_opaque, _remaining(), "go", go_tables
         )
         new += found
+    if jvm_edges:
+        found, jvm_stats = crossfile.analyze(
+            target,
+            ruleset,
+            jvm_edges,
+            result.findings,
+            java_opaque | kt_opaque,
+            _remaining(),
+            "jvm",
+            jvm_tables,
+            opaque_by_lang={"java": java_opaque, "kotlin": kt_opaque},
+        )
+        new += found
+        tied = {
+            lang: sum(file.endswith(opengrep.EXTENSIONS[lang]) for file in jvm_stats.bounded)
+            for lang in ("java", "kotlin")
+        }
+        whole = jvm_stats.bounds_hit - sum(tied.values())
+        for lang in ("java", "kotlin"):
+            exts = opengrep.EXTENSIONS[lang]
+            has_lang = any(f.endswith(exts) for f in jvm_tables)
+            stats[lang] = crossfile.Stats(
+                sum(file.endswith(exts) for file, _, _ in jvm_stats.unresolved),
+                tied[lang] + (whole if has_lang else 0),
+            )
 
     # A go.mod with a replace directive left out is noted as not read whole.
     go_skipped = resolve_go.skipped_modules(target)
@@ -490,8 +534,8 @@ def _scan_dir(
     model_findings, model_coverage = models.scan_models(target, deadline=scan_deadline)
     if model_coverage.files_parsed or model_coverage.files_failed:
         coverage["models"] = model_coverage
-    # A check made by a TypeScript, JavaScript or Go helper is found through the edges.
-    helper_edges = [*(ts_edges or []), *go_edges]
+    # A check made by a TypeScript, JavaScript, Go, Java or Kotlin helper is found through the edges.
+    helper_edges = [*(ts_edges or []), *go_edges, *(jvm_edges or [])]
     # A TypeScript client's call to a route shows as the route's own finding.
     findings = crossfile.fold_routes(ruleset, [*result.findings, *new])
     guarded_records: list[tuple[Finding, str, str, int]] = []

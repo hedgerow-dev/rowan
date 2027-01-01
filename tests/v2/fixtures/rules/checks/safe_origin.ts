@@ -35,7 +35,12 @@ export function formatChecks(origin: string, corsConfig: { origin: string | stri
     origin.includes("http://") ||
     origin.startsWith("/") ||
     origin.startsWith("ws://") ||
+    origin.startsWith("https:") ||
     localOrigin.startsWith("http://localhost") ||
     pageOrigin.startsWith("http://localhost")
   );
+}
+
+export function allowlistAndLiterals(optsOrigin: string[], origin: string, field: string): boolean {
+  return optsOrigin.includes(origin) || !["rpId", "rpName", "origin"].includes(field);
 }

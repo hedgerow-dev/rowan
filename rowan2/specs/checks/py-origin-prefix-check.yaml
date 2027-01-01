@@ -35,7 +35,7 @@ opengrep:
         regex: (?i)(.*?(origin|referr?er)$|.*["'](origin|referr?er)["'])
     - metavariable-regex:
         metavariable: $ARG
-        regex: ^(?!(?:b?["'](?:(?:https?|wss?)(?::\/\/)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|(?:\\[nr])+)["']|\(\s*b?["'](?:https?|wss?)(?::\/\/)?["']\s*,\s*b?["'](?:https?|wss?)(?::\/\/)?["']\s*,?\s*\))$)
+        regex: ^(?!(?:b?["'](?:(?:https?|wss?)(?::\/\/|:)?|:\/\/|\/\/|\/|:|\.|,|\*|\s|[#?@;]|\\{1,2}|\\x00|(?:\\[nr])+)["']|\(\s*b?["'](?:https?|wss?)(?::\/\/|:)?["']\s*,\s*b?["'](?:https?|wss?)(?::\/\/|:)?["']\s*,?\s*\))$)
   paths:
     exclude:
       - "test*.py"

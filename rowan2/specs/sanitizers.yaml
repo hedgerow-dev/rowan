@@ -69,24 +69,35 @@ sanitizers:
     language: python
     clears: [path]
     reason: >
-      The .name of a pathlib path built from input, as in
-      ROOT / Path(name).name, is its last component, the pathlib form of
-      os.path.basename. Its .suffix, as in a stored upload named by content
-      hash plus the uploaded file's extension, is part of that last component,
-      so it holds no separator either. Only a Path constructed in the
-      expression counts, because `.name` on any other object is just an
-      attribute. The os.path form of .suffix is the extension half of
-      os.path.splitext, by index or tuple unpacking, as in a random file name
-      plus the upload's extension. The root half keeps any directory part and
-      stays tainted.
+      The .name and .stem of a pathlib path built from input, as in
+      ROOT / Path(name).name, are its last component (or that component without
+      its suffix), the pathlib form of os.path.basename. Its .suffix is part
+      of that last component, so it holds no separator either. Only a Path
+      constructed in the expression counts, because `.name` on any other
+      object is just an attribute. The os.path form of .suffix is the
+      extension half of os.path.splitext, by index or tuple unpacking, as in
+      a random file name plus the upload's extension. The root half keeps any
+      directory part and stays tainted.
     opengrep:
       pattern-either:
         - pattern: pathlib.Path(...).name
         - pattern: pathlib.PurePath(...).name
         - pattern: pathlib.PurePosixPath(...).name
+        - pattern: pathlib.PureWindowsPath(...).name
+        - pattern: pathlib.PosixPath(...).name
+        - pattern: pathlib.WindowsPath(...).name
+        - pattern: pathlib.Path(...).stem
+        - pattern: pathlib.PurePath(...).stem
+        - pattern: pathlib.PurePosixPath(...).stem
+        - pattern: pathlib.PureWindowsPath(...).stem
+        - pattern: pathlib.PosixPath(...).stem
+        - pattern: pathlib.WindowsPath(...).stem
         - pattern: pathlib.Path(...).suffix
         - pattern: pathlib.PurePath(...).suffix
         - pattern: pathlib.PurePosixPath(...).suffix
+        - pattern: pathlib.PureWindowsPath(...).suffix
+        - pattern: pathlib.PosixPath(...).suffix
+        - pattern: pathlib.WindowsPath(...).suffix
         - pattern: os.path.splitext(...)[1]
         - pattern: os.path.splitext(...)[-1]
         - patterns:
@@ -94,6 +105,165 @@ sanitizers:
                 $ROOT, $EXT = os.path.splitext(...)
                 ...
             - pattern: $EXT
+
+  - id: py-pathlib-var-name
+    language: python
+    clears: [path]
+    reason: >
+      Reading .name, .stem, or .suffix from a local variable constructed via
+      pathlib.Path(...) (including 1- or 2-step .resolve()/.expanduser()/
+      .absolute() chains, without later reassignment) returns only the final
+      path component or its stem/extension, stripping directory separators.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                $P = pathlib.Path(...)
+                ...
+            - pattern-inside: |
+                $P = pathlib.PurePath(...)
+                ...
+            - pattern-inside: |
+                $P = pathlib.PurePosixPath(...)
+                ...
+            - pattern-inside: |
+                $P = pathlib.PureWindowsPath(...)
+                ...
+            - pattern-inside: |
+                $P = pathlib.PosixPath(...)
+                ...
+            - pattern-inside: |
+                $P = pathlib.WindowsPath(...)
+                ...
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.Path(...).$M(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.PosixPath(...).$M(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.WindowsPath(...).$M(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.Path(...).$M1(...).$M2(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.PosixPath(...).$M1(...).$M2(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern-inside: |
+                    $P = pathlib.WindowsPath(...).$M1(...).$M2(...)
+                    ...
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+        - pattern-not-inside: |
+            $P = pathlib.$CTOR(...)
+            ...
+            $P = $OTHER
+            ...
+            $P.$ATTR
+        - pattern-not-inside: |
+            $P = pathlib.$CTOR(...).$MA(...)
+            ...
+            $P = $OTHER
+            ...
+            $P.$ATTR
+        - pattern-not-inside: |
+            $P = pathlib.$CTOR(...).$MA(...).$MB(...)
+            ...
+            $P = $OTHER
+            ...
+            $P.$ATTR
+        - pattern: $P.$ATTR
+        - metavariable-regex:
+            metavariable: $ATTR
+            regex: ^(name|stem|suffix)$
+
+  - id: py-pathlib-chained-name
+    language: python
+    clears: [path]
+    reason: >
+      Reading .name, .stem, or .suffix from an inline pathlib Path(...) chained
+      with 1 or 2 calls to .resolve(), .expanduser(), or .absolute() returns
+      only the final path component or its stem/extension. `exact` keeps any
+      sink nested inside the Path(...) argument flagged.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: pathlib.Path(...).$M(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern: pathlib.PosixPath(...).$M(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern: pathlib.WindowsPath(...).$M(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern: pathlib.Path(...).$M1(...).$M2(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern: pathlib.PosixPath(...).$M1(...).$M2(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+            - patterns:
+                - pattern: pathlib.WindowsPath(...).$M1(...).$M2(...).$ATTR
+                - metavariable-regex:
+                    metavariable: $M1
+                    regex: ^(resolve|expanduser|absolute)$
+                - metavariable-regex:
+                    metavariable: $M2
+                    regex: ^(resolve|expanduser|absolute)$
+        - metavariable-regex:
+            metavariable: $ATTR
+            regex: ^(name|stem|suffix)$
 
   - id: py-hash-hexdigest
     language: python
@@ -107,6 +277,65 @@ sanitizers:
       receiver counts.
     opengrep:
       pattern: $H.hexdigest()
+
+  - id: py-crc-checksum
+    language: python
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher, arg-injection]
+    reason: >
+      zlib.crc32, zlib.adler32, and binascii.crc32 return an unsigned integer
+      checksum, which cannot carry path separators, quotes, or shell syntax.
+    opengrep:
+      pattern-either:
+        - pattern: zlib.crc32(...)
+        - pattern: zlib.adler32(...)
+        - pattern: binascii.crc32(...)
+
+  - id: py-uuid-parse
+    language: python
+    clears:
+      [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher, arg-injection, mass-assignment]
+    reason: >
+      uuid.UUID(...) validates the input as a canonical UUID (hex digits and
+      hyphens only, raising ValueError otherwise), so it cannot carry path
+      separators, quotes, leading dashes, or shell metacharacters.
+    opengrep:
+      pattern-either:
+        - pattern: uuid.UUID(...)
+        - patterns:
+            - pattern-inside: |
+                from uuid import UUID
+                ...
+            - pattern: UUID(...)
+
+  - id: py-flask-typed-arg-get
+    language: python
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, cypher]
+    reason: >
+      Werkzeug/Flask MultiDict.get(..., type=int|float|bool|UUID) coerces the
+      value or returns the default, preventing injection and traversal classes.
+      Non-literal defaults are excluded because Werkzeug returns default
+      unconverted on missing keys or failed casts. Excluded from arg-injection
+      because negative numbers start with "-".
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: $REQ.args.get($KEY, type=$T)
+            - pattern: $REQ.form.get($KEY, type=$T)
+            - pattern: $REQ.values.get($KEY, type=$T)
+            - patterns:
+                - pattern-either:
+                    - pattern: $REQ.args.get($KEY, $DEF, type=$T)
+                    - pattern: $REQ.form.get($KEY, $DEF, type=$T)
+                    - pattern: $REQ.values.get($KEY, $DEF, type=$T)
+                    - pattern: $REQ.args.get($KEY, default=$DEF, type=$T)
+                    - pattern: $REQ.form.get($KEY, default=$DEF, type=$T)
+                    - pattern: $REQ.values.get($KEY, default=$DEF, type=$T)
+                - metavariable-regex:
+                    metavariable: $DEF
+                    regex: ^(?:None|True|False|-?\d+(?:\.\d+)?|["'][^"']*["'])$
+        - metavariable-regex:
+            metavariable: $T
+            regex: ^(?:int|float|bool|uuid\.UUID|UUID)$
 
   - id: py-url-fixed-host-concat
     language: python
@@ -134,10 +363,10 @@ sanitizers:
 
   - id: py-cypher-numeric-cast
     language: python
-    clears: [cypher]
+    clears: [cypher, xss, template]
     reason: >
       int(), float() and bool() return a numeric or boolean scalar, which
-      carries no Cypher syntax or quotes when interpolated into a query.
+      carries no Cypher syntax, HTML markup, template syntax or quotes.
     opengrep:
       pattern-either:
         - pattern: int(...)
@@ -346,7 +575,8 @@ sanitizers:
       Path.relative_to raises and is_relative_to returns False when a
       resolved path leaves its base, and a base in p.parents is the same
       containment test. Code that checks one of these before opening the
-      path has confined it to the base directory.
+      path has confined it to the base directory. Chained .resolve() forms
+      are excluded here so they do not subsume the companion sanitizer below.
     opengrep:
       by-side-effect: true
       patterns:
@@ -355,6 +585,26 @@ sanitizers:
             - pattern: $P.is_relative_to(...)
             - pattern: $B in $P.parents
             - pattern: $B not in $P.parents
+        - pattern-not: $X.resolve(...).relative_to(...)
+        - pattern-not: $X.resolve(...).is_relative_to(...)
+        - pattern-not: $B in $X.resolve(...).parents
+        - pattern-not: $B not in $X.resolve(...).parents
+        - focus-metavariable: $P
+
+  - id: py-pathlib-resolve-containment-check
+    language: python
+    clears: [path]
+    reason: >
+      Companion to py-pathlib-containment-check for chained .resolve() calls
+      so Opengrep focuses by-side-effect on $P instead of $P.resolve().
+    opengrep:
+      by-side-effect: true
+      patterns:
+        - pattern-either:
+            - pattern: $P.resolve(...).relative_to(...)
+            - pattern: $P.resolve(...).is_relative_to(...)
+            - pattern: $B in $P.resolve(...).parents
+            - pattern: $B not in $P.resolve(...).parents
         - focus-metavariable: $P
 
   # TypeScript and JavaScript (`language: typescript` runs on .js files too).
@@ -401,18 +651,44 @@ sanitizers:
 
   - id: ts-number-cast
     language: typescript
-    clears: [sql, command]
+    clears: [sql, command, xss, template]
     reason: >
       Number(), parseInt() and parseFloat() return a number (or NaN), and a
-      number interpolated into SQL text or a shell string carries no quotes
-      or metacharacters. Pagination and id parameters are cast this way
-      before being pasted into a query. Call form only: the argument stays
-      tainted.
+      number interpolated into SQL text, a shell string, HTML or a template
+      carries no quotes or metacharacters. Pagination and id parameters are
+      cast this way before being pasted into a query or markup. Call form
+      only: the argument stays tainted.
     opengrep:
       pattern-either:
         - pattern: Number(...)
         - pattern: parseInt(...)
         - pattern: parseFloat(...)
+
+  - id: ts-zod-safe-primitives
+    language: typescript
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql]
+    reason: >
+      Zod number/boolean parse() returns a validated number or boolean, which
+      cannot carry path separators, quotes, or shell syntax. Excluded from
+      arg-injection because negative numbers start with "-".
+    opengrep:
+      pattern-either:
+        - pattern: z.number(...).parse(...)
+        - pattern: z.coerce.number(...).parse(...)
+        - pattern: z.boolean(...).parse(...)
+        - pattern: z.coerce.boolean(...).parse(...)
+
+  - id: ts-zod-safe-id-enum
+    language: typescript
+    clears: [path, sql, command, code, ssrf, redirect, xss, template, nosql, arg-injection]
+    reason: >
+      Zod uuid() and enum([...]) parse() accept only a canonical UUID or a
+      fixed allowlist literal, clearing injection and traversal classes.
+    opengrep:
+      pattern-either:
+        - pattern: z.string().uuid(...).parse(...)
+        - pattern: z.uuid(...).parse(...)
+        - pattern: z.enum([...]).parse(...)
 
   - id: ts-arg-non-dash-prefix
     language: typescript
@@ -567,19 +843,107 @@ sanitizers:
         - pattern: filepath.Base(...)
         - pattern: path.Base(...)
 
+  - id: go-filepath-ext
+    language: go
+    clears: [path]
+    reason: >
+      filepath.Ext returns only the file extension suffix starting at the last
+      dot in the final path element (or ""), using the OS separator so it
+      never returns directory separators or "..". path.Ext is excluded because
+      it does not treat backslash as a separator on Windows.
+    opengrep:
+      pattern: filepath.Ext(...)
+
+  - id: go-redirect-fixed-prefix
+    language: go
+    clears: [redirect]
+    reason: >
+      A redirect target built by appending input to a constant that starts
+      with a local path ("/users/", "/render.m3u8?auth=") or a scheme, host
+      and following /, ? or # stays on that path's host or that host. A bare
+      "/" prefix or fmt.Sprintf("/%s", x) is not cleared because "/" +
+      "/evil.test" is the protocol-relative //evil.test.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $P + $X
+                - metavariable-regex:
+                    metavariable: $P
+                    regex: '^(?:"[^"\n]*"|`[^`\n]*`|[A-Za-z_]\w*)$'
+            - pattern: fmt.Sprintf($P, ...)
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: '^"?(/[^/\\"%`\s]|https?://[^/?#"@%\\\s]+[/?#])'
+
   - id: go-strconv-number
     language: go
-    clears: [sql, command]
+    clears: [path, sql, command, ssrf, redirect, ldap]
     reason: >
-      strconv.Atoi, ParseInt, ParseUint and ParseFloat return a number, and
-      a number formatted into SQL text or a shell string carries no quotes
-      or metacharacters. Call form only: the argument stays tainted.
+      strconv.Atoi, ParseInt, ParseUint, ParseFloat and ParseBool return a
+      number or boolean scalar, which carries no path separators, quotes, or
+      metacharacters. `xss` and `template` are excluded because
+      strconv.NumError.Error() echoes raw input without HTML escaping. Call
+      form only with `exact: true`: the argument stays tainted.
     opengrep:
+      exact: true
       pattern-either:
         - pattern: strconv.Atoi(...)
         - pattern: strconv.ParseInt(...)
         - pattern: strconv.ParseUint(...)
         - pattern: strconv.ParseFloat(...)
+        - pattern: strconv.ParseBool(...)
+
+  - id: go-uuid-parse-single
+    language: go
+    clears: [command, jwt, ldap, path, redirect, sql, ssrf, template, xss]
+    reason: >
+      Single-return uuid.MustParse and uuid.FromStringOrNil validate input as
+      a canonical UUID (hex digits and hyphens only) without returning an
+      error string that echoes raw input.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: uuid.MustParse(...)
+        - pattern: uuid.FromStringOrNil(...)
+
+  - id: go-uuid-parse
+    language: go
+    clears: [path, sql, command, ssrf, redirect, ldap]
+    reason: >
+      uuid.Parse, ParseBytes, and FromString validate input as a canonical
+      UUID (hex digits and hyphens only). `xss`, `template`, and `jwt` are
+      excluded because some implementations echo raw input in the returned
+      error value.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: uuid.Parse(...)
+        - pattern: uuid.ParseBytes(...)
+        - pattern: uuid.FromString(...)
+
+  - id: go-hash-hex
+    language: go
+    clears: [command, jwt, ldap, path, redirect, sql, ssrf, template, xss]
+    reason: >
+      encoding/hex EncodeToString and single-argument fmt.Sprintf("%x", x)
+      emit only hex digits, so the result cannot carry path separators,
+      quotes, or metacharacters. Extra arguments to fmt.Sprintf are not
+      matched because Go prints them verbatim in %!(EXTRA ...).
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: hex.EncodeToString(...)
+        - patterns:
+            - pattern: fmt.Sprintf($F, $X)
+            - metavariable-regex:
+                metavariable: $F
+                regex: '^"%0?\d*[xX]"$'
 
   - id: go-url-fixed-host
     language: go
@@ -784,8 +1148,15 @@ sanitizers:
         - pattern: flask.url_for(...) + ...
         - pattern: str(flask.url_for(...)) + ...
         - pattern: django.urls.reverse(...) + ...
+        - pattern: str(django.urls.reverse(...)) + ...
+        - pattern: django.urls.reverse_lazy(...) + ...
+        - pattern: str(django.urls.reverse_lazy(...)) + ...
         - pattern: $REQ.url_for(...) + ...
         - pattern: str($REQ.url_for(...)) + ...
+        - pattern-regex: '\bf"\{(?:(?:flask|django\.urls)\.)?(?:url_for|reverse|reverse_lazy)\((?:\s*(?:''[^''\n()]*''|[\w.]+)\s*)(?:,\s*(?:''[^''\n()]*''|[\w.]+)\s*)*\)\}[?#][^"\n]*"'
+        - pattern-regex: "\bf'\\{(?:(?:flask|django\\.urls)\\.)?(?:url_for|reverse|reverse_lazy)\\((?:\\s*(?:\"[^\"\\n()]*\"|[\\w.]+)\\s*)(?:,\\s*(?:\"[^\"\\n()]*\"|[\\w.]+)\\s*)*\\)\\}[?#][^'\\n]*'"
+        - pattern-regex: '\bf"\{[A-Za-z_]\w*\.url_for\((?:\s*(?:''[^''\n()]*''|[\w.]+)\s*)(?:,\s*(?:''[^''\n()]*''|[\w.]+)\s*)*\)\}[?#][^"\n]*"'
+        - pattern-regex: "\bf'\\{[A-Za-z_]\\w*\\.url_for\\((?:\\s*(?:\"[^\"\\n()]*\"|[\\w.]+)\\s*)(?:,\\s*(?:\"[^\"\\n()]*\"|[\\w.]+)\\s*)*\\)\\}[?#][^'\\n]*'"
 
   - id: py-redirect-fixed-prefix
     language: python
@@ -799,10 +1170,15 @@ sanitizers:
       same way, so a bare "/" prefix is not cleared. The f-string form must
       start with such a literal.
     opengrep:
+      exact: true
       pattern-either:
         - patterns:
             - pattern-either:
-                - pattern: $P + $X
+                - patterns:
+                    - pattern: $P + $X
+                    - metavariable-regex:
+                        metavariable: $P
+                        regex: ^(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z_]\w*)$
                 - pattern: $P % $X
                 - pattern: $P.format(...)
             - metavariable-pattern:
@@ -862,8 +1238,10 @@ sanitizers:
     language: typescript
     clears: [nosql]
     reason: >
-      String(), Number(), parseInt(), parseFloat(), Boolean() and .toString()
-      return a primitive, and the MongoDB and Mongoose ObjectId constructors
+      String(), Number(), parseInt(), parseFloat(), Number.parseInt(),
+      Number.parseFloat(), Boolean(), new Date(), .toString(), .trim(),
+      .trimStart(), .trimEnd(), .toLowerCase() and .toUpperCase() return a
+      primitive or Date, and the MongoDB and Mongoose ObjectId constructors
       return an id or throw, so a client object such as {"$ne": ""} cannot
       reach the filter as an operator. Mongoose's sanitizeFilter and the
       mongo-sanitize package strip keys that start with $. A TypeScript
@@ -877,8 +1255,16 @@ sanitizers:
         - pattern: Number(...)
         - pattern: parseInt(...)
         - pattern: parseFloat(...)
+        - pattern: Number.parseInt(...)
+        - pattern: Number.parseFloat(...)
         - pattern: Boolean(...)
+        - pattern: new Date(...)
         - pattern: $X.toString()
+        - pattern: $X.trim()
+        - pattern: $X.trimStart()
+        - pattern: $X.trimEnd()
+        - pattern: $X.toLowerCase()
+        - pattern: $X.toUpperCase()
         - pattern: new ObjectId(...)
         - pattern: new mongodb.ObjectId(...)
         - pattern: mongoose.Types.ObjectId(...)
@@ -893,6 +1279,30 @@ sanitizers:
                     const $FN = require("mongo-sanitize");
                     ...
             - pattern: $FN(...)
+
+  - id: ts-nosql-typeof-string-ternary
+    language: typescript
+    clears: [nosql]
+    reason: >
+      A conditional expression that returns a value only when typeof confirms
+      it is a string (and otherwise undefined, null, or a string literal)
+      guarantees the result cannot be a MongoDB operator object such as
+      {"$ne": ""}.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: 'typeof $X === "string" ? $X : undefined'
+        - pattern: 'typeof $X === "string" ? $X : null'
+        - pattern: 'typeof $X === "string" ? $X : "..."'
+        - pattern: 'typeof $X == "string" ? $X : undefined'
+        - pattern: 'typeof $X == "string" ? $X : null'
+        - pattern: 'typeof $X == "string" ? $X : "..."'
+        - pattern: 'typeof $X !== "string" ? undefined : $X'
+        - pattern: 'typeof $X !== "string" ? null : $X'
+        - pattern: 'typeof $X !== "string" ? "..." : $X'
+        - pattern: 'typeof $X != "string" ? undefined : $X'
+        - pattern: 'typeof $X != "string" ? null : $X'
+        - pattern: 'typeof $X != "string" ? "..." : $X'
 
   - id: ts-nosql-route-params
     language: typescript
@@ -921,9 +1331,13 @@ sanitizers:
       same way. encodeURIComponent output cannot be absolute or
       protocol-relative, since it encodes / and :, so it is a relative path.
     opengrep:
+      exact: true
       pattern-either:
         - patterns:
             - pattern: $P + $X
+            - metavariable-regex:
+                metavariable: $P
+                regex: ^(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z_$][\w$]*)$
             - metavariable-pattern:
                 metavariable: $P
                 patterns:
@@ -940,19 +1354,28 @@ sanitizers:
 
   - id: java-number-parse
     language: java
-    clears: [sql, command]
+    clears: [path, sql, command, code, ssrf, redirect, template]
     reason: >
-      Integer.parseInt, Long.parseLong, their valueOf forms and
-      Double.parseDouble return a number, and a number formatted into SQL
-      text or a command line carries no quotes or metacharacters. Call form
-      only: the argument stays tainted.
+      Integer.parseInt, Long.parseLong, Short.parseShort, Float.parseFloat,
+      Double.parseDouble, Boolean.parseBoolean and their valueOf forms return
+      a numeric or boolean scalar, which carries no path separators, quotes,
+      or metacharacters. Call form only with `exact: true`: the argument stays
+      tainted.
     opengrep:
+      exact: true
       pattern-either:
         - pattern: Integer.parseInt(...)
         - pattern: Integer.valueOf(...)
         - pattern: Long.parseLong(...)
         - pattern: Long.valueOf(...)
+        - pattern: Short.parseShort(...)
+        - pattern: Short.valueOf(...)
+        - pattern: Float.parseFloat(...)
+        - pattern: Float.valueOf(...)
         - pattern: Double.parseDouble(...)
+        - pattern: Double.valueOf(...)
+        - pattern: Boolean.parseBoolean(...)
+        - pattern: Boolean.valueOf(...)
 
   - id: java-file-name-only
     language: java
@@ -998,31 +1421,165 @@ sanitizers:
                   metavariable: $S
                   regex: ^"?(/[^/\\"%]|https?://[^/?#"@%]+[/?#])
 
+  - id: java-uuid-parse
+    language: java
+    clears: [path, sql, command, code, ssrf, redirect, template]
+    reason: >
+      UUID.fromString validates input as a canonical UUID (hex digits and
+      hyphens only, throwing IllegalArgumentException otherwise), so its
+      result cannot carry path separators, quotes, or metacharacters.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: UUID.fromString(...)
+        - pattern: java.util.UUID.fromString(...)
+
+  - id: java-hash-hex
+    language: java
+    clears: [path, sql, command, code, ssrf, redirect, template]
+    reason: >
+      Commons Codec DigestUtils.*Hex and java.util.HexFormat.of().formatHex
+      emit only hex digits, so their result cannot carry path separators,
+      quotes, or metacharacters.
+    opengrep:
+      exact: true
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: DigestUtils.$FN(...)
+                - pattern: org.apache.commons.codec.digest.DigestUtils.$FN(...)
+            - metavariable-regex:
+                metavariable: $FN
+                regex: ^(?:md5|sha1|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512)Hex$
+        - pattern: HexFormat.of().formatHex(...)
+        - pattern: java.util.HexFormat.of().formatHex(...)
+
+  - id: java-url-input-after-base
+    language: java
+    clears: [ssrf]
+    reason: >
+      Input appended after a variable base URL and a single "/", "?" or "#",
+      as in base + "/v1/" + id or String.format("%s/v1/%s", base, id), lands
+      after the base's authority. Only $X is cleared, never $B or "//".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $B + $SEP + $X
+                - metavariable-regex:
+                    metavariable: $SEP
+                    regex: '^"(/[^/"\\\s]|/"|[?#])'
+                - metavariable-regex:
+                    metavariable: $B
+                    regex: '^(?![\s\S]*[/:]"\s*$)'
+            - patterns:
+                - pattern-either:
+                    - pattern: String.format($F, $B, ..., $X, ...)
+                    - pattern: $F.formatted($B, ..., $X, ...)
+                - metavariable-regex:
+                    metavariable: $F
+                    regex: '^"%s(/[^/"\\\s%]|/"|[?#])((?!%(?:\d+\$|<))[^"\\]|\\.)*"$'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(?:\s*|.*[\/:])$/"'
+        - focus-metavariable: $X
+
+  - id: java-redirect-fixed-prefix
+    language: java
+    clears: [redirect]
+    reason: >
+      A redirect target built by appending input to a constant that starts
+      with a local path ("/users/") or a scheme, host and following /, ? or #
+      stays on that origin. Bare "/" + x is excluded because "/" + "/evil"
+      is protocol-relative. Single-token $P prevents Opengrep + reordering.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $P + $X
+                - metavariable-regex:
+                    metavariable: $P
+                    regex: '^(?:"[^"\n]*"|[A-Za-z_]\w*)$'
+            - pattern: String.format($P, ...)
+            - pattern: $P.formatted(...)
+        - metavariable-pattern:
+            metavariable: $P
+            patterns:
+              - pattern: '"$S"'
+              - metavariable-regex:
+                  metavariable: $S
+                  regex: '^"?(/[^/\\"%\s]|https?://[^/?#"@%\\\s]+[/?#])'
+
+  - id: java-redirect-after-base
+    language: java
+    clears: [redirect]
+    reason: >
+      Input appended after a variable base URL and "?", "#", or "/" followed
+      by a non-slash literal char lands after the base's authority. Bare "/"
+      is excluded because base + "/" + "/evil" can become protocol-relative.
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: $B + $SEP + $X
+                - metavariable-regex:
+                    metavariable: $SEP
+                    regex: '^"(/[^/"\\\s]|[?#])'
+                - metavariable-regex:
+                    metavariable: $B
+                    regex: '^(?![\s\S]*[/:]"\s*$)'
+            - patterns:
+                - pattern-either:
+                    - pattern: String.format($F, $B, ..., $X, ...)
+                    - pattern: $F.formatted($B, ..., $X, ...)
+                - metavariable-regex:
+                    metavariable: $F
+                    regex: '^"%s(/[^/"\\\s%]|[?#])((?!%(?:\d+\$|<))[^"\\]|\\.)*"$'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(?:\s*|.*[\/:])$/"'
+        - focus-metavariable: $X
+
   # Kotlin. As for Java, a containment check before a file operation is a
   # guard that neither Opengrep nor the guard check sees, so such a flow is
   # still reported.
 
   - id: kt-number-parse
     language: kotlin
-    clears: [sql, command]
+    clears: [path, sql, command, code, ssrf, redirect, template]
     reason: >
-      Kotlin's String.toInt, toLong, toDouble and their OrNull forms, and
-      Java's Integer.parseInt, Long.parseLong and their valueOf forms,
-      return a number, and a number formatted into SQL text or a command
-      line carries no quotes or metacharacters. Call form only: the
-      receiver or argument stays tainted.
+      Kotlin's String.toInt, toLong, toDouble, toBoolean and their OrNull
+      forms, and Java's parse/valueOf scalar helpers, return a numeric or
+      boolean scalar carrying no path separators, quotes, or metacharacters.
+      Call form only with `exact: true`: the receiver or argument stays
+      tainted.
     opengrep:
+      exact: true
       pattern-either:
         - patterns:
             - pattern: $X.$TO()
             - metavariable-regex:
                 metavariable: $TO
-                regex: ^(?:toInt|toLong|toShort|toDouble|toFloat|toBigInteger|toBigDecimal)(?:OrNull)?$
+                regex: ^(?:toInt|toLong|toShort|toDouble|toFloat|toBigInteger|toBigDecimal|toBoolean|toBooleanStrict)(?:OrNull)?$
         - pattern: Integer.parseInt(...)
         - pattern: Integer.valueOf(...)
         - pattern: Long.parseLong(...)
         - pattern: Long.valueOf(...)
+        - pattern: Short.parseShort(...)
+        - pattern: Short.valueOf(...)
+        - pattern: Float.parseFloat(...)
+        - pattern: Float.valueOf(...)
         - pattern: Double.parseDouble(...)
+        - pattern: Double.valueOf(...)
+        - pattern: Boolean.parseBoolean(...)
+        - pattern: Boolean.valueOf(...)
 
   - id: kt-file-name-only
     language: kotlin
@@ -1070,6 +1627,116 @@ sanitizers:
                       metavariable: $S
                       regex: ^"?(/[^/\\"$%]|https?://[^/?#"@%$]+[/?#])
         - pattern-regex: '"(?:/[^/\\"$]|https?://[^/?#"@%$]+[/?#])[^"]*"'
+
+  - id: kt-uuid-parse
+    language: kotlin
+    clears: [path, sql, command, code, ssrf, redirect, template]
+    reason: >
+      UUID.fromString validates input as a canonical UUID (hex digits and
+      hyphens only, throwing IllegalArgumentException otherwise), so its
+      result cannot carry path separators, quotes, or metacharacters.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: UUID.fromString(...)
+        - pattern: java.util.UUID.fromString(...)
+
+  - id: kt-hash-hex
+    language: kotlin
+    clears: [path, sql, command, code, ssrf, redirect, template]
+    reason: >
+      Commons Codec DigestUtils.*Hex and java.util.HexFormat.of().formatHex
+      emit only hex digits, so their result cannot carry path separators,
+      quotes, or metacharacters.
+    opengrep:
+      exact: true
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: DigestUtils.$FN(...)
+                - pattern: org.apache.commons.codec.digest.DigestUtils.$FN(...)
+            - metavariable-regex:
+                metavariable: $FN
+                regex: ^(?:md5|sha1|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512)Hex$
+        - pattern: HexFormat.of().formatHex(...)
+        - pattern: java.util.HexFormat.of().formatHex(...)
+
+  - id: kt-url-concat-after-base
+    language: kotlin
+    clears: [ssrf]
+    reason: >
+      base + "/v1/" + id: input appended after a variable base URL and a
+      single "/", "?" or "#" lands after the base's authority. Only $X is
+      cleared, never $B or "//".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $B + $SEP + $X
+        - metavariable-regex:
+            metavariable: $SEP
+            regex: '^"(/[^/"\\\s]|/"|[?#])'
+        - metavariable-regex:
+            metavariable: $B
+            regex: '^(?![\s\S]*[/:]"\s*$)'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(?:\s*|.*[\/:])$/"'
+        - focus-metavariable: $X
+
+  - id: kt-redirect-fixed-prefix
+    language: kotlin
+    clears: [redirect]
+    reason: >
+      A redirect target built from a constant or template starting with a
+      local path ("/users/") or a scheme, host and following /, ? or # stays
+      on that origin. Bare "/" + x and "/$x" are excluded. Single-token $P
+      prevents Opengrep + reordering.
+    opengrep:
+      exact: true
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - patterns:
+                    - pattern: $P + $X
+                    - metavariable-regex:
+                        metavariable: $P
+                        regex: '^(?:"[^"\n]*"|[A-Za-z_]\w*)$'
+                - pattern: String.format($P, ...)
+                - pattern: $P.format(...)
+            - metavariable-pattern:
+                metavariable: $P
+                patterns:
+                  - pattern: '"$S"'
+                  - metavariable-regex:
+                      metavariable: $S
+                      regex: '^"?(/[^/\\"$%\s]|https?://[^/?#"@%$\s]+[/?#])'
+        - pattern-regex: '"(?:/[^/\\"$%\s]|https?://[^/?#"@%$\s]+[/?#])[^"\n]*"'
+
+  - id: kt-redirect-concat-after-base
+    language: kotlin
+    clears: [redirect]
+    reason: >
+      base + "?next=" + x and base + "/cb?id=" + x: input after a variable
+      base URL and a safe separator lands after the base's authority. Only
+      $X is cleared, never $B or bare "/".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $B + $SEP + $X
+        - metavariable-regex:
+            metavariable: $SEP
+            regex: '^"(/[^/"\\\s]|[?#])'
+        - metavariable-regex:
+            metavariable: $B
+            regex: '^(?![\s\S]*[/:]"\s*$)'
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(?:\s*|.*[\/:])$/"'
+        - focus-metavariable: $X
 
   # Cross-site scripting (py-xss, ts-xss). URL encoders are not here:
   # encodeURIComponent leaves ' alone, so it does not make a value safe in
@@ -1231,6 +1898,15 @@ sanitizers:
                       patterns:
                         - pattern: '"=~/^(.*[\/:])?$/"'
         - pattern-regex: '\bf["'']https?://[^/?#"''{@\s:]+:\{[^}"''\n]+\}\K(/[^/"''\n]|[?#])[^"''\n]*(?=["''])'
+        - patterns:
+            - pattern-regex: '\bf["''](?:\{[A-Za-z_][\w.]*\})+\K[?#][^"''\n]*(?=["''])'
+            - pattern-not-inside:
+                patterns:
+                  - pattern: f"{$B}..."
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
 
   - id: py-url-format-after-base
     language: python
@@ -1329,6 +2005,144 @@ sanitizers:
                       patterns:
                         - pattern: '"=~/^(.*[\/:])?$/"'
         - pattern-regex: '`https?://[^/?#`"''@$\s:]+:\$\{[^}`\n]+\}\K(/[^/`\n]|[?#])[^`\n]*(?=`)'
+        - patterns:
+            - pattern-regex: '`(?:\$\{[A-Za-z_$][\w.$]*\})+\K[?#][^`\n]*(?=`)'
+            - pattern-not-inside:
+                patterns:
+                  - pattern: '`${$B}...`'
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
+
+  # Redirect input after a variable base URL and a safe separator ("?", "#", or
+  # "/" followed by a literal non-slash, non-backslash, non-whitespace, non-
+  # interpolation char). Bare "/" + x is never cleared because base + "/" +
+  # "/evil.test" can become protocol-relative "//evil.test".
+  - id: ts-redirect-after-base
+    language: typescript
+    clears: [redirect]
+    reason: >
+      `${base}/login?token=${x}`, `${base}?q=${x}`, `${base}#${x}`: the text
+      after a leading `${base}` and "?", "#", or "/" followed by a non-slash
+      literal char lands after the base's authority, so the base's host
+      stands. Bare `${base}/${x}` and `${base}` itself are not cleared.
+    opengrep:
+      patterns:
+        - pattern-regex: '`\$\{[A-Za-z_$][\w.$]*\}\K(/[^/`\\\s$\n]|[?#])[^`\n]*(?=`)'
+        - pattern-not-inside:
+            patterns:
+              - pattern: '`${$B}...`'
+              - metavariable-pattern:
+                  metavariable: $B
+                  patterns:
+                    - pattern: '"=~/^(.*[\/:])?$/"'
+
+  - id: ts-redirect-concat-after-base
+    language: typescript
+    clears: [redirect]
+    reason: >
+      base + "/login?next=" + x: input after a variable base URL and a string
+      starting with "?", "#", or "/" followed by a non-slash literal char lands
+      after the base's authority. Only $X is cleared, never $B or bare "/".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $B + $SEP + $X
+        - metavariable-regex:
+            metavariable: $SEP
+            regex: ^["'](/[^/"'\\\s]|[?#])
+        - metavariable-regex:
+            metavariable: $B
+            regex: ^(?![\s\S]*[/:]["']\s*$)
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
+        - focus-metavariable: $X
+
+  - id: py-redirect-after-base
+    language: python
+    clears: [redirect]
+    reason: >
+      f"{base}/login?next={x}", f"{base}?q={x}", f"{base}#{x}": the text after
+      a leading `{base}` and "?", "#", or "/" followed by a non-slash literal
+      char lands after the base's authority. Bare f"{base}/{x}" and `{base}`
+      itself are not cleared.
+    opengrep:
+      pattern-either:
+        - patterns:
+            - pattern-regex: '\bf"\{[A-Za-z_][\w.]*\}\K(/[^/"\\\s{\n]|[?#])[^"\n]*(?=")'
+            - pattern-not-inside:
+                patterns:
+                  - pattern: f"{$B}..."
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
+        - patterns:
+            - pattern-regex: "\bf'\\{[A-Za-z_][\\w.]*\\}\\K(/[^/'\\\\\\s{\\n]|[?#])[^'\\n]*(?=')"
+            - pattern-not-inside:
+                patterns:
+                  - pattern: f"{$B}..."
+                  - metavariable-pattern:
+                      metavariable: $B
+                      patterns:
+                        - pattern: '"=~/^(.*[\/:])?$/"'
+
+  - id: py-redirect-concat-after-base
+    language: python
+    clears: [redirect]
+    reason: >
+      base + "?next=" + x and base + "/login?next=" + x: input after a
+      variable base URL and a safe separator lands after the base's authority.
+      Only $X is cleared, never $B or bare "/".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern: $B + $SEP + $X
+        - metavariable-regex:
+            metavariable: $SEP
+            regex: ^["'](/[^/"'\\\s]|[?#])
+        - metavariable-regex:
+            metavariable: $B
+            regex: ^(?![\s\S]*[/:]["']\s*$)
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
+        - focus-metavariable: $X
+
+  - id: go-redirect-after-base
+    language: go
+    clears: [redirect]
+    reason: >
+      fmt.Sprintf("%s/login?next=%s", base, x) and base + "/cb?id=" + x: input
+      after a variable base URL and "?", "#", or "/" followed by a non-slash
+      literal char lands after the base's authority. Only $X is cleared, never
+      $B or bare "/".
+    opengrep:
+      exact: true
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern: fmt.Sprintf($F, $B, ..., $X, ...)
+                - metavariable-regex:
+                    metavariable: $F
+                    regex: '^"%[sv](/[^/"\\\s%]|[?#])((?!%\[)[^"\\]|\\.)*"$'
+            - patterns:
+                - pattern: $B + $SEP + $X
+                - metavariable-regex:
+                    metavariable: $SEP
+                    regex: ^"(/[^/"\\\s]|[?#])
+        - metavariable-pattern:
+            metavariable: $B
+            patterns:
+              - pattern: $B
+              - pattern-not: '"=~/^(.*[\/:])?$/"'
+        - focus-metavariable: $X
 
   - id: py-secret-masked
     language: python
@@ -1520,3 +2334,116 @@ sanitizers:
         - pattern: ldap.filter.escape_filter_chars(...)
         - pattern: ldap3.utils.conv.escape_filter_chars(...)
         - pattern: escape_filter_chars(...)
+
+  - id: py-orm-lookup-not-http
+    language: python
+    clears: [path, ssrf, command, code, xss, redirect, template, deserialize]
+    reason: >
+      An ORM lookup such as Model.query.filter_by(url=url).first(),
+      Model.objects.get(name=name), or Tortoise/Peewee
+      Model.filter(...).first() returns a stored database row, not the raw
+      request value used as the lookup key. Opengrep propagates taint from
+      call arguments into return values, so without this the lookup key
+      falsely taints attributes read from the returned record (such as
+      material.relative_path). Model names require PascalCase so
+      request.query.get(...) stays tainted, terminal methods are allowlisted,
+      `sql` and `nosql` are excluded, and `exact` keeps arguments checked.
+    opengrep:
+      exact: true
+      pattern-either:
+        - patterns:
+            - pattern-either:
+                - pattern: $MODEL.query.$METHOD(...)
+                - pattern: $MODEL.objects.$METHOD(...)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(filter|filter_by|get|exclude)$
+        - patterns:
+            - pattern-either:
+                - pattern: $MODEL.query.$METHOD(...).$TAIL(...)
+                - pattern: $MODEL.objects.$METHOD(...).$TAIL(...)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(filter|filter_by|get|exclude)$
+            - metavariable-regex:
+                metavariable: $TAIL
+                regex: ^(first|all|one|one_or_none|scalar|scalar_one|scalar_one_or_none|values|values_list|count|exists)$
+        - patterns:
+            - pattern: $S.query($M).$METHOD(...)
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(filter|filter_by|get|exclude)$
+        - patterns:
+            - pattern: $S.query($M).$METHOD(...).$TAIL(...)
+            - metavariable-regex:
+                metavariable: $M
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(filter|filter_by|get|exclude)$
+            - metavariable-regex:
+                metavariable: $TAIL
+                regex: ^(first|all|one|one_or_none|scalar|scalar_one|scalar_one_or_none|values|values_list|count|exists)$
+        - patterns:
+            - pattern: $MODEL.filter(...).$TAIL(...)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $TAIL
+                regex: ^(first|all|one|one_or_none|values|values_list|count|exists)$
+
+  - id: go-http-request-context
+    language: go
+    clears: [command, jwt, ldap, path, redirect, sql, ssrf, template, xss]
+    reason: >
+      http.Request.Context() returns the request's context.Context (deadlines,
+      cancellation, and server-side values), not attacker-controlled request
+      input. Opengrep taints method calls on a tainted *http.Request receiver,
+      so c.Request.Context() or r.Context() otherwise inherits request-body
+      taint.
+    opengrep:
+      exact: true
+      pattern-either:
+        - pattern: '($R : *http.Request).Context()'
+        - pattern: $C.Request.Context()
+        - patterns:
+            - pattern: $REQ.Context()
+            - metavariable-regex:
+                metavariable: $REQ
+                regex: (?i)^(.*\.)?(r|req|request)$
+
+  - id: ts-orm-lookup-not-http
+    language: typescript
+    clears: [path, ssrf, command, code, xss, redirect, template, deserialize]
+    reason: >
+      An ORM lookup such as Model.findOne(...), Model.findById(...), or
+      prisma.account.findUnique(...) returns a stored database row, not the
+      raw request value used as the lookup key. `exact: true` keeps filter
+      arguments checked, and both `sql` and `nosql` are excluded because
+      Model.findOne(...) is itself a NoSQL sink.
+    opengrep:
+      exact: true
+      pattern-either:
+        - patterns:
+            - pattern: $MODEL.$METHOD(...)
+            - metavariable-regex:
+                metavariable: $MODEL
+                regex: ^[A-Z][A-Za-z0-9_]*$
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(findOne|findById|findUnique|findFirst|findUniqueOrThrow|findFirstOrThrow|findByPk)$
+        - patterns:
+            - pattern: $CLIENT.$TABLE.$METHOD(...)
+            - metavariable-regex:
+                metavariable: $METHOD
+                regex: ^(findUnique|findFirst|findUniqueOrThrow|findFirstOrThrow)$

@@ -49,7 +49,12 @@ sinks:
                 - pattern: $PATH.$METHOD(...)
                 - metavariable-regex:
                     metavariable: $METHOD
-                    regex: ^(read_text|read_bytes|write_text|write_bytes|touch|unlink|rmdir)$
+                    regex: ^(read_text|read_bytes|write_text|write_bytes|touch|rmdir)$
+            - patterns:
+                - pattern: $PATH.unlink(...)
+                - metavariable-regex:
+                    metavariable: $PATH
+                    regex: ^(?!(?:[A-Za-z_]\w*\.)*[A-Z][A-Za-z0-9_]*(?:Serializer|Service|Repository|Repo|Controller|Handler|DAO|Client|Model|Store|View|Adapter)\s*\()
             - patterns:
                 - pattern: $PATH.$METHOD($TARGET)
                 - metavariable-regex:
@@ -172,6 +177,89 @@ sinks:
             - pattern: openpyxl.load_workbook(..., filename=$PATH, ...)
             - pattern: openpyxl.reader.excel.load_workbook($PATH, ...)
             - pattern: openpyxl.open($PATH, ...)
+        - focus-metavariable: $PATH
+
+  - id: pil-image-open
+    reason: >
+      Pillow's Image.open(fp) opens and reads an arbitrary local image file path
+      (and can trigger decoder parsing on attacker-chosen paths). Only the fp
+      argument is the sink.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import PIL
+                ...
+            - pattern-inside: |
+                from PIL import Image
+                ...
+            - pattern-inside: |
+                from PIL import $MOD, Image
+                ...
+        - pattern-either:
+            - pattern: PIL.Image.open($PATH, ...)
+            - pattern: PIL.Image.open(..., fp=$PATH, ...)
+            - pattern: Image.open($PATH, ...)
+            - pattern: Image.open(..., fp=$PATH, ...)
+        # Reading an in-memory upload stream (e.g. request.files["img"].stream) is not a path.
+        - pattern-not: PIL.Image.open($S.stream, ...)
+        - pattern-not: PIL.Image.open(..., fp=$S.stream, ...)
+        - pattern-not: Image.open($S.stream, ...)
+        - pattern-not: Image.open(..., fp=$S.stream, ...)
+        - pattern-not: PIL.Image.open(io.BytesIO(...), ...)
+        - pattern-not: PIL.Image.open(BytesIO(...), ...)
+        - pattern-not: Image.open(io.BytesIO(...), ...)
+        - pattern-not: Image.open(BytesIO(...), ...)
+        - focus-metavariable: $PATH
+
+  - id: pypdf-reader
+    reason: >
+      pypdf.PdfReader opens and parses arbitrary local files when given an
+      attacker-controlled filesystem path. In-memory streams (BytesIO,
+      FileStorage.stream) are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import pypdf
+                ...
+            - pattern-inside: |
+                from pypdf import PdfReader
+                ...
+        - pattern-either:
+            - pattern: pypdf.PdfReader($PATH, ...)
+            - pattern: PdfReader($PATH, ...)
+        - pattern-not: pypdf.PdfReader($S.stream, ...)
+        - pattern-not: PdfReader($S.stream, ...)
+        - pattern-not: pypdf.PdfReader(io.BytesIO(...), ...)
+        - pattern-not: pypdf.PdfReader(BytesIO(...), ...)
+        - pattern-not: PdfReader(io.BytesIO(...), ...)
+        - pattern-not: PdfReader(BytesIO(...), ...)
+        - focus-metavariable: $PATH
+
+  - id: docx-document
+    reason: >
+      python-docx Document() opens and parses arbitrary local files when given
+      an attacker-controlled filesystem path. In-memory streams (BytesIO,
+      FileStorage.stream) are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import docx
+                ...
+            - pattern-inside: |
+                from docx import Document
+                ...
+        - pattern-either:
+            - pattern: docx.Document($PATH, ...)
+            - pattern: Document($PATH, ...)
+        - pattern-not: docx.Document($S.stream, ...)
+        - pattern-not: Document($S.stream, ...)
+        - pattern-not: docx.Document(io.BytesIO(...), ...)
+        - pattern-not: docx.Document(BytesIO(...), ...)
+        - pattern-not: Document(io.BytesIO(...), ...)
+        - pattern-not: Document(BytesIO(...), ...)
         - focus-metavariable: $PATH
 
   - id: upload-save
@@ -330,6 +418,321 @@ sinks:
             regex: ^(?:multipart|python_multipart)(?:\.multipart)?$
         - focus-metavariable: $DATA
 
+  - id: omegaconf-io
+    reason: >
+      OmegaConf.load and OmegaConf.save read or write arbitrary local YAML
+      configuration files when given an attacker-controlled path. In-memory
+      BytesIO/StringIO streams are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import omegaconf
+                ...
+            - pattern-inside: |
+                from omegaconf import OmegaConf
+                ...
+        - pattern-either:
+            - pattern: omegaconf.OmegaConf.load($PATH, ...)
+            - pattern: omegaconf.OmegaConf.load(..., file_=$PATH, ...)
+            - pattern: OmegaConf.load($PATH, ...)
+            - pattern: OmegaConf.load(..., file_=$PATH, ...)
+            - pattern: omegaconf.OmegaConf.save($CFG, $PATH, ...)
+            - pattern: omegaconf.OmegaConf.save(..., f=$PATH, ...)
+            - pattern: OmegaConf.save($CFG, $PATH, ...)
+            - pattern: OmegaConf.save(..., f=$PATH, ...)
+        - pattern-not: omegaconf.OmegaConf.load(io.BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(io.StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(..., file_=io.BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(..., file_=BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(..., file_=io.StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.load(..., file_=StringIO(...), ...)
+        - pattern-not: OmegaConf.load(io.BytesIO(...), ...)
+        - pattern-not: OmegaConf.load(BytesIO(...), ...)
+        - pattern-not: OmegaConf.load(io.StringIO(...), ...)
+        - pattern-not: OmegaConf.load(StringIO(...), ...)
+        - pattern-not: OmegaConf.load(..., file_=io.BytesIO(...), ...)
+        - pattern-not: OmegaConf.load(..., file_=BytesIO(...), ...)
+        - pattern-not: OmegaConf.load(..., file_=io.StringIO(...), ...)
+        - pattern-not: OmegaConf.load(..., file_=StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save($CFG, io.BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save($CFG, BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save($CFG, io.StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save($CFG, StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save(..., f=io.BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save(..., f=BytesIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save(..., f=io.StringIO(...), ...)
+        - pattern-not: omegaconf.OmegaConf.save(..., f=StringIO(...), ...)
+        - pattern-not: OmegaConf.save($CFG, io.BytesIO(...), ...)
+        - pattern-not: OmegaConf.save($CFG, BytesIO(...), ...)
+        - pattern-not: OmegaConf.save($CFG, io.StringIO(...), ...)
+        - pattern-not: OmegaConf.save($CFG, StringIO(...), ...)
+        - pattern-not: OmegaConf.save(..., f=io.BytesIO(...), ...)
+        - pattern-not: OmegaConf.save(..., f=BytesIO(...), ...)
+        - pattern-not: OmegaConf.save(..., f=io.StringIO(...), ...)
+        - pattern-not: OmegaConf.save(..., f=StringIO(...), ...)
+        - focus-metavariable: $PATH
+
+  - id: soundfile-io
+    reason: >
+      soundfile.read and soundfile.write open and read or overwrite arbitrary
+      local audio files when given an attacker-controlled filesystem path.
+      In-memory BytesIO/StringIO streams are excluded.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import soundfile
+                        ...
+                    - pattern-inside: |
+                        import soundfile as sf
+                        ...
+                - pattern-either:
+                    - pattern: soundfile.read($PATH, ...)
+                    - pattern: soundfile.read(..., file=$PATH, ...)
+                    - pattern: soundfile.write($PATH, ...)
+                    - pattern: soundfile.write(..., file=$PATH, ...)
+                    - pattern: sf.read($PATH, ...)
+                    - pattern: sf.read(..., file=$PATH, ...)
+                    - pattern: sf.write($PATH, ...)
+                    - pattern: sf.write(..., file=$PATH, ...)
+                - pattern-not: soundfile.read(io.BytesIO(...), ...)
+                - pattern-not: soundfile.read(BytesIO(...), ...)
+                - pattern-not: soundfile.read(io.StringIO(...), ...)
+                - pattern-not: soundfile.read(StringIO(...), ...)
+                - pattern-not: soundfile.read(..., file=io.BytesIO(...), ...)
+                - pattern-not: soundfile.read(..., file=BytesIO(...), ...)
+                - pattern-not: soundfile.read(..., file=io.StringIO(...), ...)
+                - pattern-not: soundfile.read(..., file=StringIO(...), ...)
+                - pattern-not: soundfile.write(io.BytesIO(...), ...)
+                - pattern-not: soundfile.write(BytesIO(...), ...)
+                - pattern-not: soundfile.write(io.StringIO(...), ...)
+                - pattern-not: soundfile.write(StringIO(...), ...)
+                - pattern-not: soundfile.write(..., file=io.BytesIO(...), ...)
+                - pattern-not: soundfile.write(..., file=BytesIO(...), ...)
+                - pattern-not: soundfile.write(..., file=io.StringIO(...), ...)
+                - pattern-not: soundfile.write(..., file=StringIO(...), ...)
+                - pattern-not: sf.read(io.BytesIO(...), ...)
+                - pattern-not: sf.read(BytesIO(...), ...)
+                - pattern-not: sf.read(io.StringIO(...), ...)
+                - pattern-not: sf.read(StringIO(...), ...)
+                - pattern-not: sf.read(..., file=io.BytesIO(...), ...)
+                - pattern-not: sf.read(..., file=BytesIO(...), ...)
+                - pattern-not: sf.read(..., file=io.StringIO(...), ...)
+                - pattern-not: sf.read(..., file=StringIO(...), ...)
+                - pattern-not: sf.write(io.BytesIO(...), ...)
+                - pattern-not: sf.write(BytesIO(...), ...)
+                - pattern-not: sf.write(io.StringIO(...), ...)
+                - pattern-not: sf.write(StringIO(...), ...)
+                - pattern-not: sf.write(..., file=io.BytesIO(...), ...)
+                - pattern-not: sf.write(..., file=BytesIO(...), ...)
+                - pattern-not: sf.write(..., file=io.StringIO(...), ...)
+                - pattern-not: sf.write(..., file=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from soundfile import read
+                    ...
+                - pattern-either:
+                    - pattern: read($PATH, ...)
+                    - pattern: read(..., file=$PATH, ...)
+                - pattern-not: read(io.BytesIO(...), ...)
+                - pattern-not: read(BytesIO(...), ...)
+                - pattern-not: read(io.StringIO(...), ...)
+                - pattern-not: read(StringIO(...), ...)
+                - pattern-not: read(..., file=io.BytesIO(...), ...)
+                - pattern-not: read(..., file=BytesIO(...), ...)
+                - pattern-not: read(..., file=io.StringIO(...), ...)
+                - pattern-not: read(..., file=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from soundfile import write
+                    ...
+                - pattern-either:
+                    - pattern: write($PATH, ...)
+                    - pattern: write(..., file=$PATH, ...)
+                - pattern-not: write(io.BytesIO(...), ...)
+                - pattern-not: write(BytesIO(...), ...)
+                - pattern-not: write(io.StringIO(...), ...)
+                - pattern-not: write(StringIO(...), ...)
+                - pattern-not: write(..., file=io.BytesIO(...), ...)
+                - pattern-not: write(..., file=BytesIO(...), ...)
+                - pattern-not: write(..., file=io.StringIO(...), ...)
+                - pattern-not: write(..., file=StringIO(...), ...)
+        - focus-metavariable: $PATH
+
+  - id: pyarrow-io
+    reason: >
+      pyarrow.parquet.read_table, write_table, and pyarrow.ipc.open_file read
+      or write arbitrary local files when given an attacker-controlled
+      filesystem path. In-memory BytesIO/StringIO streams are excluded, and
+      each import form is paired strictly with its matching call prefix.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import pyarrow
+                        ...
+                    - pattern-inside: |
+                        import pyarrow.parquet
+                        ...
+                - pattern-either:
+                    - pattern: pyarrow.parquet.read_table($PATH, ...)
+                    - pattern: pyarrow.parquet.read_table(..., source=$PATH, ...)
+                    - pattern: pyarrow.parquet.write_table($TBL, $PATH, ...)
+                    - pattern: pyarrow.parquet.write_table(..., where=$PATH, ...)
+                - pattern-not: pyarrow.parquet.read_table(io.BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(io.StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(..., source=io.BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(..., source=BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(..., source=io.StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.read_table(..., source=StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table($TBL, io.BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table($TBL, BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table($TBL, io.StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table($TBL, StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table(..., where=io.BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table(..., where=BytesIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table(..., where=io.StringIO(...), ...)
+                - pattern-not: pyarrow.parquet.write_table(..., where=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from pyarrow import parquet
+                    ...
+                - pattern-either:
+                    - pattern: parquet.read_table($PATH, ...)
+                    - pattern: parquet.read_table(..., source=$PATH, ...)
+                    - pattern: parquet.write_table($TBL, $PATH, ...)
+                    - pattern: parquet.write_table(..., where=$PATH, ...)
+                - pattern-not: parquet.read_table(io.BytesIO(...), ...)
+                - pattern-not: parquet.read_table(BytesIO(...), ...)
+                - pattern-not: parquet.read_table(io.StringIO(...), ...)
+                - pattern-not: parquet.read_table(StringIO(...), ...)
+                - pattern-not: parquet.read_table(..., source=io.BytesIO(...), ...)
+                - pattern-not: parquet.read_table(..., source=BytesIO(...), ...)
+                - pattern-not: parquet.read_table(..., source=io.StringIO(...), ...)
+                - pattern-not: parquet.read_table(..., source=StringIO(...), ...)
+                - pattern-not: parquet.write_table($TBL, io.BytesIO(...), ...)
+                - pattern-not: parquet.write_table($TBL, BytesIO(...), ...)
+                - pattern-not: parquet.write_table($TBL, io.StringIO(...), ...)
+                - pattern-not: parquet.write_table($TBL, StringIO(...), ...)
+                - pattern-not: parquet.write_table(..., where=io.BytesIO(...), ...)
+                - pattern-not: parquet.write_table(..., where=BytesIO(...), ...)
+                - pattern-not: parquet.write_table(..., where=io.StringIO(...), ...)
+                - pattern-not: parquet.write_table(..., where=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    import pyarrow.parquet as pq
+                    ...
+                - pattern-either:
+                    - pattern: pq.read_table($PATH, ...)
+                    - pattern: pq.read_table(..., source=$PATH, ...)
+                    - pattern: pq.write_table($TBL, $PATH, ...)
+                    - pattern: pq.write_table(..., where=$PATH, ...)
+                - pattern-not: pq.read_table(io.BytesIO(...), ...)
+                - pattern-not: pq.read_table(BytesIO(...), ...)
+                - pattern-not: pq.read_table(io.StringIO(...), ...)
+                - pattern-not: pq.read_table(StringIO(...), ...)
+                - pattern-not: pq.read_table(..., source=io.BytesIO(...), ...)
+                - pattern-not: pq.read_table(..., source=BytesIO(...), ...)
+                - pattern-not: pq.read_table(..., source=io.StringIO(...), ...)
+                - pattern-not: pq.read_table(..., source=StringIO(...), ...)
+                - pattern-not: pq.write_table($TBL, io.BytesIO(...), ...)
+                - pattern-not: pq.write_table($TBL, BytesIO(...), ...)
+                - pattern-not: pq.write_table($TBL, io.StringIO(...), ...)
+                - pattern-not: pq.write_table($TBL, StringIO(...), ...)
+                - pattern-not: pq.write_table(..., where=io.BytesIO(...), ...)
+                - pattern-not: pq.write_table(..., where=BytesIO(...), ...)
+                - pattern-not: pq.write_table(..., where=io.StringIO(...), ...)
+                - pattern-not: pq.write_table(..., where=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from pyarrow.parquet import read_table
+                    ...
+                - pattern-either:
+                    - pattern: read_table($PATH, ...)
+                    - pattern: read_table(..., source=$PATH, ...)
+                - pattern-not: read_table(io.BytesIO(...), ...)
+                - pattern-not: read_table(BytesIO(...), ...)
+                - pattern-not: read_table(io.StringIO(...), ...)
+                - pattern-not: read_table(StringIO(...), ...)
+                - pattern-not: read_table(..., source=io.BytesIO(...), ...)
+                - pattern-not: read_table(..., source=BytesIO(...), ...)
+                - pattern-not: read_table(..., source=io.StringIO(...), ...)
+                - pattern-not: read_table(..., source=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from pyarrow.parquet import write_table
+                    ...
+                - pattern-either:
+                    - pattern: write_table($TBL, $PATH, ...)
+                    - pattern: write_table(..., where=$PATH, ...)
+                - pattern-not: write_table($TBL, io.BytesIO(...), ...)
+                - pattern-not: write_table($TBL, BytesIO(...), ...)
+                - pattern-not: write_table($TBL, io.StringIO(...), ...)
+                - pattern-not: write_table($TBL, StringIO(...), ...)
+                - pattern-not: write_table(..., where=io.BytesIO(...), ...)
+                - pattern-not: write_table(..., where=BytesIO(...), ...)
+                - pattern-not: write_table(..., where=io.StringIO(...), ...)
+                - pattern-not: write_table(..., where=StringIO(...), ...)
+            - patterns:
+                - pattern-either:
+                    - pattern-inside: |
+                        import pyarrow
+                        ...
+                    - pattern-inside: |
+                        import pyarrow.ipc
+                        ...
+                - pattern-either:
+                    - pattern: pyarrow.ipc.open_file($PATH, ...)
+                    - pattern: pyarrow.ipc.open_file(..., source=$PATH, ...)
+                - pattern-not: pyarrow.ipc.open_file(io.BytesIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(BytesIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(io.StringIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(StringIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(..., source=io.BytesIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(..., source=BytesIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(..., source=io.StringIO(...), ...)
+                - pattern-not: pyarrow.ipc.open_file(..., source=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from pyarrow import ipc
+                    ...
+                - pattern-either:
+                    - pattern: ipc.open_file($PATH, ...)
+                    - pattern: ipc.open_file(..., source=$PATH, ...)
+                - pattern-not: ipc.open_file(io.BytesIO(...), ...)
+                - pattern-not: ipc.open_file(BytesIO(...), ...)
+                - pattern-not: ipc.open_file(io.StringIO(...), ...)
+                - pattern-not: ipc.open_file(StringIO(...), ...)
+                - pattern-not: ipc.open_file(..., source=io.BytesIO(...), ...)
+                - pattern-not: ipc.open_file(..., source=BytesIO(...), ...)
+                - pattern-not: ipc.open_file(..., source=io.StringIO(...), ...)
+                - pattern-not: ipc.open_file(..., source=StringIO(...), ...)
+            - patterns:
+                - pattern-inside: |
+                    from pyarrow.ipc import open_file
+                    ...
+                - pattern-either:
+                    - pattern: open_file($PATH, ...)
+                    - pattern: open_file(..., source=$PATH, ...)
+                - pattern-not: open_file(io.BytesIO(...), ...)
+                - pattern-not: open_file(BytesIO(...), ...)
+                - pattern-not: open_file(io.StringIO(...), ...)
+                - pattern-not: open_file(StringIO(...), ...)
+                - pattern-not: open_file(..., source=io.BytesIO(...), ...)
+                - pattern-not: open_file(..., source=BytesIO(...), ...)
+                - pattern-not: open_file(..., source=io.StringIO(...), ...)
+                - pattern-not: open_file(..., source=StringIO(...), ...)
+        - focus-metavariable: $PATH
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `# expect: <source_kind>`.
 fixtures:
@@ -352,6 +755,9 @@ fixtures:
     - path/http_quart_upload.py
     - path/http_python_multipart_upload.py
     - path/http_mcp_token_verifier.py
+    - path/http_pil_image_open.py
+    - path/http_pypdf_docx.py
+    - path/http_ai_file_loaders.py
   safe:
     - path/safe_secure_filename.py
     - path/safe_python_multipart_upload.py
@@ -368,3 +774,4 @@ fixtures:
     - path/safe_unrelated_self_path.py
     - path/safe_pathlib_ops.py
     - path/safe_upload_save.py
+    - path/safe_orm_and_serializer.py
