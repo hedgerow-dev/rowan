@@ -68,13 +68,49 @@ MODEL_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
 )
 
 
+_NON_MODEL_JSON_NAMES: frozenset[str] = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "tsconfig.json",
+        "jsconfig.json",
+        "composer.json",
+        "deno.json",
+        "turbo.json",
+        "nx.json",
+        "lerna.json",
+        "vercel.json",
+        "biome.json",
+        "devcontainer.json",
+        "launch.json",
+        "settings.json",
+        "tasks.json",
+        "extensions.json",
+        "manifest.json",
+        "renovate.json",
+        "pyrightconfig.json",
+        "openapi.json",
+        "swagger.json",
+    }
+)
+
+
 def is_model_artifact(path: Path) -> bool:
     """Return whether a path suffix is accepted by model-file discovery."""
 
     # Preserve Path.rglob("*.ext") discovery semantics: direct scan_file()
     # accepts upper-case suffixes, but repository discovery historically did
     # not widen to them on case-sensitive filesystems.
-    return path.suffix in MODEL_ARTIFACT_EXTENSIONS
+    if path.suffix not in MODEL_ARTIFACT_EXTENSIONS:
+        return False
+    if path.suffix == ".json":
+        lower = path.name.lower()
+        if lower in _NON_MODEL_JSON_NAMES:
+            return False
+        if lower.startswith(("tsconfig.", "jsconfig.")) and lower.endswith(".json"):
+            return False
+    return True
 
 
 VERIFIED = EvidenceTier.artifact_verified

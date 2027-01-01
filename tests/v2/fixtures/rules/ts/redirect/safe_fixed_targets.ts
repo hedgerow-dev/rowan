@@ -22,3 +22,11 @@ app.get("/d", (req, res) => {
 app.get("/e", (req, res) => {
   res.redirect(`https://app.example.com/teams/${req.params.team}`);
 });
+
+app.get("/f", (req, res) => {
+  const callbackUrl = process.env.CALLBACK_URL ?? "";
+  res.redirect(`${process.env.URL_APP}/invitation?token=${req.query.token}`);
+  res.redirect(`${callbackUrl}?token=${req.query.token}`);
+  res.redirect(`${callbackUrl}#${req.query.token}`);
+  res.redirect(callbackUrl + "/login?next=" + req.query.next);
+});

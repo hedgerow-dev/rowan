@@ -822,11 +822,7 @@ def test_discover_scans_root_dist_when_no_other_source_exists(tmp_path):
         "dist/index.js",
     ]
     assert deps.discover(tmp_path)[1] == ["dist/package.json", "package.json"]
-    assert models.discover_models(tmp_path) == [
-        "dist/model.pkl",
-        "dist/package.json",
-        "package.json",
-    ]
+    assert models.discover_models(tmp_path) == ["dist/model.pkl"]
 
 
 def test_discover_scans_package_json_dist_beside_bin_shim_only(tmp_path):

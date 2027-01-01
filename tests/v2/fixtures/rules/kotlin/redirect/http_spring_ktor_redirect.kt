@@ -25,6 +25,16 @@ class RedirectController {
     fun bounce(@RequestParam("target") target: String): RedirectView {
         return RedirectView(target) // expect: http_input
     }
+
+    @GetMapping("/bypasses")
+    fun bypasses(@RequestParam("next") next: String, response: HttpServletResponse) {
+        val base = "https://app.example.com"
+        val scheme = "https:"
+        response.sendRedirect("/$next") // expect: http_input
+        response.sendRedirect("$base/$next") // expect: http_input
+        response.sendRedirect("$scheme/$next") // expect: http_input
+        response.sendRedirect(next + "/orders/") // expect: http_input
+    }
 }
 
 fun Application.redirectRoutes() {

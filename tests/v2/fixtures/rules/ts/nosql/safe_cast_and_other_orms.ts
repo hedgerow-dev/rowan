@@ -32,3 +32,11 @@ app.get("/accounts", async (req, res) => {
 app.get("/tags", (req, res) => {
   res.json(tags.find((t) => t === req.query.tag));
 });
+
+app.get("/articles", async (req, res) => {
+  const limit = Number.parseInt(req.query.size as string);
+  const latest = new Date(req.query.latest as string);
+  const q = typeof req.query.q === "string" ? req.query.q : undefined;
+  const tag = req.query.tag.trim().toLowerCase();
+  res.json(await User.find({ limit, latest, q, tag }));
+});

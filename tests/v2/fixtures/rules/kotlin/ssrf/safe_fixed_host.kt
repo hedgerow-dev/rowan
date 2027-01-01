@@ -5,6 +5,7 @@ import io.ktor.server.application.*
 import io.ktor.server.routing.*
 import java.io.File
 import java.net.URL
+import java.util.UUID
 import org.springframework.web.bind.annotation.*
 import org.springframework.web.client.RestTemplate
 
@@ -16,7 +17,11 @@ class UserProxy(private val restTemplate: RestTemplate) {
 
     @GetMapping("/search")
     fun search(@RequestParam q: String): String? {
+        val base = System.getenv("API_BASE") ?: "https://api.example.com"
         restTemplate.getForObject("https://api.example.com/search?q={q}", String::class.java, q)
+        restTemplate.getForObject(base + "/v1/" + q, String::class.java)
+        restTemplate.getForObject(UUID.fromString(q).toString(), String::class.java)
+        restTemplate.getForObject(Integer.parseInt(q).toString(), String::class.java)
         return restTemplate.getForObject("https://api.example.com/items/" + q, String::class.java)
     }
 

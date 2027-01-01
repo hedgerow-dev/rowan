@@ -2,12 +2,16 @@ package path
 
 import (
 	"context"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -39,4 +43,44 @@ func baseTool(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolRe
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return mcp.NewToolResultText(string(data)), nil
+}
+
+func extOnlySafe(w http.ResponseWriter, r *http.Request) {
+	ext := filepath.Ext(r.URL.Query().Get("filename"))
+	f, err := os.Open(filepath.Join("/srv/icons", "default"+ext))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	io.Copy(w, f)
+}
+
+func requestContextSafe(c *gin.Context) {
+	_, _ = io.ReadAll(c.Request.Body)
+	dir, _ := c.Request.Context().Value("dir").(string)
+	f, err := os.Open(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+}
+
+func safeScalarsAndUuid(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("id")
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		return
+	}
+	digest := hex.EncodeToString([]byte(raw))
+	short := fmt.Sprintf("%08x", raw)
+	num, err := strconv.Atoi(r.URL.Query().Get("num"))
+	if err != nil {
+		return
+	}
+	f, err := os.Open(filepath.Join("/srv/items", id.String()+"_"+digest+"_"+short+"_"+strconv.Itoa(num)))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	io.Copy(w, f)
 }

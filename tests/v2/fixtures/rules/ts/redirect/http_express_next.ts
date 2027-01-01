@@ -18,3 +18,12 @@ app.post("/back", (req, res) => {
 app.get("/rel", (req, res) => {
   res.redirect("/" + req.query.path); // expect: http_input
 });
+
+app.get("/base-slash", (req, res) => {
+  const baseUrl = process.env.APP_URL ?? "";
+  res.redirect(`${baseUrl}/${req.query.path}`); // expect: http_input
+});
+
+app.get("/tainted-base", (req, res) => {
+  res.redirect(`${req.query.base}/login?ok=1`); // expect: http_input
+});

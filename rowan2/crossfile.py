@@ -147,7 +147,8 @@ def set_parallel_runs(n: int) -> None:
 # object built from their arguments, so they are not reads.
 _DB_HANDLE = (
     r"(?i)^((.*[._])?(c|cur|cursor|cnx|con|conn|connection|db|database|engine|session"
-    r"|sess|tx|txn|transaction)|.*\.cursor\(\))$"
+    r"|sess|tx|txn|transaction|jdbctemplate|jdbc|namedparameterjdbctemplate|jdbcclient"
+    r"|entitymanager)|.*\.cursor\(\))$"
 )
 _DB_READ_METHODS = (
     "execute",
@@ -155,6 +156,12 @@ _DB_READ_METHODS = (
     "scalar",
     "scalars",
     "query",
+    "queryForObject",
+    "queryForList",
+    "queryForMap",
+    "queryForRowSet",
+    "queryForStream",
+    "getReference",
     "fetchone",
     "fetchall",
     "fetchmany",
@@ -457,6 +464,188 @@ _SYNTAX["go"] = _Syntax(
     name_match="matched by method name, not by receiver type",
 )
 
+_JAVA_BUILTIN_METHODS = frozenset(
+    {
+        "toString",
+        "equals",
+        "hashCode",
+        "getClass",
+        "get",
+        "set",
+        "put",
+        "putIfAbsent",
+        "computeIfAbsent",
+        "add",
+        "addAll",
+        "remove",
+        "contains",
+        "containsKey",
+        "containsValue",
+        "isEmpty",
+        "size",
+        "length",
+        "charAt",
+        "substring",
+        "trim",
+        "strip",
+        "split",
+        "replace",
+        "replaceAll",
+        "toLowerCase",
+        "toUpperCase",
+        "startsWith",
+        "endsWith",
+        "indexOf",
+        "lastIndexOf",
+        "format",
+        "formatted",
+        "valueOf",
+        "join",
+        "map",
+        "flatMap",
+        "filter",
+        "collect",
+        "toList",
+        "toArray",
+        "forEach",
+        "stream",
+        "orElse",
+        "orElseGet",
+        "orElseThrow",
+        "isPresent",
+        "append",
+        "clear",
+        "keys",
+        "values",
+        "entrySet",
+        "keySet",
+        "of",
+        "copyOf",
+    }
+)
+_KOTLIN_BUILTIN_METHODS = _JAVA_BUILTIN_METHODS | frozenset(
+    {
+        "let",
+        "also",
+        "apply",
+        "run",
+        "with",
+        "takeIf",
+        "takeUnless",
+        "toInt",
+        "toLong",
+        "toDouble",
+        "toFloat",
+        "toBoolean",
+        "orEmpty",
+        "isNullOrBlank",
+        "isNullOrEmpty",
+        "isBlank",
+        "isNotBlank",
+        "lowercase",
+        "uppercase",
+        "trimIndent",
+        "plus",
+        "minus",
+        "first",
+        "last",
+        "firstOrNull",
+        "lastOrNull",
+        "single",
+        "singleOrNull",
+        "associate",
+        "associateBy",
+        "groupBy",
+        "joinToString",
+        "getOrDefault",
+        "getOrNull",
+        "mapNotNull",
+        "filterNotNull",
+        "toMutableList",
+        "toMutableMap",
+        "toSet",
+    }
+)
+
+_SYNTAX["java"] = _Syntax(
+    languages=OPENGREP_LANGUAGES["java"],
+    params={
+        "patterns": [
+            {
+                "pattern-either": [
+                    {"pattern": "$R $F(..., $T $P, ...) { ... }"},
+                    {"pattern": "$R $F(..., $T... $P) { ... }"},
+                    {"pattern": "$F(..., $T $P, ...) { ... }"},
+                    {"pattern": "$F(..., $T... $P) { ... }"},
+                    {"pattern": "(..., $T $P, ...) -> $BODY"},
+                    {"pattern": "$P -> $BODY"},
+                ]
+            },
+            {"focus-metavariable": "$P"},
+        ]
+    },
+    defs=("$R $H(...) { ... }", "$H(...) { ... }"),
+    args=(
+        "$N(..., $A, ...)",
+        "$O.$N(..., $A, ...)",
+        "new $N(..., $A, ...)",
+        "new $O.$N(..., $A, ...)",
+    ),
+    calls=("$N(...)", "$O.$N(...)"),
+    ident=re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*"),
+    words=(re.compile(rb"[A-Za-z0-9_$]+"),),
+    ctor="<init>",
+    builtin_methods=_JAVA_BUILTIN_METHODS,
+    returns=(({"pattern": "return $X;"},),),
+    strict_opaque=True,
+    guessed_receivers=True,
+    name_match="matched by method name, not by receiver type",
+)
+
+_SYNTAX["kotlin"] = _Syntax(
+    languages=OPENGREP_LANGUAGES["kotlin"],
+    params={
+        "patterns": [
+            {
+                "pattern-either": [
+                    {"pattern": "fun $F(..., $P: $T, ...) { ... }"},
+                    {"pattern": "fun $F(..., $P: $T, ...): $R { ... }"},
+                    {"pattern": "fun $F(..., $P: $T, ...) = $BODY"},
+                    {"pattern": "fun $F(..., $P: $T, ...): $R = $BODY"},
+                    {"pattern": "fun $F(..., vararg $P: $T, ...) { ... }"},
+                    {"pattern": "fun $F(..., vararg $P: $T, ...): $R { ... }"},
+                ]
+            },
+            {"focus-metavariable": "$P"},
+        ]
+    },
+    defs=(
+        "fun $H(...) { ... }",
+        "fun $H(...): $R { ... }",
+        "fun $H(...) = $BODY",
+        "fun $H(...): $R = $BODY",
+    ),
+    args=(
+        "$N(..., $A, ...)",
+        "$O.$N(..., $A, ...)",
+        "$N(..., $K = $A, ...)",
+        "$O.$N(..., $K = $A, ...)",
+    ),
+    calls=("$N(...)", "$O.$N(...)"),
+    ident=re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
+    words=(re.compile(rb"[A-Za-z0-9_]+"),),
+    ctor="<init>",
+    builtin_methods=_KOTLIN_BUILTIN_METHODS,
+    returns=(
+        ({"pattern": "return $X"},),
+        ({"pattern": "fun $H(...) = $X"},),
+        ({"pattern": "fun $H(...): $R = $X"},),
+    ),
+    strict_opaque=True,
+    guessed_receivers=True,
+    name_match="matched by method name, not by receiver type",
+)
+
 
 @dataclass(frozen=True)
 class Stats:
@@ -534,6 +723,15 @@ def _assigned(names: set[str], syntax: _Syntax) -> list[dict]:
     return _by_name(names, "$N", head, [{"focus-metavariable": "$P"}])
 
 
+_JVM_LANGUAGES = ("java", "kotlin")
+
+
+def _file_lang(rel: str, language: str) -> str:
+    if language == "jvm":
+        return "kotlin" if rel.endswith(opengrep.EXTENSIONS["kotlin"]) else "java"
+    return language
+
+
 def _rule(
     rule_id: str,
     cls: BugClass,
@@ -545,14 +743,12 @@ def _rule(
     opaque_args: set[str] = frozenset(),
     asked: set[str] = frozenset(),
     in_args: set[str] = frozenset(),
+    language: str | None = None,
 ) -> dict:
-    syntax = _SYNTAX[cls.language]
+    lang = language or cls.language
+    syntax = _SYNTAX[lang]
     sanitizers = sorted(
-        (
-            s
-            for s in ruleset.sanitizers
-            if s.language == cls.language and cls.sink_class in s.clears
-        ),
+        (s for s in ruleset.sanitizers if s.language == lang and cls.sink_class in s.clears),
         key=lambda s: s.id,
     )
     rule = {
@@ -568,13 +764,13 @@ def _rule(
         "pattern-sinks": sinks,
         "options": dict(TAINT_OPTIONS),
     }
-    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, cls.language)]
+    patterns = [*(s.opengrep for s in sanitizers), *opaque_sanitizers(opaque, lang)]
     patterns += _opaque_arg_sanitizers(opaque_args, syntax, asked, in_args)
     patterns += extra
     if patterns:
         rule["pattern-sanitizers"] = patterns
-    if cls.language in PROPAGATORS:
-        rule["pattern-propagators"] = [dict(p) for p in PROPAGATORS[cls.language]]
+    if lang in PROPAGATORS:
+        rule["pattern-propagators"] = [dict(p) for p in PROPAGATORS[lang]]
     return rule
 
 
@@ -854,6 +1050,12 @@ def _index_ts(rel: str, data: dict | None) -> _File:
                 out.owners[a] = call
     for start, end, qualname in data["returns"]:
         out.returns[(start, end)] = qualname
+    for cstart, cend, kw, astart, aend in data.get("call_keywords", ()):
+        call = out.calls.get((cstart, cend))
+        if call is not None:
+            span = (astart, aend)
+            call.keywords[kw] = span
+            out.owners[span] = call
     for start, end, i in data.get("results", ()):
         out.positions[(start, end)] = i
     for start, end, cstart, cend, i in data.get("assigns", ()):
@@ -1146,7 +1348,12 @@ class _Lines:
         if rel not in self.cache:
             data = opengrep.read_source(self.root / rel, self.root) or b""
             breaks = _PY_LINES if rel.endswith(opengrep.EXTENSIONS["python"]) else _TS_LINES
-            breaks = _GO_LINES if rel.endswith(opengrep.EXTENSIONS["go"]) else breaks
+            newline_exts = (
+                *opengrep.EXTENSIONS["go"],
+                *opengrep.EXTENSIONS["java"],
+                *opengrep.EXTENSIONS["kotlin"],
+            )
+            breaks = _GO_LINES if rel.endswith(newline_exts) else breaks
             self.cache[rel] = breaks.split(data.decode("utf-8", errors="replace"))
         lines = self.cache[rel]
         return lines[line - 1] if 0 < line <= len(lines) else ""
@@ -1223,7 +1430,7 @@ def opaque_calls(
                 unresolved.setdefault(e.file, set()).add((e.line, token))
             continue
         ctor = e.callee is not None and e.callee.endswith("." + syntax.ctor)
-        if e.callee_file and e.callee_line and not ctor:
+        if e.callee_file and e.callee_line and not ctor and syntax.ctor != "<init>":
             ctor = lines(e.callee_file, e.callee_line).lstrip().startswith("class ")
         guess = e.how == "name-match" and token in sink_words
         if token:
@@ -1291,7 +1498,59 @@ def _library_typed_calls(root: Path, sites: dict[str, set[tuple[int, str]]]) -> 
             params = (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)
             names = {p.arg for p in params}
             typed = {p.arg for p in params if outside(mod, _dotted(_annotated_class(p.annotation)))}
-            for node in stores._body_nodes(func):
+            body_nodes = list(stores._body_nodes(func))
+            local_names = set(names)
+            for node in body_nodes:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            local_names.add(target.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    local_names.add(node.target.id)
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if isinstance(item.optional_vars, ast.Name):
+                            local_names.add(item.optional_vars.id)
+            external = set(typed)
+
+            def _expr_outside(
+                expr: ast.AST | None, _mod=mod, _local=local_names, _ext=external
+            ) -> bool:
+                while isinstance(expr, (ast.Await, ast.Call, ast.Subscript)):
+                    expr = expr.func if isinstance(expr, ast.Call) else expr.value
+                parts = _dotted(expr)
+                if not parts:
+                    return False
+                if parts[0] in _ext:
+                    return True
+                return parts[0] not in _local and outside(_mod, parts)
+
+            changed = True
+            while changed:
+                changed = False
+                for node in body_nodes:
+                    if isinstance(node, ast.Assign) and _expr_outside(node.value):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name) and target.id not in external:
+                                external.add(target.id)
+                                changed = True
+                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                        if node.target.id not in external and (
+                            outside(mod, _dotted(_annotated_class(node.annotation)))
+                            or (node.value is not None and _expr_outside(node.value))
+                        ):
+                            external.add(node.target.id)
+                            changed = True
+                    elif isinstance(node, (ast.With, ast.AsyncWith)):
+                        for item in node.items:
+                            if (
+                                isinstance(item.optional_vars, ast.Name)
+                                and item.optional_vars.id not in external
+                                and _expr_outside(item.context_expr)
+                            ):
+                                external.add(item.optional_vars.id)
+                                changed = True
+            for node in body_nodes:
                 if not (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
@@ -1301,10 +1560,9 @@ def _library_typed_calls(root: Path, sites: dict[str, set[tuple[int, str]]]) -> 
                 receiver = _dotted(node.func.value)
                 if not receiver:
                     continue
-                if receiver[0] in names:  # a parameter hides an import of the same name
-                    if len(receiver) == 1 and receiver[0] in typed:
-                        out.add(node.func.attr)
-                elif outside(mod, receiver):
+                if receiver[0] in external or (
+                    receiver[0] not in local_names and outside(mod, receiver)
+                ):
                     out.add(node.func.attr)
     return out
 
@@ -2583,11 +2841,18 @@ class _Walk:
         classes: list[BugClass] | None = None,
         language: str = "python",
         tables: dict[str, dict] | None = None,
+        opaque_by_lang: dict[str, set[str]] | None = None,
     ):
         self.root, self.ruleset, self.opaque, self.timeout = root, ruleset, opaque, timeout
-        self.language, self.syntax, self.tables = language, _SYNTAX[language], tables or {}
+        self.language = language
+        self.syntax = _SYNTAX["java"] if language == "jvm" else _SYNTAX[language]
+        self.tables = tables or {}
+        self.opaque_by_lang = opaque_by_lang or {}
         if classes is None:
-            classes = [c for c in ruleset.classes if c.language == language]
+            if language == "jvm":
+                classes = [c for c in ruleset.classes if c.language in _JVM_LANGUAGES]
+            else:
+                classes = [c for c in ruleset.classes if c.language == language]
         self.classes = {c.id: c for c in classes}
         self.binary = opengrep.require_opengrep()
         self.by_site: dict[tuple[str, int, int], list[CallEdge]] = {}
@@ -2613,7 +2878,9 @@ class _Walk:
         self.words: dict[str, set[str]] = {}  # by file, built on first use
         self.arg_calls: dict[str, set[str]] = {}  # by file, built on first use
         self.guard_repo = Repo(root)  # parsed files for the guard check
-        self.guard_foreign = _Foreign(root, [], edges) if self.language == "typescript" else None
+        self.guard_foreign = (
+            _Foreign(root, [], edges) if self.language in ("typescript", "jvm") else None
+        )
         self.go_fields: dict[str, resolve_go.Fields] = {}  # by file, built on first use
         self.py_fields = _PyFields(self)
         self.ts_fields = _TsFields(self)
@@ -2862,7 +3129,8 @@ class _Walk:
         for rel in files:
             if rel not in self.words:
                 data = opengrep.read_source(self.root / rel, self.root) or b""
-                found = (w.decode() for p in self.syntax.words for w in p.findall(data))
+                syntax = _SYNTAX[_file_lang(rel, self.language)]
+                found = (w.decode() for p in syntax.words for w in p.findall(data))
                 self.words[rel] = set(found)
             out |= self.words[rel]
         return out
@@ -2878,6 +3146,9 @@ class _Walk:
             out |= self.arg_calls[rel]
         return out
 
+    def opaque_for(self, lang: str) -> set[str]:
+        return self.opaque_by_lang.get(lang, self.opaque)
+
     def rules(
         self,
         prefix: str,
@@ -2887,16 +3158,19 @@ class _Walk:
         real: bool,
         asked: set[str] = frozenset(),
         extra: tuple[dict, ...] = (),
+        lang: str | None = None,
     ) -> list[dict]:
         """Rules for one class: parameters, call results, and (when asked) real sources
         each in a rule of their own. In one rule, a source that is the whole sink
         expression (`run_it(foo(x))`) hides the other sources inside it."""
+        rule_lang = lang or cls.language
+        syntax = _SYNTAX[rule_lang]
         present = self.present(files)
         call_names = self.call_names & present
-        calls = _calls(call_names, self.syntax) + _assigned(call_names, self.syntax)
-        groups = {"params": [self.syntax.params], "calls": calls}
+        calls = _calls(call_names, syntax) + _assigned(call_names, syntax)
+        groups = {"params": [syntax.params], "calls": calls}
         if real:
-            src_patterns = self.src_for(cls, files)
+            src_patterns = self.src_for(cls, files, rule_lang)
             if src_patterns:
                 groups["src"] = src_patterns
         # Repo calls do not pass taint through on their own: the walk follows the
@@ -2904,7 +3178,7 @@ class _Walk:
         # direct argument of a sanitized call, exact or not; `exact` only keeps sinks
         # nested deeper). In the calls rule the source calls clear their arguments
         # instead of their result, which is a source there (_opaque_arg_sanitizers).
-        opaque = (self.opaque & present) - asked
+        opaque = (self.opaque_for(rule_lang) & present) - asked
         return [
             _rule(
                 f"{prefix}-{name}.{cls.id}",
@@ -2917,6 +3191,7 @@ class _Walk:
                 opaque & call_names if name == "calls" else set(),
                 asked,
                 opaque & call_names & self.called_in_args(files),
+                language=rule_lang,
             )
             for name, sources in groups.items()
             if sources
@@ -2967,7 +3242,7 @@ class _Walk:
         """The source patterns of a class's rules."""
         return _real_sources(self.ruleset, cls)
 
-    def src_for(self, cls: BugClass, files: list[str]) -> list[dict]:
+    def src_for(self, cls: BugClass, files: list[str], lang: str | None = None) -> list[dict]:
         """The source patterns for only the SourceKinds present in `files`."""
         file_set = set(files)
         present_kinds: set[SourceKind] = set()
@@ -2977,10 +3252,11 @@ class _Walk:
         needed = present_kinds & set(cls.source_kinds)
         if not needed:
             return []
+        target_lang = lang or cls.language
         return [
             s.opengrep
             for s in sorted(self.ruleset.sources, key=lambda s: s.id)
-            if s.language == cls.language and s.kind in needed
+            if s.language == target_lang and s.kind in needed
         ]
 
     def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
@@ -3010,8 +3286,25 @@ class _Walk:
     def search(self) -> list[str]:
         """Find every real source (self.kinds). The files to follow, or none when no
         chain can start."""
-        files = opengrep.sources(self.root, set(self.syntax.languages))
         kinds = {k for cls in self.classes.values() for k in cls.source_kinds}
+        if self.language == "jvm":
+            groups = []
+            files: list[str] = []
+            for lang in _JVM_LANGUAGES:
+                lfiles = opengrep.sources(self.root, {lang})
+                if not lfiles:
+                    continue
+                files.extend(lfiles)
+                krules = _kind_rules(self.ruleset, kinds, lang)
+                if krules:
+                    groups.append((lfiles, krules))
+            if not files:
+                return []
+            if groups and self.ask_all(groups) is None:
+                self.bounded.add(("source search",))
+                return []
+            return files if self.kinds else []
+        files = opengrep.sources(self.root, set(self.syntax.languages))
         if not files:
             return []
         if self.language == "python" and len(files) > 10:
@@ -3085,21 +3378,44 @@ class _Walk:
         if not active_classes:
             return
         # Stage 1: discover which (class, file) pairs actually contain a sink.
-        sink_rules = [
-            {
-                "id": f"xf-has-sink.{cls.id}",
-                "languages": list(self.syntax.languages),
-                "severity": "INFO",
-                "message": cls.id,
-                "metadata": {"rowan_sink_cls": cls.id},
-                "pattern-either": [
-                    {k: v for k, v in s.items() if k not in ("by-side-effect", "exact")}
-                    for s in self.sinks(cls)
-                ],
-            }
-            for cls in active_classes
-        ]
-        sink_hits = self.ask(files, sink_rules, jobs=PARALLEL_RUNS)
+        if self.language == "jvm":
+            sink_groups = []
+            for lang in _JVM_LANGUAGES:
+                lfiles = [f for f in files if _file_lang(f, "jvm") == lang]
+                lrules = [
+                    {
+                        "id": f"xf-has-sink.{cls.id}",
+                        "languages": list(_SYNTAX[lang].languages),
+                        "severity": "INFO",
+                        "message": cls.id,
+                        "metadata": {"rowan_sink_cls": cls.id},
+                        "pattern-either": [
+                            {k: v for k, v in s.items() if k not in ("by-side-effect", "exact")}
+                            for s in self.sinks(cls)
+                        ],
+                    }
+                    for cls in active_classes
+                    if cls.language == lang
+                ]
+                if lfiles and lrules:
+                    sink_groups.append((lfiles, lrules))
+            sink_hits = self.ask_all(sink_groups) if sink_groups else []
+        else:
+            sink_rules = [
+                {
+                    "id": f"xf-has-sink.{cls.id}",
+                    "languages": list(self.syntax.languages),
+                    "severity": "INFO",
+                    "message": cls.id,
+                    "metadata": {"rowan_sink_cls": cls.id},
+                    "pattern-either": [
+                        {k: v for k, v in s.items() if k not in ("by-side-effect", "exact")}
+                        for s in self.sinks(cls)
+                    ],
+                }
+                for cls in active_classes
+            ]
+            sink_hits = self.ask(files, sink_rules, jobs=PARALLEL_RUNS)
         if sink_hits is None:
             self.bounded.add(("round 0",))
             return
@@ -3117,7 +3433,13 @@ class _Walk:
             # database reads: here they lose the key passed on beside a row
             # (announce_by_id in the db_lookup fixture), cause not yet known.
             cls_rules = self.rules(
-                "xf-sink", cls, self.sinks(cls), cls_files, real=real, extra=(_CACHE_GET,)
+                "xf-sink",
+                cls,
+                self.sinks(cls),
+                cls_files,
+                real=real,
+                extra=(_CACHE_GET,),
+                lang=cls.language,
             )
             if cls_rules:
                 groups.append((cls_files, cls_rules))
@@ -3174,9 +3496,18 @@ class _Walk:
         near = [e for e in self.edges if (e.file, e.caller) in self.near]
         repo = [e for e in near if e.callee_file]
         unresolved = [e for e in near if e.how == "unresolved"]
-        self.call_names = (
-            _call_names(self.root, repo + unresolved, self.syntax) | self.extra_call_names
-        )
+        if self.language == "jvm":
+            lines = _Lines(self.root)
+            names = {
+                t
+                for e in repo + unresolved
+                if (t := _token(lines, e, _SYNTAX[_file_lang(e.file, "jvm")]))
+            }
+            self.call_names = names | self.extra_call_names
+        else:
+            self.call_names = (
+                _call_names(self.root, repo + unresolved, self.syntax) | self.extra_call_names
+            )
 
     def batches(self, asked: dict[str, set[tuple[str, str]]]) -> list[set[str]]:
         """Split the call names asked about into groups that each get a rule of their
@@ -3305,22 +3636,44 @@ class _Walk:
             for cls_id, (arg_names, ret_names, ret_files) in sorted(names.items()):
                 cls = self.classes[cls_id]
                 for i, batch in enumerate(self.batches(arg_names)):
-                    sinks = _arg_sinks(batch, self.syntax)
                     files = sorted({path for name in batch for path, _ in arg_names[name]})
+                    by_flang: dict[str, list[str]] = {}
+                    for f in files:
+                        by_flang.setdefault(_file_lang(f, self.language), []).append(f)
                     # A row read by the key and handed on as an argument is the
                     # database's, as when it is returned (_DB_READS).
                     reads = _db_reads(frozenset(batch), exact=True)
-                    rules = self.rules(
-                        f"xf-flow{i}", cls, sinks, files, real=True, asked=batch, extra=reads
-                    )
-                    groups.append((files, rules))
+                    for flang, lfiles in sorted(by_flang.items()):
+                        sinks = _arg_sinks(batch, _SYNTAX[flang])
+                        rules = self.rules(
+                            f"xf-flow{i}-{flang}",
+                            cls,
+                            sinks,
+                            lfiles,
+                            real=True,
+                            asked=batch,
+                            extra=reads,
+                            lang=flang,
+                        )
+                        groups.append((lfiles, rules))
                 if ret_names:
                     # Return values get rules of their own, with database reads as
                     # sanitizers (_DB_READS).
-                    sinks = _return_sinks(ret_names, self.syntax)
-                    files = sorted(ret_files)
-                    rules = self.rules("xf-ret", cls, sinks, files, real=True, extra=_DB_READS)
-                    groups.append((files, rules))
+                    by_flang = {}
+                    for f in sorted(ret_files):
+                        by_flang.setdefault(_file_lang(f, self.language), []).append(f)
+                    for flang, lfiles in sorted(by_flang.items()):
+                        sinks = _return_sinks(ret_names, _SYNTAX[flang])
+                        rules = self.rules(
+                            f"xf-ret-{flang}",
+                            cls,
+                            sinks,
+                            lfiles,
+                            real=True,
+                            extra=_DB_READS,
+                            lang=flang,
+                        )
+                        groups.append((lfiles, rules))
             for cls_id, by_field in sorted(field_names.items()):
                 files = sorted(set().union(*by_field.values()))
                 rules = self.rules(
@@ -3568,12 +3921,12 @@ class _StoreWalk(_Walk):
     def src(self, cls: BugClass) -> list[dict]:
         return stores.source_patterns(self.reads) if self.reads else super().src(cls)
 
-    def src_for(self, cls: BugClass, files: list[str]) -> list[dict]:
+    def src_for(self, cls: BugClass, files: list[str], lang: str | None = None) -> list[dict]:
         if self.reads:
             file_set = set(files)
             local_reads = [r for r in self.reads if r.file in file_set]
             return stores.source_patterns(local_reads) if local_reads else []
-        return super().src_for(cls, files)
+        return super().src_for(cls, files, lang)
 
     def extra_sources(self, group: str, extra: tuple[dict, ...]) -> tuple[dict, ...]:
         # The store reads are this walk's real sources: nothing else starts a chain.
@@ -3968,6 +4321,7 @@ def analyze(
     tables: dict[str, dict] | None = None,
     search: Search | None = None,
     ts: tuple[list[CallEdge], set[str], dict[str, dict]] | None = None,
+    opaque_by_lang: dict[str, set[str]] | None = None,
 ) -> tuple[list[Finding], Stats]:
     """Findings through calls for the repo at root, leaving out any chain an in-file
     finding already reports (same rule, source and sink). `opaque` is opaque_calls()
@@ -3977,7 +4331,16 @@ def analyze(
     TypeScript resolver's (edges, opaque calls, tables), whose store writes Python
     reads back (_second_order)."""
     root = Path(root).resolve()
-    walk = _Walk(root, ruleset, edges, opaque, timeout, language=language, tables=tables)
+    walk = _Walk(
+        root,
+        ruleset,
+        edges,
+        opaque,
+        timeout,
+        language=language,
+        tables=tables,
+        opaque_by_lang=opaque_by_lang,
+    )
     accesses = None
     if search is None:
         files = walk.search()

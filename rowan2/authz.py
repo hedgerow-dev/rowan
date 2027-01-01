@@ -603,6 +603,12 @@ PUBLIC_SEGMENT = re.compile(
     r"|ping|version|docs|redoc|openapi(\.json)?|swagger[\w-]*|static|assets|metrics"
     r"|favicon\.ico|robots\.txt|\.well-known)$"
 )
+# Public content/asset segments exempted only for safe read methods (GET/HEAD/OPTIONS),
+# never for mutating routes (e.g. PATCH /users/{id}/privacy or PUT /admin/tos).
+PUBLIC_READ_SEGMENT = re.compile(
+    r"(?i)^(favicon\.(ico|svg|png|webp)|sitemap\.xml|(rss|feed|atom)\.xml"
+    r"|llms(-full)?\.txt|public|captcha|tos|privacy)$"
+)
 METHODS_PY = frozenset(["get", "post", "put", "patch", "delete", "head", "options"])
 ROUTERS = {
     "FastAPI": "fastapi",
@@ -1291,10 +1297,10 @@ def _py_repo(
                 data = opengrep.read_source(root / rel, root)  # bounded, no symlinks
                 if data is None:
                     continue
-                _record_py_hints(repo, rel, data)
                 tree = opengrep.parse_python(data)
                 if tree is None:
                     continue
+                _record_py_hints(repo, rel, data)
             repo.parsed_files.add(rel)
             repo.modules[rel] = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
             _py_index(repo, rel, tree, includes)
@@ -1691,6 +1697,12 @@ def _py_login_state(repo, rel, fn, deco, method, path, ctx_deps, d_rel) -> str |
         return None
     segments = [s for s in path.split("/") if s and s[0] not in "{<"]
     if not segments or any(PUBLIC_SEGMENT.match(s) for s in segments):
+        return None
+    if (
+        method != "ANY"
+        and set(method.split("/")) <= {"GET", "HEAD", "OPTIONS"}
+        and any(PUBLIC_READ_SEGMENT.match(s) for s in segments)
+    ):
         return None
     deps = _py_route_deps(repo, rel, fn, deco, ctx_deps, d_rel or rel)
     gated, login = _py_follow(repo, deps, 0, set())
@@ -5575,6 +5587,7 @@ def scan_ts(root: Path, deadline: float | None = None) -> list[Finding]:
                     method in ("OPTIONS", "HEAD")
                     or not segments
                     or any(PUBLIC_SEGMENT.match(s) for s in segments)
+                    or (method == "GET" and any(PUBLIC_READ_SEGMENT.match(s) for s in segments))
                 )
                 app_route_auth.setdefault(app_name, []).append((full_path, has_any_auth, is_public))
                 is_admin = any(s.startswith(("admin", "internal")) for s in segments) or bool(

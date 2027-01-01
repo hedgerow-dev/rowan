@@ -270,3 +270,26 @@ def test_scan_models_respects_deadline(tmp_path):
     findings, coverage = models.scan_models(tmp_path, deadline=time.monotonic() - 1.0)
     assert findings == []
     assert coverage.bounds_hit >= 1
+
+
+def test_discovery_skips_non_model_tooling_json_files(tmp_path):
+    for rel in [
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+        "tsconfig.test.json",
+        "jsconfig.build.json",
+        "pyrightconfig.json",
+        "openapi.json",
+        "config.json",
+        "tokenizer_config.json",
+        "chat_template.json",
+        "custom_model.json",
+    ]:
+        _write(tmp_path, rel, b"{}")
+    assert models.discover_models(tmp_path) == [
+        "chat_template.json",
+        "config.json",
+        "custom_model.json",
+        "tokenizer_config.json",
+    ]

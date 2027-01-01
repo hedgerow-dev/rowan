@@ -69,3 +69,10 @@ def metadata_dict_with_random_choice(models: list[str], sid: str, email: str) ->
     access_token = extract_session(metadata)
     refresh_token = get_session(email)
     return str(session_id), str(auth_token), str(csrf_token), access_token, refresh_token
+
+
+def dotted_repo_lookups(self, repo, cls, token: str, key_hash: str):
+    access_token = self._load_access_token(token)
+    api_key = repo.get_by_hash(key_hash)
+    secret = cls.objects.filter(key_hash=key_hash).first()
+    return access_token, api_key, secret

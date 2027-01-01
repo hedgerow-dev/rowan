@@ -52,12 +52,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rowan2 import opengrep, resolve_ts
+from rowan2.guards_jvm import JVM_EXTS, jvm_facts
 from rowan2.resolve_py import CallEdge
 from rowan2.schema import EvidenceTier, Finding, FlowStep, StepKind
 
 # Calls that name the same file as their one argument. A join is not one: join(BASE, x)
 # names a file under BASE, x one under the working directory (_join_base).
-_NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "resolve", "Path"})
+_NORMALIZERS = frozenset({"realpath", "abspath", "normpath", "normcase", "resolve", "Path"})
 _PATH_MODULES = frozenset({"path", "posixpath", "ntpath"})  # os.path and its kin
 # The calls that collapse `..`; a path prefix check means nothing without one.
 _COLLAPSERS = frozenset({"realpath", "abspath", "normpath", "resolve"})
@@ -1807,10 +1808,21 @@ def guarded(repo: Repo, flow: list[FlowStep], cwe: str, foreign: "_Foreign | Non
     return kind not in (None, "candidate", "separator")
 
 
+def _unwrap_normcase(expr: ast.expr) -> ast.expr:
+    while (
+        isinstance(expr, ast.Call)
+        and _call_name(expr) == "normcase"
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        expr = expr.args[0]
+    return expr
+
+
 def _unwrap_path(expr: ast.expr) -> ast.expr:
     while (
         isinstance(expr, ast.Call)
-        and _call_name(expr) in ("str", "Path")
+        and _call_name(expr) in ("str", "Path", "normcase")
         and len(expr.args) == 1
         and not expr.keywords
     ):
@@ -1821,8 +1833,7 @@ def _unwrap_path(expr: ast.expr) -> ast.expr:
 def _is_call_in(expr: ast.expr | None, calls: frozenset[str], unwrap_path: bool = False) -> bool:
     if expr is None:
         return False
-    if unwrap_path:
-        expr = _unwrap_path(expr)
+    expr = _unwrap_path(expr) if unwrap_path else _unwrap_normcase(expr)
     return isinstance(expr, ast.Call) and _call_name(expr) in calls
 
 
@@ -1929,6 +1940,8 @@ def _check(
             return "allowlist", line
     if cwe == "CWE-915" and _is_schema_unpack(repo, tree, func, flow[-1].file, var, sink_line):
         return "schema_unpack", sink_line
+    if cwe == "CWE-915" and _is_fixed_key_dict_unpack(func, var, sink_line):
+        return "fixed_keys", sink_line
     line = _looked_up(func, var, flow[-1].snippet, sink_line, repo.constant_maps(flow[-1].file))
     if line:
         return "lookup", line
@@ -2411,6 +2424,179 @@ def _tail_name(expr: ast.AST | None) -> str:
     if isinstance(expr, ast.Attribute):
         return expr.attr
     return getattr(expr, "id", "")
+
+
+_PRIVILEGE_FIELD_RE = re.compile(
+    r"^(?:is_)?(?:admin|superuser|super_user|staff|role|roles|permissions?|privileges?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_fixed_key_dict_unpack(func: ast.AST, var: str, sink_line: int) -> bool:
+    """True when a CWE-915 sink unpacks `var` as `**var` (or `defaults=var` in
+    `update_or_create`) and every assignment to `var` before `sink_line` builds
+    a dict with only literal non-privilege string keys, with no spread, dynamic
+    key, alias, or mutating/escaping call."""
+    is_unpack_sink = False
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (node.lineno <= sink_line <= (node.end_lineno or node.lineno)):
+            continue
+        for kw in node.keywords:
+            if (
+                kw.arg is None
+                and isinstance(kw.value, ast.Name)
+                and kw.value.id == var
+                and kw.value.lineno <= sink_line <= (kw.value.end_lineno or kw.value.lineno)
+            ) or (
+                kw.arg == "defaults"
+                and isinstance(kw.value, ast.Name)
+                and kw.value.id == var
+                and _tail_name(node.func) == "update_or_create"
+                and kw.value.lineno <= sink_line <= (kw.value.end_lineno or kw.value.lineno)
+            ):
+                is_unpack_sink = True
+    if not is_unpack_sink:
+        return False
+
+    def _safe_key(key: ast.expr | None) -> bool:
+        return (
+            isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and not _PRIVILEGE_FIELD_RE.match(key.value)
+        )
+
+    def _safe_dict(expr: ast.expr | None) -> bool:
+        return isinstance(expr, ast.Dict) and all(_safe_key(k) for k in expr.keys)
+
+    def _iter_body_nodes(stmts: list[ast.stmt]):
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            yield s
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(s, field_name, None)
+                if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
+                    yield from _iter_body_nodes(sub)
+            for handler in getattr(s, "handlers", ()) or ():
+                yield from _iter_body_nodes(handler.body)
+            for case in getattr(s, "cases", ()) or ():
+                yield from _iter_body_nodes(case.body)
+
+    # Reject if var is global/nonlocal anywhere in func
+    body_stmts = list(_iter_body_nodes(getattr(func, "body", [])))
+    for s in body_stmts:
+        if isinstance(s, (ast.Global, ast.Nonlocal)) and var in s.names:
+            return False
+
+    # Require a dominating top-level dict literal assignment before sink_line
+    # (and after any parameter binding)
+    has_dominating_dict = False
+    for s in getattr(func, "body", []):
+        if s.lineno >= sink_line:
+            break
+        if (
+            isinstance(s, ast.Assign)
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+            and s.targets[0].id == var
+            and _safe_dict(s.value)
+        ) or (
+            isinstance(s, ast.AnnAssign)
+            and isinstance(s.target, ast.Name)
+            and s.target.id == var
+            and _safe_dict(s.value)
+        ):
+            has_dominating_dict = True
+    if not has_dominating_dict:
+        return False
+
+    # Validate every statement touching `var` before sink_line
+    safe_targets: set[int] = set()
+    for s in body_stmts:
+        if s.lineno >= sink_line:
+            continue
+        if isinstance(s, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var for t in s.targets):
+                if len(s.targets) != 1 or not _safe_dict(s.value):
+                    return False
+                safe_targets.add(id(s.targets[0]))
+            elif any(
+                isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == var
+                for t in s.targets
+            ):
+                if len(s.targets) != 1 or not _safe_key(s.targets[0].slice):
+                    return False
+                safe_targets.add(id(s.targets[0].value))
+        elif isinstance(s, ast.AnnAssign):
+            t = s.target
+            if isinstance(t, ast.Name) and t.id == var:
+                if s.value is not None and not _safe_dict(s.value):
+                    return False
+                safe_targets.add(id(t))
+            elif (
+                isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == var
+            ):
+                if not _safe_key(t.slice):
+                    return False
+                safe_targets.add(id(t.value))
+        elif isinstance(s, ast.AugAssign):
+            if isinstance(s.target, ast.Name) and s.target.id == var:
+                return False
+            if (
+                isinstance(s.target, ast.Subscript)
+                and isinstance(s.target.value, ast.Name)
+                and s.target.value.id == var
+                and not _safe_key(s.target.slice)
+            ):
+                return False
+        elif isinstance(s, ast.Delete):
+            for t in s.targets:
+                if isinstance(t, ast.Name) and t.id == var:
+                    return False
+
+    # Reject escaping uses, aliases, or mutating method calls on `var` before sink_line
+    parents: dict[int, ast.AST] = {}
+    for s in body_stmts:
+        if s.lineno >= sink_line:
+            continue
+        stack: list[ast.AST] = [s]
+        while stack:
+            cur = stack.pop()
+            for child in ast.iter_child_nodes(cur):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                parents[id(child)] = cur
+                stack.append(child)
+    for node_id, parent in parents.items():
+        if not isinstance(parent, ast.AST):
+            continue
+        for child in ast.iter_child_nodes(parent):
+            if id(child) != node_id:
+                continue
+            if not isinstance(child, ast.Name) or child.id != var:
+                continue
+            if getattr(child, "lineno", sink_line) >= sink_line:
+                continue
+            if id(child) in safe_targets:
+                continue
+            if (
+                isinstance(parent, ast.Subscript)
+                and parent.value is child
+                and isinstance(parent.ctx, ast.Load)
+            ):
+                continue
+            if (
+                isinstance(parent, ast.Attribute)
+                and parent.value is child
+                and parent.attr in ("get", "items", "keys", "values")
+            ):
+                continue
+            if isinstance(parent, ast.keyword) and parent.arg is None and parent.value is child:
+                continue
+            return False
+    return True
 
 
 def _is_schema_unpack(
@@ -3110,9 +3296,15 @@ def _ctx_before(
     collapsed, bases, absolute = None, frozenset(), frozenset()
     if cwe == "CWE-22":
         collapsed = _guaranteed_names(func, before, names, _COLLAPSERS, sink_line)
-        bases = frozenset(_absolute_names(func, before, names | tainted, sink_line))
+        bases = frozenset(_absolute_names(func, before, names | tainted, sink_line, consts))
         absolute = frozenset(_guaranteed_names(func, before, names, _ABSOLUTE, sink_line))
         tainted = _transitive_tainted(before, tainted | names)
+        prefixes = _base_prefix_names(func, before, bases, names | tainted, consts, sink_line)
+    elif cwe == "CWE-601":
+        tainted = _transitive_tainted(before, tainted | names)
+        prefixes = frozenset()
+    else:
+        prefixes = frozenset()
     return _Ctx(
         names,
         collapsed,
@@ -3128,7 +3320,49 @@ def _ctx_before(
         bases,
         absolute,
         tainted,
+        prefixes,
     )
+
+
+_SAFE_REDIRECT_FUNCS = frozenset(
+    {
+        "url_for",
+        "flask.url_for",
+        "reverse",
+        "django.urls.reverse",
+        "reverse_lazy",
+        "django.urls.reverse_lazy",
+    }
+)
+
+
+def _safe_fallback(stmt: ast.If, var: str, ctx: "_Ctx") -> bool:
+    """True when an `if` with no `else` overwrites `var` on its last statement
+    with a constant literal, a module constant, or (for CWE-601) an untainted
+    internal route lookup (`url_for`/`reverse`)."""
+    if stmt.orelse or not stmt.body:
+        return False
+    pair = _single_assign(stmt.body[-1])
+    if pair is None or pair[0].id != var:
+        return False
+    rhs = pair[1]
+    if isinstance(rhs, ast.Constant):
+        return True
+    if isinstance(rhs, ast.Name) and rhs.id in ctx.consts:
+        return True
+    if ctx.cwe == "CWE-601" and isinstance(rhs, ast.Call):
+        dotted = _dotted(rhs.func)
+        root_name = dotted.split(".", 1)[0] if dotted else None
+        if root_name and root_name in ctx.local:
+            return False
+        if dotted in _SAFE_REDIRECT_FUNCS or (
+            isinstance(rhs.func, ast.Attribute)
+            and rhs.func.attr == "url_for"
+            and isinstance(rhs.func.value, ast.Name)
+            and rhs.func.value.id in ("flask", "request")
+        ):
+            return not (_load_names(rhs) & ctx.tainted)
+    return False
 
 
 def _guard(
@@ -3202,18 +3436,20 @@ def _guard(
             ):
                 return "helper", stmt.lineno
             continue
-        if not (isinstance(stmt, ast.If) and _exits(stmt.body)):
+        if not isinstance(stmt, ast.If):
             continue
+        exits = _exits(stmt.body)
         ctx = ctx_before(stmt.lineno)
+        fallback = not exits and _safe_fallback(stmt, var, ctx)
+        if not exits and not fallback:
+            continue
         kind = _classify(stmt.test, ctx)
-        # From the end of the exiting branch, so a store in the else branch counts.
-        if (
-            kind
-            and not _stores(stmt.test, var)
-            and not _reassigned(func, var, stmt.body[-1].end_lineno, sink_line)
-        ):
+        # From the end of the exiting branch (or end of the fallback if), so a store
+        # in the else branch counts.
+        after = stmt.body[-1].end_lineno if exits else stmt.end_lineno
+        if kind and not _stores(stmt.test, var) and not _reassigned(func, var, after, sink_line):
             return kind, stmt.lineno
-        if kind is None and candidate is None and _is_predicate(stmt.test, ctx.names):
+        if exits and kind is None and candidate is None and _is_predicate(stmt.test, ctx.names):
             candidate = stmt.lineno
     # The sink inside the branch a check selects: `if is_inside(p, BASE): open(p)`.
     for stmt in _enclosing_ifs(func.body, sink_line):
@@ -3469,13 +3705,20 @@ def _transitive_tainted(before: list[ast.stmt], seeds: frozenset[str] | set[str]
 
 
 def _absolute_names(
-    func: ast.AST, before: list[ast.stmt], names: set[str], sink_line: int
+    func: ast.AST,
+    before: list[ast.stmt],
+    names: set[str],
+    sink_line: int,
+    consts: dict[str, str] | None = None,
 ) -> set[str]:
     """Names assigned on the check's path from realpath, abspath or resolve() of
     something that reads none of `names`, directly or through names assigned
     earlier on the path, maybe inside str() or Path(), and not assigned again
     before the sink. A base made from the checked value or its source
-    (`root = os.path.realpath(os.path.dirname(p))`) confines nothing."""
+    (`root = os.path.realpath(os.path.dirname(p))`) or a bare root
+    (`os.path.realpath("/")`) confines nothing."""
+    consts = consts or {}
+    local_bare = _local_bare_roots(before, consts)
     reads: dict[str, set[str]] = {}  # name -> every name its value reads, transitively
     out = set()
     for stmt in before:
@@ -3491,7 +3734,9 @@ def _absolute_names(
         reads[stmt.targets[0].id] = read
         if not isinstance(value, ast.Call):
             continue
-        if _call_name(value) in ("str", "Path") and len(value.args) == 1:
+        while isinstance(value, ast.Call) and _call_name(value) in ("str", "Path", "normcase"):
+            if len(value.args) != 1 or value.keywords:
+                break
             value = value.args[0]
         if (
             isinstance(value, ast.Call)
@@ -3500,8 +3745,59 @@ def _absolute_names(
             and not read & names
             and not _reassigned(func, stmt.targets[0].id, stmt.end_lineno, sink_line)
         ):
-            out.add(stmt.targets[0].id)
+            inner_args: list[ast.expr]
+            if (
+                _call_name(value) == "resolve"
+                and isinstance(value.func, ast.Attribute)
+                and not value.args
+            ):
+                recv = _unwrap_normcase(value.func.value)
+                inner_args = list(recv.args) if isinstance(recv, ast.Call) else [recv]
+            else:
+                inner_args = list(value.args)
+            is_root = any(
+                _is_bare_root_py(_unwrap_normcase(a), consts)
+                or (isinstance(a, ast.Name) and a.id in local_bare)
+                for a in inner_args
+            )
+            if not is_root and (
+                len(inner_args) == 1
+                and isinstance(inner_args[0], ast.Name)
+                and inner_args[0].id in consts
+                and _is_bare_root_py(inner_args[0], consts)
+            ):
+                is_root = True
+            if not is_root:
+                out.add(stmt.targets[0].id)
     return out
+
+
+def _base_prefix_names(
+    func: ast.AST,
+    before: list[ast.stmt],
+    bases: frozenset[str],
+    tainted: frozenset[str],
+    consts: dict[str, str],
+    sink_line: int,
+) -> frozenset[str]:
+    """Local names assigned once from `base + os.sep` or `os.path.join(base, "")`
+    (optionally inside normcase) where `base` is in `bases`."""
+    if not bases:
+        return frozenset()
+    tmp = _Ctx(set(), None, "CWE-22", consts, bases=bases, tainted=tainted)
+    out: set[str] = set()
+    for stmt in before:
+        pair = _single_assign(stmt)
+        if pair is None:
+            continue
+        target, value = pair
+        if (
+            target.id not in tainted
+            and not _reassigned(func, target.id, stmt.end_lineno, sink_line)
+            and _base_with_sep(value, tmp)
+        ):
+            out.add(target.id)
+    return frozenset(out)
 
 
 def _guaranteed_names(
@@ -3589,6 +3885,8 @@ class _Ctx:
     absolute: frozenset[str] = frozenset()
     # All names in the finding's flow within this file.
     tainted: frozenset[str] = frozenset()
+    # Local names assigned once from `base + os.sep` or `os.path.join(base, "")`.
+    prefixes: frozenset[str] = frozenset()
 
 
 def _classify(test: ast.expr, ctx: _Ctx) -> str | None:
@@ -3685,9 +3983,11 @@ def _checked_arg(arg: ast.expr, ctx: _Ctx, direct: bool) -> bool:
 
 def _is_collapsed(expr: ast.expr, ctx: _Ctx) -> bool:
     """For a path finding, the value has had `..` collapsed: a name assigned from
-    realpath, abspath, normpath or resolve(), or such a call itself."""
+    realpath, abspath, normpath or resolve(), or such a call itself (optionally
+    wrapped in normcase)."""
     if ctx.collapsed is None:
         return True
+    expr = _unwrap_normcase(expr)
     if isinstance(expr, ast.Name):
         return expr.id in ctx.collapsed
     return isinstance(expr, ast.Call) and _call_name(expr) in _COLLAPSERS
@@ -3791,32 +4091,96 @@ def _prefix(call: ast.Call, ctx: _Ctx) -> bool:
     choices = arg.elts if isinstance(arg, ast.Tuple) and arg.elts else [arg]
     if ctx.cwe == "CWE-22":
         return all(
-            (_ends_with_sep(c, ctx.consts) and not _only_seps(c, ctx.consts))
+            (_ends_with_sep(c, ctx.consts, ctx) and not _only_seps(c, ctx.consts))
             or _base_with_sep(c, ctx)
             for c in choices
         )
     return all(_URL_PREFIX.match(_str_value(c, ctx.consts) or "") for c in choices)
 
 
+def _is_drive_only(val: str | None) -> bool:
+    return bool(val and re.fullmatch(r"[A-Za-z]:", val))
+
+
+def _join_empty_base(expr: ast.expr, ctx: _Ctx | None = None) -> ast.expr | None:
+    """Return `base` for `os.path.join(base, "")` (posixpath, ntpath, or bare
+    `join` proven imported from one and not locally shadowed), which appends a
+    trailing separator in Python stdlib. Never matches `Path(base, "")` or
+    `str.join`."""
+    if not isinstance(expr, ast.Call):
+        return None
+    if len(expr.args) != 2 or expr.keywords or any(isinstance(a, ast.Starred) for a in expr.args):
+        return None
+    second = expr.args[1]
+    if not (isinstance(second, ast.Constant) and second.value == ""):
+        return None
+    func = expr.func
+    if isinstance(func, ast.Name):
+        ok = False
+        if (
+            func.id == "join"
+            and ctx is not None
+            and "join" not in ctx.local
+            and ctx.repo is not None
+            and ctx.file
+        ):
+            tree = ctx.repo.tree(ctx.file)
+            if tree is not None:
+                ok = any(
+                    _imported_name(tree, mod, "join") == "join"
+                    for mod in ("os.path", "posixpath", "ntpath")
+                )
+    elif isinstance(func, ast.Attribute) and func.attr == "join":
+        owner = func.value
+        ok = (isinstance(owner, ast.Name) and owner.id in _PATH_MODULES) or (
+            isinstance(owner, ast.Attribute) and owner.attr == "path"
+        )
+    else:
+        ok = False
+    return expr.args[0] if ok else None
+
+
 def _base_with_sep(expr: ast.expr, ctx: _Ctx) -> bool:
-    """`base + os.sep` (or + "/"), base a name assigned from realpath, abspath or
-    resolve() (_Ctx.bases): an absolute directory, so the prefix ends at its
-    boundary. langflow's _get_safe_flow_path checks against
-    os.path.realpath(str(base_dir)) + os.sep."""
+    """`base + os.sep` (or + "/"), `os.path.join(base, "")`, or a local name
+    assigned from one, optionally wrapped in `normcase`. `base` must be an
+    absolute non-root directory (_Ctx.bases)."""
+    expr = _unwrap_normcase(expr)
+    if isinstance(expr, ast.Name) and expr.id in ctx.prefixes:
+        return True
+    join_base = _join_empty_base(expr, ctx)
+    if join_base is not None:
+        join_base = _unwrap_normcase(join_base)
+        return (
+            isinstance(join_base, ast.Name)
+            and join_base.id in ctx.bases
+            and not _is_bare_root_py(join_base, ctx.consts)
+        )
     return (
         isinstance(expr, ast.BinOp)
         and isinstance(expr.op, ast.Add)
         and isinstance(expr.left, ast.Name)
         and expr.left.id in ctx.bases
+        and not _is_bare_root_py(expr.left, ctx.consts)
         and _only_seps(expr.right, ctx.consts)
     )
 
 
-def _ends_with_sep(expr: ast.expr, consts: dict[str, str]) -> bool:
+def _ends_with_sep(expr: ast.expr, consts: dict[str, str], ctx: _Ctx | None = None) -> bool:
     """A constant whose last character is a path separator: a literal or
-    module constant ending in / or \\, os.sep, or a sum ending in one."""
+    module constant ending in / or \\, os.sep, os.path.join(CONST, ""), or a
+    sum ending in one (optionally wrapped in normcase)."""
+    expr = _unwrap_normcase(expr)
+    join_base = _join_empty_base(expr, ctx)
+    if join_base is not None:
+        val = _str_value(join_base, consts)
+        return (
+            _is_const(join_base)
+            and val != ""
+            and not _is_drive_only(val)
+            and not _only_seps(join_base, consts)
+        )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return _is_const(expr.left) and _ends_with_sep(expr.right, consts)
+        return _is_const(expr.left) and _ends_with_sep(expr.right, consts, ctx)
     if isinstance(expr, ast.Attribute) and expr.attr == "sep":
         return isinstance(expr.value, ast.Name) and expr.value.id == "os"
     return (_str_value(expr, consts) or "").endswith(("/", "\\"))
@@ -3825,6 +4189,7 @@ def _ends_with_sep(expr: ast.expr, consts: dict[str, str]) -> bool:
 def _only_seps(expr: ast.expr, consts: dict[str, str]) -> bool:
     """The prefix is nothing but separators (os.sep, "/", a sum of those), which
     every absolute path starts with."""
+    expr = _unwrap_normcase(expr)
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         return _only_seps(expr.left, consts) and _only_seps(expr.right, consts)
     if isinstance(expr, ast.Attribute) and expr.attr == "sep":
@@ -4485,7 +4850,7 @@ def _sink_direct(snippet: str, var: str) -> bool:
         expr = ast.parse(snippet.strip(), mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
-    return _is_subject(expr, {var})
+    return _is_subject(_unwrap_path(expr), {var})
 
 
 def _sink_joins(snippet: str, var: str) -> frozenset[str]:
@@ -4593,7 +4958,8 @@ def _call_name(call: ast.Call) -> str | None:
 #                     constant that ends in a path separator,
 #   {"regex": pattern, "flags"}  matches a literal or constant pattern,
 #   {"type": true}    is a number (Number.isInteger, typeof "number", a Go
-#                     strconv.Atoi that returned no error).
+#                     strconv.Atoi that returned no error),
+#   {"string_type": true}  is a JS string (typeof === "string"), only for CWE-943.
 # {"scheme": s} compares only the scheme of a URL (u.protocol, Go's u.Scheme). It
 # is never a guard, and is only named as a near miss (_ir_near_misses).
 # Any other call is {"call": {"line", "col", "args", "arg_reads"?, "arg_roots"?},
@@ -4608,7 +4974,7 @@ def _call_name(call: ast.Call) -> str | None:
 # ---------------------------------------------------------------------------
 
 _TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
-_FOREIGN_EXTS = (*_TS_EXTS, ".go")
+_FOREIGN_EXTS = (*_TS_EXTS, ".go", *JVM_EXTS)
 _IDENT = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
 
@@ -4630,6 +4996,7 @@ class _Foreign:
         self.ts_callees_scanned: set[str] = set()
         self.go: dict[str, dict | None] = {}
         self.go_trees: dict[Path, object] = {}
+        self.jvm: dict[str, dict | None] = {}
         self.helpers: dict[tuple, tuple[str, frozenset[int]] | None] = {}
 
     def go_tree(self, path: Path):
@@ -4675,6 +5042,10 @@ class _Foreign:
             elif rel not in self.ts:
                 self.ts.update(self._ts_facts([rel]))
             return self.ts.get(rel)
+        if rel.endswith(JVM_EXTS):
+            if rel not in self.jvm:
+                self.jvm[rel] = jvm_facts(self.root / rel, self.root)
+            return self.jvm[rel]
         if rel not in self.go:
             # A package-level var is shared by every file in the directory's package,
             # so all of them are read to tell whether a collection is a constant.
@@ -4844,13 +5215,20 @@ def _ir_returns_absolute(func: dict, var: str, step: FlowStep) -> bool:
     return False
 
 
+_IR_DECODE_CALL_RE = re.compile(r"\b(?:decodeURIComponent|decodeURI|unescape)\s*\(")
+
+
+def _ir_decoded(snippet: str) -> bool:
+    return bool(_IR_DECODE_CALL_RE.search(snippet))
+
+
 def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) -> bool:
     sink = flow[-1]
     funcs = [f for f in facts["funcs"] if f["start"] <= sink.line <= f["end"]]
     if not funcs:
         return False
     func = max(funcs, key=lambda f: (f["start"], -f["end"]))
-    var = _ir_sink_var(func, flow)
+    var = _ir_sink_var(func, flow, allow_other_params=True)
     if var is None:
         return False
     tainted = _ir_flow_tainted(flow, sink.file)
@@ -4878,11 +5256,12 @@ def _ir_guarded(facts: dict, flow: list[FlowStep], cwe: str, foreign: _Foreign) 
         )[0]
     ):
         return True
-    return bool(
-        _ir_guard(func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted)[
-            0
-        ]
+    kind, _ = _ir_guard(
+        func, var, sink.line, cwe, facts["lang"], helper, direct=False, tainted=tainted
     )
+    if kind == "separator" and _ir_decoded(sink.snippet):
+        return False
+    return bool(kind)
 
 
 def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> tuple[str | None, int]:
@@ -4912,7 +5291,11 @@ def _ir_check(facts: dict, finding: Finding, foreign: _Foreign) -> tuple[str | N
     def helper(call: dict, i: int, nil: bool, direct: bool, arity: int = 1):
         return foreign.helper(finding.sink.file, call, i, finding.cwe, nil, direct, arity=arity)
 
-    direct = _ir_sink_direct(flow[-1].snippet, var)
+    direct = (
+        _ir_nosql_value_direct(flow[-1].snippet)
+        if finding.cwe == "CWE-943"
+        else _ir_sink_direct(flow[-1].snippet, var)
+    )
     kind, line = _ir_guard(
         func, var, sink_line, finding.cwe, facts["lang"], helper, direct=direct, tainted=tainted
     )
@@ -5078,6 +5461,28 @@ def _ir_helper(
     return "helper", frozenset(base_params)
 
 
+def _ir_safe_fallback(stmt: dict, var: str) -> bool:
+    """True when an `if` with no `else` overwrites `var` on its last statement
+    with a constant literal or unshadowed file-level constant."""
+    if stmt.get("kind") != "if" or stmt["exits"] or len(stmt.get("blocks") or ()) != 1:
+        return False
+    if "." in var:
+        return False
+    then = stmt["blocks"][0]
+    if not then:
+        return False
+    last = then[-1]
+    if last.get("blocks"):
+        return False
+    assigns = last.get("assigns") or ()
+    if not assigns:
+        return False
+    assign = assigns[-1]
+    if assign.get("decl"):
+        return False
+    return assign.get("targets") == [var] and bool((assign.get("value") or {}).get("const"))
+
+
 def _ir_guard(
     func: dict,
     var: str,
@@ -5120,10 +5525,15 @@ def _ir_guard(
     # one after an exiting then-branch, or the then-branch itself), so an else
     # branch or a store sharing the check's line is never skipped.
     for stmt in dominating:
-        if stmt.get("kind") != "if" or not stmt["exits"]:
+        if stmt.get("kind") != "if":
+            continue
+        exits = bool(stmt["exits"])
+        fallback = not exits and stmt["end"] < sink_line and _ir_safe_fallback(stmt, var)
+        if not exits and not fallback:
             continue
         kind = _passes({"not": stmt["test"]}, ctx_at(stmt))
-        if kind and not _ir_reassigned(func, var, stmt["blocks"][0][-1]["end"] - 1, sink_line):
+        after = stmt["blocks"][0][-1]["end"] - 1 if exits else stmt["end"]
+        if kind and not _ir_reassigned(func, var, after, sink_line):
             return kind, stmt["line"]
     # The sink inside the branch a check selects: `if (ALLOWED.includes(h)) fetch(h)`.
     for stmt in _ir_enclosing_ifs(func["body"], sink_line):
@@ -5371,6 +5781,12 @@ _IR_SAME_FILE = re.compile(
     r"(?:filepath\.(?:Clean|Abs|EvalSymlinks)|path\.(?:Clean|resolve|normalize)"
     r"|fs\.realpathSync|path\.posix\.(?:resolve|normalize))\(\s*([\w$]+)\s*\)"
 )
+_IR_SAME_FILE_JVM = re.compile(
+    r"(?:(?:new\s+)?(?:java\.io\.)?File|Paths\.get|Path\.of)\(\s*([\w$]+)\s*\)"
+    r"|([\w$]+)\.(?:toFile|toPath|toString|normalize|toAbsolutePath|toRealPath"
+    r"|getCanonicalPath|getCanonicalFile)\(\s*\)"
+    r"|([\w$]+)\.(?:canonicalPath|canonicalFile)"
+)
 
 
 def _ir_sink_direct(snippet: str, var: str) -> bool:
@@ -5378,11 +5794,34 @@ def _ir_sink_direct(snippet: str, var: str) -> bool:
     same file. A containment check on var covers nothing else: path.join(BASE, var)
     escapes BASE for var = "../../etc/passwd" with a working directory inside it."""
     text = snippet.strip()
+    if text == var:
+        return True
     m = _IR_SAME_FILE.fullmatch(text)
-    return text == var or (m is not None and m.group(1) == var)
+    if m is not None and m.group(1) == var:
+        return True
+    mj = _IR_SAME_FILE_JVM.fullmatch(text)
+    return mj is not None and any(g == var for g in mj.groups())
 
 
-def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
+def _ir_nosql_value_direct(snippet: str) -> bool:
+    """True when a CWE-943 sink snippet is a plain object filter literal (`{ email }`,
+    `{ user: payload.sub }`) with no calls (e.g. JSON.parse), no computed keys (`[k]`),
+    and no `$where` operator, so a runtime string value cannot become an operator."""
+    text = snippet.strip()
+    return (
+        text.startswith("{")
+        and text.endswith("}")
+        and "(" not in text
+        and "[" not in text
+        and "$where" not in text
+        and "..." not in text
+        and "\\" not in text
+    )
+
+
+def _ir_sink_var(
+    func: dict, flow: list[FlowStep], *, allow_other_params: bool = False
+) -> str | None:
     """_sink_var without a parser for the snippet: every identifier in it that is
     not a property name (after a single `.`) and is a local of the function.
     Identifiers inside string literals are counted too, which can only keep a
@@ -5398,11 +5837,20 @@ def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
         if m.group() in local:
             in_sink.add(m.group())
     if len(in_sink) != 1:
-        return None
-    var = in_sink.pop()
-    on_flow = any(step.file == sink.file and step.snippet == var for step in flow[:-1])
-    if not (on_flow or text.strip() == var):
-        return None
+        if not allow_other_params or not in_sink:
+            return None
+        flow_names = {s.snippet for s in flow[:-1] if s.file == sink.file}
+        in_flow = in_sink & flow_names
+        if len(in_flow) != 1:
+            return None
+        params = {p for p in (func.get("params") or ()) if p is not None}
+        stored = {s[0] for s in func.get("stores", ())}
+        others = in_sink - in_flow
+        if not all(name in params and name not in stored for name in others):
+            return None
+        var = next(iter(in_flow))
+    else:
+        var = in_sink.pop()
     # A struct or object read only as one field (`req.ID`) is that field: a check on
     # req.ID then covers the sink, and one on another field does not.
     fields = set()
@@ -5412,9 +5860,15 @@ def _ir_sink_var(func: dict, flow: list[FlowStep]) -> str | None:
             continue
         field = _IR_FIELD.match(text, m.end())
         fields.add(field.group(1) if field else None)
-    if len(fields) == 1 and None not in fields:
-        return f"{var}.{fields.pop()}"
-    return var
+    candidate = f"{var}.{fields.pop()}" if len(fields) == 1 and None not in fields else var
+    on_flow = any(
+        step.file == sink.file
+        and (step.snippet == var or (candidate != var and step.snippet == candidate))
+        for step in flow[:-1]
+    )
+    if not (on_flow or text.strip() in (var, candidate) or _ir_sink_direct(text, candidate)):
+        return None
+    return candidate
 
 
 # `.name` after a variable, not a method call (`req.Validate()` uses all of req).
@@ -5610,6 +6064,15 @@ class _IrCtx:
             source = value.get("url")
             if source in self.names and self.fresh(target, a) and self.fresh(source, a):
                 self.urls.add(target)
+            elif (
+                source is not None
+                and source in self.tainted
+                and self.lang in ("java", "kotlin")
+                and target in self.names
+                and self.fresh(target, a)
+            ):
+                # java.net.URI hosts are immutable after construction.
+                self.urls.add(target)
 
     def fresh(self, name: str, assign: dict) -> bool:
         """`name` is not stored to after `assign` and before the sink."""
@@ -5793,6 +6256,111 @@ def _ir_disjunction_prefix(parts: list[dict], kinds: list[str | None], ctx: _IrC
     return True
 
 
+def _regex_rejects_traversal(pattern: str, flags: str) -> bool:
+    """True when an unanchored regex without stateful flags (`g`/`y`) rejects
+    every string containing `/`, `\\`, or `..`."""
+    if "g" in flags or "y" in flags or not pattern:
+        return False
+    branches: list[str] = []
+    cur: list[str] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if not in_class and nxt in ("A", "z", "Z", "b", "B"):
+                return False
+            cur.append(ch)
+            cur.append(nxt)
+            i += 2
+            continue
+        if in_class:
+            cur.append(ch)
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ("(", ")", "^", "$", "*", "+", "?", "{"):
+            return False
+        if ch == "|":
+            branches.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if in_class:
+        return False
+    branches.append("".join(cur))
+
+    covered: set[str] = set()
+    for br in branches:
+        if br in ("/", r"\/"):
+            covered.add("/")
+        elif br == r"\\":
+            covered.add("\\")
+        elif br in (r"\.\.", "[.][.]"):
+            covered.add("..")
+        elif br.startswith("[") and br.endswith("]") and not br.startswith("[^"):
+            inner = br[1:-1]
+            j = 0
+            while j < len(inner):
+                if inner[j] == "\\" and j + 1 < len(inner):
+                    esc = inner[j + 1]
+                    if esc == "/":
+                        covered.add("/")
+                    elif esc == "\\":
+                        covered.add("\\")
+                    j += 2
+                else:
+                    if inner[j] == "/":
+                        covered.add("/")
+                    j += 1
+    return {"/", "\\", ".."} <= covered
+
+
+def _ir_no_separators(test: dict | None, ctx: _IrCtx, negated: bool) -> bool:
+    """Exiting on a Go, Java, Kotlin or TypeScript check leaves "/", "\\\\" and
+    ".." out of x (or rejects exact ".." along with both separators), proving a
+    single filename that cannot climb out of a base directory on POSIX or Windows."""
+    if ctx.lang not in ("go", "java", "kotlin", "typescript") or ctx.cwe != "CWE-22":
+        return False
+    blocked: dict[str, set[str]] = {}
+    eq_dotdot: set[str] = set()
+    for leaf, holds in _ir_facts(test, not negated):
+        if holds:
+            continue
+        subj = leaf.get("s")
+        if not _ir_tested(subj, ctx) or subj.get("host") or subj.get("collapsed"):
+            continue
+        if "regex" in leaf and _regex_rejects_traversal(leaf["regex"], leaf.get("flags", "")):
+            return True
+        name = subj["name"]
+        if "contains" in leaf:
+            val = leaf["contains"].get("value") or ""
+            if leaf["contains"].get("any"):
+                blocked.setdefault(name, set()).update(c for c in val if c in ("/", "\\"))
+            elif val in ("/", "\\", ".."):
+                blocked.setdefault(name, set()).add(val)
+        elif leaf.get("eq") == "..":
+            eq_dotdot.add(name)
+    for name, seen in blocked.items():
+        if seen >= {"/", "\\", ".."}:
+            return True
+        if name in eq_dotdot and seen >= {"/", "\\"}:
+            return True
+    return False
+
+
 def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None:
     """The kind of closed check that `test` being true (false when negated)
     proves the tainted value passed, or None. A conjunction proves what any of
@@ -5802,6 +6370,8 @@ def _passes(test: dict | None, ctx: _IrCtx, negated: bool = False) -> str | None
         return None
     if _ir_relative_containment(test, ctx, negated):
         return "relative"
+    if _ir_no_separators(test, ctx, negated):
+        return "separator"
     if ctx.cwe == "CWE-88" and _ir_no_leading_dash(test, ctx, negated):
         return "no-dash"
     if "not" in test:
@@ -5830,7 +6400,7 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
         return None
     host = subject.get("host")
     if "member" in test:
-        return "membership"
+        return None if test.get("eq") in ("", "..") else "membership"
     if "regex" in test:
         return "regex" if _ir_anchored(test["regex"], test["flags"], ctx.lang) else None
     if host:
@@ -5855,6 +6425,8 @@ def _ir_leaf(test: dict, ctx: _IrCtx) -> str | None:
     # For CWE-88, negative integers start with "-" and can act as CLI flags.
     if "type" in test and ctx.cwe not in ("CWE-918", "CWE-88"):
         return "type" if ctx.cwe != "CWE-22" or ctx.lang == "go" else None
+    if "string_type" in test:
+        return "type" if ctx.cwe == "CWE-943" and ctx.direct else None
     return None
 
 
@@ -5973,9 +6545,14 @@ def _ir_subjects(test: dict | None) -> set[str]:
 def _ir_anchored(pattern: str, flags: str, lang: str) -> bool:
     """The pattern must match the whole value. In JavaScript ^ and $ anchor the
     input unless the m flag is set, and \\Z is a literal Z. In Go (RE2) $ is the
-    end of the text unless (?m) is set anywhere; \\A and \\z always anchor."""
+    end of the text unless (?m) is set anywhere; \\A and \\z always anchor. In
+    Java and Kotlin, .matches() always anchors the whole string (marked "full")."""
     if _top_level_alternation(pattern):
         return False
+    if lang in ("java", "kotlin"):
+        if "full" in flags and "m" not in flags:
+            return not re.search(r"\(\?[a-zA-Z-]*m", pattern)
+        return pattern.startswith("\\A") and _ends_unescaped(pattern, "\\z")
     if lang == "go":
         weak_ok = not re.search(r"\(\?[a-zA-Z-]*m", pattern)
         end = _ends_unescaped(pattern, "\\z") or (weak_ok and _ends_unescaped(pattern, "$"))
@@ -6445,25 +7022,45 @@ class _GoFile:
             ]
             pairs = [(left, _named(node.child_by_field_name("right")))]
         out = []
+        is_decl = node.type in ("short_var_declaration", "var_declaration")
         for targets, values in pairs:
             if len(values) == 1:
-                out.append(
-                    {
-                        "line": line,
-                        "targets": targets,
-                        "value": self._value(values[0], len(targets), scope),
-                    }
-                )
+                entry = {
+                    "line": line,
+                    "targets": targets,
+                    "value": self._value(values[0], len(targets), scope),
+                }
+                if is_decl:
+                    entry["decl"] = True
+                out.append(entry)
             elif len(values) == len(targets):
                 for target, value in zip(targets, values, strict=True):
-                    out.append(
-                        {"line": line, "targets": [target], "value": self._value(value, 1, scope)}
-                    )
+                    entry = {
+                        "line": line,
+                        "targets": [target],
+                        "value": self._value(value, 1, scope),
+                    }
+                    if is_decl:
+                        entry["decl"] = True
+                    out.append(entry)
         return out
 
     def _value(self, node, count: int, scope) -> dict | None:
+        if count == 1 and node.type in (
+            "interpreted_string_literal",
+            "raw_string_literal",
+            "int_literal",
+            "float_literal",
+            "rune_literal",
+            "true",
+            "false",
+        ):
+            return {"const": True}
         if count == 1 and node.type == "identifier":
-            return {"copy": _gtext(node)}
+            name = _gtext(node)
+            if name in self.consts and name not in scope:
+                return {"copy": name, "const": True}
+            return {"copy": name}
         if node.type == "call_expression":
             qual, args = _go_qual(node), _go_args(node)
             first = _gtext(args[0]) if args and args[0].type == "identifier" else None
@@ -6517,15 +7114,23 @@ class _GoFile:
             if op in ("==", "!=") and right.type == "nil" and left.type == "identifier":
                 leaf = {"var": _gtext(left), "nil": True}
                 return leaf if op == "==" else {"not": leaf}
-            if (
-                op in ("==", "!=")
-                and left.type == "selector_expression"
-                and left.child_by_field_name("operand").type == "identifier"
-                and _gtext(left.child_by_field_name("field")) == "Scheme"
-            ):
-                operand = _gtext(left.child_by_field_name("operand"))
-                leaf = {"scheme": {"name": operand, "host": "prop"}}
-                return leaf if op == "==" else {"not": leaf}
+            if op in ("==", "!="):
+                for a in (left, right):
+                    if (
+                        a.type == "selector_expression"
+                        and a.child_by_field_name("operand").type == "identifier"
+                        and _gtext(a.child_by_field_name("field")) == "Scheme"
+                    ):
+                        operand = _gtext(a.child_by_field_name("operand"))
+                        leaf = {"scheme": {"name": operand, "host": "prop"}}
+                        return leaf if op == "==" else {"not": leaf}
+                for a, b in ((left, right), (right, left)):
+                    lit = self._str(b, scope)
+                    if lit is not None and a.type in ("identifier", "selector_expression"):
+                        subj = self._subject(a)
+                        if subj is not None:
+                            leaf = {"member": True, "eq": lit, "s": subj}
+                            return leaf if op == "==" else {"not": leaf}
             return None
         if kind == "index_expression":
             if self._coll(node.child_by_field_name("operand"), scope):
@@ -6536,6 +7141,11 @@ class _GoFile:
         qual, args = _go_qual(node), _go_args(node)
         if qual == ("strings", "HasPrefix") and len(args) == 2:
             return {"prefix": self._prefix(args[1], scope), "s": self._subject(args[0])}
+        if qual in (("strings", "Contains"), ("strings", "ContainsAny")) and len(args) == 2:
+            lit = self._str(args[1], scope)
+            subj = self._subject(args[0])
+            if lit is not None and subj is not None:
+                return {"contains": {"value": lit, "any": qual[1] == "ContainsAny"}, "s": subj}
         if qual == ("slices", "Contains") and len(args) == 2 and self._coll(args[0], scope):
             return {"member": True, "s": self._subject(args[1])}
         fn = node.child_by_field_name("function")

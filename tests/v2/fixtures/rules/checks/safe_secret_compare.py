@@ -49,3 +49,14 @@ def heading(title: str, name: str) -> bool:
 
 def header_prefix_check() -> bool:
     return request.headers.get("Authorization", "").startswith("Bearer ")
+
+
+def non_secret_signatures(
+    old_signature: str,
+    new_signature: str,
+    signature: str,
+    sig: int,
+    self_sig: str,
+    sigterm: int,
+) -> bool:
+    return old_signature == new_signature or signature != self_sig or sig == sigterm

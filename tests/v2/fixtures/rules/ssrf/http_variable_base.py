@@ -34,4 +34,5 @@ def fetch():
     requests.get(f"http://localhost:{PORT}//{x}")  # expect: http_input
     requests.get(f"{FIXED_NO_SLASH}{x}")  # expect: http_input
     requests.get(f"{BACKSLASH_BASE}{x}")  # expect: http_input
+    requests.get(f"{BASE}{x}?q=1")  # expect: http_input
     return requests.get("{}{}".format(BASE, x)).text  # expect: http_input

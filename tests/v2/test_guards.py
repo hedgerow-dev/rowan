@@ -3157,3 +3157,728 @@ def test_filter_guarded_and_with_near_misses_respect_deadline(tmp_path):
     assert kept == [f]
     assert suppressed == []
     assert with_near_misses(tmp_path, [f], deadline=0.0) == [f]
+
+
+def test_ts_typeof_string_guard_nosql_only(tmp_path):
+    (tmp_path / "login.ts").write_text(
+        "async function login(email: unknown) {\n"
+        '  if (typeof email !== "string") return;\n'
+        "  return User.findOne({ email });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "token.ts").write_text(
+        "async function verify(payload: any) {\n"
+        '  if (typeof payload.sub !== "string") throw new Error("bad");\n'
+        "  return Token.findOne({ user: payload.sub });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "other.ts").write_text(
+        "function readOrQuery(p: unknown) {\n"
+        '  if (typeof p !== "string") return;\n'
+        "  return run(p);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    f_email = _finding("login.ts", 1, "email", 3, "{ email }", "CWE-943")
+    f_sub = _finding("token.ts", 1, "payload", 3, "{ user: payload.sub }", "CWE-943")
+    f_indirect = _finding("login.ts", 1, "email", 3, "JSON.parse(email)", "CWE-943")
+    f_where = _finding("login.ts", 1, "email", 3, "{ $where: email }", "CWE-943")
+    f_computed = _finding("login.ts", 1, "email", 3, "{ [email]: 1 }", "CWE-943")
+    f_path = _finding("other.ts", 1, "p", 3, "run(p)", "CWE-22")
+    f_sql = _finding("other.ts", 1, "p", 3, "run(p)", "CWE-89")
+    kept, suppressed = filter_guarded(
+        tmp_path, [f_email, f_sub, f_indirect, f_where, f_computed, f_path, f_sql]
+    )
+    assert suppressed == [f_email, f_sub]
+    assert kept == [f_indirect, f_where, f_computed, f_path, f_sql]
+
+
+def test_go_no_separators_guard(tmp_path):
+    (tmp_path / "safe_contains.go").write_text(
+        'package p\nimport ("os"; "path/filepath"; "strings")\n'
+        "func f(name string) {\n"
+        '    if strings.Contains(name, "..") || strings.ContainsAny(name, `/\\`) { return }\n'
+        '    os.Open(filepath.Join("/srv", name))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "safe_eq_dotdot.go").write_text(
+        'package p\nimport ("os"; "path/filepath"; "strings")\n'
+        "func f(name string) {\n"
+        '    if name == ".." || name != filepath.Base(name) || strings.ContainsAny(name, `/\\`) { return }\n'
+        '    os.Open(filepath.Join("/srv", name))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unsafe_missing_bs.go").write_text(
+        'package p\nimport ("os"; "path/filepath"; "strings")\n'
+        "func f(name string) {\n"
+        '    if strings.Contains(name, "..") || strings.Contains(name, "/") { return }\n'
+        '    os.Open(filepath.Join("/srv", name))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unsafe_missing_dotdot.go").write_text(
+        'package p\nimport ("os"; "path/filepath"; "strings")\n'
+        "func f(name string) {\n"
+        "    if name != filepath.Base(name) || strings.ContainsAny(name, `/\\`) { return }\n"
+        '    os.Open(filepath.Join("/srv", name))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unsafe_collapsed.go").write_text(
+        'package p\nimport ("os"; "path/filepath"; "strings")\n'
+        "func f(name string) {\n"
+        '    if strings.Contains(filepath.Clean(name), "..") || strings.ContainsAny(filepath.Clean(name), `/\\`) { return }\n'
+        '    os.Open(filepath.Join("/srv", name))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "yoda_scheme.go").write_text(
+        'package p\nimport ("net/http"; "net/url")\n'
+        "func f(raw string) {\n"
+        "    u, _ := url.Parse(raw)\n"
+        '    if "https" != u.Scheme { return }\n'
+        "    http.Get(raw)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    f_ok1 = _finding("safe_contains.go", 3, "name", 5, "name", "CWE-22")
+    f_ok2 = _finding("safe_eq_dotdot.go", 3, "name", 5, "name", "CWE-22")
+    f_bad1 = _finding("unsafe_missing_bs.go", 3, "name", 5, "name", "CWE-22")
+    f_bad2 = _finding("unsafe_missing_dotdot.go", 3, "name", 5, "name", "CWE-22")
+    f_bad3 = _finding("unsafe_collapsed.go", 3, "name", 5, "name", "CWE-22")
+    f_yoda = _finding("yoda_scheme.go", 2, "raw", 5, "raw", "CWE-918")
+    f_sql = _finding("safe_contains.go", 3, "name", 5, "name", "CWE-89")
+    kept, suppressed = filter_guarded(
+        tmp_path, [f_ok1, f_ok2, f_bad1, f_bad2, f_bad3, f_yoda, f_sql]
+    )
+    assert suppressed == [f_ok1, f_ok2]
+    assert kept == [f_bad1, f_bad2, f_bad3, f_yoda, f_sql]
+
+
+def test_py_fallback_assignment_guard(tmp_path):
+    (tmp_path / "fallback.py").write_text(
+        "from django.urls import reverse\n"
+        "from django.utils.http import url_has_allowed_host_and_scheme\n"
+        "ALLOWED = {'a', 'b'}\n\n"
+        "def safe_redirect(next_url, host):\n"
+        "    if not next_url or not url_has_allowed_host_and_scheme(next_url, allowed_hosts={host}):\n"
+        "        next_url = reverse('home')\n"
+        "    return redirect(next_url)\n\n"
+        "def safe_allowlist(name):\n"
+        "    if name not in ALLOWED:\n"
+        "        name = 'default'\n"
+        "    return open(name)\n\n"
+        "def bad_tainted_fallback(name, other_input):\n"
+        "    if name not in ALLOWED:\n"
+        "        name = other_input\n"
+        "    return open(name)\n\n"
+        "def bad_weak_check(next_url):\n"
+        "    if not next_url.startswith('/'):\n"
+        "        next_url = '/'\n"
+        "    return redirect(next_url)\n\n"
+        "def bad_reassigned(name, raw):\n"
+        "    if name not in ALLOWED:\n"
+        "        name = 'default'\n"
+        "    name = raw\n"
+        "    return open(name)\n\n"
+        "def bad_alias(name):\n"
+        "    alias = name\n"
+        "    if name not in ALLOWED:\n"
+        "        name = 'default'\n"
+        "    return open(alias)\n",
+        encoding="utf-8",
+    )
+    f_ok1 = _finding("fallback.py", 5, "next_url", 8, "next_url", "CWE-601")
+    f_ok2 = _finding("fallback.py", 10, "name", 13, "name", "CWE-22")
+    f_bad1 = _finding("fallback.py", 15, "name", 18, "name", "CWE-22")
+    f_bad2 = _finding("fallback.py", 20, "next_url", 23, "next_url", "CWE-601")
+    f_bad3 = _finding("fallback.py", 25, "name", 29, "name", "CWE-22")
+    f_bad4 = _finding("fallback.py", 31, "name", 35, "alias", "CWE-22")
+    kept, suppressed = filter_guarded(tmp_path, [f_ok1, f_ok2, f_bad1, f_bad2, f_bad3, f_bad4])
+    assert suppressed == [f_ok1, f_ok2]
+    assert kept == [f_bad1, f_bad2, f_bad3, f_bad4]
+
+
+def test_py_normcase_and_join_empty_guard(tmp_path):
+    (tmp_path / "normcase_guard.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n\n"
+        "def safe_inline(base_dir, file_path):\n"
+        "    real_base = os.path.normcase(os.path.realpath(base_dir))\n"
+        "    real_file = os.path.normcase(os.path.realpath(file_path))\n"
+        '    if not real_file.startswith(os.path.join(real_base, "")):\n'
+        "        raise ValueError('outside')\n"
+        "    return open(real_file)\n\n"
+        "def safe_prefix_var(base_dir, file_path):\n"
+        "    real_base = os.path.realpath(base_dir)\n"
+        '    prefix = os.path.join(real_base, "")\n'
+        "    real_file = os.path.realpath(file_path)\n"
+        "    if not real_file.startswith(prefix):\n"
+        "        raise ValueError('outside')\n"
+        "    return open(real_file)\n\n"
+        "def bad_bare_normcase(base_dir, file_path):\n"
+        "    real_base = os.path.realpath(base_dir)\n"
+        "    cased = os.path.normcase(file_path)\n"
+        '    if not cased.startswith(os.path.join(real_base, "")):\n'
+        "        raise ValueError('outside')\n"
+        "    return open(cased)\n\n"
+        "def bad_join_empty_root(file_path):\n"
+        "    real_file = os.path.realpath(file_path)\n"
+        '    if not real_file.startswith(os.path.join("", "")):\n'
+        "        raise ValueError('outside')\n"
+        "    return open(real_file)\n\n"
+        "def bad_join_slash_root(file_path):\n"
+        "    real_file = os.path.realpath(file_path)\n"
+        '    if not real_file.startswith(os.path.join("/", "")):\n'
+        "        raise ValueError('outside')\n"
+        "    return open(real_file)\n\n"
+        "def bad_pathlib_empty(base_dir, file_path):\n"
+        "    real_base = os.path.realpath(base_dir)\n"
+        "    real_file = os.path.realpath(file_path)\n"
+        '    if not real_file.startswith(Path(real_base, "")):\n'
+        "        raise ValueError('outside')\n"
+        "    return open(real_file)\n",
+        encoding="utf-8",
+    )
+    f_ok1 = _finding("normcase_guard.py", 4, "file_path", 9, "real_file", "CWE-22")
+    f_ok2 = _finding("normcase_guard.py", 11, "file_path", 17, "real_file", "CWE-22")
+    f_bad1 = _finding("normcase_guard.py", 19, "file_path", 24, "cased", "CWE-22")
+    f_bad2 = _finding("normcase_guard.py", 26, "file_path", 30, "real_file", "CWE-22")
+    f_bad3 = _finding("normcase_guard.py", 32, "file_path", 36, "real_file", "CWE-22")
+    f_bad4 = _finding("normcase_guard.py", 38, "file_path", 43, "real_file", "CWE-22")
+    kept, suppressed = filter_guarded(tmp_path, [f_ok1, f_ok2, f_bad1, f_bad2, f_bad3, f_bad4])
+    assert suppressed == [f_ok1, f_ok2]
+    assert kept == [f_bad1, f_bad2, f_bad3, f_bad4]
+
+
+def test_ir_dotted_flow_snippet_guard(tmp_path):
+    (tmp_path / "dotted_nosql.ts").write_text(
+        "function safe(payload: any, db: any) {\n"
+        '  if (typeof payload.sub !== "string") {\n'
+        "    return null;\n"
+        "  }\n"
+        "  return db.findOne({ user: payload.sub });\n"
+        "}\n\n"
+        "function badOtherField(payload: any, db: any) {\n"
+        '  if (typeof payload.other !== "string") {\n'
+        "    return null;\n"
+        "  }\n"
+        "  return db.findOne({ user: payload.sub });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    f_ok = _finding("dotted_nosql.ts", 1, "payload.sub", 5, "{ user: payload.sub }", "CWE-943")
+    f_bad = _finding("dotted_nosql.ts", 8, "payload.sub", 12, "{ user: payload.sub }", "CWE-943")
+    kept, suppressed = filter_guarded(tmp_path, [f_ok, f_bad])
+    assert suppressed == [f_ok]
+    assert kept == [f_bad]
+
+
+def test_ir_fallback_assignment_guard(tmp_path):
+    (tmp_path / "fallback.ts").write_text(
+        'const ALLOWED = ["admin", "viewer"];\n'
+        "function safe(role: string) {\n"
+        "  if (!ALLOWED.includes(role)) {\n"
+        '    role = "viewer";\n'
+        "  }\n"
+        "  return openFile(role);\n"
+        "}\n"
+        "function badVar(role: string, otherInput: string) {\n"
+        "  if (!ALLOWED.includes(role)) {\n"
+        "    role = otherInput;\n"
+        "  }\n"
+        "  return openFile(role);\n"
+        "}\n"
+        "function badElse(role: string) {\n"
+        "  if (!ALLOWED.includes(role)) {\n"
+        '    role = "viewer";\n'
+        "  } else {\n"
+        "    log(role);\n"
+        "  }\n"
+        "  return openFile(role);\n"
+        "}\n"
+        "function badReassigned(role: string, raw: string) {\n"
+        "  if (!ALLOWED.includes(role)) {\n"
+        '    role = "viewer";\n'
+        "  }\n"
+        "  role = raw;\n"
+        "  return openFile(role);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "fallback.go").write_text(
+        "package p\n\n"
+        'var allowed = map[string]bool{"admin": true, "viewer": true}\n\n'
+        "func safe(role string) {\n"
+        "\tif !allowed[role] {\n"
+        '\t\trole = "viewer"\n'
+        "\t}\n"
+        "\topenFile(role)\n"
+        "}\n\n"
+        "func badVar(role, other string) {\n"
+        "\tif !allowed[role] {\n"
+        "\t\trole = other\n"
+        "\t}\n"
+        "\topenFile(role)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ts_ok = _finding("fallback.ts", 2, "role", 6, "role", "CWE-22")
+    ts_b1 = _finding("fallback.ts", 8, "role", 12, "role", "CWE-22")
+    ts_b2 = _finding("fallback.ts", 14, "role", 20, "role", "CWE-22")
+    ts_b3 = _finding("fallback.ts", 22, "role", 27, "role", "CWE-22")
+    go_ok = _finding("fallback.go", 5, "role", 9, "role", "CWE-22")
+    go_b1 = _finding("fallback.go", 12, "role", 16, "role", "CWE-22")
+    kept, suppressed = filter_guarded(tmp_path, [ts_ok, ts_b1, ts_b2, ts_b3, go_ok, go_b1])
+    assert suppressed == [ts_ok, go_ok]
+    assert kept == [ts_b1, ts_b2, ts_b3, go_b1]
+
+
+def test_wave10_guard_soundness_regressions(tmp_path):
+    # C1: block-scoped fallback declarations in TS and Go must stay reported.
+    (tmp_path / "shadow_fallback.ts").write_text(
+        'const ALLOWED = ["home"];\n'
+        "function bad(next: string) {\n"
+        "  if (!ALLOWED.includes(next)) {\n"
+        '    const next = "/safe";\n'
+        "  }\n"
+        "  return res.redirect(next);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "shadow_fallback.go").write_text(
+        "package p\n\n"
+        'var allowed = map[string]bool{"home": true}\n\n'
+        "func bad(next string) {\n"
+        "\tif !allowed[next] {\n"
+        '\t\tnext := "/safe"\n'
+        "\t\t_ = next\n"
+        "\t}\n"
+        "\tredirect(next)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # C6 + H10: Python realpath(ROOT) with ROOT="/", shadowed join(), drive-only "C:".
+    (tmp_path / "py_soundness.py").write_text(
+        "import os\n"
+        "from django.urls import reverse\n"
+        'ROOT = "/"\n'
+        'DRIVE = "C:"\n\n'
+        "def bad_root_const(name):\n"
+        "    base = os.path.realpath(ROOT)\n"
+        '    prefix = os.path.join(base, "")\n'
+        "    p = os.path.realpath(name)\n"
+        "    if not p.startswith(prefix):\n"
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def bad_root_lit(name):\n"
+        '    base = os.path.realpath("/")\n'
+        "    p = os.path.realpath(name)\n"
+        "    if not p.startswith(base + os.sep):\n"
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def bad_shadow_join(base_dir, name):\n"
+        "    def join(a, b):\n"
+        "        return a + b\n"
+        "    base = os.path.realpath(base_dir)\n"
+        "    p = os.path.realpath(name)\n"
+        '    if not p.startswith(join(base, "")):\n'
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def bad_drive(name):\n"
+        "    p = os.path.realpath(name)\n"
+        '    if not p.startswith(os.path.join(DRIVE, "")):\n'
+        "        return None\n"
+        "    return open(p)\n\n"
+        "def bad_redirect_transitive(target):\n"
+        "    alias = target\n"
+        "    if not target:\n"
+        "        target = reverse(alias)\n"
+        "    return redirect(target)\n",
+        encoding="utf-8",
+    )
+    # H9: TS NoSQL unicode escape and object spread must stay reported.
+    (tmp_path / "nosql_bypass.ts").write_text(
+        "function badEscape(x: any, db: any) {\n"
+        '  if (typeof x !== "string") return null;\n'
+        '  return db.findOne({ "\\u0024where": x });\n'
+        "}\n"
+        "function badSpread(x: any, db: any) {\n"
+        '  if (typeof x !== "string") return null;\n'
+        "  return db.findOne({ ...x });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    findings = [
+        _finding("shadow_fallback.ts", 2, "next", 6, "next", "CWE-601"),
+        _finding("shadow_fallback.go", 5, "next", 10, "next", "CWE-601"),
+        _finding("py_soundness.py", 6, "name", 12, "p", "CWE-22"),
+        _finding("py_soundness.py", 14, "name", 19, "p", "CWE-22"),
+        _finding("py_soundness.py", 21, "name", 29, "p", "CWE-22"),
+        _finding("py_soundness.py", 31, "name", 35, "p", "CWE-22"),
+        _finding("py_soundness.py", 37, "target", 41, "target", "CWE-601"),
+        _finding("nosql_bypass.ts", 1, "x", 3, '{ "\\u0024where": x }', "CWE-943"),
+        _finding("nosql_bypass.ts", 5, "x", 7, "{ ...x }", "CWE-943"),
+    ]
+    kept, suppressed = filter_guarded(tmp_path, findings)
+    assert suppressed == []
+    assert kept == findings
+
+
+def test_redirect_fixed_prefix_rejects_tainted_base(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask, redirect, request\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/bad1')\n"
+        "def bad1():\n"
+        "    base = request.args.get('base')\n"
+        "    x = request.args.get('x')\n"
+        "    return redirect(base + '/a' + x)\n"
+        "@app.route('/bad2')\n"
+        "def bad2():\n"
+        "    x = request.args.get('x')\n"
+        "    return redirect('/' + '/a' + x)\n"
+        "@app.route('/bad3')\n"
+        "def bad3():\n"
+        "    x = request.args.get('x')\n"
+        "    return redirect(x + '/orders/')\n"
+        "@app.route('/ok1')\n"
+        "def ok1():\n"
+        "    x = request.args.get('x')\n"
+        "    return redirect('/orders/' + x)\n"
+        "@app.route('/ok2')\n"
+        "def ok2():\n"
+        "    x = request.args.get('x')\n"
+        "    return redirect('/orders/' + x + '/view')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.ts").write_text(
+        "export function bad1(req: any, res: any) {\n"
+        "  const base = req.query.base;\n"
+        "  const x = req.query.x;\n"
+        "  res.redirect(base + '/a' + x);\n"
+        "}\n"
+        "export function bad2(req: any, res: any) {\n"
+        "  const x = req.query.x;\n"
+        "  res.redirect('/' + '/a' + x);\n"
+        "}\n"
+        "export function bad3(req: any, res: any) {\n"
+        "  const x = req.query.x;\n"
+        "  res.redirect(x + '/orders/');\n"
+        "}\n"
+        "export function ok1(req: any, res: any) {\n"
+        "  const x = req.query.x;\n"
+        "  res.redirect('/orders/' + x);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.go").write_text(
+        "package main\n"
+        'import "net/http"\n'
+        "func bad1(w http.ResponseWriter, r *http.Request) {\n"
+        '    base := r.URL.Query().Get("base")\n'
+        '    x := r.URL.Query().Get("x")\n'
+        '    http.Redirect(w, r, base+"/a"+x, 302)\n'
+        "}\n"
+        "func bad2(w http.ResponseWriter, r *http.Request) {\n"
+        '    x := r.URL.Query().Get("x")\n'
+        '    http.Redirect(w, r, "/"+"/a"+x, 302)\n'
+        "}\n"
+        "func bad3(w http.ResponseWriter, r *http.Request) {\n"
+        '    x := r.URL.Query().Get("x")\n'
+        '    http.Redirect(w, r, x+"/orders/", 302)\n'
+        "}\n"
+        "func ok1(w http.ResponseWriter, r *http.Request) {\n"
+        '    x := r.URL.Query().Get("x")\n'
+        '    http.Redirect(w, r, "/orders/"+x, 302)\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules())
+    by_file = {}
+    for f in res.findings:
+        if f.cwe == "CWE-601":
+            by_file.setdefault(f.sink.file, []).append(f.sink.line)
+    assert sorted(by_file.get("app.py", [])) == [7, 11, 15]
+    assert sorted(by_file.get("app.ts", [])) == [4, 8, 12]
+    assert sorted(by_file.get("app.go", [])) == [6, 10, 14]
+
+
+def test_ts_traversal_regex_guard_and_bypasses(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+
+    (tmp_path / "app.ts").write_text(
+        'import fs from "fs";\n'
+        'import path from "path";\n'
+        'import express from "express";\n'
+        "const app = express();\n"
+        'app.get("/safe", (req, res) => {\n'
+        "  const teamId = String(req.query.teamId);\n"
+        "  if (/[/\\\\]|\\.\\./.test(teamId)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv", teamId, "template.json"), "utf8"));\n'
+        "});\n"
+        'app.get("/bad-global", (req, res) => {\n'
+        "  const teamId = String(req.query.teamId);\n"
+        "  if (/[/\\\\]|\\.\\./g.test(teamId)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv", teamId, "template.json"), "utf8"));\n'
+        "});\n"
+        'app.get("/bad-no-dotdot", (req, res) => {\n'
+        "  const teamId = String(req.query.teamId);\n"
+        "  if (/[/\\\\]/.test(teamId)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv", teamId, "template.json"), "utf8"));\n'
+        "});\n"
+        'app.get("/bad-anchored", (req, res) => {\n'
+        "  const teamId = String(req.query.teamId);\n"
+        "  if (/^[/\\\\]|\\.\\./.test(teamId)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv", teamId, "template.json"), "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    lines = sorted(f.sink.line for f in res.findings if f.cwe == "CWE-22")
+    assert lines == [13, 18, 23]
+
+
+def test_ts_set_object_values_flat_and_array_from(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+
+    (tmp_path / "app.ts").write_text(
+        'import fs from "fs";\n'
+        'import path from "path";\n'
+        'import express from "express";\n'
+        'const GROUPS = { a: ["x", "y"], b: ["z"] };\n'
+        "const LIBS = new Set(Object.values(GROUPS).flat());\n"
+        "export const SHAPE_LIBRARY_GROUPS: Record<string, readonly string[]> = {\n"
+        '  Net: ["cisco", "k8s"],\n'
+        '  Icons: ["webicons"],\n'
+        "};\n"
+        "export const SHAPE_LIBRARY_LIST = Object.entries(SHAPE_LIBRARY_GROUPS)\n"
+        "  .map(([g, names]) => `- ${g}: ${names.join(', ')}`)\n"
+        '  .join("\\n");\n'
+        "const EXPORTED_SRC_LIBS = new Set(Object.values(SHAPE_LIBRARY_GROUPS).flat());\n"
+        'const EXP_GROUPS = { a: ["ok"] };\n'
+        "export const EXP_LIBS = new Set(Object.values(EXP_GROUPS).flat());\n"
+        'const MUT_GROUPS = { a: ["ok"] };\n'
+        'Object.entries(MUT_GROUPS).forEach(([, v]) => v.push("evil"));\n'
+        "const MUT_LIBS = new Set(Object.values(MUT_GROUPS).flat());\n"
+        "declare function mutate(x: unknown): void;\n"
+        'const ESC_GROUPS = { a: ["ok"] };\n'
+        "mutate(ESC_GROUPS);\n"
+        "const ESC_LIBS = new Set(Object.values(ESC_GROUPS).flat());\n"
+        "const app = express();\n"
+        'app.get("/safe", (req, res) => {\n'
+        "  const lib = String(req.query.lib);\n"
+        "  if (!LIBS.has(lib)) return res.status(400).json(Array.from(LIBS));\n"
+        '  res.send(fs.readFileSync(path.join("/srv/libs", `${lib}.md`), "utf8"));\n'
+        "});\n"
+        'app.get("/safe-exported-src", (req, res) => {\n'
+        "  const lib = String(req.query.lib);\n"
+        "  if (!EXPORTED_SRC_LIBS.has(lib)) return res.status(400).json(Array.from(EXPORTED_SRC_LIBS));\n"
+        '  res.send(fs.readFileSync(path.join("/srv/libs", `${lib}.md`), "utf8"));\n'
+        "});\n"
+        'app.get("/vuln-exported-set", (req, res) => {\n'
+        "  const lib = String(req.query.lib);\n"
+        "  if (!EXP_LIBS.has(lib)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv/libs", `${lib}.md`), "utf8"));\n'
+        "});\n"
+        'app.get("/vuln-mutated", (req, res) => {\n'
+        "  const lib = String(req.query.lib);\n"
+        "  if (!MUT_LIBS.has(lib)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv/libs", `${lib}.md`), "utf8"));\n'
+        "});\n"
+        'app.get("/vuln-escaped", (req, res) => {\n'
+        "  const lib = String(req.query.lib);\n"
+        "  if (!ESC_LIBS.has(lib)) return res.status(400).end();\n"
+        '  res.send(fs.readFileSync(path.join("/srv/libs", `${lib}.md`), "utf8"));\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    lines = sorted(f.sink.line for f in res.findings if f.cwe == "CWE-22")
+    assert lines == [37, 42, 47]
+
+
+def test_py_fixed_key_dict_unpack_guard_and_bypasses():
+    import ast
+
+    from rowan2.guards import _is_fixed_key_dict_unpack
+
+    def check(src: str, var: str, line: int) -> bool:
+        tree = ast.parse(src)
+        return _is_fixed_key_dict_unpack(tree.body[0], var, line)
+
+    assert check(
+        "def f(a, b):\n    params = {'name': a, 'bio': b}\n    return User(**params)\n",
+        "params",
+        3,
+    )
+    multi = (
+        "def f(kind, a, b):\n"
+        "    params = {'name': a, 'bio': b}\n"
+        "    if kind == 'a':\n"
+        "        return SvcA(**params)\n"
+        "    elif kind == 'b':\n"
+        "        return SvcB(**params)\n"
+    )
+    assert check(multi, "params", 4)
+    assert check(multi, "params", 6)
+    assert not check(
+        "def f(kind, a, b):\n"
+        "    params = {'name': a, 'bio': b}\n"
+        "    if kind == 'a':\n"
+        "        helper(params)\n"
+        "    return SvcB(**params)\n",
+        "params",
+        5,
+    )
+    assert not check(
+        "def f(a):\n    params = {'is_admin': a}\n    return User(**params)\n",
+        "params",
+        3,
+    )
+    assert not check(
+        "def f(body):\n    params = {**body, 'name': 'ok'}\n    return User(**params)\n",
+        "params",
+        3,
+    )
+    assert not check(
+        "def f(k, v):\n    params = {'name': 'ok'}\n    params[k] = v\n    return User(**params)\n",
+        "params",
+        4,
+    )
+    assert not check(
+        "def f(other):\n"
+        "    params = {'name': 'ok'}\n"
+        "    params.update(other)\n"
+        "    return User(**params)\n",
+        "params",
+        4,
+    )
+
+
+def test_ts_crossfile_multi_param_join_helper_and_bypasses(tmp_path):
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+
+    (tmp_path / "app.ts").write_text(
+        'import express from "express";\n'
+        'import { writeFileSync } from "node:fs";\n'
+        'import path from "node:path";\n'
+        "function templateFilePath(dir: string, instanceId: string, teamId: string): string {\n"
+        "  if (/[/\\\\]|\\.\\./.test(teamId)) {\n"
+        '    throw new Error("invalid team_id");\n'
+        "  }\n"
+        '  return path.join(dir, instanceId, teamId, "template.json");\n'
+        "}\n"
+        "function templateWithLocal(dir: string, teamId: string, extra: string): string {\n"
+        "  const copy = extra;\n"
+        "  if (/[/\\\\]|\\.\\./.test(teamId)) {\n"
+        '    throw new Error("invalid team_id");\n'
+        "  }\n"
+        '  return path.join(dir, copy, teamId, "template.json");\n'
+        "}\n"
+        "function templateDecoded(dir: string, teamId: string): string {\n"
+        "  if (/[/\\\\]|\\.\\./.test(teamId)) {\n"
+        '    throw new Error("invalid team_id");\n'
+        "  }\n"
+        '  return path.join(dir, decodeURIComponent(teamId), "template.json");\n'
+        "}\n"
+        "const app = express();\n"
+        'app.post("/safe", (req, res) => {\n'
+        "  const teamId = String(req.body.teamId);\n"
+        '  const fp = templateFilePath("/var/data", "inst1", teamId);\n'
+        '  writeFileSync(fp, "ok", "utf8");\n'
+        "  res.end();\n"
+        "});\n"
+        'app.post("/both", (req, res) => {\n'
+        "  const dir = String(req.body.dir);\n"
+        "  const teamId = String(req.body.teamId);\n"
+        '  const fp = templateFilePath(dir, "inst1", teamId);\n'
+        '  writeFileSync(fp, "ok", "utf8");\n'
+        "  res.end();\n"
+        "});\n"
+        'app.post("/local", (req, res) => {\n'
+        "  const teamId = String(req.body.teamId);\n"
+        "  const extra = String(req.body.extra);\n"
+        '  const fp = templateWithLocal("/var/data", teamId, extra);\n'
+        '  writeFileSync(fp, "ok", "utf8");\n'
+        "  res.end();\n"
+        "});\n"
+        'app.post("/decoded", (req, res) => {\n'
+        "  const teamId = String(req.body.teamId);\n"
+        '  const fp = templateDecoded("/var/data", teamId);\n'
+        '  writeFileSync(fp, "ok", "utf8");\n'
+        "  res.end();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    hits = sorted((f.sink.line, f.flow[0].line) for f in res.findings if f.cwe == "CWE-22")
+    # /safe (sink line 27): 0 findings.
+    # /both (sink line 34): dir (line 31) kept, teamId (line 32) dropped.
+    # /local (sink line 41): teamId (line 38) and extra (line 39) kept (local var in join).
+    # /decoded (sink line 47): teamId (line 45) kept (decodeURIComponent in sink snippet).
+    assert hits == [(34, 31), (41, 38), (41, 39), (47, 45)]
+
+
+def test_py_pathlib_chained_and_resolve_containment_helpers(tmp_path):
+    from rowan2 import guards
+    from rowan2 import scan as scan_mod
+    from rowan2.rules import load_rules
+
+    assert guards._sink_direct("str(path.resolve())", "path")
+    assert guards._sink_direct("str(path)", "path")
+    assert not guards._sink_direct("os.path.join(BASE, path)", "path")
+
+    (tmp_path / "app.py").write_text(
+        "from pathlib import Path\n"
+        "from flask import request\n"
+        "BASE = Path('/srv/notes')\n"
+        "class Store:\n"
+        "    def __init__(self, d: Path):\n"
+        "        self.tool_results_dir = d\n"
+        "    def safe_path(self, output: str):\n"
+        "        candidate = output.removeprefix('prefix:')\n"
+        "        if not candidate:\n"
+        "            return None\n"
+        "        path = Path(candidate)\n"
+        "        if (not path.resolve().is_relative_to(self.tool_results_dir.resolve())\n"
+        "                or not path.is_file()):\n"
+        "            return None\n"
+        "        return str(path)\n"
+        "    def unsafe_path(self, output: str):\n"
+        "        path = Path(output)\n"
+        "        if not path.is_file():\n"
+        "            return None\n"
+        "        return str(path)\n"
+        "    def preview_safe(self):\n"
+        "        saved = self.safe_path(request.args.get('o', ''))\n"
+        "        if saved:\n"
+        "            return Path(saved).open(encoding='utf-8').read()\n"
+        "    def preview_unsafe(self):\n"
+        "        saved = self.unsafe_path(request.args.get('o', ''))\n"
+        "        if saved:\n"
+        "            return Path(saved).open(encoding='utf-8').read()\n"
+        "def vuln_reassigned_chained():\n"
+        "    p = Path(request.args['f']).expanduser().resolve()\n"
+        "    p = request.args['obj']\n"
+        "    return open(BASE / p.stem).read()\n"
+        "def vuln_nested_sink_chained():\n"
+        "    return Path(open(request.args['f']).read()).expanduser().resolve().stem\n",
+        encoding="utf-8",
+    )
+    res = scan_mod.scan(tmp_path, load_rules(), cache=False)
+    lines = sorted(f.sink.line for f in res.findings if f.cwe == "CWE-22")
+    assert 24 not in lines
+    assert 28 in lines
+    assert 32 in lines
+    assert 34 in lines

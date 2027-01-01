@@ -30,4 +30,6 @@ def item():
     requests.get("%s/v1/items/%s" % (BASE, x))
     requests.get(f"http://localhost:{PORT}/api/{x}")
     requests.get(f"{JINA_PREFIX}{x}")
+    path = "/v2/code/diff"
+    requests.get(f"{BASE}{path}?q={x}")
     return requests.get(f"{BASE}?q={x}").text

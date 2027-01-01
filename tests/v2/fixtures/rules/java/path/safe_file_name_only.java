@@ -4,6 +4,9 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HexFormat;
+import java.util.UUID;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FilenameUtils;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -22,5 +25,14 @@ public class SafeUploads {
     public String read(@RequestParam String path) throws Exception {
         Path leaf = Paths.get(path).getFileName();
         return Files.readString(Paths.get("/srv/files").resolve(leaf));
+    }
+
+    @GetMapping("/safe-ids")
+    public String readById(@RequestParam String id) throws Exception {
+        String uid = UUID.fromString(id).toString();
+        int num = Integer.parseInt(id);
+        String digest = DigestUtils.sha256Hex(id);
+        String hex = HexFormat.of().formatHex(id.getBytes());
+        return Files.readString(Paths.get("/srv/files", uid + "_" + num + "_" + digest + "_" + hex));
     }
 }

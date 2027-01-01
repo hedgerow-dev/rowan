@@ -745,7 +745,7 @@ def _import_roots(root: Path, rel: str) -> set[str]:
 
 
 # Third-party packages that hold no source, sink or sanitizer worth modelling.
-_IRRELEVANT = frozenset({"annotated_types", "attr", "attrs", "pytest", "typing_extensions"})
+_IRRELEVANT = frozenset({"annotated_types", "attr", "attrs", "pytest", "tqdm", "typing_extensions"})
 
 
 def unmodelled_packages(root: Path, files: list[str], ruleset: RuleSet) -> dict[str, int]:

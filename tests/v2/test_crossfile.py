@@ -859,6 +859,49 @@ def test_opaque_calls_reads_a_library_module_receiver(tmp_path):
     assert crossfile.opaque_calls(tmp_path, edges, load_rules()) == {"embed"}
 
 
+def test_opaque_calls_tracks_locals_from_library_calls(tmp_path):
+    """Locals bound from external library calls, context managers, or subscripts
+    still carry an external receiver so colliding method names stay non-opaque,
+    while a local bound to a repo class keeps its method opaque."""
+    (tmp_path / "helper.py").write_text(
+        "class Helper:\n"
+        "    def goto(self, url):\n        return url\n"
+        "    def find(self, q):\n        return q\n"
+        "    def keep(self, x):\n        return x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from playwright.sync_api import sync_playwright\n"
+        "import pymongo\n"
+        "from helper import Helper\n\n"
+        "def run(url, q):\n"
+        "    helper = Helper()\n"
+        "    helper.goto(url)\n"
+        "    helper.find(q)\n"
+        "    helper.keep(q)\n"
+        "    with sync_playwright() as p:\n"
+        "        browser = p.chromium.launch()\n"
+        "        page = browser.new_page()\n"
+        "        page.goto(url)\n"
+        '    coll = pymongo.MongoClient()["db"]["users"]\n'
+        "    coll.find(q)\n",
+        encoding="utf-8",
+    )
+
+    def edge(line, col, callee, how, callee_line=2):
+        file = "helper.py" if callee else None
+        return crossfile.CallEdge("app.f", "app.py", line, col, callee, file, callee_line, how)
+
+    edges = [
+        edge(7, 11, "helper.Helper.goto", "type-resolved", 2),
+        edge(8, 11, "helper.Helper.find", "type-resolved", 4),
+        edge(9, 11, "helper.Helper.keep", "type-resolved", 6),
+        edge(13, 13, None, "unresolved"),  # page.goto(url)
+        edge(15, 9, None, "unresolved"),  # coll.find(q)
+    ]
+    assert crossfile.opaque_calls(tmp_path, edges, load_rules()) == {"keep"}
+
+
 @pytest.mark.skipif(opengrep.find_opengrep() is None, reason="Opengrep not found")
 def test_fastapi_query_parameter_model_is_a_source(tmp_path):
     """FastAPI binds `Annotated[Model, Query()]` from the query string (its documented

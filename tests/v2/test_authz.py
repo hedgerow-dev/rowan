@@ -2072,6 +2072,60 @@ def login(name: str, password: str):
     assert _open_found(root) == set()
 
 
+def test_py_extended_public_segments_are_exempt_but_webhooks_are_not(tmp_path):
+    routes = """@router.get("/favicon.svg")
+def favicon():
+    return ""
+
+
+@router.get("/sitemap.xml")
+def sitemap():
+    return ""
+
+
+@router.get("/public/widgets/{widget_id}/config")
+def public_widget(widget_id: str):
+    return widget_id
+
+
+@router.get("/captcha/config")
+def captcha_config():
+    return {}
+
+
+@router.get("/tos")
+def tos():
+    return ""
+
+
+@router.get("/privacy")
+def privacy():
+    return ""
+
+
+@router.post("/webhook/unlink/{github_id}")
+def unlink_webhook(github_id: str):
+    return github_id
+
+
+@router.put("/admin/tos")
+def update_tos(body: str):
+    return body
+
+
+@router.patch("/users/{user_id}/privacy")
+def update_privacy(user_id: str):
+    return user_id
+"""
+    root = _open_app(tmp_path, routes)
+    findings = [f for f in authz.scan_py(root) if f.rule == authz.AUTHN_RULE]
+    messages = "\n".join(f.message for f in findings)
+    assert len(findings) == 3
+    assert "/webhook/unlink/" in messages
+    assert "/admin/tos" in messages
+    assert "/privacy" in messages
+
+
 def test_py_open_routes_in_an_app_mostly_without_login_are_not_reported(tmp_path):
     routes = "\n\n".join(
         f'@router.get("/public/{n}")\ndef page_{n}():\n    return {n}\n' for n in range(4)

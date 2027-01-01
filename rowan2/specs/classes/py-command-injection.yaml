@@ -47,6 +47,25 @@ sinks:
             - pattern: asyncio.create_subprocess_shell($CMD, ...)
         - focus-metavariable: $CMD
 
+  - id: anyio-process-shell
+    reason: >
+      anyio.run_process and anyio.open_process run a string or bytes command
+      through the system shell, whereas a list or tuple passes argv directly
+      without a shell (shell interpreter lists are matched by
+      subprocess-shell-interpreter-list).
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern: anyio.run_process($CMD, ...)
+            - pattern: anyio.run_process(..., command=$CMD, ...)
+            - pattern: anyio.open_process($CMD, ...)
+            - pattern: anyio.open_process(..., command=$CMD, ...)
+        - pattern-not: anyio.run_process([$A, ...], ...)
+        - pattern-not: anyio.run_process(($A, $B, ...), ...)
+        - pattern-not: anyio.open_process([$A, ...], ...)
+        - pattern-not: anyio.open_process(($A, $B, ...), ...)
+        - focus-metavariable: $CMD
+
   - id: subprocess-shell-interpreter-list
     reason: >
       A list whose first items are a shell and its -c flag, such as
@@ -57,6 +76,10 @@ sinks:
         - pattern-either:
             - pattern: subprocess.$FUNC([$SHELL, $FLAG, $CMD, ...], ...)
             - pattern: asyncio.create_subprocess_exec($SHELL, $FLAG, $CMD, ...)
+            - pattern: anyio.run_process([$SHELL, $FLAG, $CMD, ...], ...)
+            - pattern: anyio.run_process(($SHELL, $FLAG, $CMD, ...), ...)
+            - pattern: anyio.open_process([$SHELL, $FLAG, $CMD, ...], ...)
+            - pattern: anyio.open_process(($SHELL, $FLAG, $CMD, ...), ...)
         - metavariable-regex:
             metavariable: $SHELL
             regex: ^["'](/usr)?(/bin/)?(sh|bash|zsh|dash|ash|ksh)["']$
@@ -157,6 +180,7 @@ fixtures:
     - command/http_gradio_state_param.py
     - command/http_streamlit_widgets.py
     - command/http_chainlit_on_message.py
+    - command/http_anyio_process.py
     - command/tool_langchain_decorator.py
     - command/tool_basetool_run.py
     - command/llm_openai_os_system.py
@@ -192,6 +216,7 @@ fixtures:
   safe:
     - command/safe_shlex_quote.py
     - command/safe_list_form.py
+    - command/safe_anyio_process.py
     - command/safe_constant_command.py
     - command/safe_gitpython_arg_injection.py
     - command/safe_unrelated_receivers.py

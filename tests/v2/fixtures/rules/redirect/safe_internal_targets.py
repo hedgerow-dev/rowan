@@ -48,3 +48,27 @@ def g():
 def h():
     query = urlencode({"error": request.args["error"]})
     return redirect(str(url_for("login")) + "?" + query)
+
+
+def i(request):
+    return django_redirect(f"{reverse('order-detail')}?{urlencode({'id': request.GET['id']})}")
+
+
+def j(request):
+    return django_redirect(str(reverse("order-detail")) + "?" + urlencode({"id": request.GET["id"]}))
+
+
+@app.get("/k")
+def k():
+    frontend_url = "https://app.example.com"
+    if request.args.get("alt"):
+        frontend_url = "https://alt.example.com"
+    return redirect(f"{frontend_url}/login?next={request.args['next']}")
+
+
+@app.get("/l")
+def l():
+    frontend_url = "https://app.example.com"
+    if request.args.get("alt"):
+        frontend_url = "https://alt.example.com"
+    return redirect(frontend_url + "?next=" + request.args["next"])

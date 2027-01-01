@@ -43,3 +43,35 @@ def safe_field():
     for k, v in data.items():
         setattr(settings, k, v)
     return "ok"
+
+
+class AssetInfoData:
+    def __init__(self, **kwargs):
+        pass
+
+
+class PortfolioTradeListResponse:
+    def __init__(self, **kwargs):
+        pass
+
+
+class QueryResult:
+    def __init__(self, **kwargs):
+        pass
+
+
+@app.post("/safe-dto")
+def safe_dto():
+    data = flask.request.get_json()
+    AssetInfoData(**data)
+    PortfolioTradeListResponse(**data)
+    QueryResult(**data)
+    return "ok"
+
+
+@app.post("/safe-fixed-keys")
+def safe_fixed_keys():
+    data = flask.request.get_json()
+    params = {"name": data.get("name"), "bio": data.get("bio")}
+    User(**params)
+    return "ok"

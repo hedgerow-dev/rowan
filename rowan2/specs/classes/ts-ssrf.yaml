@@ -103,6 +103,26 @@ sinks:
             regex: ^(get|request)$
         - focus-metavariable: $URL
 
+  - id: playwright-puppeteer-goto
+    reason: >
+      Playwright and Puppeteer page.goto() navigate a server-controlled
+      headless browser to the given URL, allowing SSRF against internal HTTP
+      services or local file:// URLs when the target URL is attacker-controlled.
+    opengrep:
+      patterns:
+        - pattern-either:
+            - pattern-inside: |
+                import "$MOD";
+                ...
+            - pattern-inside: |
+                require("$MOD");
+                ...
+        - metavariable-regex:
+            metavariable: $MOD
+            regex: ^(playwright|playwright-core|@playwright/test|puppeteer|puppeteer-core)$
+        - pattern: $PAGE.goto($URL, ...)
+        - focus-metavariable: $URL
+
 # Paths are relative to tests/v2/fixtures/rules. A vulnerable fixture marks
 # each expected sink line with `// expect: <source_kind>`.
 fixtures:
@@ -113,7 +133,9 @@ fixtures:
     - ts/ssrf/tool_ai_sdk_base_override.ts
     - ts/ssrf/llm_anthropic_got.ts
     - ts/ssrf/http_variable_base.ts
+    - ts/ssrf/http_playwright_goto.ts
   safe:
+    - ts/ssrf/safe_playwright_goto.ts
     - ts/ssrf/safe_fixed_host.ts
     - ts/ssrf/safe_body_to_fixed_url.ts
     - ts/ssrf/safe_variable_base_path.ts
